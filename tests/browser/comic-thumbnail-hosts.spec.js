@@ -11,14 +11,14 @@ import { build } from 'vite';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
-import { createTagRepository } from '../../src/data/tag-repository.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { closeDatabase } from '../../src/db.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { makeZip } from '../helpers/zip-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 const ROOT = '[data-comic-thumbnail]';
 const IMAGE = '[data-preview-image]';
@@ -100,7 +100,7 @@ test.beforeAll(async () => {
   app.locals.generatedImagePublicationLifecycle.signal();
   await app.locals.generatedImagePublicationLifecycle.waitForIdle();
   const repo = createAssetRepository(db);
-  const releases = createReleaseService({ db });
+  const releases = releaseRecords(db);
   const cover = await sharp({ create: { width: 48, height: 96, channels: 3, background: '#cf1973' } }).png().toBuffer();
   const other = await sharp({ create: { width: 96, height: 48, channels: 3, background: '#1ba339' } }).png().toBuffer();
   const sevenZip = await createRequire(import.meta.url)('7z-wasm')({ print() {}, printErr() {} });
@@ -177,7 +177,7 @@ test.beforeAll(async () => {
       const picture = write('picture.png', cover);
       const video = write('video.mp4', Buffer.from('video classification fixture'));
       const extra = write('z-later.cbz', makeZip([{ name: '001.png', data: other }]));
-      const release = releases.createReleaseWithSelectedAssets(project.id, { title: 'Thumbnail Release' }, [seven, comic, rar, picture, video]);
+      const release = releases.create(project.id, { title: 'Thumbnail Release' }, [seven, comic, rar, picture, video]);
       return { project, dir, write, comic, rar, seven, picture, video, extra, release,
         rewrite(format = 'cbz') {
           const filename = `a-book.${format}`;
@@ -540,10 +540,10 @@ test('Project Assets: selection across Grid/List refresh (accepted baseline limi
 test('Project Assets: comic loading and style/filter refresh preserve a pending category order', async ({ page }) => {
   const f = fixture.create();
   const categories = fixture.app.locals.projectAssetCategoryService;
-  if (!categories.list(f.project.id).some(row => row.directory_slug === 'wip')) {
+  if (!categories.listForReorder(f.project.id).some(row => row.directory_slug === 'wip')) {
     categories.add(f.project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
-  const category = categories.list(f.project.id).find(row => row.directory_slug === 'wip');
+  const category = categories.listForReorder(f.project.id).find(row => row.directory_slug === 'wip');
   const dir = path.join(f.dir, 'wip'); fs.mkdirSync(dir, { recursive: true });
   for (const id of [f.comic, f.rar, f.seven, f.picture, f.video, f.extra]) {
     const row = fixture.repo.findById(id);
@@ -841,9 +841,10 @@ test('Global Library: native cross-project identity, pagination and hidden/offsc
 
 for (const host of ['project', 'library']) {
   test(`${host}: native NSFW concealment survives refresh and Preview failure`, async ({ page }) => {
-    const f = fixture.create(); fixture.app.locals.nsfwFilterSettingsService.setEnabled(true);
-    const tags = createTagRepository(fixture.db);
-    const nsfw = fixture.db.prepare("SELECT id FROM tags WHERE normalized_name='nsfw'").get(); tags.assignToAsset(f.comic, nsfw.id);
+    const f = fixture.create(); const records = catalogueRecords(fixture.db);
+    records.setNsfwFilter(true);
+    const nsfw = records.list().find((tag) => tag.normalized_name === 'nsfw') ?? records.createTag({ name: 'NSFW' });
+    records.assignToAsset(f.comic, nsfw.id);
     try {
       await open(page, host, f); await loaded(link(page, f));
       await expect(image(page, f)).toHaveClass(/asset-image--nsfw-blurred/);
@@ -852,7 +853,7 @@ for (const host of ['project', 'library']) {
       await expect(frame(page, f)).toHaveAttribute('data-preview-state', 'failed');
       await expect(image(page, f)).toBeHidden(); await expect(image(page, f)).toHaveClass(/asset-image--nsfw-blurred/);
       await expect(link(page, f)).toHaveAttribute('data-preview-fallback', '');
-    } finally { fixture.app.locals.nsfwFilterSettingsService.setEnabled(false); }
+    } finally { records.setNsfwFilter(false); }
   });
 }
 

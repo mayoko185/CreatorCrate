@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -32,7 +33,7 @@ async function withDashboardApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const [status] = app.locals.projectOptionCatalogueService.getStatusCatalogue()
+    const [status] = catalogueRecords(db).getStatusCatalogue()
       .map(({ value }) => value).filter((value) => value !== 'archived');
     const projects = app.locals.projectService;
     const insert = db.prepare(`

@@ -298,8 +298,8 @@ describe('Project Archive — enhanced JSON and native', () => {
       const project = createProject();
       const service = app.locals.projectService;
       const original = service.archive.bind(service);
-      vi.spyOn(service, 'archive').mockImplementation((id) => {
-        original(id);
+      vi.spyOn(service, 'archive').mockImplementation(async (id) => {
+        await original(id);
         throw new Error(`late failure in ${tmpDir}`);
       });
       const response = await postJson(archiveRoute(project.id));
@@ -318,7 +318,7 @@ describe('Project Archive — enhanced JSON and native', () => {
     it('treats a failure of the opening read as a failure before anything was attempted', async () => {
       const project = createProject();
       const service = app.locals.projectService;
-      vi.spyOn(service, 'findById').mockImplementation(() => { throw new Error('read fault'); });
+      vi.spyOn(service, 'find').mockRejectedValue(new Error('read fault'));
       const archive = vi.spyOn(service, 'archive');
       const response = await postJson(archiveRoute(project.id));
       expect(response.status).toBe(500);

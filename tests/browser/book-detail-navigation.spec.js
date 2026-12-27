@@ -2,10 +2,11 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 test('Book, Chapter, and Page detail contents preserve hierarchy while Pages use a text-only current state', async ({ page }) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-navigation-'));
@@ -24,15 +25,15 @@ test('Book, Chapter, and Page detail contents preserve hierarchy while Pages use
     );
     const longChapterTitle = 'Chapter with an intentionally long title that must wrap without widening the Book contents sidebar';
     const longPageTitle = 'Nested Page with an intentionally long title that must wrap safely at narrow widths without horizontal overflow';
-    const book = app.locals.bookService.createBook({ title: 'Navigation hierarchy Book' });
-    const firstChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: longChapterTitle });
-    const currentNestedPage = app.locals.noteService.createNote({ chapterId: firstChapter.id, title: longPageTitle });
-    app.locals.noteService.createNote({ chapterId: firstChapter.id, title: 'Nested Page Two' });
-    const currentTopLevelPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Top-level Page One' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'Top-level Page Two' });
-    app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second Chapter' });
-    app.locals.chapterService.createChapter({ bookId: book.id, title: 'Third Chapter' });
-    app.locals.pageDefaultsService.saveDefault('bookDetail', 'navigation', 'expanded');
+    const book = shelfOf(app).createBook({ title: 'Navigation hierarchy Book' });
+    const firstChapter = shelfOf(app).createChapter({ bookId: book.id, title: longChapterTitle });
+    const currentNestedPage = pagesOf(app).createNote({ chapterId: firstChapter.id, title: longPageTitle });
+    pagesOf(app).createNote({ chapterId: firstChapter.id, title: 'Nested Page Two' });
+    const currentTopLevelPage = pagesOf(app).createNote({ bookId: book.id, title: 'Top-level Page One' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'Top-level Page Two' });
+    shelfOf(app).createChapter({ bookId: book.id, title: 'Second Chapter' });
+    shelfOf(app).createChapter({ bookId: book.id, title: 'Third Chapter' });
+    pageDefaultsOf(db).saveDefault('bookDetail', 'navigation', 'expanded');
 
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
@@ -322,7 +323,7 @@ test('Book, Chapter, and Page detail contents preserve hierarchy while Pages use
       }
     }
 
-    app.locals.pageDefaultsService.saveDefault('bookDetail', 'navigation', 'collapsed');
+    pageDefaultsOf(db).saveDefault('bookDetail', 'navigation', 'collapsed');
     await page.goto(`${baseUrl}/notes/books/${book.id}`);
     await expect(page.locator('.notes-book-detail-sidebar:not(.notes-book-detail-sidebar--embedded) .notes-book-nav-disclosure[open]')).toHaveCount(0);
     await page.goto(`${baseUrl}/notes/chapters/${firstChapter.id}`);

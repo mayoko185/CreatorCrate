@@ -12,18 +12,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createProjectAssetCategoryService } from '../src/services/project-asset-category-service.js';
 import { createProjectPrimaryImageRepository } from '../src/data/project-primary-image-repository.js';
 import { createProjectPrimaryImageService } from '../src/services/project-primary-image-service.js';
-import { createWorkflowQueryService } from '../src/services/workflow-query-service.js';
+import { createWorkflowQueryService } from './helpers/workflow-queries.js';
 import {
   createAssetActionService,
   AssetActionError,
@@ -35,6 +35,9 @@ import { createProcessingJobService } from '../src/services/processing-job-servi
 import { getCacheDir } from '../src/storage/preview-cache.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 
 function symlinksSupported() {
   try {
@@ -158,7 +161,7 @@ describe('asset action service', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository,
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     categoryService = createProjectAssetCategoryService({
       db,
@@ -178,12 +181,15 @@ describe('asset action service', () => {
     });
     primaryImageRepository = createProjectPrimaryImageRepository(db);
     primaryImageService = createProjectPrimaryImageService({
+      reads: catalogueReadsOf(db).projects,
+      changes: catalogueChangesOf(db),
       db,
       projectRepository,
       assetRepository,
       projectPrimaryImageRepository: primaryImageRepository,
     });
     workflowQueryService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectPrimaryImageRepository: primaryImageRepository,
     });
@@ -228,7 +234,7 @@ describe('asset action service', () => {
       expect(result.id).toBe(asset.id);
     });
 
-    it('preserves the primary selection across native rename and move while refreshing the query revision', () => {
+    it('preserves the primary selection across native rename and move while refreshing the query revision', async () => {
       const sourcePath = writeFile('old.png', 'content');
       const sourceStats = fs.statSync(sourcePath);
       const asset = createAsset('old.png', {
@@ -237,17 +243,16 @@ describe('asset action service', () => {
         sizeBytes: sourceStats.size,
         modifiedAt: sourceStats.mtime.toISOString(),
       });
-      primaryImageService.setPrimaryImage(project.id, asset.id);
+      await primaryImageService.setPrimaryImage(project.id, asset.id);
       const renders = createEnabledCategory('Renders', 'renders');
 
-      const getPrimaryImage = () => workflowQueryService.getProjectList({ limit: 25, offset: 0 })
+      const getPrimaryImage = async () => (await workflowQueryService.getProjectList({ limit: 25, offset: 0 }))
         .rows.find((row) => row.id === project.id).primaryImage;
-      const before = getPrimaryImage();
+      const before = await getPrimaryImage();
       const setSpy = vi.spyOn(primaryImageRepository, 'setPrimaryImage');
-      const clearSpy = vi.spyOn(primaryImageRepository, 'clearPrimaryImageIfMatches');
 
       const renamed = actionService.renameAsset(project.id, asset.id, 'renamed.png');
-      const afterRename = getPrimaryImage();
+      const afterRename = await getPrimaryImage();
 
       expect(renamed.id).toBe(asset.id);
       expect(afterRename).toMatchObject({
@@ -260,7 +265,7 @@ describe('asset action service', () => {
       expect(afterRename.revision).not.toBe(before.revision);
 
       const moved = actionService.moveAsset(project.id, asset.id, renders.id);
-      const afterMove = getPrimaryImage();
+      const afterMove = await getPrimaryImage();
 
       expect(moved).toMatchObject({ id: asset.id, relative_path: 'renders/renamed.png' });
       expect(afterMove).toMatchObject({
@@ -277,7 +282,6 @@ describe('asset action service', () => {
         provenance: 'manual',
       });
       expect(setSpy).not.toHaveBeenCalled();
-      expect(clearSpy).not.toHaveBeenCalled();
     });
 
     it('updates extension and MIME type when the extension changes', () => {
@@ -800,7 +804,7 @@ describe('asset action service', () => {
     it('rejects an archived project', () => {
       writeFile('a.png', 'content');
       const asset = createAsset('a.png');
-      projectRepository.archive(project.id);
+      archiveProjectRecord(db, project.id);
 
       try {
         actionService.renameAsset(project.id, asset.id, 'b.png');
@@ -2048,7 +2052,7 @@ describe('asset action service', () => {
       const category = createEnabledCategory('Renders', 'renders');
       writeFile('a.png', 'content');
       const asset = createAsset('a.png');
-      projectRepository.archive(project.id);
+      archiveProjectRecord(db, project.id);
 
       expect(() => actionService.copyAssets(project.id, [asset.id], category.id)).toThrowError(
         expect.objectContaining({ code: 'PROJECT_ARCHIVED' })
@@ -2235,7 +2239,7 @@ describe('asset action service', () => {
     it('rejects archived projects without deleting valid members', () => {
       writeFile('a.png', 'content');
       const asset = createAsset('a.png');
-      projectRepository.archive(project.id);
+      archiveProjectRecord(db, project.id);
 
       expect(() => actionService.deleteAssets(project.id, [asset.id])).toThrowError(
         expect.objectContaining({ code: 'PROJECT_ARCHIVED' })
@@ -2288,12 +2292,12 @@ describe('asset action service', () => {
       expect(fs.readdirSync(absPath).filter((name) => name.startsWith('.creatorcrate-delete-'))).toEqual([]);
     });
 
-    it('deletes an asset associated only with an unpublished release and clears cascaded references', () => {
+    it('deletes an asset associated only with an unpublished release and clears cascaded references', async () => {
       writeFile('a.png', 'content');
       const asset = createAsset('a.png', { mimeType: 'image/png' });
       const release = insertRelease('Release using deleted asset');
       linkReleaseAsset(release.id, asset.id, 'primary');
-      primaryImageService.setPrimaryImage(project.id, asset.id);
+      await primaryImageService.setPrimaryImage(project.id, asset.id);
       const tag = db.prepare(`
         INSERT INTO tags (display_name, normalized_name)
         VALUES (?, ?)
@@ -2380,7 +2384,7 @@ describe('asset action service', () => {
       expect(db.prepare('SELECT * FROM releases WHERE id = ?').get(release.id)).toBeDefined();
     });
 
-    it('cascades dependent asset joins while preserving notes, releases, and tags', () => {
+    it('cascades dependent asset joins while preserving notes, releases, and tags', async () => {
       const asset = createAsset('missing.png', { mimeType: 'image/png' });
       const release = insertRelease('Release for missing asset');
       linkReleaseAsset(release.id, asset.id);
@@ -2401,7 +2405,7 @@ describe('asset action service', () => {
         RETURNING id
       `).get();
       db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(asset.id, tag.id);
-      primaryImageService.setPrimaryImage(project.id, asset.id);
+      await primaryImageService.setPrimaryImage(project.id, asset.id);
       assetRepository.markAllMissing(project.id);
 
       actionService.removeMissingAssets(project.id);
@@ -2441,7 +2445,7 @@ describe('asset action service', () => {
         expect.objectContaining({ code: 'PROJECT_NOT_FOUND' })
       );
 
-      projectRepository.archive(project.id);
+      archiveProjectRecord(db, project.id);
       expect(() => actionService.removeMissingAssets(project.id)).toThrowError(
         expect.objectContaining({ code: 'PROJECT_ARCHIVED' })
       );

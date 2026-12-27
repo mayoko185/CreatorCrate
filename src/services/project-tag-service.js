@@ -1,3 +1,4 @@
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import { ProjectNotFoundError } from './project-service.js';
 import { TagNotFoundError } from './tag-service.js';
 
@@ -11,6 +12,14 @@ export class ProjectTagValidationError extends Error {
   }
 }
 
+/** The project is archived, so its tags cannot change. Nothing changed. */
+export class ProjectTagsArchivedError extends Error {
+  constructor(projectId) {
+    super(`Project ${projectId} is archived`);
+    this.name = 'ProjectTagsArchivedError';
+  }
+}
+
 function assertPositiveIntegerId(value, fieldLabel) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
     throw new ProjectTagValidationError({
@@ -19,46 +28,20 @@ function assertPositiveIntegerId(value, fieldLabel) {
   }
 }
 
-function assertTagIdArray(tagIds) {
-  if (!Array.isArray(tagIds)) {
-    throw new ProjectTagValidationError({ tagIds: 'tagIds must be an array.' });
-  }
-
-  for (const tagId of tagIds) {
-    assertPositiveIntegerId(tagId, 'tagId');
-  }
-}
-
 /**
+ * The tags of projects as the pages use them. CreatorCrate Core reads them
+ * and decides every replacement in one transaction.
+ *
  * @param {object} deps
- * @param {ReturnType<import('../data/tag-repository.js').createTagRepository>} deps.tagRepository
- * @param {ReturnType<import('../data/project-repository.js').createProjectRepository>} deps.projectRepository
+ * @param {object} deps.tags - the catalogue's tag reads (src/native/catalogue-client.js)
+ * @param {object} deps.changes - src/native/catalogue-changes.js
  */
-export function createProjectTagService({ tagRepository, projectRepository, applicationLogger = null } = {}) {
-  if (!tagRepository) {
-    throw new Error('createProjectTagService requires a tagRepository dependency.');
-  }
-  if (!projectRepository) {
-    throw new Error('createProjectTagService requires a projectRepository dependency.');
+export function createProjectTagService({ tags, changes, applicationLogger = null } = {}) {
+  if (!tags || !changes) {
+    throw new Error('createProjectTagService requires its tags and changes dependencies.');
   }
 
-  function requireProject(projectId) {
-    const project = projectRepository.findById(projectId);
-    if (!project) {
-      throw new ProjectNotFoundError(projectId);
-    }
-    return project;
-  }
-
-  function requireTag(tagId) {
-    const tag = tagRepository.findById(tagId);
-    if (!tag) {
-      throw new TagNotFoundError(tagId);
-    }
-    return tag;
-  }
-
-  function logActivity(event, projectId, tagId, assignmentCount) {
+  function logActivity(event, projectId, assignmentCount) {
     try {
       applicationLogger?.info?.({
         event,
@@ -66,7 +49,7 @@ export function createProjectTagService({ tagRepository, projectRepository, appl
         subsystem: 'tags',
         message: 'Project tag activity completed.',
         projectId,
-        context: { tagId, assignmentCount },
+        context: { tagId: null, assignmentCount },
       });
     } catch {
       // Activity logging must never alter a completed project-tag mutation.
@@ -74,51 +57,36 @@ export function createProjectTagService({ tagRepository, projectRepository, appl
   }
 
   return {
-    listProjectTags(projectId) {
+    async listProjectTags(projectId) {
       assertPositiveIntegerId(projectId, 'projectId');
-      requireProject(projectId);
-      return tagRepository.listForProject(projectId);
-    },
-
-    assignTagToProject(projectId, tagId) {
-      assertPositiveIntegerId(projectId, 'projectId');
-      assertPositiveIntegerId(tagId, 'tagId');
-      requireProject(projectId);
-      requireTag(tagId);
-      const assigned = tagRepository.assignToProject(projectId, tagId);
-      if (assigned) logActivity('project.tags.assigned', projectId, tagId, 1);
+      const assigned = await tags.ofProject(projectId);
+      if (!assigned) throw new ProjectNotFoundError(projectId);
       return assigned;
     },
 
-    removeTagFromProject(projectId, tagId) {
-      assertPositiveIntegerId(projectId, 'projectId');
-      assertPositiveIntegerId(tagId, 'tagId');
-      requireProject(projectId);
-      requireTag(tagId);
-      const removed = tagRepository.removeFromProject(projectId, tagId);
-      if (removed) logActivity('project.tags.removed', projectId, tagId, 1);
-      return removed;
+    /** The tags of each of the projects, by project id. */
+    async listTagsOfProjects(projectIds) {
+      return (await tags.assigned({ projectIds })).byProjectId;
     },
 
-    replaceProjectTags(projectId, tagIds) {
+    /** Gives the project exactly these tags; an empty list removes every one. */
+    async replaceProjectTags(projectId, tagIds) {
       assertPositiveIntegerId(projectId, 'projectId');
-      assertTagIdArray(tagIds);
-
-      const uniqueTagIds = [...new Set(tagIds)];
-      requireProject(projectId);
-      for (const tagId of uniqueTagIds) {
-        requireTag(tagId);
+      if (!Array.isArray(tagIds)) throw new ProjectTagValidationError({ tagIds: 'tagIds must be an array.' });
+      tagIds.forEach((tagId) => assertPositiveIntegerId(tagId, 'tagId'));
+      let applied;
+      try {
+        applied = await changes.replaceProjectTags(projectId, [...new Set(tagIds)]);
+      } catch (error) {
+        if (error instanceof CatalogueChangeRefusal) {
+          if (error.code === 'project_not_found') throw new ProjectNotFoundError(projectId);
+          if (error.code === 'project_archived') throw new ProjectTagsArchivedError(projectId);
+          if (error.code === 'tag_not_found') throw new TagNotFoundError(tagIds.join(', '));
+        }
+        throw error;
       }
-
-      const currentTagIds = tagRepository.listForProject(projectId).map((tag) => tag.id);
-      const currentTagIdSet = new Set(currentTagIds);
-      const desiredTagIdSet = new Set(uniqueTagIds);
-      const assignedCount = uniqueTagIds.filter((tagId) => !currentTagIdSet.has(tagId)).length;
-      const removedCount = currentTagIds.filter((tagId) => !desiredTagIdSet.has(tagId)).length;
-      const resultingTags = tagRepository.replaceForProject(projectId, uniqueTagIds);
-      if (assignedCount > 0) logActivity('project.tags.assigned', projectId, null, assignedCount);
-      if (removedCount > 0) logActivity('project.tags.removed', projectId, null, removedCount);
-      return resultingTags;
+      if (applied.assigned > 0) logActivity('project.tags.assigned', projectId, applied.assigned);
+      if (applied.removed > 0) logActivity('project.tags.removed', projectId, applied.removed);
     },
   };
 }

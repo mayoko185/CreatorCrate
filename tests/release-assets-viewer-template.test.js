@@ -9,7 +9,7 @@ import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
 import { buildReleaseAssetPresentation } from '../src/services/release-asset-presenter.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseRecords } from './helpers/release-records.js';
 import { formatIsoTimestamp, formatSqliteTimestamp } from '../src/util/date.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -159,8 +159,7 @@ describe('Release Manage Assets page scoping', () => {
     app.locals.assetScanner.scanProjectAssets(project.id);
     const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
       .all(project.id).map((asset) => [asset.filename, String(asset.id)]));
-    const release = createReleaseService({ db }).createReleaseWithSelectedAssets(project.id, { title: 'Scope Release' },
-      [Number(ids['01-a.png']), Number(ids['03-clip.mp4']), Number(ids['06-gone.png'])]);
+    const release = releaseRecords(db).create(project.id, { title: 'Scope Release', assetIds: [Number(ids['01-a.png']), Number(ids['03-clip.mp4']), Number(ids['06-gone.png'])] });
     fs.rmSync(path.join(dir, '06-gone.png'));
     app.locals.assetScanner.scanProjectAssets(project.id);
     return { projectId: project.id, releaseId: release.id, ids };
@@ -257,8 +256,7 @@ describe('Release Manage Assets Read comic triggers (C2c)', () => {
     app.locals.assetScanner.scanProjectAssets(project.id);
     const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
       .all(project.id).map((asset) => [asset.filename, String(asset.id)]));
-    const release = createReleaseService({ db }).createReleaseWithSelectedAssets(project.id, { title: 'Comic Scope Release' },
-      [Number(ids['01-zip.cbz']), Number(ids['04-a.png']), Number(ids['05-gone.cbz'])]);
+    const release = releaseRecords(db).create(project.id, { title: 'Comic Scope Release', assetIds: [Number(ids['01-zip.cbz']), Number(ids['04-a.png']), Number(ids['05-gone.cbz'])] });
     fs.rmSync(path.join(dir, '05-gone.cbz'));
     app.locals.assetScanner.scanProjectAssets(project.id);
     return { projectId: String(project.id), releaseId: release.id, ids };

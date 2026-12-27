@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -18,7 +18,7 @@ test('actual New/Edit Book cover disclosures preserve create submission and imme
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const empty = app.locals.bookService.createBook({ title: 'No cover' });
+    const empty = shelfOf(app).createBook({ title: 'No cover' });
     const buffer = await sharp({ create: { width: 20, height: 30, channels: 3, background: 'red' } }).png().toBuffer();
     const file = { name: 'cover.png', mimeType: 'image/png', buffer };
     server = app.listen(0, '127.0.0.1');
@@ -141,7 +141,7 @@ test('actual New/Edit Book cover disclosures preserve create submission and imme
     await expect(cover(edit).locator('img, .notes-book-cover')).toHaveCount(0);
     await toggle(cover(edit));
     await cover(edit).locator('[name="cover"]').setInputFiles(file);
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(empty.id)?.kind).toBe('managed_asset');
+    await expect.poll(() => shelfOf(app).coverOf(empty.id)?.kind).toBe('managed_asset');
     await expect(cover(edit).locator('[name="cover"]')).toHaveValue('');
     await page.setViewportSize({ width: 390, height: 640 });
     await expectBookSpacing(edit, false);

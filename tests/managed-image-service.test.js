@@ -16,6 +16,8 @@ import { makeAnimatedWebp, makeSolidAnimatedWebp, rebuildWebp, setWebpCanvas,
   webpChunks as inspectWebpChunks } from './helpers/animated-webp.js';
 import { openTestDatabase } from './helpers/database.js';
 
+const isReferenced = (db, id) => db.prepare('SELECT 1 FROM book_primary_images WHERE managed_asset_id = ?').get(id) !== undefined;
+
 const id = '01234567-0123-4123-8123-0123456789ab';
 const image = (format = 'png', width = 8, height = 6) => sharp({ create: {
   width, height, channels: 3, background: '#123456',
@@ -488,7 +490,7 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
     expect(() => service.rollbackCommitted(ownershipToken)).toThrow(expect.objectContaining({ code: 'ROLLBACK_REFUSED' }));
     expect(() => service.compensate(ownershipToken)).toThrow(expect.objectContaining({ code: 'COMMITTED_ASSET' }));
     expect(repository.findById(record.id)).toEqual(record);
-    expect(repository.isReferenced(record.id)).toBe(true);
+    expect(isReferenced(db, record.id)).toBe(true);
     expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(bytes);
   });
   it('preserves mutated records and files during rollback refusal', async () => {

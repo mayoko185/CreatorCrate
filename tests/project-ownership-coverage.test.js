@@ -15,7 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
@@ -46,12 +46,14 @@ import {
 import { createPngChunk, PNG_SIGNATURE } from '../src/services/workflow-prompt-editor.js';
 import { resolveProjectDir, formatProjectDirName } from '../src/storage/project-storage.js';
 import { PROJECT_OWNERSHIP_MARKER_FILENAME } from '../src/storage/project-ownership-marker.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { countMarkerOpens, snapshotTree, substituteProjectRoot } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 
 function projectInput(title) {
   return {
@@ -97,7 +99,7 @@ describe('PM-1B ownership coverage', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
     // Real creation binds both projects: token A and token B on disk.
@@ -181,7 +183,7 @@ describe('PM-1B ownership coverage', () => {
       assetCategoryService,
       projectOperationCoordinator: coordinator,
       previewCategorySettingsService: createPreviewCategorySettingsService({
-        appMetaRepository: createAppMetaRepository(db),
+        settings: createAppMetaRepository(db),
         assetCategoryService,
       }),
       projectPrimaryImageRepository: primaryImageRepository,
@@ -772,6 +774,8 @@ describe('PM-1B ownership coverage', () => {
         projectDirectoryOwnershipRepository: ownershipRepository,
       });
       const primaryImages = createProjectPrimaryImageService({
+        reads: catalogueReadsOf(db).projects,
+        changes: catalogueChangesOf(db),
         db,
         projectRepository,
         assetRepository,

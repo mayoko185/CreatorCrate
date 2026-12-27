@@ -8,6 +8,7 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 /*
  * WP9b — shared isolated fixture for the Asset Library Filters & Defaults
@@ -103,7 +104,7 @@ export function createLibraryFixture(label) {
   }
 
   function generation() {
-    return state.app.locals.pageDefaultsService.getMutationGeneration('assetViewer');
+    return pageDefaultsOf(state.db).getMutationGeneration('assetViewer');
   }
 
   return {

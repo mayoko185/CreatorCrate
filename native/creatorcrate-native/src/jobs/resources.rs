@@ -93,8 +93,9 @@ pub enum Resource {
     /// admission. No approved capacity: zero outside fixtures.
     AuthenticationSettlement,
     /// Expensive staged Backup validations (L4-WP3-D03): one unit per
-    /// creation whose staged snapshot's integrity check may run, held from
-    /// just before that check until it has ended. Its capacity derives from
+    /// creation, preparation of a Restore or explicit verification whose
+    /// integrity check may run, held from just before that check until it has
+    /// ended. Its capacity derives from
     /// the configured execution slots (`crate::jobs::staged_validations`),
     /// so concurrent validations never take every slot; it reserves no slot,
     /// and other work may still use all of them.
@@ -171,6 +172,34 @@ pub const READ_ENVELOPE_BYTES: u64 = 128;
 /// once the reply's envelope is around it (WP3A-R1 F3), so every result the
 /// service accepts can be delivered.
 pub const READ_RESULT_BYTES: u64 = 64 * 1024 - READ_ENVELOPE_BYTES;
+/// Of [`READS`], the reads that may at once hold a complete result larger
+/// than one reply (`crate::reads::snapshot`): half, so reads answered in one
+/// reply, Backup reads among them, always keep the other half.
+pub const PAGED_READS: usize = 4;
+/// The most bytes one paged read's retained result holds.
+pub const SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+/// The room beyond [`SNAPSHOT_BYTES`] in the same allocation, for the record
+/// being written.
+pub const SNAPSHOT_WORKSPACE_BYTES: u64 = 64 * 1024;
+/// What one paged read reserves before it is accepted: its complete storage
+/// with the allocation's own overhead.
+pub const PAGED_READ_BYTES: u64 =
+    SNAPSHOT_BYTES + SNAPSHOT_WORKSPACE_BYTES + crate::specification::ALLOCATION_OVERHEAD;
+/// The read service's fixed table of retained paged results, with the
+/// reservation that holds it for the service's lifetime
+/// (`crate::reads` checks its layout).
+pub const SNAPSHOT_TABLE_BYTES: u64 = 432;
+/// The managed Backup authority's fixed observations of its Backups' validity,
+/// which Backup reads answer from: their one allocation with its overhead and
+/// what holds it (`crate::backup` checks the layout).
+pub const BACKUP_CACHE_BYTES: u64 = 174_376;
+/// The bytes of [`Resource::Reads`].
+pub const READS_BYTES: u64 = PAGED_READS as u64 * PAGED_READ_BYTES
+    + (READS - PAGED_READS) as u64 * READ_RESULT_BYTES
+    + SNAPSHOT_TABLE_BYTES
+    + BACKUP_CACHE_BYTES;
+const _: () = assert!(PAGED_READ_BYTES == 33_620_000);
+const _: () = assert!(READS_BYTES == 134_916_440);
 /// The ordinary share of [`Resource::Specifications`], in maximal
 /// specification sizes: what gated continuations are selected with, their
 /// complete specification claims (`crate::jobs::Continuation::specification_claim`),
@@ -289,7 +318,9 @@ impl Capacities {
     /// - Outcomes: two maximal operations' members, one maximal operation of
     ///   them protected, so the ordinary share holds the whole settlement of
     ///   one maximal operation.
-    /// - Reads: [`READS`] requests with one maximal result each.
+    /// - Reads: [`READS`] requests with one maximal result each, and the two
+    ///   fixed tables they are answered from ([`SNAPSHOT_TABLE_BYTES`],
+    ///   [`BACKUP_CACHE_BYTES`]), which their owners hold for the session.
     /// - Specifications: one per started continuation;
     ///   [`RETAINED_SPECIFICATIONS`] maximal specifications in the ordinary
     ///   share, which gated selections' complete claims draw from, and
@@ -335,7 +366,7 @@ impl Capacities {
             (
                 Resource::Reads,
                 Capacity {
-                    total: Need::new(READS, READS as u64 * READ_RESULT_BYTES),
+                    total: Need::new(READS, READS_BYTES),
                     protected: Need::default(),
                 },
             ),
@@ -1206,9 +1237,11 @@ mod tests {
         ];
         let (ledger, _) = ledger(capacities);
         assert!(ledger.check(Class::Entry, &entry).is_ok());
-        // Every read the service accepts holds one maximal result.
+        // Every read the service accepts holds one maximal result: the paged
+        // ones their complete storage, beside the table of their results and
+        // the Backup observations.
         let reads = capacities.get(Resource::Reads);
-        assert_eq!(reads.total, Need::new(READS, READS as u64 * READ_RESULT_BYTES));
+        assert_eq!(reads.total, Need::new(READS, READS_BYTES));
         assert_eq!(reads.protected, Need::default());
         // Every started continuation may retain a specification; the
         // ordinary share holds the incoming storage of several maximal
@@ -1278,7 +1311,7 @@ mod tests {
         let production = crate::jobs::capacities(&crate::jobs::Limits::production());
         let approved = [
             (Resource::Outcomes, 391_200_000),
-            (Resource::Reads, 523_264),
+            (Resource::Reads, 134_916_440),
             (Resource::Specifications, 2_415_919_104),
             (Resource::Structures, 449_476_868),
             (Resource::Reports, 268_435_456),
@@ -1291,7 +1324,7 @@ mod tests {
         }
         let total: u64 = Resource::ALL.iter().map(|&r| production.get(r).total.bytes).sum();
         let protected: u64 = Resource::ALL.iter().map(|&r| production.get(r).protected.bytes).sum();
-        assert_eq!((total, protected), (3_525_554_692, 2_409_896_320));
+        assert_eq!((total, protected), (3_659_947_868, 2_409_896_320));
         assert_eq!(production.get(Resource::StagedValidations).total.count, crate::jobs::staged_validations(4));
     }
 }

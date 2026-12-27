@@ -7,9 +7,8 @@ import yazl from 'yazl';
 import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // B7c: Project Detail opens eligible release-strip image thumbnails in the
 // unified viewer (single image only) on the real page with isolated SQLite and
@@ -32,7 +31,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 
 test.beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-project-detail-viewer-'));
@@ -49,7 +48,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterAll(async () => {
@@ -105,13 +104,13 @@ async function createProject() {
   app.locals.assetScanner.scanProjectAssets(project.id);
   const id = (relativePath) => String(db.prepare('SELECT id FROM assets WHERE project_id = ? AND relative_path = ?')
     .get(project.id, relativePath)?.id);
-  const create = (title, paths) => releaseService.createReleaseWithSelectedAssets(project.id, { title },
+  const create = (title, paths) => releases.create(project.id, { title },
     paths.map((relativePath) => Number(id(relativePath))));
   const mixedPaths = ['b.png', 'a.png', 'clip.mp4', 'paint.kra', 'book.cbz', 'notes.txt', 'gone.png', 'one/same.png'];
   const fillPaths = Array.from({ length: 13 }, (_, index) => `fill-${String(index).padStart(2, '0')}.png`);
   const mixed = create(`Mixed ${projectCount}`, mixedPaths);
   const shared = create(`Shared ${projectCount}`, ['two/same.png', 'b.png']);
-  const empty = createReleaseRepository(db).create({
+  const empty = releaseRecords(db).create({
     projectId: project.id, title: `Empty ${projectCount}`, description: '', notes: '', plannedDate: null, plannedTime: null, patreonUrl: null, publishedDate: null,
   });
   const full = create(`Full ${projectCount}`, fillPaths);

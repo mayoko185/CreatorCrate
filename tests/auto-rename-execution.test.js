@@ -3,13 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import {
   AUTO_RENAME_ERROR_CODES,
   createAutoRenameService,
@@ -130,7 +130,7 @@ describe('category-scoped Auto Rename execution', () => {
     const projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository,
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     const project = projectService.create(validProjectInput());
     const projectDir = resolveProjectDir(projectsRoot, project.project_dir);

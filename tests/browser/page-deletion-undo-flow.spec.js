@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { createNoteDeletionId } from '../../src/services/note-service.js';
 import { openTestDatabase } from '../helpers/database.js';
 
@@ -39,14 +39,14 @@ async function withUndo(page, run) {
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-
-    const { noteService, chapterService, bookService, bookPagePreviewSettingsService } = app.locals;
-    const book = bookService.createBook({ title: 'Host Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Host Chapter' });
-    const a = noteService.createNote({ chapterId: chapter.id, title: 'Page A', content: 'Body A' });
-    const b = noteService.createNote({ chapterId: chapter.id, title: 'Page B', content: 'Body B' });
-    const c = noteService.createNote({ chapterId: chapter.id, title: 'Page C', content: 'Body C' });
-    const direct = noteService.createNote({ bookId: book.id, title: 'Direct Page', content: 'Body direct' });
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Host Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Host Chapter' });
+    const a = noteRecords.createNote({ chapterId: chapter.id, title: 'Page A', content: 'Body A' });
+    const b = noteRecords.createNote({ chapterId: chapter.id, title: 'Page B', content: 'Body B' });
+    const c = noteRecords.createNote({ chapterId: chapter.id, title: 'Page C', content: 'Body C' });
+    const direct = noteRecords.createNote({ bookId: book.id, title: 'Direct Page', content: 'Body direct' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const chapterPath = `/notes/chapters/${chapter.id}`;
     const bookPath = `/notes/books/${book.id}`;
@@ -72,14 +72,14 @@ async function withUndo(page, run) {
     const confirmation = page.locator('#app-confirmation-dialog');
     const t = {
       app, db, book, chapter, a, b, c, direct, origin, chapterPath, bookPath, log, track, alerts, alertFor, undoFor, confirmation,
-      noteService, bookService, chapterService, bookPagePreviewSettingsService,
+      noteRecords, shelf,
       exists: (note) => Boolean(db.prepare('SELECT id FROM notes WHERE id = ?').get(note.id)),
       noteCount: () => db.prepare('SELECT COUNT(*) AS n FROM notes').get().n,
       snapshot: (id) => db.prepare('SELECT * FROM note_deletion_snapshots WHERE id = ?').get(id),
       activeIds: () => db.prepare('SELECT id FROM note_deletion_snapshots WHERE restored_at IS NULL ORDER BY created_at, rowid').all().map(({ id }) => id),
       idOf: (title) => alertFor(title).getAttribute('data-page-deletion-undo-alert'),
       expire: (id, at = null) => db.prepare('UPDATE note_deletion_snapshots SET expires_at = COALESCE(?, created_at + 1) WHERE id = ?').run(at, id),
-      savedOrder: () => noteService.listNotesForChapter(chapter.id).map((note) => note.title),
+      savedOrder: () => noteRecords.listNotesForChapter(chapter.id).map((note) => note.title),
       pageTitles: () => page.locator('.notes-chapter-pages .notes-page-nav-link').allTextContents(),
       mark: () => page.evaluate(() => { window.__undoDocument = true; }),
       marked: () => page.evaluate(() => window.__undoDocument === true),
@@ -134,8 +134,8 @@ test('flow 1: a saved Chapter Page round trip restores the original with one POS
     const assetId = createAssetRepository(t.db).upsert(projectId, 'linked.png', {
       filename: 'linked.png', extension: '.png', mimeType: 'image/png', sizeBytes: 1,
     }).id;
-    t.noteService.updateNote(t.b.id, { title: 'Page B', content: 'Saved **Markdown**', projectIds: [projectId], assetIds: [assetId] });
-    t.noteService.updateNote(t.b.id, { title: 'Page B', content: 'Saved **Markdown** again', projectIds: [projectId], assetIds: [assetId] });
+    t.noteRecords.updateNote(t.b.id, { title: 'Page B', content: 'Saved **Markdown**', projectIds: [projectId], assetIds: [assetId] });
+    t.noteRecords.updateNote(t.b.id, { title: 'Page B', content: 'Saved **Markdown** again', projectIds: [projectId], assetIds: [assetId] });
     const revisions = t.db.prepare('SELECT id FROM note_revisions WHERE note_id = ? ORDER BY id').all(t.b.id);
     expect(revisions.length).toBeGreaterThan(0);
     const before = t.noteCount();
@@ -188,11 +188,11 @@ test('flow 1: a saved Chapter Page round trip restores the original with one POS
 
 test('flow 2: a direct Book Page returns to its place with its preview selection, without a reload', async ({ page }) => {
   await withUndo(page, async (t) => {
-    const later = t.noteService.createNote({ bookId: t.book.id, title: 'Later Page', content: '' });
-    t.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(t.book.id, {
+    const later = t.noteRecords.createNote({ bookId: t.book.id, title: 'Later Page', content: '' });
+    t.shelf.setPreviews(t.book.id, {
       mode: 'selected', randomCount: 3, selectedPageIds: [t.a.id, t.direct.id],
     });
-    const contents = () => t.bookService.listBookContents(t.book.id).map((item) => item.title ?? item.id);
+    const contents = () => t.shelf.listBookContents(t.book.id).map((item) => item.title ?? item.id);
     const before = contents();
 
     await t.deletePage(t.direct);
@@ -216,7 +216,7 @@ test('flow 2: a direct Book Page returns to its place with its preview selection
     await expect(choice).toHaveCount(1);
     expect(await choice.evaluate((option) => option.selected)).toBe(true);
     expect(await page.locator(`#book-preview-pages option[value="${t.a.id}"]`).evaluate((option) => option.selected)).toBe(true);
-    expect(t.bookPagePreviewSettingsService.getBookPagePreviewSettings(t.book.id).selectedPageIds).toContain(t.direct.id);
+    expect(t.shelf.previewsOf(t.book.id).selectedPageIds).toContain(t.direct.id);
   });
 });
 
@@ -384,7 +384,7 @@ test('flow 6: two deletions stay distinct, the older one is refused safely, and 
     expect(t.log.restores).toBe(3);
     expect(t.savedOrder()).toEqual(['Page A', 'Page B', 'Page C']);
     await expect.poll(() => t.pageTitles()).toEqual(['Page A', 'Page B', 'Page C']);
-    const ids = t.noteService.listNotesForChapter(t.chapter.id).map((note) => note.id);
+    const ids = t.noteRecords.listNotesForChapter(t.chapter.id).map((note) => note.id);
     expect(ids).toEqual([t.a.id, t.b.id, t.c.id]);
   });
 });
@@ -610,7 +610,7 @@ test('flow 10: wrong, stale and malformed locators claim nothing, and restore fa
     await tab.locator(`[data-page-deletion-undo-alert="${second}"] [data-page-deletion-undo]`).click();
     await expect(tab.locator(`[data-page-deletion-undo-alert="${second}"]`)).toContainText('restored.');
     await tab.close();
-    t.noteService.deleteNote(t.c.id);
+    t.noteRecords.deleteNote(t.c.id);
     await t.undoFor('Page C').click();
     await expect(t.alertFor('Page C')).toContainText('no longer available');
     await expect(t.alertFor('Page C').getByRole('link', { name: 'View Page' })).toBeHidden();
@@ -824,7 +824,7 @@ test('flow 13b: when the read Undo goes back for fails too, Retry refresh recove
 
 test('flow 13c: a narrower newer read does not cost a restored Page its preview selection', async ({ page }) => {
   await withUndo(page, async (t) => {
-    t.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(t.book.id, {
+    t.shelf.setPreviews(t.book.id, {
       mode: 'selected', randomCount: 3, selectedPageIds: [t.a.id, t.direct.id],
     });
     await t.deletePage(t.direct);
@@ -849,7 +849,7 @@ test('flow 13c: a narrower newer read does not cost a restored Page its preview 
     await expect(t.alertFor('Direct Page')).toContainText('Page “Direct Page” restored.');
     await expect(t.alertFor('Direct Page')).not.toContainText('Refreshing');
     expect(t.log.restores).toBe(1);
-    expect(t.chapterService.listChapters(t.book.id).map((chapter) => chapter.title)).toContain('Fresh Chapter');
+    expect(t.shelf.listChapters(t.book.id).map((chapter) => chapter.title)).toContain('Fresh Chapter');
 
     // A later autosave sends the restored Page with the rest of the selection.
     await page.locator('[data-book-defaults-link]').click();
@@ -858,8 +858,8 @@ test('flow 13c: a narrower newer read does not cost a restored Page its preview 
       select.value = '7';
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
-    await expect.poll(() => t.bookPagePreviewSettingsService.getBookPagePreviewSettings(t.book.id).randomCount).toBe(7);
-    expect(t.bookPagePreviewSettingsService.getBookPagePreviewSettings(t.book.id).selectedPageIds.map(Number).sort((x, y) => x - y))
+    await expect.poll(() => t.shelf.previewsOf(t.book.id).randomCount).toBe(7);
+    expect(t.shelf.previewsOf(t.book.id).selectedPageIds.map(Number).sort((x, y) => x - y))
       .toEqual([t.a.id, t.direct.id].sort((x, y) => x - y));
     expect(t.log.restores).toBe(1);
   });
@@ -901,7 +901,7 @@ async function expectLaidOut(page, alert) {
 test('flow 12: keyboard use, focus, far-right Dismiss, and 320px with long titles', async ({ page }) => {
   await withUndo(page, async (t) => {
     const long = `Averyveryveryveryveryveryveryveryveryveryveryveryverylongunbrokentitle ${'and more words '.repeat(6)}`.trim();
-    t.noteService.updateNote(t.c.id, { title: long, content: 'Body C' });
+    t.noteRecords.updateNote(t.c.id, { title: long, content: 'Body C' });
     await t.deletePage(t.a);
     await t.deletePage(t.c);
     await expect(t.alerts).toHaveCount(2);

@@ -8,10 +8,11 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { buildAssetPreviewModel } from '../../src/services/asset-presentation.js';
 import { makeZip } from '../helpers/zip-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { savedSettingsOf } from '../helpers/saved-settings.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 let root;
 let app;
@@ -35,7 +36,7 @@ test.beforeAll(async () => {
     appDataRoot, authentication, useViteAssets: true, viteDistRoot,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot, manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
-  const releases = createReleaseService({ db });
+  const releases = releaseRecords(db);
   fixtures = [];
   for (const title of ['Alpha Sources', 'Beta Sources']) {
     const project = app.locals.projectService.create({ title, status: 'tbd' });
@@ -48,7 +49,7 @@ test.beforeAll(async () => {
     fs.writeFileSync(path.join(dir, 'book.cbz'), Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array(18).fill(0)]));
     app.locals.assetScanner.scanProjectAssets(project.id);
     const row = db.prepare('SELECT * FROM assets WHERE project_id = ? AND extension = ?').get(project.id, 'png');
-    const release = releases.createReleaseWithSelectedAssets(project.id, { title: `${title} Release` }, [row.id]);
+    const release = releases.create(project.id, { title: `${title} Release` }, [row.id]);
     fixtures.push({ project, row, release });
   }
   server = app.listen(0, '127.0.0.1');
@@ -73,14 +74,14 @@ async function state(page) {
 }
 
 function expectedSources(row) {
-  const raw = buildAssetPreviewModel(row, app.locals.projectImageSettingsService.getPresentationPolicy()).imageSources;
+  const raw = buildAssetPreviewModel(row, savedSettingsOf(db).getPresentationPolicy()).imageSources;
   return { ...raw, projectId: String(row.project_id), assetId: String(row.id) };
 }
 
 for (const format of ['webp', 'original']) {
   for (const host of ['project-assets', 'library', 'details', 'project-detail', 'release-assets', 'release-detail']) {
     test(`${host} preserves authoritative sources under Preview=${format} with reversible decoded quality selection`, async ({ page }) => {
-      app.locals.projectImageSettingsService.saveValidated({ previewFormat: format });
+      savedSettingsOf(db).setImageSettings({ previewFormat: format });
       const { project, row, release } = fixtures[0];
       const routes = {
         'project-assets': [`/projects/${project.id}/assets`, `[data-project-assets-preview-id="${row.id}"]`],
@@ -108,7 +109,7 @@ for (const format of ['webp', 'original']) {
       expect(opened.item.imageSources).toEqual(expected);
       expect(opened.item.filename).toBe(row.filename);
       expect(opened.item.projectId).toBe(String(project.id));
-      expect(opened.item.mediaUrl).toBe(buildAssetPreviewModel(row, app.locals.projectImageSettingsService.getPresentationPolicy()).urls.preview);
+      expect(opened.item.mediaUrl).toBe(buildAssetPreviewModel(row, savedSettingsOf(db).getPresentationPolicy()).urls.preview);
       expect(requests.filter((url) => new URL(url).searchParams.has('rendition'))).toContain(baseURL + expected.optimized.url);
       const media = page.locator(`${dialog} [data-viewer-content]`);
       const quality = page.getByRole('button', { name: 'Original source', exact: true });
@@ -134,7 +135,7 @@ for (const format of ['webp', 'original']) {
 }
 
 test('cross-project slideshow keeps each item sources, order, playback and one-item mode', async ({ page }) => {
-  app.locals.projectImageSettingsService.saveValidated({ previewFormat: 'original' });
+  savedSettingsOf(db).setImageSettings({ previewFormat: 'original' });
   await page.goto(baseURL + '/asset-viewer?pageSize=all');
   const entries = await page.locator('[data-asset-library-viewer-sequence]').evaluate((element) => JSON.parse(element.textContent));
   expect(entries).toHaveLength(2);
@@ -161,7 +162,7 @@ test('cross-project slideshow keeps each item sources, order, playback and one-i
 });
 
 test('accepted release refreshes replace quality revisions; stale renders cannot restore withdrawn sources', async ({ page }) => {
-  app.locals.projectImageSettingsService.saveValidated({ previewFormat: 'webp' });
+  savedSettingsOf(db).setImageSettings({ previewFormat: 'webp' });
   const { project, row, release } = fixtures[0];
   const url = `/releases/${release.id}`;
   const trigger = `[data-release-detail-viewer-trigger][data-viewer-asset="${row.id}"]`;
@@ -225,7 +226,7 @@ async function qualityState(page) {
 }
 async function openQualityImage(page) {
   const { project, row } = fixtures[0];
-  app.locals.projectImageSettingsService.saveValidated({ previewFormat: 'original' });
+  savedSettingsOf(db).setImageSettings({ previewFormat: 'original' });
   await page.goto(baseURL + `/projects/${project.id}/assets/${row.id}`);
   await page.locator('[data-asset-details-viewer-trigger]').click();
   await expect.poll(async () => (await qualityState(page)).quality.displayed).toBe('optimized');

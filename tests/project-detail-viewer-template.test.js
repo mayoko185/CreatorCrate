@@ -5,10 +5,10 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
-import { createReleaseRepository } from '../src/data/release-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 // B7c: Project Detail's release-thumbnail strips mark eligible image links
 // (and only those) with their own host-scoped unified-viewer trigger, through
@@ -76,7 +76,7 @@ describe('Project Detail release-strip unified viewer triggers', () => {
     const project = app.locals.projectService.create({ title: 'Strip Viewer', status: 'tbd' });
     const projectId = String(project.id);
     const assets = createAssetRepository(db);
-    const releases = createReleaseRepository(db);
+    const releases = releaseRecords(db);
     const upsert = (relativePath, extension, mimeType) => {
       const filename = relativePath.split('/').pop();
       return assets.upsert(project.id, relativePath, {

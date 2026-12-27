@@ -9,8 +9,10 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
+import { releaseRecords } from '../helpers/release-records.js';
+import { savedSettingsOf } from '../helpers/saved-settings.js';
 
 // Asset Library List in real Chromium: the eight Dashboard-style columns, the
 // shared Dashboard title information card lifecycle on asset titles, and the
@@ -50,7 +52,7 @@ async function writeImage(directory, filename, index) {
 function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
@@ -80,13 +82,13 @@ async function createFixture() {
 
   const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets').all()
     .map((row) => [row.filename, String(row.id)]));
-  const releaseService = createReleaseService({ db });
-  const release = releaseService.createReleaseWithSelectedAssets(alpha.project.id, { title: 'Library Release' },
+  const releases = releaseRecords(db);
+  const release = releases.create(alpha.project.id, { title: 'Library Release' },
     [Number(ids['01-alpha.png'])]);
-  const direct = app.locals.tagService.createTag({ name: 'Direct Tag' });
-  const inherited = app.locals.tagService.createTag({ name: 'Project Tag' });
-  app.locals.assetTagService.replaceAssetTags(Number(ids['01-alpha.png']), [direct.id]);
-  app.locals.projectTagService.replaceProjectTags(alpha.project.id, [inherited.id]);
+  const direct = catalogueRecords(db).createTag({ name: 'Direct Tag' });
+  const inherited = catalogueRecords(db).createTag({ name: 'Project Tag' });
+  catalogueRecords(db).replaceAssetTags(Number(ids['01-alpha.png']), [direct.id]);
+  catalogueRecords(db).replaceProjectTags(alpha.project.id, [inherited.id]);
   return { alphaId: alpha.project.id, betaId: beta.project.id, releaseId: release.id, ids };
 }
 
@@ -349,9 +351,9 @@ test('Media states, thumbnail slideshow and video stay on their existing paths',
   await expect(page.locator('#unified-viewer-dialog')).toBeHidden();
 
   // NSFW tags blur the row thumbnail and the card preview.
-  const nsfw = app.locals.tagService.createTag({ name: 'NSFW' });
-  app.locals.assetTagService.replaceAssetTags(Number(fixture.ids['03-gamma.png']), [nsfw.id]);
-  app.locals.nsfwFilterSettingsService.setEnabled(true);
+  const nsfw = catalogueRecords(db).createTag({ name: 'NSFW' });
+  catalogueRecords(db).replaceAssetTags(Number(fixture.ids['03-gamma.png']), [nsfw.id]);
+  catalogueRecords(db).setNsfwFilter(true);
   try {
     await page.goto(baseURL + LIST_PATH);
     const gamma = rowParts(page, fixture.ids['03-gamma.png']);
@@ -359,8 +361,8 @@ test('Media states, thumbnail slideshow and video stay on their existing paths',
     await expect(gamma.info.locator('.calendar-release-info-image')).toHaveClass(/project-image--nsfw-blurred/);
     await expect(rowParts(page, fixture.ids['02-beta.png']).card.locator('.asset-list-card-media-image')).not.toHaveClass(/nsfw/);
   } finally {
-    app.locals.nsfwFilterSettingsService.setEnabled(false);
-    app.locals.assetTagService.replaceAssetTags(Number(fixture.ids['03-gamma.png']), []);
+    catalogueRecords(db).setNsfwFilter(false);
+    catalogueRecords(db).replaceAssetTags(Number(fixture.ids['03-gamma.png']), []);
   }
 });
 
@@ -505,7 +507,7 @@ test('Modified uses the server-formatted value under the 12h and 24h clock prefe
   const undated = fixture.ids['04-delta.png'];
   db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2026-10-15T13:17:01.910Z', Number(dated));
   db.prepare('UPDATE assets SET modified_at = NULL WHERE id = ?').run(Number(undated));
-  const clock = app.locals.clockFormatSettingsService;
+  const clock = savedSettingsOf(db);
   const original = clock.getClockFormat();
   try {
     for (const [preference, pattern] of [['12h', /^2026-10-1[456] \d{1,2}:\d{2} [AP]M$/], ['24h', /^2026-10-1[456] \d{2}:\d{2}$/]]) {

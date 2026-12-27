@@ -1,4 +1,6 @@
 import express from 'express';
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
+import { CatalogueReadError } from '../native/catalogue-client.js';
 import { AssetProcessingError } from '../services/asset-processing-service.js';
 import { AssetProcessingScopeError } from '../services/asset-processing-scope-service.js';
 import { ProjectOwnershipError } from '../services/project-directory-ownership.js';
@@ -15,7 +17,8 @@ import {
   processingPresetCreationScope,
 } from '../services/processing-preset-creation-operations.js';
 import { separateCreationTransport } from '../middleware/creation-operation-transport.js';
-import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import { asyncRoute } from './async-route.js';
+import { runNativeCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 import {
   REPORT_WRAPPER, createResponseLedger, jointRelease, jsonBound, releaseWhenEnded, responseGone,
 } from './processing-responses.js';
@@ -171,8 +174,17 @@ function sendNativeProcessingError(res, error) {
     : sendError(res, 503, 'PROCESSING_UNAVAILABLE', 'Processing could not accept the job. Try again.');
 }
 
+// Core could not be asked for the processing configuration, or could not tell
+// what became of a change: its own message says what is known of it.
+function sendConfigurationError(res, error) {
+  const code = error.disposition === 'uncertain' ? 'PROCESSING_CONFIGURATION_UNCONFIRMED' : 'PROCESSING_CONFIGURATION_UNAVAILABLE';
+  if (error.status === 503) res.set('Retry-After', String(NATIVE_BUSY_RETRY_AFTER_SECONDS));
+  return sendError(res, error.status, code, error.message);
+}
+
 function handleError(error, res, next) {
   if (isNativeProcessingError(error)) return sendNativeProcessingError(res, error);
+  if (error instanceof CatalogueReadError || error instanceof CatalogueChangeError) return sendConfigurationError(res, error);
   if (!isExpectedError(error)) return next(error);
   return sendError(res, errorStatus(error), error.code, error.message, error.field);
 }
@@ -352,7 +364,7 @@ function normalizeRuntimeResources(resources) {
   return normalized;
 }
 
-function parseExecutionRequest(body, { operation, projectId, assetRepository, processingPresetService }) {
+async function parseExecutionRequest(body, { operation, projectId, assetRepository, processingPresetService }) {
   const input = parseJsonObject(body, 'body');
   assertAllowedKeys(input, new Set(['scope', 'options', 'presetId', 'runtimeResources']), 'body');
   if (operation === 'rename' && input.scope?.type !== 'selected') {
@@ -370,7 +382,7 @@ function parseExecutionRequest(body, { operation, projectId, assetRepository, pr
     const runtimeResources = input.runtimeResources ?? {};
     assertAllowedKeys(runtimeResources, new Set(['watermarkId']), 'runtimeResources');
     const normalizedRuntimeResources = normalizeRuntimeResources(runtimeResources);
-    const preset = processingPresetService.resolvePresetForExecution(
+    const preset = await processingPresetService.resolvePresetForExecution(
       parsePositiveId(input.presetId, 'presetId'),
       normalizedRuntimeResources,
     );
@@ -502,7 +514,7 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
     let reservation = null;
     try {
       const projectId = parsePositiveId(req.params.id, 'projectId');
-      const project = projectService.findById(projectId);
+      const project = await projectService.find(projectId);
       if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Project not found.');
       if (project.archived_at || project.status === 'archived') {
         return sendError(res, 409, 'PROJECT_ARCHIVED', 'Archived projects cannot be processed.');
@@ -511,7 +523,7 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
       // describe or act on its uncertain files.
       if (await refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction)) return undefined;
 
-      let { scope, options } = parseExecutionRequest(req.body, {
+      let { scope, options } = await parseExecutionRequest(req.body, {
         operation, projectId, assetRepository, processingPresetService,
       });
 
@@ -605,6 +617,8 @@ export function createProcessingRouter({
   legacyEvidenceHandoff = null,
   applicationLogger = null,
   creationOperationOrchestrator = null,
+  // Core's catalogue changes, which complete a keyed preset creation.
+  catalogueChanges = null,
   // The combined status and detail response allowance; injected only to
   // observe it in tests.
   responseLedger = createResponseLedger(),
@@ -645,7 +659,7 @@ export function createProcessingRouter({
     && assetProcessingScopeService
     && assetProcessingPlanner
     && assetProcessingService
-    && typeof projectService.findById === 'function'
+    && typeof projectService.find === 'function'
     && typeof assetRepository.findProjectAssetsByCategoryInBrowserOrder === 'function'
     && typeof assetProcessingScopeService.resolveAssetProcessingScope === 'function';
 
@@ -681,20 +695,20 @@ export function createProcessingRouter({
       // offered, so no job runs outside the one job authority.
       if (nativeProcessingClient && !(methods.native === 'legacy-body'
         || typeof assetProcessingService[methods.native] === 'function')) continue;
-      router.post(`/projects/:id/assets/processing/${operation}/plan`, createExecutionHandler({
+      router.post(`/projects/:id/assets/processing/${operation}/plan`, asyncRoute(createExecutionHandler({
         operation, mode: 'plan', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingRecoveryGate, recoveryRestriction,
-      }));
-      router.post(`/projects/:id/assets/processing/${operation}/apply`, createExecutionHandler({
+      })));
+      router.post(`/projects/:id/assets/processing/${operation}/apply`, asyncRoute(createExecutionHandler({
         operation, mode: 'apply', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient, processingRecoveryGate, recoveryRestriction, alreadyCoordinatedProcessingExecutor, onWriterCompleted,
-      }));
+      })));
     }
 
     if (typeof assetProcessingPlanner.renderWatermarkPreview === 'function'
       && !(nativeProcessingClient && typeof assetProcessingService[OPERATION_METHODS.watermark.native] !== 'function')) {
-      router.post('/projects/:id/assets/processing/watermark/preview-image', async (req, res, next) => {
+      router.post('/projects/:id/assets/processing/watermark/preview-image', asyncRoute(async (req, res, next) => {
         try {
           const projectId = parsePositiveId(req.params.id, 'projectId');
-          const project = projectService.findById(projectId);
+          const project = await projectService.find(projectId);
           if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Project not found.');
           if (project.archived_at || project.status === 'archived') {
             return sendError(res, 409, 'PROJECT_ARCHIVED', 'Archived projects cannot be processed.');
@@ -702,7 +716,7 @@ export function createProcessingRouter({
           // The preview reads and renders a project file; an unresolved
           // project's files are not rendered until recovery settles them.
           if (await refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction)) return undefined;
-          const { scope, options } = parseExecutionRequest(req.body, {
+          const { scope, options } = await parseExecutionRequest(req.body, {
             operation: 'watermark', projectId, assetRepository, processingPresetService,
           });
           const preview = await assetProcessingPlanner.renderWatermarkPreview(projectId, scope, options);
@@ -720,7 +734,7 @@ export function createProcessingRouter({
         } catch (error) {
           return handleError(error, res, next);
         }
-      });
+      }));
     }
   }
 
@@ -808,9 +822,9 @@ export function createProcessingRouter({
     });
   }
 
-  router.get('/processing/watermarks', (_req, res, next) => {
-    try { return res.json({ ok: true, watermarks: watermarkService.listWatermarks() }); } catch (error) { return handleError(error, res, next); }
-  });
+  router.get('/processing/watermarks', asyncRoute(async (_req, res, next) => {
+    try { return res.json({ ok: true, watermarks: await watermarkService.listWatermarks() }); } catch (error) { return handleError(error, res, next); }
+  }));
   router.post('/processing/watermarks/scan', async (_req, res, next) => {
     try {
       const scan = await watermarkService.scanWatermarks();
@@ -821,21 +835,19 @@ export function createProcessingRouter({
       return res.json({ ok: true, scan });
     } catch (error) { return handleError(error, res, next); }
   });
-  router.get('/processing/watermarks/default', (_req, res, next) => {
-    try { return res.json({ ok: true, watermarkId: watermarkDefaultService.getDefaultWatermarkId() }); } catch (error) { return handleError(error, res, next); }
-  });
-  router.post('/processing/watermarks/default', (req, res, next) => {
+  router.get('/processing/watermarks/default', asyncRoute(async (_req, res, next) => {
+    try { return res.json({ ok: true, watermarkId: await watermarkDefaultService.getDefaultWatermarkId() }); } catch (error) { return handleError(error, res, next); }
+  }));
+  router.post('/processing/watermarks/default', asyncRoute(async (req, res, next) => {
+    let outcome;
     try {
       const body = assertResourceRequest(req.body, ['watermarkId']);
-      const requestedWatermarkId = parsePositiveId(body.watermarkId, 'watermarkId');
-      const outcome = watermarkDefaultService.setDefaultWatermarkIdWithOutcome
-        ? watermarkDefaultService.setDefaultWatermarkIdWithOutcome(requestedWatermarkId)
-        : { watermarkId: watermarkDefaultService.setDefaultWatermarkId(requestedWatermarkId), changed: true };
-      const { watermarkId } = outcome;
-      if (outcome.changed) logAction('info', 'processing.watermark.default.changed', { watermarkId });
-      return res.json({ ok: true, watermarkId });
+      outcome = await watermarkDefaultService.setDefaultWatermarkId(parsePositiveId(body.watermarkId, 'watermarkId'));
     } catch (error) { return handleError(error, res, next); }
-  });
+    const { watermarkId, changed } = outcome;
+    if (changed) logAction('info', 'processing.watermark.default.changed', { watermarkId });
+    return res.json({ ok: true, watermarkId });
+  }));
   router.get('/processing/watermarks/:id/image', (req, res, next) => {
     try {
       const { bytes } = watermarkService.readCurrent(parsePositiveId(req.params.id, 'watermarkId'));
@@ -846,35 +858,34 @@ export function createProcessingRouter({
     } catch (error) { return handleError(error, res, next); }
   });
 
-  router.get('/processing/scale-map', (_req, res, next) => {
-    try { return res.json({ ok: true, definition: watermarkScaleMapService.getScaleMap().definition }); } catch (error) { return handleError(error, res, next); }
-  });
-  router.post('/processing/scale-map/replace', (req, res, next) => {
+  router.get('/processing/scale-map', asyncRoute(async (_req, res, next) => {
+    try { return res.json({ ok: true, definition: (await watermarkScaleMapService.getScaleMap()).definition }); } catch (error) { return handleError(error, res, next); }
+  }));
+  router.post('/processing/scale-map/replace', asyncRoute(async (req, res, next) => {
+    let outcome;
     try {
       const body = assertResourceRequest(req.body, ['definition']);
-      const outcome = watermarkScaleMapService.replaceScaleMapWithOutcome
-        ? watermarkScaleMapService.replaceScaleMapWithOutcome(body.definition)
-        : { scaleMap: watermarkScaleMapService.replaceScaleMap(body.definition), changed: true };
-      const { scaleMap } = outcome;
-      if (outcome.changed) logAction('info', 'processing.scale_map.updated', { entryCount: Object.keys(scaleMap.definition).length });
-      return res.json({ ok: true, definition: scaleMap.definition });
+      outcome = await watermarkScaleMapService.replaceScaleMap(body.definition);
     } catch (error) { return handleError(error, res, next); }
-  });
+    const { scaleMap, entryCount, changed } = outcome;
+    if (changed) logAction('info', 'processing.scale_map.updated', { entryCount });
+    return res.json({ ok: true, definition: scaleMap.definition });
+  }));
 
-  router.get('/processing/presets', (req, res, next) => {
+  router.get('/processing/presets', asyncRoute(async (req, res, next) => {
     try {
       const operationType = req.query.operationType;
       if (operationType !== undefined && Array.isArray(operationType)) {
         throw new ProcessingRouteError('operationType must be a string.', { field: 'operationType' });
       }
-      return res.json({ ok: true, presets: processingPresetService.listPresets({ operationType }) });
+      return res.json({ ok: true, presets: await processingPresetService.listPresets({ operationType }) });
     } catch (error) { return handleError(error, res, next); }
-  });
+  }));
   // ID-07.2e — keyed Save as preset (processing.preset.create,
   // processing-preset-creation-operations.js). JSON only: the scripted name
   // form of the Convert, Workflow Prompt and Watermark dialogs is the one
-  // keyed caller. The preset row, its identity row and the receipt commit
-  // together; a same-ticket retry replays the original preset instead of
+  // keyed caller. CreatorCrate Core commits the preset, its identity row and
+  // the receipt together; a same-ticket retry replays the original preset instead of
   // reporting its name as taken. A committed delivery (first or replayed)
   // carries `preset` (the existing answer's field) while the preset still
   // exists; a refusal with field messages carries `errors`. Every other
@@ -883,45 +894,41 @@ export function createProcessingRouter({
   // that itself committed. The type requires a key, so an unkeyed request is
   // answered 428 CREATION_KEY_REQUIRED before any domain work. A top-level
   // `watermarkId` is accepted and ignored, as it always was.
-  router.post('/processing/presets', (req, res, next) => {
-    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
-    try {
-      const input = separateCreationTransport(req.body || {});
-      const operationType = typeof input?.operationType === 'string' ? input.operationType : '';
-      return runCreationDelivery({
-        orchestrator: creationOperationOrchestrator,
-        req,
-        res,
-        operationType: PROCESSING_PRESET_CREATE_OPERATION,
-        scope: processingPresetCreationScope(operationType),
-        input,
-        presentation: (disposition) => {
-          if (disposition.disposition === 'committed') {
-            return disposition.result?.state === 'available' ? { preset: disposition.result.result } : null;
-          }
-          if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
-            return { errors: { ...disposition.fields } };
-          }
-          return null;
-        },
-        afterDelivery: (disposition) => {
-          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
-          if (disposition.result?.state !== 'available') return;
-          const preset = disposition.result.result;
-          logAction('info', 'processing.preset.created', { presetId: preset.id, operationType: preset.operationType });
-        },
-        // The adapter requires a key, so an unkeyed request runs no code of its own.
-        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
-      });
-    } catch (error) {
-      return next(error);
-    }
-  });
+  const deliverNatively = (delivered, request) => catalogueChanges.create(delivered, request);
+  router.post('/processing/presets', asyncRoute(async (req, res) => {
+    if (!creationOperationOrchestrator || !catalogueChanges) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+    const input = separateCreationTransport(req.body || {});
+    const operationType = typeof input?.operationType === 'string' ? input.operationType : '';
+    return runNativeCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: PROCESSING_PRESET_CREATE_OPERATION,
+      scope: processingPresetCreationScope(operationType),
+      input,
+      deliverNatively,
+      presentation: (disposition) => {
+        if (disposition.disposition === 'committed') {
+          return disposition.result?.state === 'available' ? { preset: disposition.result.result } : null;
+        }
+        if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+          return { errors: { ...disposition.fields } };
+        }
+        return null;
+      },
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        const preset = disposition.result.result;
+        logAction('info', 'processing.preset.created', { presetId: preset.id, operationType: preset.operationType });
+      },
+    });
+  }));
   // ID-07.3 — keyed Import presets (processing.preset.import,
   // processing-preset-creation-operations.js). JSON only: the scripted Import
   // presets action of the Convert, Workflow Prompt and Watermark dialogs is
-  // the one keyed caller. The imported presets, their batch and the receipt
-  // commit together; a same-ticket retry replays the original import instead
+  // the one keyed caller. CreatorCrate Core commits the imported presets,
+  // their batch and the receipt together; a same-ticket retry replays the original import instead
   // of importing the bundle again. A committed delivery (first or replayed)
   // carries the existing answer's fields (`imported`, `renamed`, `presets`)
   // while the batch is readable; a refusal with field messages carries
@@ -929,75 +936,67 @@ export function createProcessingRouter({
   // activity is recorded once, after the delivery that itself committed.
   // The type requires a key, so an unkeyed request is answered 428
   // CREATION_KEY_REQUIRED before any domain work.
-  router.post('/processing/presets/import', (req, res, next) => {
-    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
-    try {
-      const input = separateCreationTransport(req.body || {});
-      const operationType = typeof input?.operationType === 'string' ? input.operationType : '';
-      return runCreationDelivery({
-        orchestrator: creationOperationOrchestrator,
-        req,
-        res,
-        operationType: PROCESSING_PRESET_IMPORT_OPERATION,
-        scope: processingPresetCreationScope(operationType),
-        input,
-        presentation: (disposition) => {
-          if (disposition.disposition === 'committed') {
-            if (disposition.result?.state !== 'available') return null;
-            const { imported, renamed, presets } = disposition.result.result;
-            return { imported, renamed, presets };
-          }
-          if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
-            return { errors: { ...disposition.fields } };
-          }
-          return null;
-        },
-        afterDelivery: (disposition) => {
-          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
-          if (disposition.result?.state !== 'available') return;
-          const { imported, renamed, operationType: type } = disposition.result.result;
-          if (imported > 0) logAction('info', 'processing.preset.imported', { imported, renamed, operationType: type });
-        },
-        // The adapter requires a key, so an unkeyed request runs no code of its own.
-        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
-      });
-    } catch (error) {
-      return next(error);
-    }
-  });
-  router.post('/processing/presets/:id/rename', (req, res, next) => {
+  router.post('/processing/presets/import', asyncRoute(async (req, res) => {
+    if (!creationOperationOrchestrator || !catalogueChanges) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+    const input = separateCreationTransport(req.body || {});
+    const operationType = typeof input?.operationType === 'string' ? input.operationType : '';
+    return runNativeCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: PROCESSING_PRESET_IMPORT_OPERATION,
+      scope: processingPresetCreationScope(operationType),
+      input,
+      deliverNatively,
+      presentation: (disposition) => {
+        if (disposition.disposition === 'committed') {
+          if (disposition.result?.state !== 'available') return null;
+          const { imported, renamed, presets } = disposition.result.result;
+          return { imported, renamed, presets };
+        }
+        if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+          return { errors: { ...disposition.fields } };
+        }
+        return null;
+      },
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        const { imported, renamed, operationType: type } = disposition.result.result;
+        if (imported > 0) logAction('info', 'processing.preset.imported', { imported, renamed, operationType: type });
+      },
+    });
+  }));
+  router.post('/processing/presets/:id/rename', asyncRoute(async (req, res, next) => {
+    let outcome;
     try {
       const body = assertResourceRequest(req.body, ['displayName']);
-      const presetId = parsePositiveId(req.params.id, 'presetId');
-      const outcome = processingPresetService.renamePresetWithOutcome
-        ? processingPresetService.renamePresetWithOutcome(presetId, body.displayName)
-        : { preset: processingPresetService.renamePreset(presetId, body.displayName), changed: true };
-      const { preset } = outcome;
-      if (outcome.changed) logAction('info', 'processing.preset.renamed', { presetId: preset.id, operationType: preset.operationType });
-      return res.json({ ok: true, preset });
+      outcome = await processingPresetService.renamePreset(parsePositiveId(req.params.id, 'presetId'), body.displayName);
     } catch (error) { return handleError(error, res, next); }
-  });
-  router.post('/processing/presets/:id/replace', (req, res, next) => {
+    const { preset, changed } = outcome;
+    if (changed) logAction('info', 'processing.preset.renamed', { presetId: preset.id, operationType: preset.operationType });
+    return res.json({ ok: true, preset });
+  }));
+  router.post('/processing/presets/:id/replace', asyncRoute(async (req, res, next) => {
+    let outcome;
     try {
       const body = assertResourceRequest(req.body, ['config', 'watermarkId']);
       assertNoForbiddenPathKeys(body.config);
-      const presetId = parsePositiveId(req.params.id, 'presetId');
-      const outcome = processingPresetService.replacePresetWithOutcome
-        ? processingPresetService.replacePresetWithOutcome(presetId, body)
-        : { preset: processingPresetService.replacePreset(presetId, body), changed: true };
-      const { preset } = outcome;
-      if (outcome.changed) logAction('info', 'processing.preset.updated', { presetId: preset.id, operationType: preset.operationType });
-      return res.json({ ok: true, preset });
+      outcome = await processingPresetService.replacePreset(parsePositiveId(req.params.id, 'presetId'), body);
     } catch (error) { return handleError(error, res, next); }
-  });
-  router.post('/processing/presets/:id/delete', (req, res, next) => {
+    const { preset, changed } = outcome;
+    if (changed) logAction('info', 'processing.preset.updated', { presetId: preset.id, operationType: preset.operationType });
+    return res.json({ ok: true, preset });
+  }));
+  router.post('/processing/presets/:id/delete', asyncRoute(async (req, res, next) => {
+    let id;
     try {
-      const id = parsePositiveId(req.params.id, 'presetId');
-      processingPresetService.deletePreset(id);
-      logAction('info', 'processing.preset.deleted', { presetId: id });
-      return res.json({ ok: true, id });
+      id = parsePositiveId(req.params.id, 'presetId');
+      await processingPresetService.deletePreset(id);
     } catch (error) { return handleError(error, res, next); }
-  });
+    logAction('info', 'processing.preset.deleted', { presetId: id });
+    return res.json({ ok: true, id });
+  }));
 
   return router;
 }

@@ -1,31 +1,32 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
-import {
-  createTagService,
-  isDuplicateTagNameError,
-  TAG_NAME_MAX,
-  TagNotFoundError,
-  TagValidationError,
-} from '../src/services/tag-service.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { createTagService, TagNotFoundError, TagValidationError } from '../src/services/tag-service.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 import { openTestDatabase } from './helpers/database.js';
 
-describe('tag service', () => {
+const TAKEN = { name: 'A tag with this name already exists.' };
+
+describe('tag service over CreatorCrate Core', () => {
+  // A tag as Core gives it, of its stored row.
+  const given = ({ id, display_name, normalized_name }) => ({ id, display_name, normalized_name });
   let tmpDir;
   let db;
-  let repository;
+  let records;
+  let applicationLogger;
   let service;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-tag-service-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    repository = createTagRepository(db);
-    service = createTagService({ tagRepository: repository });
+    records = catalogueRecords(db);
+    applicationLogger = { info: vi.fn() };
+    service = createTagService({ tags: catalogueReadsOf(db).tags, changes: catalogueChangesOf(db), applicationLogger });
   });
 
   afterEach(() => {
@@ -33,369 +34,103 @@ describe('tag service', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function createProject(title = 'Tag Service Project') {
-    return Number(db.prepare(`
-      INSERT INTO projects (
-        title, slug, description, notes, status,
-        patreon_url
-      ) VALUES (?, ?, '', '', 'tbd', NULL)
-    `).run(title, title.toLowerCase().replaceAll(' ', '-')).lastInsertRowid);
-  }
-
-  function createAsset(projectId, relativePath) {
-    const filename = relativePath.split('/').pop();
-    return Number(db.prepare(`
-      INSERT INTO assets (project_id, relative_path, filename)
-      VALUES (?, ?, ?)
-    `).run(projectId, relativePath, filename).lastInsertRowid);
-  }
-
-  function makeFakeRepository(overrides = {}) {
-    return {
-      list: vi.fn(() => []),
-      findById: vi.fn(() => ({
-        id: 1,
-        display_name: 'Existing',
-        normalized_name: 'existing',
-      })),
-      create: vi.fn((values) => ({ id: 1, ...values })),
-      update: vi.fn((id, values) => ({ id, ...values })),
-      deleteById: vi.fn(() => true),
-      ...overrides,
-    };
-  }
-
-  function expectNameValidation(callback, expectedMessage = undefined) {
-    try {
-      callback();
-      throw new Error('expected tag validation to throw');
-    } catch (error) {
-      expect(error).toBeInstanceOf(TagValidationError);
-      expect(error.errors.name).toBeTruthy();
-      if (expectedMessage) expect(error.errors.name).toBe(expectedMessage);
-    }
-  }
-
-  it('requires an injected tag repository', () => {
-    expect(() => createTagService()).toThrow(
-      'createTagService requires a tagRepository dependency.'
-    );
-  });
-
-  it('lists an empty catalog without adding metadata', () => {
-    expect(service.listTags()).toEqual([]);
-  });
-
-  it('returns the repository list unchanged in deterministic repository order', () => {
-    const tags = [
-      { id: 2, display_name: 'Alpha', normalized_name: 'alpha' },
-      { id: 1, display_name: 'beta', normalized_name: 'beta' },
-    ];
-    const fakeRepository = makeFakeRepository({ list: vi.fn(() => tags) });
-    const fakeService = createTagService({ tagRepository: fakeRepository });
-
-    expect(fakeService.listTags()).toBe(tags);
-    expect(fakeRepository.list).toHaveBeenCalledTimes(1);
-  });
-
-  it('gets an existing tag through the repository', () => {
-    const tag = service.createTag({ name: 'Existing' });
-
-    expect(service.getTag(tag.id)).toEqual(tag);
-  });
-
-  it('throws TagNotFoundError when getting a missing tag', () => {
-    expect(() => service.getTag(999999)).toThrow(TagNotFoundError);
-  });
-
-  it('lists real repository rows in deterministic catalog order', () => {
-    repository.create({ displayName: 'beta', normalizedName: 'beta' });
-    repository.create({ displayName: 'Alpha', normalizedName: 'alpha' });
-    repository.create({ displayName: 'alpha', normalizedName: 'alpha-a' });
-
-    expect(service.listTags().map((tag) => tag.display_name)).toEqual([
-      'Alpha',
-      'alpha',
-      'beta',
-    ]);
-  });
-
-  it('trims outer whitespace, preserves display capitalization, and normalizes before repository create', () => {
-    const fakeRepository = makeFakeRepository();
-    const fakeService = createTagService({ tagRepository: fakeRepository });
-
-    fakeService.createTag({ name: '  Landscape  ' });
-
-    expect(fakeRepository.create).toHaveBeenCalledWith({
-      displayName: 'Landscape',
-      normalizedName: 'landscape',
-    });
-  });
-
-  it('preserves internal repeated whitespace while normalizing case', () => {
-    const fakeRepository = makeFakeRepository();
-    const fakeService = createTagService({ tagRepository: fakeRepository });
-
-    fakeService.createTag({ name: '  Client  Draft / 日本語!  ' });
-
-    expect(fakeRepository.create).toHaveBeenCalledWith({
-      displayName: 'Client  Draft / 日本語!',
-      normalizedName: 'client  draft / 日本語!',
-    });
-  });
-
-  it('rejects a case-only duplicate through the real normalized-name constraint', () => {
-    service.createTag({ name: 'Landscape' });
-
-    let error;
-    try {
-      service.createTag({ name: ' LANDSCAPE ' });
-    } catch (caught) {
-      error = caught;
-    }
-
+  const logged = () => applicationLogger.info.mock.calls.map(([entry]) => [entry.event, entry.context.tagId]);
+  const errorsOf = async (change) => {
+    const error = await change.then(() => null, (caught) => caught);
     expect(error).toBeInstanceOf(TagValidationError);
-    expect(error.errors).toEqual({ name: 'A tag with this name already exists.' });
-    expect(service.listTags()).toHaveLength(1);
+    return error.errors;
+  };
+
+  it('requires its reads and changes', () => {
+    expect(() => createTagService()).toThrow('createTagService requires its tags and changes dependencies.');
+    expect(() => createTagService({ tags: {} })).toThrow('createTagService requires its tags and changes dependencies.');
   });
 
-  it.each([undefined, null, '', '   '])('rejects missing or whitespace-only name %p', (name) => {
-    expectNameValidation(() => service.createTag({ name }));
-    expect(service.listTags()).toEqual([]);
+  it('lists the catalogue in its order and finds one tag', async () => {
+    expect(await service.listTags()).toEqual([]);
+    for (const name of ['zeta', 'Alpha', 'beta']) records.createTag({ name });
+    expect(await service.listTags()).toEqual(records.list().map(given));
+    const [alpha] = records.list();
+    expect(await service.getTag(alpha.id)).toEqual(given(alpha));
+    await expect(service.getTag(999999)).rejects.toThrow(TagNotFoundError);
   });
 
-  it('rejects non-string form input instead of coercing arbitrary values', () => {
-    const fakeRepository = makeFakeRepository();
-    const fakeService = createTagService({ tagRepository: fakeRepository });
-
-    expectNameValidation(() => fakeService.createTag({ name: 123 }));
-    expect(fakeRepository.create).not.toHaveBeenCalled();
+  it.each([undefined, null, 0, -1, 1.5, '1', NaN, Number.MAX_SAFE_INTEGER + 1])('refuses the id %p before asking Core', async (id) => {
+    const asked = vi.fn();
+    const refusing = createTagService({ tags: { find: asked }, changes: { renameTag: asked, deleteTag: asked } });
+    expect(await errorsOf(refusing.getTag(id))).toEqual({ id: 'id must be a positive integer.' });
+    expect(await errorsOf(refusing.renameTag(id, { name: 'Name' }))).toHaveProperty('id');
+    expect(await errorsOf(refusing.deleteTag(id))).toHaveProperty('id');
+    expect(asked).not.toHaveBeenCalled();
   });
 
-  it('accepts the maximum-length boundary', () => {
-    const name = 'x'.repeat(TAG_NAME_MAX);
-    const tag = service.createTag({ name });
-
-    expect(tag.display_name).toBe(name);
-    expect(tag.normalized_name).toBe(name);
+  it('creates the tag of a name once, whatever its case', async () => {
+    const created = await service.ensureTag('  Client  Draft / 日本語!  ');
+    expect(created).toMatchObject({ display_name: 'Client  Draft / 日本語!', normalized_name: 'client  draft / 日本語!' });
+    expect((await service.ensureTag('CLIENT  DRAFT / 日本語!')).id).toBe(created.id);
+    expect(records.list().map(given)).toEqual([created]);
+    expect(logged()).toEqual([['tag.created', created.id]]);
   });
 
-  it('rejects names over the maximum length with a field error', () => {
-    expectNameValidation(
-      () => service.createTag({ name: 'x'.repeat(TAG_NAME_MAX + 1) }),
-      `Tag name must be ${TAG_NAME_MAX} characters or fewer.`,
-    );
-    expect(service.listTags()).toEqual([]);
+  it('renames a tag, keeping its id, creation time and assignments', async () => {
+    const tag = records.createTag({ name: 'Draft' });
+    db.prepare("INSERT INTO projects (id, title, slug, status, project_type) VALUES (1, 'P', 'p', 'tbd', 'images')").run();
+    records.assignToProject(1, tag.id);
+    const renamed = await service.renameTag(tag.id, { name: ' Final ' });
+    expect(renamed).toMatchObject({ id: tag.id, display_name: 'Final', normalized_name: 'final' });
+    expect(records.findById(tag.id).created_at).toBe(tag.created_at);
+    expect(records.listProjectTags(1).map(({ id }) => id)).toEqual([tag.id]);
+    expect(logged()).toEqual([['tag.renamed', tag.id]]);
   });
 
-  it('accepts ordinary spaces, punctuation, Unicode, and mixed capitalization', () => {
-    const tag = service.createTag({ name: "  Client's Café 日本語 #1!  " });
-
-    expect(tag).toMatchObject({
-      display_name: "Client's Café 日本語 #1!",
-      normalized_name: "client's café 日本語 #1!",
-    });
+  it('records a change of capitalization and not a rename that changes nothing', async () => {
+    const tag = records.createTag({ name: 'landscape' });
+    expect((await service.renameTag(tag.id, { name: 'Landscape' })).display_name).toBe('Landscape');
+    expect(logged()).toEqual([['tag.renamed', tag.id]]);
+    await service.renameTag(tag.id, { name: 'Landscape' });
+    expect(logged()).toHaveLength(1);
   });
 
-  it('rejects an invalid input object before repository access', () => {
-    const fakeRepository = makeFakeRepository();
-    const fakeService = createTagService({ tagRepository: fakeRepository });
-
-    expect(() => fakeService.createTag(null)).toThrow(TagValidationError);
-    expect(fakeRepository.create).not.toHaveBeenCalled();
+  it('words every refused name and changes nothing', async () => {
+    const [first, second] = ['First', 'Second'].map((name) => records.createTag({ name }));
+    const before = records.list();
+    expect(await errorsOf(service.renameTag(second.id, { name: ' FIRST ' }))).toEqual(TAKEN);
+    for (const input of [undefined, {}, { name: null }, { name: ['First'] }, { name: '   ' }, { name: 'x'.repeat(101) }]) {
+      expect(await errorsOf(service.renameTag(first.id, input))).toHaveProperty('name');
+    }
+    // The name is judged before the tag is looked for.
+    expect(await errorsOf(service.renameTag(999999, { name: '' }))).toHaveProperty('name');
+    await expect(service.renameTag(999999, { name: 'Missing' })).rejects.toThrow(TagNotFoundError);
+    expect(records.list()).toEqual(before);
+    expect(logged()).toEqual([]);
+    await service.renameTag(first.id, { name: 'x'.repeat(100) });
   });
 
-  it('renames a tag while preserving its ID, creation timestamp, and assignments', () => {
-    const projectId = createProject();
-    const assetId = createAsset(projectId, 'source/cover.png');
-    const tag = service.createTag({ name: 'Landscape' });
-    db.prepare(`
-      UPDATE tags
-      SET created_at = '2020-01-01 00:00:00', updated_at = '2020-01-01 00:00:00'
-      WHERE id = ?
-    `).run(tag.id);
-    db.prepare('INSERT INTO project_tags (project_id, tag_id) VALUES (?, ?)').run(projectId, tag.id);
-    db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(assetId, tag.id);
-
-    const renamed = service.renameTag(tag.id, { name: 'Published Landscape' });
-
-    expect(renamed).toMatchObject({
-      id: tag.id,
-      display_name: 'Published Landscape',
-      normalized_name: 'published landscape',
-      created_at: '2020-01-01 00:00:00',
-    });
-    expect(db.prepare('SELECT project_id, tag_id FROM project_tags WHERE tag_id = ?').all(tag.id))
-      .toEqual([{ project_id: projectId, tag_id: tag.id }]);
-    expect(db.prepare('SELECT asset_id, tag_id FROM asset_tags WHERE tag_id = ?').all(tag.id))
-      .toEqual([{ asset_id: assetId, tag_id: tag.id }]);
+  it('deletes a tag with its assignments and no owner of them', async () => {
+    const [deleted, retained] = ['Deleted', 'Retained'].map((name) => records.createTag({ name }));
+    db.prepare("INSERT INTO projects (id, title, slug, status, project_type) VALUES (1, 'P', 'p', 'tbd', 'images')").run();
+    db.prepare("INSERT INTO assets (id, project_id, relative_path, filename) VALUES (1, 1, 'a.png', 'a.png')").run();
+    records.replaceProjectTags(1, [deleted.id, retained.id]);
+    records.replaceAssetTags(1, [deleted.id, retained.id]);
+    await service.deleteTag(deleted.id);
+    expect(records.list()).toEqual([retained]);
+    expect(records.listProjectTags(1)).toEqual([retained]);
+    expect(records.listAssetTags(1)).toEqual([retained]);
+    expect(db.prepare('SELECT COUNT(*) FROM projects').pluck().get()).toBe(1);
+    expect(logged()).toEqual([['tag.deleted', deleted.id]]);
+    await expect(service.deleteTag(deleted.id)).rejects.toThrow(TagNotFoundError);
+    expect(logged()).toHaveLength(1);
   });
 
-  it('allows a capitalization-only rename of the same tag', () => {
-    const tag = service.createTag({ name: 'Landscape' });
+  it('keeps a confirmed change when its activity cannot be recorded, and records none that was not confirmed', async () => {
+    const tag = records.createTag({ name: 'Draft' });
+    applicationLogger.info.mockImplementation(() => { throw new Error('the log is unavailable'); });
+    expect((await service.renameTag(tag.id, { name: 'Final' })).display_name).toBe('Final');
 
-    const renamed = service.renameTag(tag.id, { name: ' LANDSCAPE ' });
-
-    expect(renamed).toMatchObject({
-      id: tag.id,
-      display_name: 'LANDSCAPE',
-      normalized_name: 'landscape',
-    });
-    expect(service.listTags()).toHaveLength(1);
-  });
-
-  it('logs a capitalization-only rename after persisting its display-name change', () => {
-    const applicationLogger = { info: vi.fn() };
-    const tag = service.createTag({ name: 'Landscape' });
-    const loggingService = createTagService({ tagRepository: repository, applicationLogger });
-
-    const renamed = loggingService.renameTag(tag.id, { name: ' LANDSCAPE ' });
-
-    expect(renamed.display_name).toBe('LANDSCAPE');
-    expect(applicationLogger.info).toHaveBeenCalledOnce();
-    expect(applicationLogger.info).toHaveBeenCalledWith(expect.objectContaining({
-      event: 'tag.renamed',
-      context: { tagId: tag.id },
-    }));
-  });
-
-  it('does not log a true semantic no-op rename', () => {
-    const applicationLogger = { info: vi.fn() };
-    const tag = service.createTag({ name: 'Landscape' });
-    const loggingService = createTagService({ tagRepository: repository, applicationLogger });
-
-    loggingService.renameTag(tag.id, { name: ' Landscape ' });
-
-    expect(applicationLogger.info).not.toHaveBeenCalled();
-  });
-
-  it('logs an ordinary rename', () => {
-    const applicationLogger = { info: vi.fn() };
-    const tag = service.createTag({ name: 'Landscape' });
-    const loggingService = createTagService({ tagRepository: repository, applicationLogger });
-
-    loggingService.renameTag(tag.id, { name: 'Published Landscape' });
-
-    expect(applicationLogger.info).toHaveBeenCalledOnce();
-    expect(applicationLogger.info).toHaveBeenCalledWith(expect.objectContaining({
-      event: 'tag.renamed',
-      context: { tagId: tag.id },
-    }));
-  });
-
-  it('does not log a failed rename', () => {
-    const applicationLogger = { info: vi.fn() };
-    const fakeRepository = makeFakeRepository({
-      update: vi.fn(() => { throw new Error('Database unavailable'); }),
-    });
-    const failingService = createTagService({ tagRepository: fakeRepository, applicationLogger });
-
-    expect(() => failingService.renameTag(1, { name: 'Renamed' })).toThrow('Database unavailable');
-    expect(applicationLogger.info).not.toHaveBeenCalled();
-  });
-
-  it('keeps a successful rename successful when activity logging fails', () => {
-    const tag = service.createTag({ name: 'Landscape' });
-    const applicationLogger = { info: vi.fn(() => { throw new Error('Log sink unavailable'); }) };
-    const loggingService = createTagService({ tagRepository: repository, applicationLogger });
-
-    expect(loggingService.renameTag(tag.id, { name: 'Published Landscape' })).toMatchObject({
-      display_name: 'Published Landscape',
-    });
-  });
-
-  it('persists a capitalization-only rename through the real application logger', () => {
-    const applicationLogRepository = createApplicationLogRepository(db);
-    const applicationLogger = createApplicationLogger({ repository: applicationLogRepository });
-    const tag = service.createTag({ name: 'Landscape' });
-    const loggingService = createTagService({ tagRepository: repository, applicationLogger });
-
-    loggingService.renameTag(tag.id, { name: ' LANDSCAPE ' });
-
-    expect(applicationLogRepository.findPage().filter((record) => record.event === 'tag.renamed')).toEqual([
-      expect.objectContaining({ context_json: JSON.stringify({ tagId: tag.id }) }),
-    ]);
-  });
-
-  it('rejects a rename collision without modifying either tag', () => {
-    const first = service.createTag({ name: 'First' });
-    const second = service.createTag({ name: 'Second' });
-    const firstBefore = repository.findById(first.id);
-    const secondBefore = repository.findById(second.id);
-
-    expectNameValidation(() => service.renameTag(first.id, { name: ' second ' }), 'A tag with this name already exists.');
-
-    expect(repository.findById(first.id)).toEqual(firstBefore);
-    expect(repository.findById(second.id)).toEqual(secondBefore);
-  });
-
-  it('validates a rename name before looking up the tag', () => {
-    const fakeRepository = makeFakeRepository({ findById: vi.fn(() => undefined) });
-    const fakeService = createTagService({ tagRepository: fakeRepository });
-
-    expectNameValidation(() => fakeService.renameTag(404, { name: '   ' }));
-    expect(fakeRepository.findById).not.toHaveBeenCalled();
-  });
-
-  it('distinguishes a missing tag during rename', () => {
-    expect(() => service.renameTag(999999, { name: 'Missing' })).toThrow(TagNotFoundError);
-    expect(repository.list()).toEqual([]);
-  });
-
-  it('deletes an existing tag and returns a successful result', () => {
-    const tag = service.createTag({ name: 'Temporary' });
-
-    expect(service.deleteTag(tag.id)).toBe(true);
-    expect(repository.findById(tag.id)).toBeUndefined();
-  });
-
-  it('distinguishes a missing tag during delete', () => {
-    expect(() => service.deleteTag(999999)).toThrow(TagNotFoundError);
-  });
-
-  it('deletes project and asset assignments through cascades without deleting owners', () => {
-    const projectId = createProject();
-    const assetId = createAsset(projectId, 'source/cover.png');
-    const deleted = service.createTag({ name: 'Deleted' });
-    const retained = service.createTag({ name: 'Retained' });
-    db.prepare('INSERT INTO project_tags (project_id, tag_id) VALUES (?, ?)').run(projectId, deleted.id);
-    db.prepare('INSERT INTO project_tags (project_id, tag_id) VALUES (?, ?)').run(projectId, retained.id);
-    db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(assetId, deleted.id);
-    db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(assetId, retained.id);
-
-    expect(service.deleteTag(deleted.id)).toBe(true);
-
-    expect(db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId)).toEqual({ id: projectId });
-    expect(db.prepare('SELECT id FROM assets WHERE id = ?').get(assetId)).toEqual({ id: assetId });
-    expect(db.prepare('SELECT COUNT(*) AS count FROM project_tags WHERE tag_id = ?').get(deleted.id).count).toBe(0);
-    expect(db.prepare('SELECT COUNT(*) AS count FROM asset_tags WHERE tag_id = ?').get(deleted.id).count).toBe(0);
-    expect(db.prepare('SELECT COUNT(*) AS count FROM project_tags WHERE tag_id = ?').get(retained.id).count).toBe(1);
-    expect(db.prepare('SELECT COUNT(*) AS count FROM asset_tags WHERE tag_id = ?').get(retained.id).count).toBe(1);
-  });
-
-  it('does not mislabel an unrelated SQLite uniqueness error as a duplicate tag name', () => {
-    const unexpected = Object.assign(new Error('UNIQUE constraint failed: another_table.name'), {
-      code: 'SQLITE_CONSTRAINT_UNIQUE',
-    });
-    const fakeRepository = makeFakeRepository({ create: vi.fn(() => { throw unexpected; }) });
-    const fakeService = createTagService({ tagRepository: fakeRepository });
-
-    expect(() => fakeService.createTag({ name: 'Unexpected' })).toThrow(unexpected);
-    expect(isDuplicateTagNameError(unexpected)).toBe(false);
-  });
-
-  it('recognizes only the intended tag normalized-name SQLite error shape', () => {
-    expect(isDuplicateTagNameError({
-      code: 'SQLITE_CONSTRAINT_UNIQUE',
-      message: 'UNIQUE constraint failed: tags.normalized_name',
-    })).toBe(true);
-    expect(isDuplicateTagNameError({
-      code: 'SQLITE_CONSTRAINT_UNIQUE',
-      message: 'UNIQUE constraint failed: tags.display_name',
-    })).toBe(false);
-    expect(isDuplicateTagNameError({
-      code: 'SQLITE_CONSTRAINT_FOREIGNKEY',
-      message: 'UNIQUE constraint failed: tags.normalized_name',
-    })).toBe(false);
+    const info = vi.fn();
+    const uncertain = new CatalogueChangeError('uncertain');
+    const unknown = createTagService({ tags: {}, changes: { deleteTag: vi.fn().mockRejectedValue(uncertain) }, applicationLogger: { info } });
+    await expect(unknown.deleteTag(tag.id)).rejects.toBe(uncertain);
+    expect(info).not.toHaveBeenCalled();
   });
 });

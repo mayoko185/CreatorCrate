@@ -8,14 +8,8 @@ import crypto from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { closeDatabase } from '../src/db.js';
-import {
-  createCreationOperationRepository,
-  CreationOperationValidationError,
-  CreationOperationIntegrityError,
-  readCreationGeneration,
-  serializeResultRefs,
-  MAX_RESULT_REFS,
-} from '../src/data/creation-operation-repository.js';
+import { CreationOperationValidationError, CreationOperationIntegrityError, readCreationGeneration, serializeResultRefs, MAX_RESULT_REFS } from '../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './helpers/creation-ledger.js';
 import { rotateRestoredGeneration } from './helpers/native-restore-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -101,18 +95,6 @@ describe('creation-operation repository', () => {
       expect(db.prepare('SELECT COUNT(*) FROM creation_operations').pluck().get()).toBe(0);
     });
 
-    it('validates every identity field before touching SQL', () => {
-      const base = { operationId: opId(), generation, ownerKey: OWNER, operationType: 'note.create', targetScope: 'chapter:7', issuedAt: T0, admissionDeadline: T0 + 1 };
-      for (const bad of [
-        { operationId: 'ABC' }, { operationId: 'g'.repeat(32) }, { generation: '1'.repeat(31) },
-        { ownerKey: 'A'.repeat(64) }, { operationType: 'Note' }, { operationType: 'x'.repeat(65) },
-        { targetScope: '' }, { targetScope: 'chapter 7' }, { targetScope: 'a'.repeat(201) },
-        { issuedAt: -1 }, { admissionDeadline: T0 },
-      ]) {
-        expect(() => repo.insertIssued({ ...base, ...bad }), JSON.stringify(bad)).toThrow(CreationOperationValidationError);
-      }
-    });
-
     it('finds an operation only for its owner and generation', () => {
       const identity = issue();
       expect(repo.findOwnedOperation({ ...identity, ownerKey: OTHER_OWNER })).toBeNull();
@@ -120,14 +102,6 @@ describe('creation-operation repository', () => {
       expect(repo.findOwnedOperation(identity)?.operationId).toBe(identity.operationId);
     });
 
-    it('lists only one owner’s operations for one type and target scope', () => {
-      const mine = [issue(), issue()];
-      issue({ ownerKey: OTHER_OWNER });
-      issue({ targetScope: 'chapter:8' });
-      issue({ operationType: 'book.create' });
-      const listed = repo.listOwnerScopeOperations({ ownerKey: OWNER, operationType: 'note.create', targetScope: 'chapter:7' });
-      expect(listed.map((row) => row.operationId).sort()).toEqual(mine.map((m) => m.operationId).sort());
-    });
   });
 
   describe('guarded state transitions', () => {

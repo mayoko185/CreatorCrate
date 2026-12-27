@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 async function presentation(locator) {
   return locator.evaluate((element) => {
@@ -38,10 +39,10 @@ test('Project badges retain tinted semantics across Settings, Projects, detail a
       { appName: 'CreatorCrate', db, projectsRoot },
       { appDataRoot, authentication },
     );
-    const bright = app.locals.projectOptionCatalogueService.addOption('status', {
+    const bright = catalogueRecords(db).addOption('status', {
       name: 'Bright Custom', color: '#22D3EE',
     });
-    const dark = app.locals.projectOptionCatalogueService.addOption('projectType', {
+    const dark = catalogueRecords(db).addOption('projectType', {
       name: 'Dark Custom', color: '#123456',
     });
     const projectId = Number(db.prepare(`

@@ -35,7 +35,10 @@
 //! `unsupported_message`. A job reply carries the bounded summary of a
 //! terminal recovery job's retained outcome as `result`. Where the
 //! composition manages Backups, the same grant adds the records-only
-//! `backup_list` and `backup_validate` reads (`crate::backup::READS`).
+//! `backup_list` and `backup_inspect` reads (`crate::backup::READS`). In a
+//! correlated session it also adds the catalogue reads
+//! (`crate::catalogue::REQUESTS`), and what an owner reads of its keyed
+//! creations (`crate::creations::READS`).
 //!
 //! **Prompt exchanges (AR-02).** Every exchange is answered promptly: this
 //! thread never reads or writes the database. A request whose answer needs a
@@ -50,7 +53,13 @@
 //! `read_release` (`{ "read_id" }`) ends it, `released`. A read number this
 //! session never issued is `unknown_read`; one no longer retained (released,
 //! or completed and unreleased for longer than its retention) is
-//! `read_expired`. Database writes are jobs: admission is acceptance, and
+//! `read_expired`. A read whose complete result may exceed one reply
+//! completes with `{ "delivery": "paged", "bytes", "format": 1 }`, and
+//! `read_page` (`{ "read_id", "owner", "offset" }`) then delivers its records
+//! in order, `{ "type": "read_page", "id", "read_id", "offset", "next",
+//! "records": [...] }`, from 0 until `next` is `bytes`; any other page is
+//! `read_page_invalid`. Only the read's owner has pages: a session without
+//! delivery ownership accepts no such read. Database writes are jobs: admission is acceptance, and
 //! while a job's continuation waits for the session's write owner its reply
 //! carries `write`: `{ "state": "accepted" }` until attempted, then `{
 //! "state": "deferred", "reason", "uncertain", "reopening" }` while a
@@ -150,7 +159,7 @@ mod authentication;
 mod cursor;
 pub(crate) mod encode;
 mod fields;
-mod owners;
+pub(crate) mod owners;
 mod transport;
 pub mod wire;
 
@@ -169,9 +178,9 @@ use crate::archive::{ArchiveEntry, ArchiveJob, Container, MAX_ENTRIES};
 #[cfg(target_os = "linux")]
 use crate::codec::Codec;
 #[cfg(target_os = "linux")]
-use crate::authentication::admission::{Action, Authorization, Binding, Refused as AdmissionRefused, Target};
+use crate::authentication::admission::{Action, Authorization, Binding, Owner, Refused as AdmissionRefused, Target};
 use crate::jobs::{
-    AbandonRefused, AdmissionError, SpecificationAuthority, Attempt, Declared, Engine, GateView, JobState, LegacyOperation, LegacyOutcome, OwnedView,
+    AbandonRefused, AdmissionError, Bound as JobBound, SpecificationAuthority, Attempt, Declared, Engine, GateView, JobState, LegacyOperation, LegacyOutcome, OwnedView,
     Passing, ProceedError, Progress, Released, ResultId, ResultRefused, Snapshot, Summary, UnknownJob, Work,
     WriteView,
 };
@@ -405,6 +414,10 @@ enum Reply {
     /// lock, without a copy of the result.
     #[cfg(target_os = "linux")]
     ReadQuery { id: u64, read_id: u64 },
+    /// `read_page`: the records of one page, copied from the read's retained
+    /// result under the read service's lock.
+    #[cfg(target_os = "linux")]
+    ReadPage { id: u64, read_id: u64, offset: u64 },
     /// `auth_query`: encoded from the request's receiving slot, under its
     /// lock, its result never copied.
     #[cfg(target_os = "linux")]
@@ -468,6 +481,30 @@ fn report_page_frame(
     encode::close(backing)
 }
 
+/// A retained read's page frame, written once into the exchange's storage:
+/// its envelope, then `records` last, a JSON array of the records as they are
+/// stored, the line feed between two of them written as the comma it stands
+/// for. The envelope is at most [`crate::jobs::resources::READ_ENVELOPE_BYTES`]
+/// and the records one page, so it always fits one frame.
+#[cfg(target_os = "linux")]
+fn read_page_frame(backing: &mut Backing, id: u64, read_id: u64, offset: u64, page: reads::Page<'_>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    encode::open(backing)?;
+    write!(
+        backing,
+        "{{\"type\":\"read_page\",\"id\":{id},\"read_id\":{read_id},\"offset\":{offset},\"next\":{},\"records\":[",
+        page.next
+    )?;
+    for (index, record) in page.records.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        if index > 0 {
+            backing.write_all(b",")?;
+        }
+        backing.write_all(record.strip_suffix(b"\n").unwrap_or(record))?;
+    }
+    backing.write_all(b"]}")?;
+    encode::close(backing)
+}
+
 /// The complete job reply frame of `job`, header included, encoded exactly
 /// as a session encodes it, with the largest delivery ownership token: for
 /// the tests of the domains whose retained results it summarizes.
@@ -521,6 +558,11 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                     .or_else(|| crate::backup::summary(result))
                     .or_else(|| crate::restore::summary(result))
                     .or_else(|| crate::issuance::summary(result))
+                    .or_else(|| crate::changes::summary(result))
+                    .or_else(|| crate::creations::summary(result))
+                    .or_else(|| crate::helper::summary(result))
+                    .or_else(|| crate::notifications::summary(result))
+                    .or_else(|| crate::observations::summary(result))
                 {
                     envelope["result"] = summary;
                 } else if let Some(summary) = crate::generated::summary_view(result)
@@ -570,6 +612,23 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                 let failure = read_unknown(id, read_id, unknown);
                 encode::frame(backing, &error_message(&failure), Some(id));
             }
+        }
+        #[cfg(target_os = "linux")]
+        Reply::ReadPage { id, read_id, offset } => {
+            let paged = session
+                .granted_jobs()
+                .and_then(|jobs| jobs.recovery.as_ref())
+                .map(|recovery| recovery.reads.page_with(read_id, offset, |page| read_page_frame(backing, id, read_id, offset, page)));
+            let failure = match paged {
+                Some(Ok(Ok(()))) => return,
+                Some(Err(reads::PageRefused::Unknown(unknown))) => read_unknown(id, read_id, unknown),
+                Some(Ok(Err(_)) | Err(reads::PageRefused::Invalid)) | None => Failure {
+                    code: "read_page_invalid",
+                    message: format!("offset {offset} is not the next page of a retained result of read {read_id}"),
+                    id: Some(id),
+                },
+            };
+            encode::frame(backing, &error_message(&failure), Some(id));
         }
         #[cfg(target_os = "linux")]
         Reply::Authentication { id, auth_id } => match session.authentication {
@@ -918,6 +977,9 @@ fn archive_job(job: &Map<String, Value>) -> Result<ArchiveJob, String> {
 ///   `crate::category::creation::grant` of its target; its specification is
 ///   a `crate::category::creation::Request` (an enabled Add, or an
 ///   enablement whose directory exists or is created).
+/// - `catalogue_change`: likewise, under the grant
+///   `crate::changes::GRANT`; its specification is a
+///   `crate::changes::Request`.
 /// - `database_backup`: likewise, under the grant
 ///   `crate::backup::GRANT`, only where the composition grants the managed
 ///   Backup authority; its specification is a `crate::backup::Request`
@@ -1046,6 +1108,20 @@ fn submitted_work(
             grant.to_owned(),
         )));
         return Ok((grant.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::changes::KIND {
+        // Its operation arrives at the gate, so only the production
+        // composition has it. Database-only and phased: no project grant and
+        // no physical authority.
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        if job.get("project").and_then(Value::as_str) != Some(crate::changes::GRANT) {
+            return Err(malformed("a catalogue change is submitted only under its own grant"));
+        }
+        let work = Work::Continuation(Box::new(crate::changes::Changing::new(Arc::clone(recovery.composition))));
+        return Ok((crate::changes::GRANT.to_owned(), work));
     }
     #[cfg(target_os = "linux")]
     if kind == crate::category::creation::KIND.operation {
@@ -1186,8 +1262,8 @@ fn unknown_job(job_id: u64, unknown: UnknownJob) -> (&'static str, String) {
 
 /// The transitions of one job, which a correlated session keeps in arrival
 /// order and, for a job with a delivery owner, serves only to that owner.
-const JOB_TRANSITIONS: [&str; 6] =
-    ["job_proceed", "job_cancel", "job_abandon", "job_registration", "job_report", "job_release"];
+const JOB_TRANSITIONS: [&str; 7] =
+    ["job_proceed", "notification_proceed", "job_cancel", "job_abandon", "job_registration", "job_report", "job_release"];
 /// The retrieval and release of one job's retained result, which a
 /// correlated session keeps in arrival order with that job's transitions,
 /// and serves only to the result's owner.
@@ -1196,8 +1272,9 @@ const RESULT_REQUESTS: [&str; 3] = ["result_read", "result_release", "result_pub
 /// abandonment of its own unaccepted job, registration reports, legacy
 /// reports, a result's report publication (D3-DEC15) and its
 /// acknowledgement or surrender.
-const CONTROL_REQUESTS: [&str; 7] = [
+const CONTROL_REQUESTS: [&str; 8] = [
     "job_proceed",
+    "notification_proceed",
     "job_cancel",
     "job_abandon",
     "job_registration",
@@ -1208,14 +1285,15 @@ const CONTROL_REQUESTS: [&str; 7] = [
 /// Protected bulk: an owner's status and record retrieval and release, its
 /// result's pages, an owned recovery job's retained reconciliation request
 /// (`recovery_result`, in a session granted recovery), and an accepted
-/// read's query and release.
-const BULK_REQUESTS: [&str; 7] = [
+/// read's query, pages and release.
+const BULK_REQUESTS: [&str; 8] = [
     "job_query",
     "job_status",
     "job_release",
     "result_read",
     "recovery_result",
     "read_query",
+    "read_page",
     "read_release",
 ];
 
@@ -1446,18 +1524,23 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
         })
     };
     let snapshot = |job: Snapshot| Reply::Job { id, job, owner: None };
-    // A creation ticket is a credential for its derived owner: a job that
-    // retains one is queried, transitioned and released only by the exact
-    // live delivery owner of that job, never under an ordinary query's
-    // authorization, and never in a session without delivery ownership.
+    // A creation ticket is a credential for its derived owner, a
+    // notification operation may tell a claim's token, and an observation is
+    // no request's to see: a job that retains one
+    // is queried, transitioned and released only by the exact live delivery
+    // owner of that job, never under an ordinary query's authorization, and
+    // never in a session without delivery ownership.
     #[cfg(target_os = "linux")]
-    let bears_ticket = |job: u64| jobs.engine.status(job).is_ok_and(|job| job.kind == crate::issuance::KIND);
+    let bears_ticket = |job: u64| {
+        let kinds = [crate::issuance::KIND, crate::notifications::KIND, crate::observations::KIND];
+        jobs.engine.status(job).is_ok_and(|job| kinds.contains(&job.kind))
+    };
     #[cfg(not(target_os = "linux"))]
     let bears_ticket = |_: u64| false;
     let ticket_required = |job: u64| {
         fail((
             "owner_required",
-            format!("job {job}'s creation ticket is its delivery owner's; \"{kind}\" must present that \"owner\""),
+            format!("job {job}'s outcome is its delivery owner's; \"{kind}\" must present that \"owner\""),
         ))
     };
     // In a correlated session, the transitions of a job with a delivery
@@ -1910,12 +1993,18 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
             drop(checked);
             answer
         }
-        "job_proceed" => {
+        "job_proceed" | "notification_proceed" => {
             let job_id = job_id()?;
             let page = proceed_page(object).map_err(|message| fail(("malformed_message", message)))?;
+            let request = kind;
             // The kind of a job never changes, so this holds for the gate
             // the page reaches.
             let kind = jobs.engine.status(job_id).map(|job| job.kind).ok();
+            // Neither class of work is ever authorized as the other.
+            #[cfg(target_os = "linux")]
+            if kind.is_some_and(|kind| (kind == crate::notifications::KIND) != (request == crate::notifications::PROCEED)) {
+                return Err(fail(("gate_mismatch", format!("job {job_id}'s specification is not delivered by \"{request}\""))));
+            }
             if page.declaration.is_some_and(|d| d != Declared::default())
                 && let Some(kind) = kind
                 && (kind == "recovery" || LegacyOperation::from_kind(kind).is_some())
@@ -2198,7 +2287,7 @@ fn refused_page(job_id: u64, refused: ProceedError) -> (&'static str, String) {
     }
 }
 
-const JOB_REQUESTS: [&str; 17] = [
+const JOB_REQUESTS: [&str; 18] = [
     "job_submit",
     "job_query",
     "job_status",
@@ -2211,6 +2300,7 @@ const JOB_REQUESTS: [&str; 17] = [
     "report_read",
     "report_release",
     "job_proceed",
+    "notification_proceed",
     "job_registration",
     "job_report",
     "engine_query",
@@ -2220,7 +2310,7 @@ const JOB_REQUESTS: [&str; 17] = [
 
 /// Retrieval and release of the reads the session's read service accepted.
 #[cfg(target_os = "linux")]
-const READ_REQUESTS: [&str; 2] = ["read_query", "read_release"];
+const READ_REQUESTS: [&str; 3] = ["read_query", "read_page", "read_release"];
 
 #[cfg(target_os = "linux")]
 pub(crate) fn read_reply(id: u64, read_id: u64, state: &str) -> Value {
@@ -2248,9 +2338,10 @@ fn read_unknown(id: u64, read_id: u64, unknown: reads::Unknown) -> Failure {
     }
 }
 
-/// `read_query` and `read_release` of `{ "read_id" }`. In a correlated
-/// session an accepted read is its owner's: its query and release present
-/// its `owner`, and its release ends that ownership.
+/// `read_query`, `read_page` and `read_release` of `{ "read_id" }`. In a
+/// correlated session an accepted read is its owner's: its query and release
+/// present its `owner`, and its release ends that ownership. A page is
+/// delivered to the read's live owner only, in every session.
 #[cfg(target_os = "linux")]
 fn read_request(kind: &str, object: &dyn Fields, id: u64, reads: &Reads, session: &Session) -> Result<Reply, Failure> {
     let read_id = integer_field(object, "read_id").ok_or_else(|| Failure {
@@ -2280,13 +2371,32 @@ fn read_request(kind: &str, object: &dyn Fields, id: u64, reads: &Reads, session
         released.map_err(|unknown| read_unknown(id, read_id, unknown))?;
         return Ok(Reply::Tree(read_reply(id, read_id, "released")));
     }
+    let page = if kind == "read_page" {
+        if owner.is_none() {
+            return Err(Failure {
+                code: "owner_required",
+                message: format!("read {read_id}'s pages are its owner's; \"{kind}\" must present its \"owner\""),
+                id: Some(id),
+            });
+        }
+        Some(integer_field(object, "offset").ok_or_else(|| Failure {
+            code: "malformed_message",
+            message: format!("\"{kind}\" requires an integer \"offset\" from 0 to 2^53-1"),
+            id: Some(id),
+        })?)
+    } else {
+        None
+    };
     // A read no longer retained ends its owner's ownership.
     if let Some((owners, token)) = owner
         && reads.query_with(read_id, |_| ()).is_err()
     {
         owners.free(token);
     }
-    Ok(Reply::ReadQuery { id, read_id })
+    Ok(match page {
+        Some(offset) => Reply::ReadPage { id, read_id, offset },
+        None => Reply::ReadQuery { id, read_id },
+    })
 }
 
 /// `recovery_result` (`{ "job_id", "offset"? }`), from its typed or whole
@@ -2317,11 +2427,14 @@ fn recovery_result(
 
 /// A records-only read to accept: one of the database, or a Backup read,
 /// which is given no database connection and is answered with its own
-/// failure code (`backup::READ_FAILED`) if it fails unexpectedly.
+/// failure code (`backup::READ_FAILED`) if it fails unexpectedly, or a
+/// catalogue read.
 #[cfg(target_os = "linux")]
 enum Accepted {
     Database(reads::Read),
     Backup(reads::BackupRead),
+    Catalogue(crate::catalogue::Asked),
+    Creations(reads::Read),
 }
 
 /// Accepts a records-only read for the read service; in a correlated
@@ -2351,7 +2464,10 @@ fn accept_read(reads: &Reads, read: Accepted, id: u64, session: &Session) -> Res
     };
     let submitted = match read {
         Accepted::Database(read) => reads.submit(recovery::READ_FAILED, read),
+        Accepted::Creations(read) => reads.submit(crate::creations::READ_FAILED, read),
         Accepted::Backup(read) => reads.submit_backup(crate::backup::READ_FAILED, read),
+        Accepted::Catalogue(crate::catalogue::Asked::Paged(read)) => reads.submit_paged(crate::catalogue::READ_FAILED, read),
+        Accepted::Catalogue(crate::catalogue::Asked::Small(read)) => reads.submit(crate::catalogue::READ_FAILED, read),
     };
     match submitted {
         Ok(read_id) => {
@@ -2394,14 +2510,30 @@ fn reserve(owners: &Owners, pool: Pool, gone: impl Fn(Bound) -> bool) -> Option<
 const ISSUANCE_MEMBERS: [&str; 9] =
     ["type", "id", "submission", "operation_type", "scope", "issuance", "operation_id", "authority", "authority_owner"];
 
+/// What a read of an owner's creations names (`crate::creations`).
+const CREATION_READ_MEMBERS: [&str; 9] =
+    ["type", "id", "operation_type", "scope", "operation_id", "limit", "after", "authority", "authority_owner"];
+
+/// What a catalogue read names (`crate::catalogue`).
+const CATALOGUE_MEMBERS: [&str; 7] = ["type", "id", "read", "subject", "query", "authority", "authority_owner"];
+
+/// What a helper's change names (`crate::helper`).
+const HELPER_MEMBERS: [&str; 14] = [
+    "type", "id", "submission", "change", "session", "token_digest", "platform", "status", "detail_code", "message", "link", "expected_link",
+    "authority", "authority_owner",
+];
+
 /// The requests whose validation reads members whole, as object trees: the
 /// members each reads whole, and those whose presence alone it reads.
-const WHOLE: [(&str, &[&str], &[&str]); 9] = [
+const WHOLE: [(&str, &[&str], &[&str]); 28] = [
     // Creation-ticket issuance (NAA-WP5-C-C2).
     ("creation_issue", &ISSUANCE_MEMBERS, &[]),
     ("creation_prepare", &ISSUANCE_MEMBERS, &[]),
     ("creation_recover", &ISSUANCE_MEMBERS, &[]),
     ("creation_resume", &ISSUANCE_MEMBERS, &[]),
+    ("creation_close", &ISSUANCE_MEMBERS, &[]),
+    ("creation_status", &CREATION_READ_MEMBERS, &[]),
+    ("creation_list", &CREATION_READ_MEMBERS, &[]),
     // `authority` and `authority_owner` name the request's own authority
     // (NAA-WP5-C).
     ("job_submit", &["type", "id", "submission", "job", "authority", "authority_owner"], &["specification"]),
@@ -2413,7 +2545,23 @@ const WHOLE: [(&str, &[&str], &[&str]); 9] = [
     ),
     // The managed Backup reads (DBF-L4-WP3).
     ("backup_list", &["type", "id", "limit", "after", "before", "authority", "authority_owner"], &[]),
-    ("backup_validate", &["type", "id", "filename", "authority", "authority_owner"], &[]),
+    ("backup_inspect", &["type", "id", "filename", "authority", "authority_owner"], &[]),
+    ("catalogue_projects", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_assets", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_library", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_release", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_picker", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_tags", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_options", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_settings", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_processing", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_books", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_notes", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_book_export", &CATALOGUE_MEMBERS, &[]),
+    ("catalogue_releases", &CATALOGUE_MEMBERS, &[]),
+    ("helper_read", &CATALOGUE_MEMBERS, &[]),
+    ("helper_change", &HELPER_MEMBERS, &[]),
+    ("notification_read", &CATALOGUE_MEMBERS, &[]),
 ];
 
 /// An ordinary request, accepting every shape each request kind has always
@@ -2424,7 +2572,7 @@ const WHOLE: [(&str, &[&str], &[&str]); 9] = [
 fn respond(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
     let typed = parse_typed(payload)?;
     #[cfg(target_os = "linux")]
-    if let Some(answer) = authentication_request(&typed, payload, session) {
+    if let Some(answer) = authentication_request(&typed, payload, session).or_else(|| unbound_request(&typed, payload, session)) {
         return answer;
     }
     let whole = (&typed as &dyn Fields)
@@ -2481,6 +2629,47 @@ fn authentication_request(object: &dyn Fields, payload: &[u8], session: &Session
     )
 }
 
+/// A request that acts for no web request and takes its members borrowed from
+/// its frame: the application's observations (`crate::observations`) and the
+/// question whether the database answers (`crate::health`); `None` for any
+/// other request. Neither is an action, so neither is ever admitted for want
+/// of an authority, and either is refused with one.
+#[cfg(target_os = "linux")]
+fn unbound_request(object: &dyn Fields, payload: &[u8], session: &Session) -> Option<Result<Reply, Failure>> {
+    let kind = object
+        .text("type")
+        .filter(|kind| *kind == crate::health::READ || crate::observations::REQUESTS.contains(kind))?;
+    let id = request_id(object);
+    let fail = |(code, message): (&'static str, String)| Failure { code, message, id };
+    Some((|| {
+        if object.present("authority") || object.present("authority_owner") {
+            return Err(fail(("malformed_message", format!("\"{kind}\" acts for no request and takes no authority"))));
+        }
+        let Some(id) = id else {
+            return Err(fail(("malformed_message", format!("\"{kind}\" requires an integer \"id\" from 0 to 2^53-1"))));
+        };
+        let (Some(jobs), true) = (session.granted_jobs(), session.granted.recovery) else {
+            return Err(fail(("unsupported_message", format!("\"{kind}\" requires the negotiated \"{RECOVERY_CAPABILITY}\" capability"))));
+        };
+        let Some(recovery) = &jobs.recovery else {
+            return Err(fail(("unsupported_message", format!("\"{kind}\" requires a composition with an application database"))));
+        };
+        // Its members were skipped when the frame was read, not checked.
+        crate::specification::json::validate(payload, &|| false)
+            .map_err(|_| fail(("malformed_message", format!("\"{kind}\" is not JSON"))))?;
+        if kind == crate::health::READ {
+            return accept_read(recovery.reads, Accepted::Database(crate::health::read(payload).map_err(fail)?), id, session);
+        }
+        let Some(owners) = session.owners else {
+            return Err(fail(("unsupported_message", format!("\"{kind}\" requires the negotiated \"{CORRELATED_CAPABILITY}\" capability"))));
+        };
+        let submission = integer_field(object, "submission")
+            .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
+        let observing = crate::observations::Observing::accept(kind, payload, recovery.composition, jobs.engine.resources()).map_err(fail)?;
+        owned_phased_job(submission, crate::observations::GRANT, Work::Continuation(Box::new(observing)), id, jobs.engine, owners)
+    })())
+}
+
 fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
     let id = request_id(object);
     let fail = |code, message: &str| Failure {
@@ -2529,10 +2718,19 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
         })?);
     }
     #[cfg(target_os = "linux")]
-    let issuance = admitting.as_mut().and_then(|admitting| admitting.take_issuance());
+    let (issuance, deleted_pages, capability) = match admitting.as_mut().and_then(|admitting| admitting.take_owner()) {
+        Some(Owner::Creation(owner)) => (Some(owner), None, None),
+        Some(Owner::DeletedPages(owner)) => (None, Some(owner), None),
+        Some(Owner::Capability(digest)) => (None, None, Some(digest)),
+        None => (None, None, None),
+    };
     #[cfg(target_os = "linux")]
     let admission = match admitting.as_mut() {
-        Some(admitting) => SpecificationAuthority::Authorized { creation: admitting.take_creation() },
+        Some(admitting) => SpecificationAuthority::Authorized(match (admitting.take_creation(), deleted_pages) {
+            (Some(creation), _) => JobBound::Creation(creation),
+            (None, Some(owner)) => JobBound::DeletedPages(owner),
+            (None, None) => JobBound::Nothing,
+        }),
         None => SpecificationAuthority::Unbound,
     };
     // An issuance is accepted here, still under its admission (NAA-TKT-D04).
@@ -2541,8 +2739,31 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
         let id = request_id()?;
         return creation_issuance(kind, object, id, session, issuance);
     }
+    #[cfg(target_os = "linux")]
+    if kind == crate::creations::CLOSE {
+        let id = request_id()?;
+        return creation_closing(object, id, session, issuance);
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::helper::CHANGE {
+        let id = request_id()?;
+        return helper_change(object, id, session, capability);
+    }
     #[cfg(not(target_os = "linux"))]
     let admission = SpecificationAuthority::Unbound;
+    #[cfg(target_os = "linux")]
+    if [crate::notifications::READ, crate::notifications::SUBMIT, crate::notifications::PROCEED].contains(&kind) {
+        // What acts for a request is that request's, whatever this is.
+        if object.present("authority") || object.present("authority_owner") {
+            return Err(fail("malformed_message", &format!("\"{kind}\" acts for no request and takes no authority")));
+        }
+        if session.owners.is_none() {
+            return Err(required(CORRELATED_CAPABILITY));
+        }
+        if kind == crate::notifications::SUBMIT {
+            return notification_submission(object, request_id()?, session);
+        }
+    }
     if JOB_REQUESTS.contains(&kind) {
         if jobs.is_none() {
             return Err(required(JOBS_CAPABILITY));
@@ -2550,7 +2771,14 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
         return job_request(kind, object, request_id()?, session, admission);
     }
     #[cfg(target_os = "linux")]
-    if recovery::REQUESTS.contains(&kind) || READ_REQUESTS.contains(&kind) || crate::backup::READS.contains(&kind) {
+    if recovery::REQUESTS.contains(&kind)
+        || READ_REQUESTS.contains(&kind)
+        || crate::backup::READS.contains(&kind)
+        || crate::catalogue::REQUESTS.contains(&kind)
+        || crate::creations::READS.contains(&kind)
+        || kind == crate::helper::READ
+        || kind == crate::notifications::READ
+    {
         let (Some(jobs), true) = (jobs, session.granted.recovery) else {
             return Err(required(RECOVERY_CAPABILITY));
         };
@@ -2575,6 +2803,54 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
             };
             let read = crate::backup::read(Arc::clone(managed), kind, tree).map_err(failed)?;
             return accept_read(composition.reads, Accepted::Backup(read), id, session);
+        }
+        if crate::catalogue::REQUESTS.contains(&kind) {
+            // Its result has no way out but its owner's pages.
+            if session.owners.is_none() {
+                return Err(required(CORRELATED_CAPABILITY));
+            }
+            let Some(tree) = object.tree() else {
+                return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
+            };
+            let owner = match admitting {
+                Some(_) => crate::catalogue::DeletedPages::Of(deleted_pages),
+                None => crate::catalogue::DeletedPages::AsNamed,
+            };
+            let read = crate::catalogue::read(kind, tree, owner).map_err(failed)?;
+            return accept_read(composition.reads, Accepted::Catalogue(read), id, session);
+        }
+        if kind == crate::helper::READ {
+            // Its result has no way out but its owner's pages, and it answers
+            // only the capability its own authority derived.
+            if session.owners.is_none() {
+                return Err(required(CORRELATED_CAPABILITY));
+            }
+            let Some(token) = capability else {
+                return Err(failed(("authentication_unavailable", format!("\"{kind}\" is accepted only under the session's established authentication authority"))));
+            };
+            let Some(tree) = object.tree() else {
+                return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
+            };
+            let read = crate::helper::read(tree, token).map_err(failed)?;
+            return accept_read(composition.reads, Accepted::Catalogue(crate::catalogue::Asked::Paged(read)), id, session);
+        }
+        if kind == crate::notifications::READ {
+            let Some(tree) = object.tree() else {
+                return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
+            };
+            let read = crate::notifications::read(tree).map_err(failed)?;
+            return accept_read(composition.reads, Accepted::Catalogue(crate::catalogue::Asked::Paged(read)), id, session);
+        }
+        if crate::creations::READS.contains(&kind) {
+            // Only the owner the request's own authority derived is served.
+            let Some(owner) = issuance else {
+                return Err(failed(("authentication_unavailable", format!("\"{kind}\" is accepted only under the session's established authentication authority"))));
+            };
+            let Some(tree) = object.tree() else {
+                return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
+            };
+            let read = crate::creations::read(kind, tree, owner.hex()).map_err(failed)?;
+            return accept_read(composition.reads, Accepted::Creations(read), id, session);
         }
         let recovery_session = recovery::Session {
             composition: composition.composition,
@@ -2680,26 +2956,59 @@ fn presented_binding(action: Action, object: &dyn Fields) -> Result<Binding, Str
             let text = |name: &str| described.and_then(|job| job.get(name)).and_then(Value::as_str);
             return Ok(Binding::of(action, &Target::Submission { submission, kind: text("kind"), project: text("project") }));
         }
+        // What is changed and the session named are part of what was
+        // authorized, so neither can be exchanged afterwards.
+        Action::HelperChange => {
+            let submission = integer_field(object, "submission").ok_or("\"helper_change\" requires an integer \"submission\" from 0 to 2^53-1")?;
+            return Ok(Binding::of(action, &Target::Submission { submission, kind: object.text("change"), project: object.text("session") }));
+        }
         Action::JobCancel | Action::JobProceed | Action::JobQuery | Action::JobStatus => Target::Job(job()?),
         Action::ResultRead | Action::ReportRead | Action::ReportRelease => {
             let result = result_identity(object)?;
             Target::Result { job: job()?, session: result.session }
         }
-        Action::RecoveryView | Action::RecoveryObligations | Action::BackupList | Action::BackupValidate => Target::None,
+        Action::RecoveryView | Action::RecoveryObligations | Action::BackupList | Action::BackupInspect => Target::None,
         Action::RecoveryResult => integer_field(object, "job_id").map_or(Target::None, Target::Job),
-        Action::CreationIssue | Action::CreationPrepare | Action::CreationRecover | Action::CreationResume => {
+        Action::CatalogueProjects
+        | Action::CatalogueAssets
+        | Action::CatalogueLibrary
+        | Action::CatalogueRelease
+        | Action::CataloguePicker
+        | Action::CatalogueTags
+        | Action::CatalogueOptions
+        | Action::CatalogueSettings
+        | Action::CatalogueProcessing
+        | Action::CatalogueBooks
+        | Action::CatalogueNotes
+        | Action::CatalogueBookExport
+        | Action::CatalogueReleases
+        | Action::HelperRead => {
+            let tree = object.tree().ok_or_else(|| format!("\"{}\" is decoded only whole", action.name()))?;
+            let (read, subject) = crate::catalogue::named(tree)?;
+            return Ok(Binding::of(action, &Target::Catalogue { read, subject }));
+        }
+        Action::CreationIssue
+        | Action::CreationPrepare
+        | Action::CreationRecover
+        | Action::CreationResume
+        | Action::CreationStatus
+        | Action::CreationList
+        | Action::CreationClose => {
             let name = action.name();
-            let recovery = matches!(action, Action::CreationRecover | Action::CreationResume);
+            let owned = action.owned_creation().ok_or("not a request for a creation owner")?;
             let text = |member: &str| object.text(member).ok_or_else(|| format!("\"{name}\" requires a string \"{member}\""));
-            let submission = integer_field(object, "submission").ok_or_else(|| format!("\"{name}\" requires an integer \"submission\" from 0 to 2^53-1"))?;
-            let exclusive = match (recovery, object.field("issuance")) {
-                (false, Field::Text("ordinary")) => false,
-                (false, Field::Text("exclusive")) => true,
-                (true, Field::Absent) => false,
-                (false, _) => return Err(format!("\"{name}\" requires its \"issuance\": \"ordinary\" or \"exclusive\"")),
-                (true, _) => return Err(format!("\"{name}\" names no \"issuance\"")),
+            let submission = owned
+                .submitted
+                .then(|| integer_field(object, "submission").ok_or_else(|| format!("\"{name}\" requires an integer \"submission\" from 0 to 2^53-1")))
+                .transpose()?;
+            let exclusive = match (owned.issuance, object.field("issuance")) {
+                (true, Field::Text("ordinary")) => false,
+                (true, Field::Text("exclusive")) => true,
+                (false, Field::Absent) => false,
+                (true, _) => return Err(format!("\"{name}\" requires its \"issuance\": \"ordinary\" or \"exclusive\"")),
+                (false, _) => return Err(format!("\"{name}\" names no \"issuance\"")),
             };
-            let operation = match (recovery, object.field("operation_id")) {
+            let operation = match (owned.operation, object.field("operation_id")) {
                 (true, _) => Some(text("operation_id")?),
                 (false, Field::Absent) => None,
                 (false, _) => return Err(format!("\"{name}\" names no \"operation_id\"")),
@@ -2782,12 +3091,104 @@ fn creation_issuance(
         owner,
         request,
     )));
+    owned_phased_job(submission, crate::issuance::PROJECT, work, id, jobs.engine, owners)
+}
+
+/// Accepts the closing of one of the owner's operations
+/// (`crate::creations`), under the same conditions as an issuance and as a
+/// job of the same kind: its outcome is told only to its delivery owner.
+#[cfg(target_os = "linux")]
+fn creation_closing(
+    object: &dyn Fields,
+    id: u64,
+    session: &Session,
+    owner: Option<crate::authentication::security::IssuanceOwner>,
+) -> Result<Reply, Failure> {
+    let kind = crate::creations::CLOSE;
+    let fail = |(code, message): (&'static str, String)| Failure { code, message, id: Some(id) };
+    let (Some(jobs), Some(owners)) = (session.granted_jobs(), session.owners) else {
+        return Err(fail(("unsupported_message", format!("\"{kind}\" requires the negotiated \"{CORRELATED_CAPABILITY}\" capability"))));
+    };
+    let (Some(owner), Some(recovery)) = (owner, &jobs.recovery) else {
+        return Err(fail((
+            "authentication_unavailable",
+            format!("\"{kind}\" is accepted only under the session's established authentication authority"),
+        )));
+    };
+    let submission = integer_field(object, "submission")
+        .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
+    let tree = object.tree().ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" is decoded only whole"))))?;
+    let owned = crate::creations::owned(tree, owner.hex()).map_err(fail)?;
+    let work = Work::Continuation(Box::new(crate::creations::Closer::new(Arc::clone(recovery.composition), owned)));
+    owned_phased_job(submission, crate::issuance::PROJECT, work, id, jobs.engine, owners)
+}
+
+/// Accepts a helper's change (`crate::helper`) as a job of its own, under the
+/// same conditions as a closing: its outcome is told only to its delivery
+/// owner, and it acts for the capability its own authorization derived.
+#[cfg(target_os = "linux")]
+fn helper_change(
+    object: &dyn Fields,
+    id: u64,
+    session: &Session,
+    capability: Option<crate::authentication::admission::CapabilityDigest>,
+) -> Result<Reply, Failure> {
+    let kind = crate::helper::CHANGE;
+    let fail = |(code, message): (&'static str, String)| Failure { code, message, id: Some(id) };
+    let (Some(jobs), Some(owners)) = (session.granted_jobs(), session.owners) else {
+        return Err(fail(("unsupported_message", format!("\"{kind}\" requires the negotiated \"{CORRELATED_CAPABILITY}\" capability"))));
+    };
+    let (Some(token), Some(recovery)) = (capability, &jobs.recovery) else {
+        return Err(fail((
+            "authentication_unavailable",
+            format!("\"{kind}\" is accepted only under the session's established authentication authority"),
+        )));
+    };
+    let submission = integer_field(object, "submission")
+        .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
+    let tree = object.tree().ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" is decoded only whole"))))?;
+    let change = crate::helper::Change::parse(tree).map_err(fail)?;
+    let work = Work::Continuation(Box::new(crate::helper::Changer::new(Arc::clone(recovery.composition), change, token)));
+    owned_phased_job(submission, crate::helper::GRANT, work, id, jobs.engine, owners)
+}
+
+/// Accepts one operation of the application's own notification work
+/// (`crate::notifications`) as a gated job of its own, whose specification
+/// `notification_proceed` delivers and whose outcome is told only to its
+/// delivery owner.
+#[cfg(target_os = "linux")]
+fn notification_submission(object: &dyn Fields, id: u64, session: &Session) -> Result<Reply, Failure> {
+    let kind = crate::notifications::SUBMIT;
+    let fail = |(code, message): (&'static str, String)| Failure { code, message, id: Some(id) };
+    let (Some(jobs), Some(owners)) = (session.granted_jobs().filter(|jobs| jobs.gated), session.owners) else {
+        return Err(fail(("unsupported_message", format!("\"{kind}\" requires a session that gates its jobs"))));
+    };
+    let Some(recovery) = &jobs.recovery else {
+        return Err(fail(("unsupported_message", format!("\"{kind}\" requires a composition with an application database"))));
+    };
+    let submission = integer_field(object, "submission")
+        .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
+    let work = Work::Continuation(Box::new(crate::notifications::Notifying::new(Arc::clone(recovery.composition))));
+    owned_job(submission, crate::notifications::GRANT, work, true, id, jobs.engine, owners)
+}
+
+/// Admits a phased job that runs at once, its delivery owner reserved first.
+#[cfg(target_os = "linux")]
+fn owned_phased_job(submission: u64, project: &str, work: Work, id: u64, engine: &Engine, owners: &Owners) -> Result<Reply, Failure> {
+    owned_job(submission, project, work, false, id, engine, owners)
+}
+
+/// Admits a phased job, which waits at its gate if it is `gated`, its delivery
+/// owner reserved first.
+#[cfg(target_os = "linux")]
+fn owned_job(submission: u64, project: &str, work: Work, gated: bool, id: u64, engine: &Engine, owners: &Owners) -> Result<Reply, Failure> {
+    let fail = |(code, message): (&'static str, String)| Failure { code, message, id: Some(id) };
     let token = reserve(owners, Pool::Active, |bound| match bound {
-        Bound::Job(job) => jobs.engine.status(job).is_err(),
+        Bound::Job(job) => engine.status(job).is_err(),
         _ => false,
     })
     .ok_or_else(|| fail(("delivery_capacity", "every delivery owner of the session is held; try again once one is released".into())))?;
-    let admitted = jobs.engine.submit_issuance(submission, crate::issuance::PROJECT, work);
+    let admitted = if gated { engine.submit_gated(submission, project, work) } else { engine.submit_issuance(submission, project, work) };
     match &admitted {
         Ok(job) => owners.bind(token, Bound::Job(job.id)),
         Err(_) => owners.free(token),
@@ -2865,13 +3266,15 @@ fn classify(payload: &[u8], session: &Session) -> Head {
     };
     let job_id = integer_field(object, "job_id");
     let read_id = integer_field(object, "read_id");
-    let reads = matches!(kind, "read_query" | "read_release");
+    let reads = matches!(kind, "read_query" | "read_page" | "read_release");
     #[cfg(target_os = "linux")]
     let (authenticating, auth_id) = (authentication::NAMED.contains(&kind), integer_field(object, "auth_id"));
     #[cfg(not(target_os = "linux"))]
     let (authenticating, auth_id) = (false, None);
     #[cfg(target_os = "linux")]
-    let issuing = crate::issuance::REQUESTS.contains(&kind);
+    let issuing = crate::issuance::REQUESTS.contains(&kind)
+        || crate::observations::REQUESTS.contains(&kind)
+        || [crate::creations::CLOSE, crate::helper::CHANGE, crate::notifications::SUBMIT].contains(&kind);
     #[cfg(not(target_os = "linux"))]
     let issuing = false;
     let key = match kind {

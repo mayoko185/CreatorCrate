@@ -1,7 +1,9 @@
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
 import {
   getPageDefaultOptionCatalogue,
   PageDefaultValidationError,
   PAGE_DEFAULT_DEFINITIONS,
+  presentSubmittedPageDefaults,
 } from '../services/page-defaults-service.js';
 
 function getPageDefaultDefinition(page) {
@@ -82,27 +84,53 @@ export function buildPageDefaultsDialogModel({
   return { fields };
 }
 
-export function handlePageDefaultsPost(req, res, next, {
-  db,
+/**
+ * How a change that threw is told: `failed` with `message` where nothing was
+ * changed, or `unknown` where Core could not establish what it did, which is
+ * never told as failed.
+ */
+export function describeChangeFailure(err, message) {
+  return err instanceof CatalogueChangeError && err.disposition === 'uncertain'
+    ? { result: 'unknown', message: err.message }
+    : { result: 'failed', message };
+}
+
+// Whether a change was committed, as its acknowledgement tells it: null while
+// that is unknown.
+export function committedOf(result) {
+  return result === 'unknown' ? null : result === 'committed';
+}
+
+// `onValidationError`, `handleSaveError` and `enhancedSuccessPayload` may be
+// asynchronous. Callers need not await the answer: whatever fails goes to
+// `next`, as what a synchronous handler throws does.
+export function handlePageDefaultsPost(req, res, next, options) {
+  return answerPageDefaultsPost(req, res, next, options).catch(next);
+}
+
+async function answerPageDefaultsPost(req, res, next, {
   pageDefaultsService,
   page,
   successMessage,
   saveErrorMessage,
   onValidationError,
   onSuccess,
-  optionCatalogues = {},
   validateSubmission = null,
-  saveValidatedValues = null,
+  // Saves the submitted values and resolves with what Core committed; by
+  // default the page's Global defaults. Core checks them and refuses them all
+  // for one it does not support.
+  save = ({ submittedValues }) => pageDefaultsService.savePageDefaults(page, submittedValues),
   // Optional extra fields for the JSON acknowledgement, read after the save
   // committed (for example authoritative saved-state metadata). A failure
   // here never turns a committed save into a reported "no changes" error.
   enhancedSuccessPayload = null,
   // Optional request-correlated acknowledgement fields for every JSON answer
-  // this handler produces ({ outcome: 'invalid' | 'failed' | 'committed',
-  // submission }). Inert unless a caller supplies it.
+  // this handler produces ({ outcome: 'invalid' | 'failed' | 'unknown' |
+  // 'committed', saved }, `saved` only once committed). Inert unless a caller
+  // supplies it.
   enhancedOperationPayload = null,
-  // Optional handler for an error thrown by the save transaction (after its
-  // rollback). Returning true means the caller answered the request.
+  // Optional handler for an error of the save, which wrote nothing or whose
+  // outcome is unknown. Returning true means the caller answered the request.
   handleSaveError = null,
 } = {}) {
   const pageDefinition = getPageDefaultDefinition(page);
@@ -116,13 +144,12 @@ export function handlePageDefaultsPost(req, res, next, {
     ])
   );
   const enhanced = String(req.get?.('Accept') || '').toLowerCase().includes('application/json');
-  const useOptionCatalogues = hasOptionCatalogues(optionCatalogues);
-  let validatedValues;
   let submission;
+  let saved;
   const operationPayload = (outcome) => {
     if (typeof enhancedOperationPayload !== 'function') return {};
     try {
-      return enhancedOperationPayload({ outcome, submission }) || {};
+      return enhancedOperationPayload({ outcome, saved }) || {};
     } catch {
       return {};
     }
@@ -130,66 +157,41 @@ export function handlePageDefaultsPost(req, res, next, {
 
   try {
     submission = typeof validateSubmission === 'function'
-      ? validateSubmission({ rawBody, submittedValues })
+      ? await validateSubmission({ rawBody, submittedValues })
       : undefined;
-    validatedValues = useOptionCatalogues
-      ? pageDefaultsService.validatePageDefaults(page, submittedValues, optionCatalogues)
-      : pageDefaultsService.validatePageDefaults(page, submittedValues);
+    saved = await save({ submittedValues, submission });
   } catch (err) {
-    if (!(err instanceof PageDefaultValidationError)) return next(err);
-
-    const errors = err.errors || {};
-    if (enhanced) {
-      res.status(422).json({
-        ...operationPayload('invalid'),
-        status: 'error',
-        errors,
-        values: submittedValues,
-      });
+    if (err instanceof PageDefaultValidationError) {
+      const errors = err.errors || {};
+      if (enhanced) {
+        res.status(422).json({
+          ...operationPayload('invalid'),
+          status: 'error',
+          errors,
+          values: submittedValues,
+        });
+        return;
+      }
+      await onValidationError({ submittedValues, errors, submission });
       return;
     }
-
-    onValidationError({ submittedValues, errors, submission });
-    return;
-  }
-
-  try {
-    const save = () => {
-      if (typeof saveValidatedValues === 'function') {
-        return saveValidatedValues({ validatedValues, submission });
-      }
-
-      for (const option of Object.keys(pageDefinition)) {
-        const optionCatalogue = optionCatalogues?.[option];
-        if (optionCatalogue !== undefined) {
-          pageDefaultsService.saveDefault(page, option, validatedValues[option], optionCatalogue);
-        } else {
-          pageDefaultsService.saveDefault(page, option, validatedValues[option]);
-        }
-      }
-    };
-    if (typeof db?.transaction === 'function') db.transaction(save)();
-    else save();
-  } catch (err) {
-    if (typeof handleSaveError === 'function'
-      && handleSaveError({ err, enhanced, submittedValues, submission }) === true) return;
+    if (typeof handleSaveError === 'function' && await handleSaveError({ err, enhanced, submittedValues }) === true) return;
     if (enhanced) {
-      res.status(500).json({
-        ...operationPayload('failed'),
-        status: 'error',
-        message: saveErrorMessage,
-      });
+      const { result, message } = describeChangeFailure(err, saveErrorMessage);
+      res.status(500).json({ ...operationPayload(result), status: 'error', message });
       return;
     }
     next(err);
     return;
   }
 
+  // A form that saved more than its page's defaults tells the rest itself.
+  const savedValues = { ...presentSubmittedPageDefaults(page, submittedValues), ...saved?.values };
   if (enhanced) {
     let extra = {};
     if (typeof enhancedSuccessPayload === 'function') {
       try {
-        extra = enhancedSuccessPayload({ validatedValues, submission }) || {};
+        extra = await enhancedSuccessPayload() || {};
       } catch {
         // The save committed; only the follow-up read failed. Report the
         // acknowledged values without claiming authoritative metadata.
@@ -201,12 +203,10 @@ export function handlePageDefaultsPost(req, res, next, {
       ...operationPayload('committed'),
       status: 'success',
       message: successMessage,
-      values: validatedValues,
+      values: savedValues,
     });
     return;
   }
 
-  onSuccess(submission === undefined
-    ? { validatedValues }
-    : { validatedValues, submission });
+  await onSuccess({ savedValues });
 }

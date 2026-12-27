@@ -9,6 +9,7 @@ import { closeDatabase } from '../src/db.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 // WP10B: the existing Remove missing assets route answers the Project Assets
 // confirmation's enhanced submission (Accept: application/json) as JSON, with
@@ -52,7 +53,7 @@ describe('Remove missing assets — enhanced JSON', () => {
     fixtureCount += 1;
     const project = app.locals.projectService.create({ title: `Remove Missing ${fixtureCount}`, status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
-    const ensure = (slug, name) => categories.list(project.id).find((c) => c.directory_slug === slug)
+    const ensure = (slug, name) => categories.listForReorder(project.id).find((c) => c.directory_slug === slug)
       || categories.add(project.id, { displayName: name, directorySlug: slug });
     const wipCategory = ensure('wip', 'WIP');
     const rendersCategory = ensure('renders', 'Renders');
@@ -143,7 +144,7 @@ describe('Remove missing assets — enhanced JSON', () => {
       const draft = insertRelease(f.projectId, 'Draft');
       linkReleaseAsset(draft, gone);
       linkReleaseAsset(draft, stay);
-      const tag = app.locals.tagService.createTag({ name: 'Remove Missing Tag' });
+      const tag = catalogueRecords(db).createTag({ name: 'Remove Missing Tag' });
       db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(gone, tag.id);
       db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(stay, tag.id);
 

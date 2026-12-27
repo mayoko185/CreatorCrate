@@ -12,18 +12,16 @@ import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { digestToken } from '../src/services/social-prep-tokens.js';
-import { formatSocialPrepTimestamp } from '../src/data/social-prep-repository.js';
 import {
   SOCIAL_PREP_ACTIVATE_OPERATION as ACTIVATE,
   SOCIAL_PREP_REISSUE_OPERATION as REISSUE,
 } from '../src/services/social-prep-creation-operations.js';
-import { AUTH_CONFIG, TEST_USERNAME, authenticate } from './helpers/auth.js';
-import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
+import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
+import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 const PEPPER = '9'.repeat(64);
-const T0 = 1_800_000_000_000;
-const AUTH = { enabled: true, authenticated: true, username: TEST_USERNAME };
 
 // Test-only seam mounted by createApp after body parsing: drops the response
 // of one chosen request after the route has run (lost response).
@@ -52,13 +50,14 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
   let csrf;
   let control;
   let releaseId;
+  let releases;
   let scope;
 
   const sessions = () => db.prepare('SELECT id, kind, state, intent_hash FROM social_prep_sessions ORDER BY created_at, rowid').all();
   const identities = () => db.prepare('SELECT id, session_id, operation_id, platforms FROM social_prep_creation_operations ORDER BY id').all();
   const opRow = (operationId) => db.prepare('SELECT * FROM creation_operations WHERE operation_id = ?').get(operationId);
   const platformRows = () => db.prepare('SELECT platform, session_id, status, attempts FROM release_social_platforms WHERE release_id = ? ORDER BY platform').all(releaseId);
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-11b.1 injected failure'); END`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
 
   async function issue(operationType = ACTIVATE, targetScope = scope) {
     const res = await agent.post('/creation-operations').set('X-CSRF-Token', csrf).send({ operationType, scope: targetScope });
@@ -83,8 +82,6 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
     ]);
   }
 
-  const direct = () => graphCreation(app, { database: db, installation: PEPPER, now: () => T0 }).orchestrator;
-
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id11b1-http-'));
     const appDataRoot = path.join(tmpDir, 'app');
@@ -104,12 +101,11 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
       appDataRoot,
       authConfig: AUTH_CONFIG,
       authentication: installationAuthentication(PEPPER),
-      creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });
-    app.locals.socialPrepSettingsService.setEnabled(true);
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-    app.locals.socialPrepRepository.ensurePlatforms(releaseId, ['x', 'bluesky']);
+    releases = releaseRecords(db);
+    releases.savePreparation({ enabled: true, platforms: ['x', 'bluesky'] });
+    releases.choosePlatforms(releaseId, ['x', 'bluesky']);
     ({ agent, csrfToken: csrf } = await authenticate(app));
   });
 
@@ -182,22 +178,9 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
   });
 
   it('serializes concurrent deliveries of one ticket: one execution, its own launch only', async () => {
-    const orchestrator = direct();
-    const ownerKey = orchestrator.resolveOwnerKey({ auth: AUTH });
-    const op = await issue();
-    const launch = (hash) => ({ intentHash: hash, expiresAt: formatSocialPrepTimestamp(new Date(Date.now() + 15 * 60_000)) });
-    const admit = (hash) => orchestrator.admit({
-      ticket: op.ticket, ownerKey, operationType: ACTIVATE, scope,
-      input: { request: { platforms: ['x'] }, launch: launch(hash) }, context: { auth: AUTH },
-    });
-    const first = admit('a'.repeat(64));
-    const second = admit('b'.repeat(64));
-    expect([first.disposition, second.disposition]).toEqual(['admitted', 'admitted']);
-    expect(orchestrator.complete(second.admission)).toMatchObject({ disposition: 'committed', replayed: false });
-    expect(orchestrator.complete(first.admission)).toMatchObject({ disposition: 'committed', replayed: true });
-    expect(sessions()).toEqual([expect.objectContaining({ intent_hash: 'b'.repeat(64) })]);
+    await activate((await issue()).ticket).expect(201);
 
-    // The same through HTTP: one first commit with a URI, every other a replay.
+    // One first commit with a URI, every other a replay.
     const op2 = await issue(ACTIVATE);
     db.prepare("UPDATE social_prep_sessions SET expires_at = '2000-01-01 00:00:00'").run();
     const answers = await Promise.all([activate(op2.ticket), activate(op2.ticket), activate(op2.ticket)]);
@@ -254,19 +237,12 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
   });
 
   it('orders redemption against a keyed reissue: whichever commits first wins, nothing is minted twice', async () => {
-    // Redemption first: the admitted reissue becomes a definitive refusal.
-    const orchestrator = direct();
-    const ownerKey = orchestrator.resolveOwnerKey({ auth: AUTH });
+    // Redemption first: the reissue is a definitive refusal.
     const original = await activate((await issue()).ticket).expect(201);
     const op = await issue(REISSUE);
-    const admitted = orchestrator.admit({
-      ticket: op.ticket, ownerKey, operationType: REISSUE, scope,
-      input: { request: { sessionId: original.body.sessionId }, launch: { intentHash: 'c'.repeat(64), expiresAt: '2099-01-01 00:00:00' } },
-      context: { auth: AUTH },
-    });
-    expect(admitted.disposition).toBe('admitted');
     await redeem(intentOf(original.body.uri)).expect(200);
-    expect(orchestrator.complete(admitted.admission)).toMatchObject({ disposition: 'rejected', outcomeCode: 'ATTEMPT_NOT_REISSUABLE' });
+    const refused = await reissue(op.ticket, original.body.sessionId).expect(422);
+    expect(refused.body.creation).toMatchObject({ disposition: 'rejected', outcomeCode: 'ATTEMPT_NOT_REISSUABLE' });
     const replay = await reissue(op.ticket, original.body.sessionId).expect(422);
     expect(replay.body).toMatchObject({ ok: false, code: 'CREATION_REJECTED', error: { code: 'attempt_not_reissuable' } });
     expect(sessions().map((row) => row.state)).toEqual(['redeemed']);
@@ -336,7 +312,7 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
     expect(db.prepare('SELECT COUNT(*) FROM social_prep_session_assets').pluck().get()).toBe(0);
     expect(platformRows()).toEqual(before);
     expect(opRow(op.operationId).state).toBe('accepted');
-    db.exec('DROP TRIGGER temp.fail_identity');
+    db.exec('DROP TRIGGER fail_identity');
 
     const retried = await activate(op.ticket).expect(201);
     expect(retried.body.uri).toBeDefined();
@@ -363,7 +339,7 @@ describe('ID-11b.1 keyed Social Preparation activation and reissue', () => {
     expect(sessions()).toEqual([]);
 
     db.prepare("UPDATE releases SET published_date = '2026-08-01' WHERE id = ?").run(releaseId);
-    app.locals.socialPrepSettingsService.setEnabled(false);
+    releases.savePreparation({ enabled: false });
     const disabled = await issue();
     // The route keeps the service's own refusal wording.
     expect((await activate(disabled.ticket).expect(422)).body.error)

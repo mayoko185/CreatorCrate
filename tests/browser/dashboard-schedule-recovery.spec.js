@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 function localDate(offsetDays = 0) {
   const date = new Date();
@@ -24,7 +25,7 @@ async function withDashboardApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const statuses = app.locals.projectOptionCatalogueService.getStatusCatalogue()
+    const statuses = catalogueRecords(db).getStatusCatalogue()
       .map(({ value }) => value).filter((value) => value !== 'archived');
     const [firstStatus, secondStatus] = statuses;
     const projects = app.locals.projectService;

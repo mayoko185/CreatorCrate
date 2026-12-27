@@ -17,9 +17,9 @@ import {
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
 
 function insertProject(db, title) {
   return Number(db.prepare(
@@ -92,8 +92,8 @@ describe('ID-06.2 selected-asset Release creation (keyed POST /releases)', () =>
     return req.type('form').send({ _csrf: csrf, ...body });
   };
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-06.2 injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   // The selected-assets New Release dialog's submission.
   const dialogBody = (overrides = {}) => ({
@@ -126,11 +126,10 @@ describe('ID-06.2 selected-asset Release creation (keyed POST /releases)', () =>
       appDataRoot,
       authConfig: AUTH_CONFIG,
       authentication: installationAuthentication(PEPPER),
-      creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));
-    app.locals.socialPrepSettingsService.setPlatforms(['patreon', 'x']);
+    releaseRecords(db).savePreparation({ platforms: ['patreon', 'x'] });
     projectId = insertProject(db, 'Asset Host');
     otherProjectId = insertProject(db, 'Other Host');
     a1 = insertAsset(db, projectId, 'one');
@@ -272,7 +271,7 @@ describe('ID-06.2 selected-asset Release creation (keyed POST /releases)', () =>
     // An empty selection is refused by the domain too.
     const empty = await issue();
     const none = await post(empty.ticket, dialogBody({ selectedAssetIds: undefined }));
-    expect(none.status).toBe(422);
+    expect(none.status, JSON.stringify(none.body)).toBe(422);
     expect(none.body.errors).toEqual({ assetIds: 'At least one asset must be selected.' });
     expect(graph()).toEqual(emptyGraph);
     expect(activity()).toHaveLength(0);

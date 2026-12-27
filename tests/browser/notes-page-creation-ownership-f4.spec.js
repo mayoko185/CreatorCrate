@@ -20,7 +20,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
-import { createApplicationContext } from '../helpers/app.js';
+import { createApplicationContext, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
@@ -96,12 +96,14 @@ async function withStandalone(page, run) {
       ctx.handleRequest(req, res);
     }).listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    const { projectService, bookService, chapterService, noteService } = ctx.app.locals;
+    const { projectService } = ctx.app.locals;
+    const noteRecords = pagesOf(ctx.app);
+    const shelf = shelfOf(ctx.app);
     const project = projectService.create({ title: 'Alpha Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    noteService.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
-    noteService.createNote({ bookId: book.id, title: 'Existing Direct Page' });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
+    noteRecords.createNote({ bookId: book.id, title: 'Existing Direct Page' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const errors = [];
     const requests = [];
@@ -336,7 +338,7 @@ test('F2b: a deleted original offers no Dismiss; ordinary Create stays fenced; t
     await openEnhanced(t, url);
     await withNative(browser, t, async (p) => {
       const a = await commitNative(t, p, url, FIRST, BODY);
-      t.ctx.app.locals.noteService.deleteNote(a.id);
+      pagesOf(t.ctx.app).deleteNote(a.id);
       const before = graph(t, host);
       expect(before.notes).toEqual([]);
       await openEnhanced(t, url, { content: a.html });

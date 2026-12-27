@@ -14,37 +14,24 @@ const WATERMARK_COLUMNS = [
 ];
 
 /**
- * Database access for the shared global Watermark registry. Source paths are
- * stored as relative reconciliation keys; filesystem bytes remain outside the
- * database and are never accepted from HTTP callers.
+ * The Watermark records this process reads and writes together with their
+ * files: the record a file is resolved by, and the changes that follow a scan
+ * or a stored, replaced or deleted image. The catalogue and the names are
+ * CreatorCrate Core's (native/creatorcrate-native/src/persistence/watermarks.rs).
+ * Source paths are stored as relative reconciliation keys; filesystem bytes
+ * remain outside the database and are never accepted from HTTP callers.
  */
 export function createWatermarkRepository(db) {
   const findByIdStmt = db.prepare(`SELECT ${WATERMARK_COLUMNS.join(', ')} FROM watermarks WHERE id = ?`);
-  const listStmt = db.prepare(`
-    SELECT ${WATERMARK_COLUMNS.join(', ')}
-    FROM watermarks
-    ORDER BY display_name COLLATE NOCASE ASC, id ASC
-  `);
   const listSourceStmt = db.prepare(`
     SELECT ${WATERMARK_COLUMNS.join(', ')}
     FROM watermarks
     WHERE source_relative_path IS NOT NULL
     ORDER BY source_relative_path COLLATE NOCASE ASC, id ASC
   `);
-  const findBySourcePathStmt = db.prepare(`
-    SELECT ${WATERMARK_COLUMNS.join(', ')}
-    FROM watermarks
-    WHERE source_relative_path = ?
-  `);
   const insertStmt = db.prepare(`
     INSERT INTO watermarks (display_name, storage_key, sha256, width, height)
     VALUES (?, ?, ?, ?, ?)
-    RETURNING ${WATERMARK_COLUMNS.join(', ')}
-  `);
-  const renameStmt = db.prepare(`
-    UPDATE watermarks
-    SET display_name = ?, updated_at = datetime('now')
-    WHERE id = ?
     RETURNING ${WATERMARK_COLUMNS.join(', ')}
   `);
   const replaceStmt = db.prepare(`
@@ -91,13 +78,9 @@ export function createWatermarkRepository(db) {
 
   return {
     findById(id) { return findByIdStmt.get(id); },
-    list() { return listStmt.all(); },
-    listSourceRecords() { return listSourceStmt.all(); },
-    findBySourcePath(relativePath) { return findBySourcePathStmt.get(relativePath); },
     create({ displayName, storageKey, sha256, width, height }) {
       return insertStmt.get(displayName, storageKey, sha256, width, height);
     },
-    rename(id, displayName) { return renameStmt.get(displayName, id); },
     replaceImage(id, expectedSha256, { sha256, width, height }) {
       return replaceStmt.get(sha256, width, height, id, expectedSha256);
     },
@@ -153,7 +136,10 @@ export function createWatermarkRepository(db) {
         return summary;
       });
 
-      return reconcile();
+      // It reads before it writes: CreatorCrate Core writes this database from
+      // another process, and SQLite refuses a transaction that began with a read
+      // at once (SQLITE_BUSY) where one that takes the write lock first waits.
+      return reconcile.immediate();
     },
   };
 }

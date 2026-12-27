@@ -10,7 +10,7 @@ import request from 'supertest';
 import http from 'node:http';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository, normalizeGeneratedImagePublication } from '../src/data/generated-image-publication-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
@@ -24,7 +24,7 @@ import { createMediaService } from '../src/services/media-service.js';
 import { createMediaRouter } from '../src/routes/media.js';
 import { createApp } from './helpers/app.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
-import { createGeneratedImageRebuildService } from '../src/services/generated-image-rebuild-service.js';
+import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
 import { createGeneratedImagePublicationLifecycleRepository } from '../src/data/generated-image-publication-lifecycle-repository.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
 import { createNativePendingPaths } from '../src/native/pending-paths.js';
@@ -57,7 +57,7 @@ beforeEach(async () => {
   project = projects.setProjectDir(project.id, path.basename(directory));
   bindTestProjectOwnership(db, project.id, directory);
   const appMeta = createAppMetaRepository(db);
-  const settings = createProjectImageSettingsService({ appMetaRepository: appMeta });
+  const settings = createProjectImageSettingsService({ settings: appMeta });
   const actualPool = createProcessingConcurrencyService({ concurrency: /coalesces/.test(expect.getState().currentTestName) ? 2 : 1 });
   const pool = { ...actualPool, run: vi.fn(actualPool.run), tryRun: vi.fn(actualPool.tryRun) };
   const admission = createComicAdmission();
@@ -680,7 +680,7 @@ describe('existing comic derivative processing', () => {
     const run = h.pool.run.getMockImplementation();
     h.pool.run.mockImplementation(task => { const pending = run(task); proven.resolve(); return pending; });
     const repository = createGeneratedImageRebuildRepository(h.db, h.appMeta);
-    const rebuild = createGeneratedImageRebuildService({ repository, imageSettings: h.settings,
+    const rebuild = createQueuedRebuildService({ repository, imageSettings: h.settings,
       previewService: h.preview, maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker() });
     try {
       rebuild.queueManual(); rebuild.signal();

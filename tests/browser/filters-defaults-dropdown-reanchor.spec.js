@@ -9,6 +9,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 /*
  * Consolidated review correction F1 — an open dropdown in the Filters &
@@ -60,7 +61,7 @@ test.afterAll(async () => {
 async function createProject(title, files) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'final')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'final')) {
     categories.add(project.id, { displayName: 'FINAL', directorySlug: 'final' });
   }
   const fileOf = (file) => path.join(projectsRoot, project.project_dir, 'final', file.name);
@@ -73,8 +74,8 @@ async function createProject(title, files) {
   const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
     .all(project.id).map((row) => [row.filename, row.id]));
   for (const file of files.filter((candidate) => candidate.tag)) {
-    const tag = app.locals.tagService.createTag({ name: `${title} ${file.tag}` });
-    app.locals.assetTagService.replaceAssetTags(ids[file.name], [tag.id]);
+    const tag = catalogueRecords(db).createTag({ name: `${title} ${file.tag}` });
+    catalogueRecords(db).replaceAssetTags(ids[file.name], [tag.id]);
   }
   return { url: (query = '') => `${baseURL}/projects/${project.id}/assets${query ? `?${query}` : ''}` };
 }

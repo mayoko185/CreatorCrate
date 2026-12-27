@@ -1,3 +1,8 @@
+// CreatorCrate Core reads a revision only if each list of ids it keeps ascends
+// without a repeat. An archive orders its locators by the ids of the
+// installation that exported it, which say nothing about those of this one.
+const kept = (ids) => JSON.stringify([...new Set(ids)].sort((left, right) => left - right));
+
 /**
  * Import-only association writes. Transaction ownership belongs to the Book
  * import cover persistence service; these primitives never open a transaction.
@@ -30,8 +35,8 @@ export function createBookImportAssociationRepository(db) {
 
     updateRevisionAssociations({ revisionId, noteId, projectIds, assetIds }) {
       return updateRevisionAssociationsStmt.run(
-        JSON.stringify(projectIds),
-        JSON.stringify(assetIds),
+        kept(projectIds),
+        kept(assetIds),
         revisionId,
         noteId,
       );

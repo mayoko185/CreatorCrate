@@ -10,6 +10,7 @@ import { AssetActionError } from '../src/services/asset-action-service.js';
 import { assetReviewToken } from '../src/services/asset-delete-review.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 // WP10A3-A: the existing single-asset Rename and Move routes answer the Edit
 // Asset dialog's enhanced submission (Accept: application/json) as JSON, with
@@ -46,7 +47,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
     fixtureCount += 1;
     const project = app.locals.projectService.create({ title: `File Actions ${fixtureCount}`, status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
-    const ensure = (displayName, directorySlug) => categories.list(project.id).find((c) => c.directory_slug === directorySlug)
+    const ensure = (displayName, directorySlug) => categories.listForReorder(project.id).find((c) => c.directory_slug === directorySlug)
       || categories.add(project.id, { displayName, directorySlug });
     const wip = ensure('WIP', 'wip');
     const renders = ensure('Renders', 'renders');
@@ -86,7 +87,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
   const postJson = (route, body) => agent.post(route).set('Accept', 'application/json').type('form').send(reviewed(route, body));
   const postNative = (route, body) => agent.post(route).type('form').send(reviewed(route, body));
   const tagRows = () => db.prepare('SELECT * FROM asset_tags ORDER BY asset_id, tag_id').all();
-  const projectPrimary = (projectId) => app.locals.projectPrimaryImageService.getPrimaryImage(projectId)?.id ?? null;
+  const projectPrimary = async (projectId) => (await primaryImagesOf(db).getPrimaryImage(projectId))?.id ?? null;
   const archive = (projectId) => agent.post(`/projects/${projectId}/archive`).type('form').send({ _csrf: csrfToken }).expect(302);
   const renameRoute = (f, id = f.hero) => `/projects/${f.projectId}/assets/${id}/rename`;
   const moveRoute = (f, id = f.hero) => `/projects/${f.projectId}/assets/${id}/move`;
@@ -131,7 +132,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
       expect(f.onDisk('wip/cover-final.png')).toBe(true);
       expect(f.onDisk('wip/hero.png')).toBe(false);
       expect(tagRows()).toEqual(tagsBefore);
-      expect(projectPrimary(f.projectId)).toBeNull();
+      expect(await projectPrimary(f.projectId)).toBeNull();
     });
 
     it('2. sends the viewer filename to the service as submitted: a changed extension is the user’s, not reconstructed', async () => {
@@ -685,11 +686,11 @@ describe('asset Rename and Move — enhanced JSON', () => {
       const tagId = db.prepare("INSERT INTO tags (display_name, normalized_name) VALUES ('F2B tag', 'f2b tag') RETURNING id").get().id;
       db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(f.hero, tagId);
       await rawJson(renameRoute(f), { _csrf: csrfToken, origin: 'viewer', filename: 'latest.png', assetReview: review }).expect(200);
-      const snapshot = () => ({
+      const snapshot = async () => ({
         asset: assetRow(f.hero),
         other: assetRow(f.other),
         tags: tagRows(),
-        primary: projectPrimary(f.projectId),
+        primary: await projectPrimary(f.projectId),
         logs: db.prepare('SELECT id, event FROM application_logs ORDER BY id').all(),
       });
       const before = snapshot();

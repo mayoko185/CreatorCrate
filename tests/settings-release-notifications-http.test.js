@@ -7,12 +7,8 @@ import express from 'express';
 import nunjucks from 'nunjucks';
 import request from 'supertest';
 import { closeDatabase } from '../src/db.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createNativeAuthMiddleware } from '../src/middleware/native-auth.js';
 import { createReleaseNotificationSettingsRouter } from '../src/routes/release-notification-settings.js';
-import { createReleaseNotificationService } from '../src/services/release-notification-service.js';
-import { createReleaseNotificationRecentResultService } from '../src/services/release-notification-recent-result-service.js';
-import { defaultReleaseNotificationPreferences } from '../src/services/release-notification-settings-service.js';
 import { createSmtpSender } from '../src/services/release-notification-transports/smtp.js';
 import { createNtfySender } from '../src/services/release-notification-transports/ntfy.js';
 import { createGotifySender } from '../src/services/release-notification-transports/gotify.js';
@@ -21,6 +17,8 @@ import { buildShellModel } from '../src/shell/navigation.js';
 import { formatIsoTimestamp, formatSqliteTimestamp, formatStoredTime } from '../src/util/date.js';
 
 import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const VIEWS_DIR = fileURLToPath(new URL('../src/views', import.meta.url));
@@ -88,7 +86,13 @@ function createRuntime({ ready = CHANNELS, timeZone = 'Pacific/Auckland', sendTe
       recipient: emailRecipient ?? '', ready: runtime.ready,
     })),
     getEffectiveTimeZone: vi.fn(() => timeZone),
-    sendTest: vi.fn(sendTest ?? (async () => ({ outcome: 'accepted' }))),
+    // As the runtime's: the outcome is recorded before it is told.
+    sendTest: vi.fn(async (channel, { record }) => {
+      const { outcome, failureCode } = await (sendTest ?? (async () => ({ outcome: 'accepted' })))(channel);
+      const result = outcome === 'accepted' ? { outcome } : { outcome, failureCode };
+      await record(result);
+      return result;
+    }),
   };
   return runtime;
 }
@@ -106,7 +110,17 @@ function channelBlock(html, channel) {
 }
 
 function prefs(overrides = {}) {
-  return { ...defaultReleaseNotificationPreferences(), ...overrides };
+  return {
+    enabled: false,
+    enabledChannels: [],
+    emailRecipient: null,
+    dateOnlyTime: '09:00',
+    advance: { enabled: false, leadMinutes: 1440 },
+    scheduled: { enabled: true },
+    overdue: { enabled: true, graceMinutes: 60 },
+    overdueRepeat: { enabled: false, intervalMinutes: 1440 },
+    ...overrides,
+  };
 }
 
 function form(overrides = {}) {
@@ -133,12 +147,16 @@ function countDeliveryRows(db) {
 describe('settings — Release Notifications HTTP', () => {
   let tmpDir;
   let db;
-  let notificationService;
-  let recentResults;
+  let reads;
+  let changes;
   let runtime;
   let agent;
   let csrfToken;
-  let clock;
+
+  const stored = () => reads.settings.releaseNotifications('UTC');
+  const getSettings = async () => (await stored()).settings;
+  const getResults = async () => (await stored()).results;
+  const updateSettings = (preferences) => changes.saveReleaseNotifications(preferences, CHANNELS);
 
   async function mount(runtimeOptions = {}) {
     runtime = createRuntime(runtimeOptions);
@@ -164,10 +182,12 @@ describe('settings — Release Notifications HTTP', () => {
     });
     app.use(BASE, createReleaseNotificationSettingsRouter({
       appName: 'CreatorCrate',
-      releaseNotificationService: notificationService,
-      recentResultService: recentResults,
-      releaseNotificationRuntime: runtime,
-      now: () => clock,
+      notifications: {
+        read: () => reads.settings.releaseNotifications('UTC'),
+        save: (...given) => changes.saveReleaseNotifications(...given),
+        recordTest: (...given) => changes.recordNotificationTest(...given),
+      },
+      channels: runtime,
     }));
     app.use((err, _req, res, _next) => {
       res.status(err.status || 500).send(err.status === 404 ? 'Not found' : 'Server error');
@@ -189,9 +209,8 @@ describe('settings — Release Notifications HTTP', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-notification-settings-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    clock = new Date('2026-09-27T12:00:00.000Z');
-    notificationService = createReleaseNotificationService({ db, now: () => clock });
-    recentResults = createReleaseNotificationRecentResultService({ appMetaRepository: createAppMetaRepository(db) });
+    reads = catalogueReadsOf(db);
+    changes = { ...catalogueChangesOf(db) };
   });
 
   afterEach(() => {
@@ -201,7 +220,7 @@ describe('settings — Release Notifications HTTP', () => {
 
   describe('page', () => {
     it('renders the four channels independently with several selected at once', async () => {
-      notificationService.updateSettings(prefs({ enabledChannels: ['email', 'gotify', 'webhook'] }));
+      await updateSettings(prefs({ enabledChannels: ['email', 'gotify', 'webhook'] }));
       const page = await mount();
 
       expect(page.text).toContain('<h1 class="app-section-title">Settings — Release Notifications</h1>');
@@ -219,7 +238,7 @@ describe('settings — Release Notifications HTTP', () => {
     });
 
     it('keeps a selected but unready channel selected with its readiness warning', async () => {
-      notificationService.updateSettings(prefs({ enabledChannels: ['gotify', 'ntfy'] }));
+      await updateSettings(prefs({ enabledChannels: ['gotify', 'ntfy'] }));
       const page = await mount({ ready: ['ntfy'] });
 
       const gotify = channelBlock(page.text, 'gotify');
@@ -269,7 +288,7 @@ describe('settings — Release Notifications HTTP', () => {
     });
 
     it('shows the effective timezone and a date-only example from the supplied runtime', async () => {
-      notificationService.updateSettings(prefs({ dateOnlyTime: '07:30' }));
+      await updateSettings(prefs({ dateOnlyTime: '07:30' }));
       const page = await mount({ timeZone: 'America/Denver' });
 
       expect(page.text).toContain('<span class="kv-value" data-release-notification-timezone>America/Denver</span>');
@@ -300,20 +319,21 @@ describe('settings — Release Notifications HTTP', () => {
   });
 
   describe('saving preferences', () => {
-    it('saves all four channels through the core updateSettings with activation metadata', async () => {
+    it('saves all four channels in one change of Core, which starts each of them', async () => {
       await mount();
-      const update = vi.spyOn(notificationService, 'updateSettings');
+      const update = vi.spyOn(changes, 'saveReleaseNotifications');
+      const began = new Date().toISOString();
 
       const res = await save(form({ enabled: ['0', '1'], channels: CHANNELS })).expect(302);
 
       expect(res.headers.location).toBe(`${BASE}?notice=saved`);
       expect(update).toHaveBeenCalledTimes(1);
-      const settings = notificationService.getSettings();
+      const settings = await getSettings();
       expect(settings.enabled).toBe(true);
       expect(settings.enabledChannels).toEqual(CHANNELS);
-      for (const channel of CHANNELS) {
-        expect(settings.activation.channels[channel]).toEqual({ generation: 1, activatedAt: clock.toISOString() });
-      }
+      const { activatedAt, channels } = settings.activation;
+      expect(activatedAt >= began && activatedAt <= new Date().toISOString()).toBe(true);
+      for (const channel of CHANNELS) expect(channels[channel]).toEqual({ generation: 1, activatedAt });
       const page = await agent.get(res.headers.location).expect(200);
       expect(page.text).toContain('Release notification settings saved.');
     });
@@ -322,7 +342,7 @@ describe('settings — Release Notifications HTTP', () => {
       await mount();
       await save(form({ enabled: ['0', '1'], channels: ['gotify', 'ntfy'] })).expect(302);
 
-      const settings = notificationService.getSettings();
+      const settings = await getSettings();
       expect(settings.enabledChannels).toEqual(['ntfy', 'gotify']);
       expect(settings.activation.channels.email.generation).toBe(0);
       expect(settings.activation.channels.webhook.generation).toBe(0);
@@ -332,7 +352,7 @@ describe('settings — Release Notifications HTTP', () => {
       await mount({ ready: [] });
       await save(form({ channels: ['email', 'webhook'] })).expect(302);
 
-      const settings = notificationService.getSettings();
+      const settings = await getSettings();
       expect(settings.enabled).toBe(false);
       expect(settings.enabledChannels).toEqual(['email', 'webhook']);
     });
@@ -342,18 +362,15 @@ describe('settings — Release Notifications HTTP', () => {
       const res = await save(form({ enabled: ['0', '1'] })).expect(422);
 
       expect(res.text).toContain('Select at least one channel to enable release notifications.');
-      expect(notificationService.getSettings().enabled).toBe(false);
+      expect((await getSettings()).enabled).toBe(false);
     });
 
-    it('rejects enabling when every selected channel is unready without calling the core', async () => {
+    it('rejects enabling when every selected channel is unready, saving nothing', async () => {
       await mount({ ready: ['ntfy'] });
-      const update = vi.spyOn(notificationService, 'updateSettings');
-
       const res = await save(form({ enabled: ['0', '1'], channels: ['email', 'gotify'] })).expect(422);
 
       expect(res.text).toContain('need at least one selected channel that is ready');
-      expect(update).not.toHaveBeenCalled();
-      expect(notificationService.getSettings()).toMatchObject({ enabled: false, enabledChannels: [] });
+      expect((await getSettings())).toMatchObject({ enabled: false, enabledChannels: [] });
       expect(checkbox(res.text, 'release-notifications-channel-email')).toContain('checked');
       expect(checkbox(res.text, 'release-notifications-channel-gotify')).toContain('checked');
     });
@@ -363,14 +380,14 @@ describe('settings — Release Notifications HTTP', () => {
       const res = await save(form({ enabled: ['0', '1'], channels: ['email'], emailRecipient: '' })).expect(422);
 
       expect(res.text).toContain('need at least one selected channel that is ready');
-      expect(runtime.getChannelStatus).toHaveBeenLastCalledWith({ emailRecipient: null });
+      expect(runtime.getChannelStatus).toHaveBeenCalledWith({ emailRecipient: null });
     });
 
     it('enables when one selected channel is ready while another stays unready', async () => {
       await mount({ ready: ['webhook'] });
       await save(form({ enabled: ['0', '1'], channels: ['gotify', 'webhook'] })).expect(302);
 
-      const settings = notificationService.getSettings();
+      const settings = await getSettings();
       expect(settings.enabled).toBe(true);
       expect(settings.enabledChannels).toEqual(['gotify', 'webhook']);
 
@@ -385,14 +402,14 @@ describe('settings — Release Notifications HTTP', () => {
       runtime.ready = [];
 
       await save(form({ enabled: ['0', '1'], channels: ['ntfy'], dateOnlyTime: '10:15' })).expect(302);
-      expect(notificationService.getSettings().dateOnlyTime).toBe('10:15');
+      expect((await getSettings()).dateOnlyTime).toBe('10:15');
 
       const page = await agent.get(BASE).expect(200);
       expect(page.text).toContain('no selected channel is ready');
     });
 
     it('renders each timing unit as a shared dropdown backed by one named native select', async () => {
-      notificationService.updateSettings(prefs({
+      await updateSettings(prefs({
         advance: { enabled: true, leadMinutes: 120 },
         overdue: { enabled: true, graceMinutes: 3 * 24 * 60 },
         overdueRepeat: { enabled: true, intervalMinutes: 90 },
@@ -424,7 +441,7 @@ describe('settings — Release Notifications HTTP', () => {
         repeatEnabled: ['0', '1'], repeatAmount: '90', repeatUnit: 'minutes',
       })).expect(302);
 
-      const settings = notificationService.getSettings();
+      const settings = await getSettings();
       expect(settings.advance).toEqual({ enabled: true, leadMinutes: 120 });
       expect(settings.scheduled).toEqual({ enabled: true });
       expect(settings.overdue).toEqual({ enabled: true, graceMinutes: 3 * 24 * 60 });
@@ -448,19 +465,19 @@ describe('settings — Release Notifications HTTP', () => {
     ])('rejects an unknown %s unit without saving or falling back to minutes', async (_field, overrides, label, amountId, amount) => {
       await mount();
       await save(form({ advanceAmount: '6', advanceUnit: 'hours' })).expect(302);
-      const before = notificationService.getSettings();
+      const before = await getSettings();
 
       const res = await save(form(overrides)).expect(422);
 
       expect(res.text).toContain(`${label} unit must be minutes, hours, or days.`);
       expect(res.text).toMatch(new RegExp(`id="release-notifications-${amountId}"[^>]*value="${amount}"`));
-      expect(notificationService.getSettings()).toEqual(before);
+      expect((await getSettings())).toEqual(before);
     });
 
     it.each(['advanceUnit', 'overdueUnit', 'repeatUnit'])('rejects a duplicated raw %s form field without saving', async (field) => {
       await mount();
       await save(form({ advanceAmount: '6', advanceUnit: 'hours' })).expect(302);
-      const before = notificationService.getSettings();
+      const before = await getSettings();
 
       const fields = form({ advanceEnabled: ['0', '1'], repeatEnabled: ['0', '1'] });
       delete fields[field];
@@ -470,7 +487,7 @@ describe('settings — Release Notifications HTTP', () => {
       params.append(field, 'hours');
       await agent.post(BASE).type('form').send(params.toString()).expect(422);
 
-      expect(notificationService.getSettings()).toEqual(before);
+      expect((await getSettings())).toEqual(before);
     });
 
     it('rejects a repeat reminder without overdue reminders', async () => {
@@ -478,7 +495,7 @@ describe('settings — Release Notifications HTTP', () => {
       const res = await save(form({ overdueEnabled: '0', repeatEnabled: ['0', '1'] })).expect(422);
 
       expect(res.text).toContain('Repeat overdue reminders require overdue reminders.');
-      expect(notificationService.getSettings().overdueRepeat.enabled).toBe(false);
+      expect((await getSettings()).overdueRepeat.enabled).toBe(false);
     });
 
     it('rejects the scheduled plus zero-grace overdue duplicate', async () => {
@@ -486,7 +503,7 @@ describe('settings — Release Notifications HTTP', () => {
       const res = await save(form({ overdueAmount: '0', overdueUnit: 'minutes' })).expect(422);
 
       expect(res.text).toContain('Overdue grace must be above zero while the scheduled notification is enabled.');
-      expect(notificationService.getSettings().overdue.graceMinutes).toBe(60);
+      expect((await getSettings()).overdue.graceMinutes).toBe(60);
     });
 
     it('reports out-of-range durations in the units the form offers', async () => {
@@ -512,58 +529,64 @@ describe('settings — Release Notifications HTTP', () => {
       expect(checkbox(res.text, 'release-notifications-advance-enabled')).toContain('checked');
       expect(checkbox(res.text, 'release-notifications-channel-ntfy')).toContain('checked');
       expect(checkbox(res.text, 'release-notifications-channel-webhook')).toContain('checked');
-      expect(notificationService.getSettings()).toMatchObject({ dateOnlyTime: '09:00', enabledChannels: [], emailRecipient: null });
+      expect((await getSettings())).toMatchObject({ dateOnlyTime: '09:00', enabledChannels: [], emailRecipient: null });
+    });
+
+    it('tells a change without an answer as such, and never as saved', async () => {
+      await mount();
+      changes.saveReleaseNotifications = async () => { throw Object.assign(new Error('Unconfirmed.'), { status: 500 }); };
+      const res = await save(form({ channels: ['ntfy'] })).expect(500);
+      expect(res.headers.location).toBeUndefined();
     });
 
     it('requires the CSRF token', async () => {
       await mount();
       await agent.post(BASE).type('form').send(form({ channels: ['email'] })).expect(403);
-      expect(notificationService.getSettings().enabledChannels).toEqual([]);
+      expect((await getSettings()).enabledChannels).toEqual([]);
     });
   });
 
   describe('send test', () => {
     for (const channel of CHANNELS) {
       it(`sends a ${channel} test while disabled and unselected, recording only that channel`, async () => {
-        notificationService.updateSettings(prefs({ emailRecipient: 'me@example.test' }));
+        await updateSettings(prefs({ emailRecipient: 'me@example.test' }));
         await mount();
 
         const res = await sendTest(channel).expect(200);
 
         expect(runtime.sendTest).toHaveBeenCalledTimes(1);
-        expect(runtime.sendTest).toHaveBeenCalledWith(channel);
+        expect(runtime.sendTest).toHaveBeenCalledWith(channel, { emailRecipient: 'me@example.test', record: expect.any(Function) });
         expect(res.text).toContain(`Test notification accepted by ${ACCEPTED_BY[channel]}.`);
         expect(channelBlock(res.text, channel)).toContain(`Accepted by ${ACCEPTED_BY[channel]}`);
-        const results = recentResults.getRecentResults();
-        expect(results[channel]).toEqual({
-          kind: 'test', at: clock.toISOString(), state: 'accepted', code: null, nextRetryAt: null,
+        const results = await getResults();
+        expect(results).toEqual({
+          [channel]: { kind: 'test', at: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/), state: 'accepted', code: null, nextRetryAt: null },
         });
-        for (const other of CHANNELS.filter((candidate) => candidate !== channel)) {
-          expect(results[other]).toBeNull();
-        }
-        expect(notificationService.getSettings()).toMatchObject({ enabled: false, enabledChannels: [] });
+        expect((await getSettings())).toMatchObject({ enabled: false, enabledChannels: [] });
       });
     }
 
     it('does not overwrite another channel\'s recent result', async () => {
-      notificationService.updateSettings(prefs({ emailRecipient: 'me@example.test' }));
+      await updateSettings(prefs({ emailRecipient: 'me@example.test' }));
       await mount();
-      recentResults.recordResult('ntfy', { kind: 'release', at: '2026-09-26T08:00:00.000Z', state: 'accepted' });
+      const earlier = { at: '2026-09-26T08:00:00.000Z', kind: 'release', state: 'accepted', code: null, nextRetryAt: null };
+      db.prepare("INSERT INTO app_meta (key, value) VALUES ('release_notifications.recent_results', ?)")
+        .run(JSON.stringify({ version: 1, channels: { ntfy: earlier } }));
 
       await sendTest('email').expect(200);
 
-      expect(recentResults.getRecentResults().ntfy).toMatchObject({ kind: 'release', state: 'accepted' });
+      expect(await getResults()).toMatchObject({ ntfy: earlier, email: { kind: 'test' } });
     });
 
     it('does not invoke the gateway for an unready channel', async () => {
-      notificationService.updateSettings(prefs({ enabledChannels: ['gotify'] }));
+      await updateSettings(prefs({ enabledChannels: ['gotify'] }));
       await mount({ ready: ['email', 'ntfy', 'webhook'] });
 
       const res = await sendTest('gotify').expect(409);
 
       expect(runtime.sendTest).not.toHaveBeenCalled();
       expect(res.text).toContain('Test not sent — Gotify token is missing.');
-      expect(recentResults.getRecentResults().gotify).toBeNull();
+      expect(await getResults()).toEqual({});
     });
 
     it('rejects unknown channels', async () => {
@@ -573,12 +596,11 @@ describe('settings — Release Notifications HTTP', () => {
       expect(runtime.sendTest).not.toHaveBeenCalled();
     });
 
-    it('shows a transient failure with its next retry, never the provider text', async () => {
+    it('shows a transient failure as one failed attempt, never the provider text', async () => {
       await mount({
         sendTest: async () => ({
           outcome: 'transient_failure',
           failureCode: 'provider_unavailable',
-          nextRetryAt: '2026-09-27T12:05:00.000Z',
           message: `503 upstream token=${SECRETS.ntfyToken}`,
         }),
       });
@@ -586,15 +608,14 @@ describe('settings — Release Notifications HTTP', () => {
       const res = await sendTest('ntfy').expect(200);
       const block = channelBlock(res.text, 'ntfy');
 
-      expect(block).toContain('Retry scheduled');
-      expect(block).toContain('The service was temporarily unavailable');
-      expect(block).toMatch(/Next retry \d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+      expect(block).toContain('status-badge--error">Failed</span>');
+      expect(block).toContain('Test notification failed: The service was temporarily unavailable.');
       expect(res.text).not.toContain(SECRETS.ntfyToken);
-      expect(recentResults.getRecentResults().ntfy).toMatchObject({ state: 'retry_scheduled', code: 'provider_unavailable' });
+      expect((await getResults()).ntfy).toMatchObject({ state: 'failed', code: 'provider_unavailable', nextRetryAt: null });
     });
 
     it('shows a permanent failure safely', async () => {
-      notificationService.updateSettings(prefs({ emailRecipient: 'me@example.test' }));
+      await updateSettings(prefs({ emailRecipient: 'me@example.test' }));
       await mount({
         sendTest: async () => ({
           outcome: 'permanent_failure',
@@ -624,7 +645,7 @@ describe('settings — Release Notifications HTTP', () => {
     });
 
     it('does not create release occurrences or deliveries', async () => {
-      notificationService.updateSettings(prefs({ enabled: true, enabledChannels: CHANNELS, emailRecipient: 'me@example.test' }));
+      await updateSettings(prefs({ enabled: true, enabledChannels: CHANNELS, emailRecipient: 'me@example.test' }));
       await mount();
       const before = countDeliveryRows(db);
 

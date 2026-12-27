@@ -5,9 +5,9 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord } from '../helpers/catalogue-records.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 function localDate(days) {
   const date = new Date();
@@ -25,17 +25,16 @@ async function withDashboard(run, { platforms = [] } = {}) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const { socialPrepSettingsService, projectService } = app.locals;
-    const releaseService = createReleaseService({ db, socialPrepSettingsService, projectService });
+    const { projectService } = app.locals;
+    const records = releaseRecords(db);
     const project = projectService.create({ title: 'Publish host project' });
     if (platforms.length > 0) {
-      socialPrepSettingsService.setPlatforms(platforms);
-      socialPrepSettingsService.setEnabled(true);
+      releaseRecords(db).savePreparation({ platforms: platforms });
+      releaseRecords(db).savePreparation({ enabled: true });
     }
-    const releases = createReleaseRepository(db);
     const seed = (title, days) => {
-      const release = releases.create({ projectId: project.id, title, description: '', notes: '' });
-      releaseService.updateRelease(release.id, {
+      const release = records.create({ projectId: project.id, title, description: '', notes: '' });
+      records.save(release.id, {
         title, description: '', notes: '', plannedDate: localDate(days), plannedTime: null,
         publishedDate: null, patreonUrl: 'https://example.com/post', selectedPlatforms: platforms,
       });
@@ -47,7 +46,7 @@ async function withDashboard(run, { platforms = [] } = {}) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     await run({
-      origin: `http://127.0.0.1:${server.address().port}`, alpha, beta, gamma, releaseService, project, projectService, db,
+      origin: `http://127.0.0.1:${server.address().port}`, alpha, beta, gamma, records, project, projectService, db,
     });
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
@@ -81,7 +80,7 @@ const stayed = (page) => page.evaluate(() => window.__notReloaded === true);
 const activeTag = (page) => page.evaluate(() => document.activeElement?.tagName);
 
 test('Publishes over the Dashboard, refreshes it and keeps its state', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, beta, releaseService }) => {
+  await withDashboard(async ({ origin, alpha, beta, records }) => {
     const { errors, navigations, posts } = watchPage(page);
     await openDashboard(page, origin);
     navigations.length = 0;
@@ -98,7 +97,7 @@ test('Publishes over the Dashboard, refreshes it and keeps its state', async ({ 
     await expect(page.locator(`.dashboard-recent-item[data-release-id="${alpha.id}"]`)).toBeVisible();
     await expect(dialog(page)).toHaveCount(0);
     await expect(trigger(page, beta)).toBeVisible();
-    expect(releaseService.findRelease(alpha.id).published_date).toBe(localDate(-1));
+    expect(records.findById(alpha.id).published_date).toBe(localDate(-1));
     expect(posts).toEqual([`/releases/${alpha.id}/publish`]);
     expect(navigations).toEqual([]);
     expect(await stayed(page)).toBe(true);
@@ -114,7 +113,7 @@ test('Publishes over the Dashboard, refreshes it and keeps its state', async ({ 
 });
 
 test('Every dismissal stays local and returns focus to Publish', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, releaseService }) => {
+  await withDashboard(async ({ origin, alpha, records }) => {
     const { navigations, posts } = watchPage(page);
     await openDashboard(page, origin);
     navigations.length = 0;
@@ -137,7 +136,7 @@ test('Every dismissal stays local and returns focus to Publish', async ({ page }
     await expect(dialog(page).locator('[name="publishedDate"]')).not.toHaveValue('2031-01-02');
     expect(posts).toEqual([]);
     expect(navigations).toEqual([]);
-    expect(releaseService.findRelease(alpha.id).published_date).toBeNull();
+    expect(records.findById(alpha.id).published_date).toBeNull();
   });
 });
 
@@ -156,7 +155,7 @@ test('A modified click still opens Release Detail through the action href', asyn
 });
 
 test('Validation stays in the dialog with its values and date control', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, releaseService }) => {
+  await withDashboard(async ({ origin, alpha, records }) => {
     await openDashboard(page, origin);
     await trigger(page, alpha).click();
     const date = dialog(page).locator('[name="publishedDate"]');
@@ -170,18 +169,18 @@ test('Validation stays in the dialog with its values and date control', async ({
     await dialog(page).locator('.date-picker-trigger').click();
     await expect(dialog(page).locator('[data-date-picker-panel]')).toBeVisible();
     await page.keyboard.press('Escape');
-    expect(releaseService.findRelease(alpha.id).published_date).toBeNull();
+    expect(records.findById(alpha.id).published_date).toBeNull();
     expect(await stayed(page)).toBe(true);
   });
 });
 
 test('A release changed elsewhere is refused safely, before and after opening', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, beta, gamma, releaseService, project, projectService }) => {
+  await withDashboard(async ({ origin, alpha, beta, gamma, records, project, db }) => {
     const { posts } = watchPage(page);
     await openDashboard(page, origin);
 
     // Already published before the click: nothing opens and the row updates.
-    releaseService.publishRelease(alpha.id, localDate(0), { projectStatus: '' });
+    records.publish(alpha.id, localDate(0));
     await trigger(page, alpha).click();
     await expect(feedback(page)).toContainText('can no longer be published');
     await expect(feedback(page)).toHaveClass(/notice--error/);
@@ -191,7 +190,7 @@ test('A release changed elsewhere is refused safely, before and after opening', 
     // Published while open: the refusal is shown, then dismissal refreshes.
     await trigger(page, beta).click();
     await expect(dialog(page)).toBeVisible();
-    releaseService.publishRelease(beta.id, localDate(0), { projectStatus: '' });
+    records.publish(beta.id, localDate(0));
     await dialog(page).locator('[data-dialog-submit]').click();
     await expect(dialog(page).locator('[data-dialog-submit]')).toBeDisabled();
     await page.keyboard.press('Escape');
@@ -202,13 +201,13 @@ test('A release changed elsewhere is refused safely, before and after opening', 
     // Parent project archived while open: reported as an error, never a success.
     await trigger(page, gamma).click();
     await expect(dialog(page)).toBeVisible();
-    projectService.archive(project.id);
+    archiveProjectRecord(db, project.id);
     await dialog(page).locator('[data-dialog-submit]').click();
     await expect(dialog(page).locator('[data-dialog-submit]')).toBeDisabled();
     await page.keyboard.press('Escape');
     await expect(feedback(page)).toHaveClass(/notice--error/);
     await expect(feedback(page)).not.toContainText('was published');
-    expect(releaseService.findRelease(gamma.id).published_date).toBeNull();
+    expect(records.findById(gamma.id).published_date).toBeNull();
     await expect.poll(() => activeTag(page)).not.toBe('BODY');
     expect(posts).toEqual([`/releases/${beta.id}/publish`, `/releases/${gamma.id}/publish`]);
     expect(await stayed(page)).toBe(true);
@@ -216,7 +215,7 @@ test('A release changed elsewhere is refused safely, before and after opening', 
 });
 
 test('A lost publish response offers a GET-only status check', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, releaseService }) => {
+  await withDashboard(async ({ origin, alpha, records }) => {
     const { posts } = watchPage(page);
     await openDashboard(page, origin);
     await page.route(`**/releases/${alpha.id}/publish`, async (route) => {
@@ -233,7 +232,7 @@ test('A lost publish response offers a GET-only status check', async ({ page }) 
     await expect(feedback(page)).toContainText('“Alpha overdue” was published.');
     await expect(trigger(page, alpha)).toHaveCount(0);
     expect(posts).toEqual([`/releases/${alpha.id}/publish`]);
-    expect(releaseService.findRelease(alpha.id).published_date).not.toBeNull();
+    expect(records.findById(alpha.id).published_date).not.toBeNull();
   });
 });
 
@@ -277,7 +276,7 @@ test('A failed refresh keeps the confirmation and recovers with GET only', async
 });
 
 test('Focus survives when the original Publish action is replaced or leaves', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, beta, releaseService }) => {
+  await withDashboard(async ({ origin, alpha, beta, records }) => {
     await openDashboard(page, origin);
     await trigger(page, alpha).click();
     await expect(dialog(page)).toBeVisible();
@@ -293,7 +292,7 @@ test('Focus survives when the original Publish action is replaced or leaves', as
     // Published elsewhere while open: the action is gone after the refresh.
     await trigger(page, alpha).click();
     await expect(dialog(page)).toBeVisible();
-    releaseService.publishRelease(alpha.id, localDate(0), { projectStatus: '' });
+    records.publish(alpha.id, localDate(0));
     await page.evaluate(async () => {
       const { refreshDashboard } = await import('/client/dashboard.js');
       await refreshDashboard(document);
@@ -368,7 +367,7 @@ const newProjectTrigger = (page) => page.locator('a[data-dialog-open="project-cr
 const newProjectDialog = (page) => page.locator('#project-create-dialog');
 
 test('Publish works again after another dialog superseded its load', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, beta, releaseService }) => {
+  await withDashboard(async ({ origin, alpha, beta, records }) => {
     const { errors, navigations, posts } = watchPage(page);
     await openDashboard(page, origin);
     navigations.length = 0;
@@ -410,7 +409,7 @@ test('Publish works again after another dialog superseded its load', async ({ pa
     await expect(trigger(page, alpha)).toHaveCount(0);
     await expect(trigger(page, beta)).toBeVisible();
     expect(posts).toEqual([`/releases/${alpha.id}/publish`]);
-    expect(releaseService.findRelease(alpha.id).published_date).not.toBeNull();
+    expect(records.findById(alpha.id).published_date).not.toBeNull();
     expect(navigations).toEqual([]);
     expect(await stayed(page)).toBe(true);
     expect(errors).toEqual([]);
@@ -799,11 +798,11 @@ const failFetch = (route) => (route.request().resourceType() === 'fetch'
 // An undated release of another project, for quick scheduling.
 function seedUndated(db, projectService, title) {
   const other = projectService.create({ title: `${title} project` });
-  return createReleaseRepository(db).create({ projectId: other.id, title, description: '', notes: '' });
+  return releaseRecords(db).create({ projectId: other.id, title, description: '', notes: '' });
 }
 
 test('A failed companion check blocks only that control and recovers with one GET', async ({ page }) => {
-  await withDashboard(async ({ origin, alpha, beta, db, projectService, releaseService }) => {
+  await withDashboard(async ({ origin, alpha, beta, db, projectService, records }) => {
     // Beta belongs to a different project than the published release.
     const otherProject = projectService.create({ title: 'Beta project' });
     db.prepare('UPDATE releases SET project_id = ? WHERE id = ?').run(otherProject.id, beta.id);
@@ -857,7 +856,7 @@ test('A failed companion check blocks only that control and recovers with one GE
     await row.locator('[data-dashboard-schedule-pick]').first().click();
     await expect(row.locator('[data-dashboard-schedule-status]')).toContainText('Scheduled for');
     expect(posts).toContain(`/releases/${undated.id}/schedule`);
-    expect(releaseService.findRelease(undated.id).planned_date).not.toBeNull();
+    expect(records.findById(undated.id).planned_date).not.toBeNull();
     await expect(banner(page)).toBeHidden();
     // That refresh could not confirm the control, so it stays withdrawn.
     await expect(companionAction(page, alpha)).toBeDisabled();

@@ -14,14 +14,9 @@ import path from 'node:path';
 
 const dependencyInstrumentation = vi.hoisted(() => ({
   appMetaRepositories: [],
-  projectPageDefaultRepositories: [],
-  bookPagePreviewSettingsRepositories: [],
   bookRepositories: [],
   bookServices: [],
-  bookContentRepositories: [],
-  chapterRepositories: [],
   chapterServices: [],
-  noteRepositories: [],
   noteServices: [],
   tagRepositories: [],
   preferenceRepositories: [],
@@ -69,30 +64,6 @@ vi.mock('../src/data/app-meta-repository.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../src/data/project-page-default-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createProjectPageDefaultRepository(...args) {
-      const repository = actual.createProjectPageDefaultRepository(...args);
-      dependencyInstrumentation.projectPageDefaultRepositories.push({ args, repository });
-      return repository;
-    },
-  };
-});
-
-vi.mock('../src/data/book-page-preview-settings-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createBookPagePreviewSettingsRepository(...args) {
-      const repository = actual.createBookPagePreviewSettingsRepository(...args);
-      dependencyInstrumentation.bookPagePreviewSettingsRepositories.push({ args, repository });
-      return repository;
-    },
-  };
-});
-
 vi.mock('../src/services/book-page-preview-settings-service.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -101,18 +72,6 @@ vi.mock('../src/services/book-page-preview-settings-service.js', async (importOr
       const service = actual.createBookPagePreviewSettingsService(...args);
       dependencyInstrumentation.bookPagePreviewSettingsServices.push({ args, service });
       return service;
-    },
-  };
-});
-
-vi.mock('../src/data/note-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createNoteRepository(...args) {
-      const repository = actual.createNoteRepository(...args);
-      dependencyInstrumentation.noteRepositories.push({ args, repository });
-      return repository;
     },
   };
 });
@@ -137,30 +96,6 @@ vi.mock('../src/services/book-service.js', async (importOriginal) => {
       const service = actual.createBookService(...args);
       dependencyInstrumentation.bookServices.push({ args, service });
       return service;
-    },
-  };
-});
-
-vi.mock('../src/data/chapter-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createChapterRepository(...args) {
-      const repository = actual.createChapterRepository(...args);
-      dependencyInstrumentation.chapterRepositories.push({ args, repository });
-      return repository;
-    },
-  };
-});
-
-vi.mock('../src/data/book-content-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createBookContentRepository(...args) {
-      const repository = actual.createBookContentRepository(...args);
-      dependencyInstrumentation.bookContentRepositories.push({ args, repository });
-      return repository;
     },
   };
 });
@@ -416,11 +351,13 @@ import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browse
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createProjectOperationCoordinator, ProjectOperationError } from '../src/services/project-operation-coordinator.js';
 import { AssetActionError } from '../src/services/asset-action-service.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { requestSettings } from '../src/native/request-settings.js';
 import { NOTE_REVISION_RETENTION_KEY } from '../src/services/note-revision-settings-service.js';
+import { withRequestSettings } from './helpers/saved-settings.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -497,72 +434,42 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(fs.existsSync(path.join(projectDir, MANIFEST_FILENAME))).toBe(false);
   });
 
-  it('constructs and wires the Notes repository, service, and router explicitly', () => {
+  it('constructs and wires the Notes service and router explicitly', () => {
     const app = buildApp();
 
-    expect(dependencyInstrumentation.noteRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.noteServices).toHaveLength(1);
     expect(dependencyInstrumentation.bookRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.bookServices).toHaveLength(1);
-    expect(dependencyInstrumentation.bookContentRepositories).toHaveLength(1);
-    expect(dependencyInstrumentation.chapterRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.chapterServices).toHaveLength(1);
     expect(dependencyInstrumentation.noteRouters).toHaveLength(1);
 
-    const { args: repositoryArgs, repository: noteRepository } = dependencyInstrumentation.noteRepositories[0];
     const { args: serviceArgs, service: noteService } = dependencyInstrumentation.noteServices[0];
     const { args: routerArgs } = dependencyInstrumentation.noteRouters[0];
-    const { repository: tagRepository } = dependencyInstrumentation.tagRepositories[0];
     const { repository: bookRepository } = dependencyInstrumentation.bookRepositories[0];
     const { args: bookServiceArgs, service: bookService } = dependencyInstrumentation.bookServices[0];
-    const { args: bookContentRepositoryArgs, repository: bookContentRepository } =
-      dependencyInstrumentation.bookContentRepositories[0];
-    const { repository: chapterRepository } = dependencyInstrumentation.chapterRepositories[0];
     const { args: chapterServiceArgs, service: chapterService } = dependencyInstrumentation.chapterServices[0];
-    const projectRepository = dependencyInstrumentation.projectServices[0].service.repository;
-    const assetRepository = app.locals.assetScanner.repository;
 
-    expect(repositoryArgs[0]).toBe(db);
-    expect(bookContentRepositoryArgs[0]).toBe(db);
-    expect(bookServiceArgs[0]).toEqual({
-      bookRepository,
-      bookContentRepository,
-      chapterRepository,
-      noteRepository,
+    const hierarchy = {
+      reads: expect.objectContaining({ contents: expect.any(Function) }),
+      changes: expect.objectContaining({ updateBook: expect.any(Function) }),
       applicationLogger: app.locals.applicationLogger,
-    });
+    };
+    expect(bookServiceArgs[0]).toEqual({ ...hierarchy, bookRepository, bookPrimaryImageService: app.locals.bookPrimaryImageService });
     expect(app.locals.bookService).toBe(bookService);
-    expect(chapterServiceArgs[0]).toEqual({
-      db,
-      chapterRepository,
-      bookRepository,
-      bookContentRepository,
-      applicationLogger: app.locals.applicationLogger,
-    });
+    expect(chapterServiceArgs[0]).toEqual(hierarchy);
     expect(app.locals.chapterService).toBe(chapterService);
+    // No database and no repository: Core reads and changes the Pages.
     expect(serviceArgs[0]).toEqual({
-      db,
-      noteRepository,
-      projectRepository,
-      assetRepository,
-      chapterRepository,
-      bookRepository,
-      bookContentRepository,
-      noteRevisionSettingsService: app.locals.noteRevisionSettingsService,
+      reads: expect.objectContaining({ related: expect.any(Function) }),
+      changes: hierarchy.changes,
       applicationLogger: app.locals.applicationLogger,
-      bookPagePreviewSettingsRepository: expect.anything(),
-      noteDeletionSnapshotRepository: expect.anything(),
     });
-    expect(serviceArgs[0].bookContentRepository).toBe(bookContentRepository);
-    expect(serviceArgs[0].bookContentRepository)
-      .toBe(chapterServiceArgs[0].bookContentRepository);
-    expect(app.locals.noteRepository).toBe(noteRepository);
     expect(app.locals.noteService).toBe(noteService);
     expect(app.locals.markdownRenderer).toBeTruthy();
     expect(typeof app.locals.markdownRenderer.renderMarkdown).toBe('function');
-    expect(routerArgs[0]).toEqual({
+    expect(routerArgs[0]).not.toHaveProperty('db');
+    expect(routerArgs[0]).toMatchObject({
       appName: 'CreatorCrate',
-      db,
       bookService: app.locals.bookService,
       bookPrimaryImageService: app.locals.bookPrimaryImageService,
       bookPagePreviewSettingsService: app.locals.bookPagePreviewSettingsService,
@@ -570,11 +477,11 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       noteService,
       markdownRenderer: app.locals.markdownRenderer,
       projectService: dependencyInstrumentation.projectServices[0].service,
-      assetRepository: app.locals.assetScanner.repository,
-      tagRepository,
+      assetReads: expect.objectContaining({ named: expect.any(Function) }),
+      tags: expect.objectContaining({ list: expect.any(Function), assigned: expect.any(Function) }),
       nsfwFilterSettingsService: app.locals.nsfwFilterSettingsService,
     });
-    expect(routerArgs[0].tagRepository).toBe(tagRepository);
+    expect(routerArgs[0].tags).toBe(dependencyInstrumentation.tagServices[0].args[0].tags);
     expect(routerArgs[0].nsfwFilterSettingsService)
       .toBe(app.locals.nsfwFilterSettingsService);
   });
@@ -590,90 +497,66 @@ describe('app construction — asset actions chunk 3 wiring', () => {
   it('constructs, exposes, and route-wires Book Page-preview persistence', () => {
     const app = buildApp();
 
-    expect(dependencyInstrumentation.bookPagePreviewSettingsRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.bookPagePreviewSettingsServices).toHaveLength(1);
-    const { args: repositoryArgs, repository } =
-      dependencyInstrumentation.bookPagePreviewSettingsRepositories[0];
     const { args: serviceArgs, service } = dependencyInstrumentation.bookPagePreviewSettingsServices[0];
 
-    expect(repositoryArgs[0]).toBe(db);
-    expect(serviceArgs[0]).toEqual({
-      repository,
-      bookRepository: app.locals.bookRepository,
-    });
-    expect(app.locals.bookPagePreviewSettingsRepository).toBe(repository);
+    // Core alone reads and writes them.
+    expect(Object.keys(serviceArgs[0]).sort()).toEqual(['changes', 'reads', 'settings']);
     expect(app.locals.bookPagePreviewSettingsService).toBe(service);
     expect(dependencyInstrumentation.noteRouters[0].args[0].bookPagePreviewSettingsService).toBe(service);
     expect(typeof service.getBookPagePreviewSettings).toBe('function');
     expect(typeof service.replaceBookPagePreviewSettings).toBe('function');
   });
 
-  it('preserves Book Page-preview repository and service overrides', () => {
-    const repository = { findByBookId: () => undefined, replace: () => undefined };
+  it('preserves Book Page-preview service overrides', () => {
     const service = {
       getBookPagePreviewSettings: () => ({ mode: 'random', randomCount: 5, selectedPageIds: [] }),
       replaceBookPagePreviewSettings: () => undefined,
     };
     const app = buildApp({
-      bookPagePreviewSettingsRepository: repository,
       bookPagePreviewSettingsService: service,
     });
 
-    expect(dependencyInstrumentation.bookPagePreviewSettingsRepositories).toHaveLength(0);
     expect(dependencyInstrumentation.bookPagePreviewSettingsServices).toHaveLength(0);
-    expect(app.locals.bookPagePreviewSettingsRepository).toBe(repository);
     expect(app.locals.bookPagePreviewSettingsService).toBe(service);
   });
 
-  it('constructs one shared app-meta repository and wires it to app locals and Settings', () => {
+  it('reads page defaults with the request, and the shared app metadata only where a project is created', () => {
     const app = buildApp();
-
-    expect(dependencyInstrumentation.appMetaRepositories).toHaveLength(1);
-    expect(dependencyInstrumentation.projectPageDefaultRepositories).toHaveLength(1);
-    expect(dependencyInstrumentation.pageDefaultsServices).toHaveLength(1);
 
     const { args: appMetaRepositoryArgs, repository: appMetaRepository } =
       dependencyInstrumentation.appMetaRepositories[0];
-    const { args: projectPageDefaultRepositoryArgs, repository: projectPageDefaultRepository } =
-      dependencyInstrumentation.projectPageDefaultRepositories[0];
-    const { args: preferenceRepositoryArgs } = dependencyInstrumentation.preferenceRepositories[0];
-    const { args: pageDefaultsServiceArgs, service } = dependencyInstrumentation.pageDefaultsServices[0];
-
     expect(appMetaRepositoryArgs[0]).toBe(db);
-    expect(projectPageDefaultRepositoryArgs[0]).toBe(db);
-    expect(preferenceRepositoryArgs[1]).toEqual({ appMetaRepository });
-    expect(pageDefaultsServiceArgs[0]).toEqual({
-      appMetaRepository,
-      projectPageDefaultRepository,
-      projectOptionCatalogueService: app.locals.projectOptionCatalogueService,
-    });
     expect(app.locals.appMetaRepository).toBe(appMetaRepository);
-    expect(app.locals.projectPageDefaultRepository).toBe(projectPageDefaultRepository);
-    expect(app.locals.pageDefaultsService).toBe(service);
-    expect(dependencyInstrumentation.settingsRouters[0].args[0].appMetaRepository)
-      .toBe(appMetaRepository);
+
+    const [ofRequests, ofCreation, ...others] = dependencyInstrumentation.pageDefaultsServices;
+    expect(others).toEqual([]);
+    expect(ofRequests.args[0]).toEqual({ settings: requestSettings, changes: expect.anything() });
+    expect(app.locals.pageDefaultsService).toBe(ofRequests.service);
+    expect(ofCreation.args[0].settings).toBe(appMetaRepository);
+    expect(ofCreation.args[0]).not.toHaveProperty('changes');
+    expect(dependencyInstrumentation.projectServices[0].args[2].pageDefaultsService).toBe(ofCreation.service);
     expect(dependencyInstrumentation.settingsRouters[0].args[0].pageDefaultsService).toBeUndefined();
   });
 
-  it('constructs Note revision settings over shared app metadata and injects it into Notes', () => {
+  it('shows the Note revision setting of the request, and prunes by the one its own transaction reads', async () => {
     const app = buildApp();
-    const settings = app.locals.noteRevisionSettingsService;
-    const [{ args: noteServiceArgs }] = dependencyInstrumentation.noteServices;
+    const shown = () => app.locals.noteRevisionSettingsService.getRevisionRetentionSetting();
 
-    expect(settings.getRevisionRetentionSetting()).toEqual({ value: 10, isDefault: true });
-    expect(settings.setRevisionRetention(4)).toBe(4);
-    expect(app.locals.appMetaRepository.getValue(NOTE_REVISION_RETENTION_KEY)).toBe('4');
-    expect(noteServiceArgs[0].noteRevisionSettingsService).toBe(settings);
+    expect(await withRequestSettings(db, shown)).toEqual({ value: 10, isDefault: true });
+    expect(shown).toThrow('No application settings were read');
+    app.locals.appMetaRepository.setValue(NOTE_REVISION_RETENTION_KEY, '4');
+    expect(await withRequestSettings(db, shown)).toEqual({ value: 4, isDefault: false });
   });
 
-  it('constructs one app-scoped open-locally settings service over the shared app-meta repository', () => {
+  it('constructs the open-locally settings of requests alone', () => {
     const app = buildApp();
 
-    expect(dependencyInstrumentation.openLocallySettingsServices).toHaveLength(1);
-    const { args, service } = dependencyInstrumentation.openLocallySettingsServices[0];
-    const { repository: appMetaRepository } = dependencyInstrumentation.appMetaRepositories[0];
+    const [ofRequests, ...others] = dependencyInstrumentation.openLocallySettingsServices;
+    expect(others).toEqual([]);
+    const { args, service } = ofRequests;
 
-    expect(args[0]).toEqual({ appMetaRepository });
+    expect(args[0]).toEqual({ settings: requestSettings, changes: expect.anything() });
     expect(app.locals.openLocallySettingsService).toBe(service);
     expect(typeof service.getWindowsProjectsPath).toBe('function');
     expect(typeof service.setWindowsProjectsPath).toBe('function');
@@ -711,18 +594,17 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       assetBrowserPreferenceService,
     });
 
-    expect(dependencyInstrumentation.appMetaRepositories).toHaveLength(0);
-    expect(dependencyInstrumentation.pageDefaultsServices).toHaveLength(0);
+    expect(app.locals.appMetaRepository).toBe(appMetaRepository);
+    // Only the one a project's creation reads in its own transaction.
+    expect(dependencyInstrumentation.pageDefaultsServices.map(({ args }) => args[0].settings)).toEqual([appMetaRepository]);
     expect(dependencyInstrumentation.preferenceServices).toHaveLength(0);
     expect(app.locals.pageDefaultsService).toBe(pageDefaultsService);
     expect(app.locals.nsfwFilterSettingsService).toBe(nsfwFilterSettingsService);
     expect(app.locals.assetBrowserPreferenceService).toBe(assetBrowserPreferenceService);
     expect(dependencyInstrumentation.preferenceRepositories).toHaveLength(1);
-    expect(dependencyInstrumentation.preferenceRepositories[0].args[1])
-      .toEqual({ appMetaRepository });
   });
 
-  it('constructs one shared tag repository and wires all tag services without route consumption', () => {
+  it('wires every tag service to the one Core catalogue without route consumption', () => {
     const app = buildApp();
 
     expect(dependencyInstrumentation.tagRepositories).toHaveLength(1);
@@ -730,36 +612,31 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(dependencyInstrumentation.projectTagServices).toHaveLength(1);
     expect(dependencyInstrumentation.assetTagServices).toHaveLength(1);
 
-    const { args: repositoryArgs, repository } = dependencyInstrumentation.tagRepositories[0];
+    const { args: repositoryArgs } = dependencyInstrumentation.tagRepositories[0];
     const { args: tagServiceArgs, service: tagService } = dependencyInstrumentation.tagServices[0];
     const { args: projectTagServiceArgs, service: projectTagService } =
       dependencyInstrumentation.projectTagServices[0];
     const { args: assetTagServiceArgs, service: assetTagService } =
       dependencyInstrumentation.assetTagServices[0];
-    const projectRepository = dependencyInstrumentation.projectServices[0].service.repository;
-    const assetRepository = app.locals.assetScanner.repository;
 
+    // The tag statements belong to physical project writes alone.
     expect(repositoryArgs[0]).toBe(db);
     expect(tagServiceArgs[0]).toEqual({
-      tagRepository: repository,
+      tags: expect.objectContaining({ list: expect.any(Function) }),
+      changes: expect.objectContaining({ ensureTag: expect.any(Function) }),
       applicationLogger: app.locals.applicationLogger,
     });
-    expect(projectTagServiceArgs[0]).toEqual({
-      tagRepository: repository,
-      projectRepository,
-      applicationLogger: app.locals.applicationLogger,
-    });
-    expect(assetTagServiceArgs[0]).toEqual({
-      tagRepository: repository,
-      assetRepository,
-      applicationLogger: app.locals.applicationLogger,
-    });
+    for (const [given] of [projectTagServiceArgs, assetTagServiceArgs]) {
+      expect(given.tags).toBe(tagServiceArgs[0].tags);
+      expect(given.changes).toBe(tagServiceArgs[0].changes);
+      expect(given.applicationLogger).toBe(app.locals.applicationLogger);
+    }
+    expect(dependencyInstrumentation.projectServices[0].args[2].catalogueChanges).toBe(tagServiceArgs[0].changes);
     expect(app.locals.tagService).toBe(tagService);
     expect(app.locals.projectTagService).toBe(projectTagService);
     expect(app.locals.assetTagService).toBe(assetTagService);
     expect(dependencyInstrumentation.workflowQueryServices).toHaveLength(1);
-    expect(dependencyInstrumentation.workflowQueryServices[0].args[0].tagRepository)
-      .toBe(repository);
+    expect(dependencyInstrumentation.workflowQueryServices[0].args[0]).not.toHaveProperty('tagRepository');
 
     for (const dependencies of [
       dependencyInstrumentation.assetRouters[0].args[0],
@@ -772,25 +649,19 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     }
   });
 
-  it('preserves explicit tag repository and service overrides', () => {
-    const tagRepository = {
-      listForAssetIds: () => [],
-      listForProjectIds: () => [],
-    };
+  it('preserves explicit tag service overrides', () => {
     const tagService = {};
     const projectTagService = {};
     const assetTagService = {};
     const nsfwFilterSettingsService = { isEnabled: () => false };
 
     const app = buildApp({
-      tagRepository,
       tagService,
       projectTagService,
       assetTagService,
       nsfwFilterSettingsService,
     });
 
-    expect(dependencyInstrumentation.tagRepositories).toHaveLength(0);
     expect(dependencyInstrumentation.tagServices).toHaveLength(0);
     expect(dependencyInstrumentation.projectTagServices).toHaveLength(0);
     expect(dependencyInstrumentation.assetTagServices).toHaveLength(0);
@@ -813,6 +684,8 @@ describe('app construction — asset actions chunk 3 wiring', () => {
 
     expect(repositoryArgs[0]).toBe(db);
     expect(serviceArgs[0]).toEqual(expect.objectContaining({
+      reads: dependencyInstrumentation.preferenceServices[0].args[0].reads,
+      changes: dependencyInstrumentation.tagServices[0].args[0].changes,
       db,
       projectRepository: projectService.repository,
       assetRepository: app.locals.assetScanner.repository,
@@ -820,7 +693,6 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     }));
     expect(app.locals.projectPrimaryImageRepository).toBe(repository);
     expect(app.locals.projectPrimaryImageService).toBe(service);
-    expect(dependencyInstrumentation.workflowQueryServices[0].args[0].projectPrimaryImageRepository).toBe(repository);
     expect(dependencyInstrumentation.assetRouters[0].args[0].projectPrimaryImageService).toBe(service);
   });
 
@@ -836,7 +708,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(args[0]).toEqual(expect.objectContaining({
       projectRepository: dependencyInstrumentation.projectServices[0].service.repository,
       assetRepository: app.locals.assetScanner.repository,
-      assetCategoryRepository: dependencyInstrumentation.preferenceServices[0].args[0].assetCategoryRepository,
+      assetCategoryRepository: expect.objectContaining({ findProjectCategoryById: expect.any(Function) }),
       projectsRoot,
       projectOperationCoordinator: coordinator,
       signingKey: Buffer.from('app-construction-auto-rename-key'),
@@ -905,13 +777,6 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     const app = buildApp({ assetProcessingService: injected });
 
     expect(app.locals.assetProcessingService).toBe(injected);
-  });
-
-  it('wires Page deletion Undo to its snapshot repository, without any secret', () => {
-    buildApp();
-    const [serviceOpts] = dependencyInstrumentation.noteServices[0].args;
-    expect(serviceOpts).not.toHaveProperty('noteDeletionUndoSecret');
-    expect(typeof serviceOpts.noteDeletionSnapshotRepository.findReceipt).toBe('function');
   });
 
   it('omits the Assets router when filesystem roots are unavailable', () => {
@@ -1005,10 +870,12 @@ describe('app construction — asset actions chunk 3 wiring', () => {
 
     expect(repositoryArgs[0]).toBe(db);
     expect(projectServiceArgs[2].assetBrowserPreferenceRepository).toBe(repository);
-    expect(projectServiceArgs[2].projectOptionCatalogueService)
-      .toBe(app.locals.projectOptionCatalogueService);
+    expect(projectServiceArgs[2].projectOptionCatalogueService.getStatusCatalogue().map(({ value }) => value))
+      .toEqual(['tbd', 'planned', 'in-progress', 'ready', 'completed']);
     expect(projectServiceArgs[2].projectRepository).toBe(app.locals.projectService.repository);
-    expect(preferenceServiceArgs[0].preferenceRepository).toBe(repository);
+    // The preferences themselves are read with the request and changed by Core.
+    expect(preferenceServiceArgs[0]).not.toHaveProperty('preferenceRepository');
+    expect(preferenceServiceArgs[0].settings).toBe(requestSettings);
     expect(categoryServiceArgs[0].assetBrowserPreferenceRepository).toBe(repository);
     expect(app.locals.assetBrowserPreferenceService).toBe(preferenceService);
   });
@@ -1085,7 +952,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     const projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     const project = projectService.create({
       title: 'Coordinator Sharing', description: '', notes: '', status: 'tbd', priority: 'normal',
@@ -1130,7 +997,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     const projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     const project = projectService.create({
       title: 'Default Coordinator', description: '', notes: '', status: 'tbd', priority: 'normal',

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -39,7 +39,7 @@ test('Book covers explain delayed preview and thumbnail requests without layout 
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Delayed cover' });
+    const book = shelfOf(app).createBook({ title: 'Delayed cover' });
     const bytes = await makeAnimatedCover();
     const { record } = await app.locals.managedImageService.createCommittedImage({ bytes });
     app.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);

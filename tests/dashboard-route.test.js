@@ -136,6 +136,7 @@ function createTestApp({
   };
   app.locals.socialPrepSettingsService = { getPlatforms: vi.fn(() => ['x', 'bluesky']) };
   const pageDefaultsService = {
+    withOptionCatalogues: vi.fn(() => pageDefaultsService),
     resolve: vi.fn((_page, _field, value) => value || 'tbd'),
     getSavedDefault: vi.fn((_page, field) => (field === 'status' ? 'tbd' : 'images')),
     getOptionCatalogue: vi.fn((page, field) => {
@@ -147,7 +148,8 @@ function createTestApp({
       throw new Error(`Unexpected Page Defaults catalogue request: ${page}.${field}`);
     }),
   };
-  const tagService = { listTags: vi.fn(() => []) };
+  const tagService = { listTags: vi.fn(async () => []) };
+  const projectOptionCatalogueService = { getCatalogues: vi.fn(async () => ({ status: [], projectType: [] })) };
   const projectService = {
     list: vi.fn(() => ({ rows: [{ id: 4, title: 'Active Project', status: 'tbd' }] })),
     findById: vi.fn(),
@@ -161,12 +163,12 @@ function createTestApp({
     next();
   });
 
+  // The form's sources are the application's own.
+  Object.assign(app.locals, { tagService, pageDefaultsService, projectOptionCatalogueService });
   const workflowQueryService = { getDashboardData: vi.fn(() => dashboard) };
   app.use('/', createIndexRouter({
     appName: 'Test App',
     workflowQueryService,
-    pageDefaultsService,
-    tagService,
     projectService,
   }));
 
@@ -245,18 +247,8 @@ describe('dashboard route wiring', () => {
     expect(locals.releaseSignatureConfiguration).toEqual({ entries: [], defaultSignatureId: null });
   });
 
-  it('declares the New Project form services at router composition time', () => {
-    const workflowQueryService = { getDashboardData: vi.fn() };
-    const pageDefaultsService = { resolve: vi.fn() };
-    const tagService = { listTags: vi.fn() };
-
-    const projectService = { list: vi.fn() };
-
-    expect(() => createIndexRouter({ appName: 'Test App', workflowQueryService, tagService, projectService }))
-      .toThrow('createIndexRouter requires a pageDefaultsService dependency.');
-    expect(() => createIndexRouter({ appName: 'Test App', workflowQueryService, pageDefaultsService, projectService }))
-      .toThrow('createIndexRouter requires a tagService dependency.');
-    expect(() => createIndexRouter({ appName: 'Test App', workflowQueryService, pageDefaultsService, tagService }))
+  it('declares its project service at router composition time', () => {
+    expect(() => createIndexRouter({ appName: 'Test App', workflowQueryService: { getDashboardData: vi.fn() } }))
       .toThrow('createIndexRouter requires a projectService dependency.');
   });
 

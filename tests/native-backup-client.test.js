@@ -1,8 +1,8 @@
 /**
  * DBF-L4-WP3: the Settings Backup client of the connected composition
  * (src/native/backup-client.js) and its protocol surface. The native worker
- * owns every Backup operation; these cases pin what the client sends, how it
- * reads every page and validity, and that each outcome reaches Settings
+ * owns every Backup operation; these cases pin what the client sends, that
+ * showing Backups never asks for a validation, and that each outcome reaches Settings
  * truthfully. The worker side is covered by native/creatorcrate-native/src/backup/tests.rs
  * and the connected qualification.
  */
@@ -12,11 +12,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { servingCatalogue } from './helpers/catalogue-core.js';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { BACKUP_TABLE_PAGE_SIZE, createNativeBackupService, NativeBackupError } from '../src/native/backup-client.js';
 import { NativeJobError } from '../src/native/job-delivery.js';
-import { READ_REQUESTS, RECOVERY_REQUESTS, readReadResult } from '../src/native/worker-protocol.js';
+import { isVerifyOutcome, READ_REQUESTS, RECOVERY_REQUESTS, readReadResult } from '../src/native/worker-protocol.js';
 import { authorityAction, authorityTarget } from '../src/native/request-authority.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -27,12 +28,21 @@ function entry(filename, modifiedMs, sizeBytes = 4096) {
   return { filename, created_at: new Date(modifiedMs).toISOString(), modified_ms: modifiedMs, size_bytes: sizeBytes };
 }
 
+const CHECKED_AT = '2026-12-20T08:30:00.000Z';
+const INTEGRITY = 'Backup failed the SQLite integrity check.';
+
+// What the worker knows of a Backup `known` gives a status, by default nothing.
+function verificationOf(known, filename) {
+  const status = known[filename] ?? 'unverified';
+  return { status, completed_at: ['verified', 'failed'].includes(status) ? CHECKED_AT : null };
+}
+
 /**
  * A job channel standing in for the worker: `listing` is every managed
- * Backup newest first, `validity` each one's state, `outcome(spec)` the
- * retained summary a job ends with.
+ * Backup newest first, `known` the status of each one something is known of,
+ * `outcome(spec)` the retained summary a job ends with.
  */
-function fakeChannel({ listing = [], validity = {}, outcome = () => null, admit = null, follow = null, read = null } = {}) {
+function fakeChannel({ listing = [], known = {}, outcome = () => null, admit = null, follow = null, read = null } = {}) {
   const calls = { admitted: [], specifications: [], reads: [], released: 0 };
   return {
     calls,
@@ -58,15 +68,14 @@ function fakeChannel({ listing = [], validity = {}, outcome = () => null, admit 
     async read(type, fields, { consume }) {
       calls.reads.push({ type, fields });
       if (read) return read(type, fields);
-      if (type === 'backup_list') return consume(listPage(listing, fields));
-      const state = validity[fields.filename] ?? 'absent';
+      if (type === 'backup_list') return consume(listPage(listing, fields, known));
       const listed = listing.find((e) => e.filename === fields.filename) ?? null;
+      const verification = verificationOf(known, fields.filename);
       return consume({
-        type: 'backup_validate',
+        type: 'backup_inspect',
         filename: fields.filename,
-        state,
-        errors: state === 'invalid' ? ['Backup failed the SQLite integrity check.'] : [],
-        entry: state === 'absent' ? null : listed,
+        entry: listed,
+        verification: listed && { ...verification, errors: verification.status === 'failed' ? [INTEGRITY] : [] },
       });
     },
   };
@@ -74,8 +83,8 @@ function fakeChannel({ listing = [], validity = {}, outcome = () => null, admit 
 
 // The worker's keyset page (backup.rs `list_page`) over `listing`, newest
 // first: the newest older than `after`, the oldest newer than `before`, or
-// the newest of all, with the counts on either side.
-function listPage(listing, { limit, after = null, before = null }) {
+// the newest of all, with the counts on either side and of every status.
+function listPage(listing, { limit, after = null, before = null }, known = {}) {
   const key = (e) => ({ name: e.filename, modified_ms: e.modified_ms });
   const newer = (e, k) => e.modified_ms > k.modified_ms || (e.modified_ms === k.modified_ms && e.filename > k.name);
   const older = (e, k) => e.modified_ms < k.modified_ms || (e.modified_ms === k.modified_ms && e.filename < k.name);
@@ -93,10 +102,13 @@ function listPage(listing, { limit, after = null, before = null }) {
     entries = listing.slice(0, limit);
     counts = { newer: 0, older: listing.length - entries.length };
   }
+  const verificationCounts = { verified: 0, failed: 0, unverified: 0, unavailable: 0, verifying: 0 };
+  for (const { filename } of listing) verificationCounts[verificationOf(known, filename).status] += 1;
   return {
     type: 'backup_list',
-    entries,
+    entries: entries.map((e) => ({ ...e, verification: verificationOf(known, e.filename) })),
     total: listing.length,
+    verification_counts: verificationCounts,
     ...counts,
     next: counts.older > 0 && entries.length > 0 ? key(entries.at(-1)) : null,
     previous: counts.newer > 0 && entries.length > 0 ? key(entries[0]) : null,
@@ -121,6 +133,12 @@ const published = (overrides = {}) => ({
   retention: { limit: 10, counted: 1, pruned: 0, failed: 0, unlisted: false, interrupted: false },
   ...overrides,
 });
+
+const verified = (spec, overrides = {}) => ({
+  operation: 'verify', outcome: 'verified', refusal: null, reason: null, errors: [], failure: null,
+  filename: spec.filename, completed_at: CHECKED_AT, ...overrides,
+});
+const unverified = (spec, overrides) => verified(spec, { completed_at: null, ...overrides });
 
 describe('native Backup client', () => {
   it('creates through one phased database_backup job under the Backup grant, without project coordination', async () => {
@@ -189,42 +207,39 @@ describe('native Backup client', () => {
     }
   });
 
-  it('reads one bounded table page and validates only its Backups (L4-WP3-D04)', async () => {
+  it('reads one bounded table page with what is known of its Backups, validating none (L4-WP3-D04)', async () => {
     const listing = inventory(205);
-    const validity = Object.fromEntries(listing.map((e, i) => [e.filename, i === 3 ? 'invalid' : 'valid']));
-    validity[listing[7].filename] = 'absent';
-    const channel = fakeChannel({ listing, validity });
+    const known = { [listing[3].filename]: 'failed', [listing[4].filename]: 'verified', [listing[5].filename]: 'verifying', [listing[6].filename]: 'unavailable', [listing[200].filename]: 'verified' };
+    const channel = fakeChannel({ listing, known });
     const service = createNativeBackupService({ channel: () => channel });
     expect(service.listBackups).toBe(undefined);
 
     const first = await service.listBackupPage();
-    expect(channel.calls.reads.map((call) => call.type)).toEqual(['backup_list', ...Array(BACKUP_TABLE_PAGE_SIZE).fill('backup_validate')]);
-    expect(channel.calls.reads[0].fields).toEqual({ limit: BACKUP_TABLE_PAGE_SIZE, after: null, before: null });
-    expect(channel.calls.reads.slice(1).map((call) => call.fields.filename)).toEqual(listing.slice(0, 20).map((e) => e.filename));
-    // The vanished Backup is not shown; the next page still starts after the
-    // page the worker listed.
-    expect(first.backups).toHaveLength(19);
-    expect(first.backups.some((b) => b.filename === listing[7].filename)).toBe(false);
-    expect(first.backups[3]).toEqual({ filename: listing[3].filename, createdAt: listing[3].created_at, sizeBytes: 4096, valid: false });
+    expect(channel.calls.reads).toEqual([{ type: 'backup_list', fields: { limit: BACKUP_TABLE_PAGE_SIZE, after: null, before: null } }]);
+    expect(first.backups).toHaveLength(20);
+    expect(first.backups[3]).toEqual({ filename: listing[3].filename, createdAt: listing[3].created_at, sizeBytes: 4096, verification: { status: 'failed', completedAt: CHECKED_AT } });
+    expect(first.backups.slice(4, 8).map((b) => b.verification)).toEqual([
+      { status: 'verified', completedAt: CHECKED_AT }, { status: 'verifying', completedAt: null },
+      { status: 'unavailable', completedAt: null }, { status: 'unverified', completedAt: null },
+    ]);
+    expect(first.backups.some((b) => 'valid' in b)).toBe(false);
+    // The counts cover the whole inventory, not the page.
+    expect(first.verificationCounts).toEqual({ verified: 2, failed: 1, unverified: 200, unavailable: 1, verifying: 1 });
     expect(first).toMatchObject({ total: 205, newer: 0, older: 185, previous: null });
     expect(first.next).toEqual({ filename: listing[19].filename, modifiedMs: listing[19].modified_ms });
 
-    // Every Backup is reachable forward, once, in order; each page request
-    // makes at most one listing read and one validation per listed Backup.
+    // Every Backup is reachable forward, once, in order, one read a page.
     const seen = [];
     let page = first;
     let pages = 1;
     for (;;) {
       seen.push(...page.backups.map((b) => b.filename));
       if (page.next === null) break;
-      channel.calls.reads.length = 0;
       page = await service.listBackupPage({ after: page.next });
       pages += 1;
-      expect(channel.calls.reads.filter((call) => call.type === 'backup_list')).toHaveLength(1);
-      expect(channel.calls.reads.filter((call) => call.type === 'backup_validate').length).toBeLessThanOrEqual(BACKUP_TABLE_PAGE_SIZE);
     }
     expect(pages).toBe(11);
-    expect(seen).toEqual(listing.filter((e) => validity[e.filename] !== 'absent').map((e) => e.filename));
+    expect(seen).toEqual(listing.map((e) => e.filename));
     expect(page).toMatchObject({ newer: 200, older: 0, next: null });
 
     // And backward from the last page.
@@ -233,64 +248,77 @@ describe('native Backup client', () => {
       back.unshift(...page.backups.map((b) => b.filename));
       if (page.previous === null) break;
       page = await service.listBackupPage({ before: page.previous });
+      pages += 1;
     }
     expect(back).toEqual(seen);
+    expect(channel.calls.reads.map((call) => call.type)).toEqual(Array(pages).fill('backup_list'));
+    expect(channel.calls.admitted).toEqual([]);
   });
 
-  it('aggregates the overview counts page by page, never holding the inventory (L4-WP3-D04)', async () => {
+  it('counts the whole inventory for the overview in one listing read (L4-WP3-D04)', async () => {
     const listing = inventory(205);
-    const validity = Object.fromEntries(listing.map((e, i) => [e.filename, i === 150 ? 'invalid' : 'valid']));
-    validity[listing[0].filename] = 'absent';
-    const channel = fakeChannel({ listing, validity });
+    const channel = fakeChannel({ listing, known: { [listing[150].filename]: 'failed', [listing[0].filename]: 'verified' } });
     const service = createNativeBackupService({ channel: () => channel });
-    const summary = await service.summarizeBackups();
-    expect(summary).toEqual({
-      count: 204,
-      invalidCount: 1,
-      latest: { filename: listing[1].filename, createdAt: listing[1].created_at, sizeBytes: listing[1].size_bytes },
+    expect(await service.summarizeBackups()).toEqual({
+      count: 205,
+      verificationCounts: { verified: 1, failed: 1, unverified: 203, unavailable: 0, verifying: 0 },
+      latest: { filename: listing[0].filename, createdAt: listing[0].created_at, sizeBytes: listing[0].size_bytes },
     });
-    // One page at a time: each listing read is followed by exactly the
-    // validations of its own entries before the next page is read.
-    const reads = channel.calls.reads;
-    const lists = reads.flatMap((call, i) => (call.type === 'backup_list' ? [i] : []));
-    expect(lists).toEqual([0, 101, 202]);
-    expect(reads.map((call) => call.fields.limit).filter(Boolean)).toEqual([100, 100, 100]);
-    for (const [n, at] of lists.entries()) {
-      const end = lists[n + 1] ?? reads.length;
-      const listed = listing.slice(n * 100, n * 100 + 100).map((e) => e.filename);
-      expect(reads.slice(at + 1, end).map((call) => call.fields.filename)).toEqual(listed);
-    }
-    // A page or validation that cannot be served rejects: no partial count.
-    let validations = 0;
-    const failing = createNativeBackupService({
-      channel: () => fakeChannel({
-        listing,
-        validity,
-        read: (type, fields) => {
-          if (type === 'backup_validate' && (validations += 1) === 150) throw new NativeJobError('interrupted', 'retired');
-          return type === 'backup_list' ? listPage(listing, fields) : { type, filename: fields.filename, state: 'valid', errors: [], entry: null };
-        },
-      }),
-    });
-    await expect(failing.summarizeBackups()).rejects.toBeInstanceOf(NativeJobError);
+    expect(channel.calls.reads).toEqual([{ type: 'backup_list', fields: { limit: 1, after: null, before: null } }]);
+    const empty = createNativeBackupService({ channel: () => fakeChannel() });
+    expect(await empty.summarizeBackups()).toMatchObject({ count: 0, latest: null });
   });
 
-  it('finds one selected Backup by its own validity read, listing nothing (L4-WP3-D04)', async () => {
+  it('finds one selected Backup by its own inspection, listing and validating nothing (L4-WP3-D04)', async () => {
     const listing = [entry('creatorcrate-2026-01-02T000000Z.sqlite', 2), entry('creatorcrate-2026-01-01T000000Z.sqlite', 1)];
-    const channel = fakeChannel({ listing, validity: { [listing[1].filename]: 'valid' } });
+    const channel = fakeChannel({ listing, known: { [listing[1].filename]: 'failed' } });
     const service = createNativeBackupService({ channel: () => channel });
-    expect(await service.findBackup(listing[1].filename)).toEqual({ filename: listing[1].filename, createdAt: listing[1].created_at, sizeBytes: 4096, valid: true });
-    expect(channel.calls.reads).toEqual([{ type: 'backup_validate', fields: { filename: listing[1].filename } }]);
+    expect(await service.findBackup(listing[1].filename)).toEqual({
+      filename: listing[1].filename, createdAt: listing[1].created_at, sizeBytes: 4096,
+      verification: { status: 'failed', completedAt: CHECKED_AT, errors: [INTEGRITY] },
+    });
+    expect(channel.calls.reads).toEqual([{ type: 'backup_inspect', fields: { filename: listing[1].filename } }]);
+    expect((await service.findBackup(listing[0].filename)).verification).toEqual({ status: 'unverified', completedAt: null, errors: [] });
+    // Something a listing never presents is not found.
     expect(await service.findBackup('creatorcrate-2026-03-01T000000Z.sqlite')).toBe(null);
     // A name outside the managed shape is not found, without any read.
     channel.calls.reads.length = 0;
     for (const name of ['creatorcrate-manual.sqlite', '../creatorcrate.db', '']) expect(await service.findBackup(name)).toBe(null);
     expect(channel.calls.reads).toEqual([]);
-    // Something a listing never presents (a symbolic link) is not found.
-    const link = createNativeBackupService({
-      channel: () => fakeChannel({ read: (type, fields) => ({ type, filename: fields.filename, state: 'invalid', errors: ['Backup file is a symbolic link.'], entry: null }) }),
-    });
-    expect(await link.findBackup(listing[0].filename)).toBe(null);
+    expect(channel.calls.admitted).toEqual([]);
+  });
+
+  it('verifies one Backup through its own job and reports each outcome', async () => {
+    const filename = 'creatorcrate-2026-01-01T000000Z.sqlite';
+    const run = (outcome) => {
+      const channel = fakeChannel({ outcome });
+      return [createNativeBackupService({ channel: () => channel }), channel];
+    };
+    const [service, channel] = run((spec) => verified(spec));
+    expect(await service.verifyBackup(filename)).toEqual({ filename, status: 'verified', completedAt: CHECKED_AT, errors: [] });
+    expect(channel.calls.admitted).toEqual([{ projectId: null, job: { kind: 'database_backup', project: 'database-backup' } }]);
+    expect(channel.calls.specifications).toEqual([{ specification: { operation: 'verify', filename }, paths: 0 }]);
+    expect(channel.calls.released).toBe(1);
+    const [failed] = run((spec) => verified(spec, { outcome: 'failed', errors: [INTEGRITY] }));
+    expect(await failed.verifyBackup(filename)).toEqual({ filename, status: 'failed', completedAt: CHECKED_AT, errors: [INTEGRITY] });
+    for (const [overrides, disposition] of [
+      [{ outcome: 'unavailable', reason: 'changed', failure: 'internal' }, 'unavailable'],
+      [{ outcome: 'not_found' }, 'not_found'],
+      [{ outcome: 'refused', refusal: 'busy' }, 'busy'],
+      [{ outcome: 'refused', refusal: 'already_verifying' }, 'busy'],
+      [{ outcome: 'refused', refusal: 'active_database' }, 'refused'],
+      [{ outcome: 'refused', refusal: 'not_managed', filename: null }, 'refused'],
+      [{ outcome: 'stopped' }, 'not_performed'],
+      // An outcome that contradicts itself establishes nothing.
+      [{ outcome: 'verified' }, 'uncertain'],
+      [{ outcome: 'failed', completed_at: CHECKED_AT }, 'uncertain'],
+      [{ outcome: 'not_found', filename: 'creatorcrate-2026-01-02T000000Z.sqlite' }, 'uncertain'],
+    ]) {
+      const [refused] = run((spec) => unverified(spec, overrides));
+      await expect(refused.verifyBackup(filename), JSON.stringify(overrides)).rejects.toMatchObject({ name: 'NativeBackupError', disposition });
+    }
+    await expect(service.verifyBackup('')).rejects.toMatchObject({ disposition: 'refused' });
+    expect(channel.calls.admitted).toHaveLength(1);
   });
 
   it('propagates a listing that could not be read', async () => {
@@ -305,10 +333,12 @@ describe('native Backup client', () => {
 describe('native Backup protocol surface', () => {
   it('serves the Backup reads as recovery-capability reads, authorized as reads', () => {
     expect(READ_REQUESTS.get('backup_list')).toBe('backup_list');
-    expect(READ_REQUESTS.get('backup_validate')).toBe('backup_validate');
-    expect(RECOVERY_REQUESTS).toEqual(expect.arrayContaining(['backup_list', 'backup_validate']));
+    expect(READ_REQUESTS.get('backup_inspect')).toBe('backup_inspect');
+    expect(RECOVERY_REQUESTS).toEqual(expect.arrayContaining(['backup_list', 'backup_inspect']));
+    expect(READ_REQUESTS.has('backup_validate') || RECOVERY_REQUESTS.includes('backup_validate')).toBe(false);
     expect(authorityAction('backup_list', { limit: 1 })).toBe('backup_list');
-    expect(authorityAction('backup_validate', { filename: 'x' })).toBe('backup_validate');
+    expect(authorityAction('backup_inspect', { filename: 'x' })).toBe('backup_inspect');
+    expect(authorityAction('backup_validate', { filename: 'x' })).toBe(null);
     expect(authorityTarget('backup_list', { limit: 1 })).toEqual({});
   });
 
@@ -333,6 +363,14 @@ describe('native Backup protocol surface', () => {
       { ...page, newer: undefined },
       { ...page, entries: [...page.entries, entry('creatorcrate-2026-01-03T000000Z.sqlite', 3)] },
       { ...page, entries: [{ filename: 'x' }] },
+      // The counts cover every Backup once, those of the page among them.
+      { ...page, verification_counts: undefined },
+      { ...page, verification_counts: { ...page.verification_counts, unverified: 4 } },
+      { ...page, verification_counts: { ...page.verification_counts, valid: 0 } },
+      { ...page, verification_counts: { verified: 4, failed: 0, unverified: 1, unavailable: 0, verifying: 0 } },
+      // A status, with the time of its check exactly when one completed.
+      ...[undefined, { status: 'valid', completed_at: CHECKED_AT }, { status: 'verified', completed_at: null }, { status: 'verifying', completed_at: CHECKED_AT }]
+        .map((verification) => ({ ...page, entries: [{ ...page.entries[0], verification }, page.entries[1]] })),
     ]) {
       expect(() => readReadResult(broken, list)).toThrow();
     }
@@ -342,15 +380,37 @@ describe('native Backup protocol surface', () => {
     expect(() => readReadResult(shortened, { ...list, after: page.next })).toThrow();
     // Before a cursor, a short page is the newest one: only older entries remain.
     expect(readReadResult({ ...shortened, newer: 0, older: 4, previous: null }, { ...list, before: page.next }).entries).toHaveLength(1);
-    const validate = { type: 'backup_validate', filename: 'creatorcrate-2026-01-01T000000Z.sqlite' };
-    const listed = entry(validate.filename, 1);
-    expect(readReadResult({ ...validate, state: 'valid', errors: [], entry: listed }, validate).entry).toEqual(listed);
-    expect(readReadResult({ ...validate, state: 'invalid', errors: ['Backup file is a symbolic link.'], entry: null }, validate).entry).toBe(null);
-    expect(() => readReadResult({ ...validate, state: 'invalid', errors: [], entry: listed }, validate)).toThrow();
-    expect(() => readReadResult({ ...validate, state: 'valid', errors: [] }, validate)).toThrow();
-    expect(() => readReadResult({ ...validate, state: 'absent', errors: [], entry: listed }, validate)).toThrow();
-    expect(() => readReadResult({ ...validate, state: 'valid', errors: [], entry: entry('creatorcrate-2026-01-02T000000Z.sqlite', 2) }, validate)).toThrow();
-    expect(() => readReadResult({ ...validate, filename: 'creatorcrate-2026-01-02T000000Z.sqlite', state: 'valid', errors: [], entry: null }, validate)).toThrow();
+    const inspect = { type: 'backup_inspect', filename: 'creatorcrate-2026-01-01T000000Z.sqlite' };
+    const listed = entry(inspect.filename, 1);
+    const unknown = { status: 'unverified', completed_at: null, errors: [] };
+    const failed = { status: 'failed', completed_at: CHECKED_AT, errors: [INTEGRITY] };
+    expect(readReadResult({ ...inspect, entry: listed, verification: unknown }, inspect).entry).toEqual(listed);
+    expect(readReadResult({ ...inspect, entry: listed, verification: failed }, inspect).verification).toEqual(failed);
+    expect(readReadResult({ ...inspect, entry: null, verification: null }, inspect).entry).toBe(null);
+    for (const broken of [
+      { entry: listed, verification: null },
+      { entry: null, verification: unknown },
+      { entry: listed },
+      { entry: listed, verification: { ...failed, errors: [] } },
+      { entry: listed, verification: { ...unknown, errors: [INTEGRITY] } },
+      { entry: listed, verification: { status: 'unverified', completed_at: null } },
+      { entry: entry('creatorcrate-2026-01-02T000000Z.sqlite', 2), verification: unknown },
+      { filename: 'creatorcrate-2026-01-02T000000Z.sqlite', entry: null, verification: null },
+    ]) {
+      expect(() => readReadResult({ ...inspect, ...broken }, inspect), JSON.stringify(broken)).toThrow();
+    }
+  });
+
+  it('takes only a consistent verification outcome of the Backup asked for', () => {
+    const spec = { filename: 'creatorcrate-2026-01-01T000000Z.sqlite' };
+    expect(isVerifyOutcome(verified(spec), spec.filename)).toBe(true);
+    for (const broken of [
+      null, {}, published(), verified(spec, { outcome: 'valid' }), verified({ filename: 'other' }), verified({ filename: null }),
+      verified(spec, { errors: [INTEGRITY] }), verified(spec, { outcome: 'failed' }), verified(spec, { errors: null }),
+      verified(spec, { refusal: 'busy' }), unverified(spec, { outcome: 'refused' }), verified(spec, { outcome: 'stopped' }),
+    ]) {
+      expect(isVerifyOutcome(broken, spec.filename), JSON.stringify(broken)).toBe(false);
+    }
   });
 });
 
@@ -365,7 +425,7 @@ describe('Settings over the native Backup owner', () => {
   let outcome;
 
   async function build({ retention = 10, ...options } = {}) {
-    channel = fakeChannel({ listing, validity: { [listing[0].filename]: 'valid', [listing[1].filename]: 'invalid' }, outcome: (spec) => outcome(spec), ...options });
+    channel = fakeChannel({ listing, known: { [listing[1].filename]: 'failed' }, outcome: (spec) => outcome(spec), ...options });
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
       {
@@ -396,15 +456,79 @@ describe('Settings over the native Backup owner', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('shows the native listing with each validity', async () => {
+  it('shows the native listing with what is known of each Backup, and never that all are valid', async () => {
     const res = await agent.get('/settings/backups').expect(200);
     expect(res.text).toContain(listing[0].filename);
     expect(res.text).toContain(listing[1].filename);
-    expect(res.text.match(/status-badge--success">Valid/g)).toHaveLength(1);
-    expect(res.text.match(/status-badge--error">Invalid/g)).toHaveLength(1);
+    expect(res.text.match(/status-badge--neutral">Not verified</g)).toHaveLength(1);
+    expect(res.text.match(/status-badge--error">Failed</g)).toHaveLength(1);
+    expect(res.text.match(/Checked 2026-12-20T/g)).toHaveLength(1);
+    expect(res.text).toContain('0 of 2 verified (1 failed, 1 not verified)');
+    expect(res.text).toContain('does not guarantee against damage that happens later');
+    // Any Backup but a failed one can be restored; each can be verified and
+    // deleted.
+    expect(res.text).toContain(`href="/settings/backups/${listing[0].filename}/restore"`);
+    expect(res.text).not.toContain(`href="/settings/backups/${listing[1].filename}/restore"`);
+    for (const { filename } of listing) {
+      expect(res.text).toContain(`action="/settings/backups/${filename}/verify"`);
+      expect(res.text).toContain(`href="/settings/backups/${filename}/delete"`);
+    }
     const overview = await agent.get('/settings').expect(200);
-    expect(overview.text).toContain('1 invalid');
+    expect(overview.text).toContain('0 of 2 verified');
+    expect(overview.text).toContain('1 failed, 1 not verified');
     expect(overview.text).toContain('2 / 10');
+    expect(channel.calls.reads.every((call) => call.type === 'backup_list')).toBe(true);
+    expect(channel.calls.admitted).toEqual([]);
+
+    await build({ known: Object.fromEntries(listing.map((e) => [e.filename, 'verified'])) });
+    const all = await agent.get('/settings').expect(200);
+    expect(all.text).toContain('2 of 2 verified');
+    for (const { text } of [res, overview, all]) expect(text).not.toMatch(/All valid|>Valid<|>Invalid</);
+    await build({ listing: [] });
+    expect((await agent.get('/settings').expect(200)).text).toContain('No backups');
+  });
+
+  it('shows a running or unavailable verification as what it is', async () => {
+    await build({ known: { [listing[0].filename]: 'verifying', [listing[1].filename]: 'unavailable' } });
+    const res = await agent.get('/settings/backups').expect(200);
+    expect(res.text).toContain('data-backups-verifying="1"');
+    expect(res.text).toContain('0 of 2 verified (1 being verified, 1 unavailable)');
+    expect(res.text.match(/<td data-backup-verification-status>\s*<span class="status-badge status-badge--draft">Verifying</g)).toHaveLength(1);
+    expect(res.text.match(/status-badge--warning">Unavailable</g)).toHaveLength(1);
+    expect(res.text.match(/button-secondary" disabled>Verify</g)).toHaveLength(1);
+    expect(res.text).not.toContain('Checked ');
+  });
+
+  it('verifies a Backup only on an authenticated request with its CSRF token, answering forms and scripts truthfully', async () => {
+    const url = `/settings/backups/${listing[0].filename}/verify`;
+    await agent.post(url).type('form').send({}).expect(403);
+    expect(channel.calls.admitted).toEqual([]);
+    const cases = [
+      [(spec) => verified(spec), 'backup_verified', 200, 'verified', 'success'],
+      [(spec) => verified(spec, { outcome: 'failed', errors: [INTEGRITY] }), 'backup_verify_failed', 200, 'failed', 'error'],
+      [(spec) => unverified(spec, { outcome: 'unavailable', reason: 'changed', failure: 'internal detail' }), 'backup_verify_unavailable', 409, 'unavailable', 'warning'],
+      [(spec) => unverified(spec, { outcome: 'refused', refusal: 'busy' }), 'backup_verify_busy', 409, 'busy', 'warning'],
+      [(spec) => unverified(spec, { outcome: 'refused', refusal: 'already_verifying' }), 'backup_verify_busy', 409, 'busy', 'warning'],
+      [(spec) => unverified(spec, { outcome: 'refused', refusal: 'active_database' }), 'backup_verify_refused', 409, 'refused', 'error'],
+      [(spec) => unverified(spec, { outcome: 'not_found' }), 'backup_verify_not_found', 404, 'not_found', 'error'],
+      [(spec) => unverified(spec, { outcome: 'stopped' }), 'backup_verify_not_run', 503, 'not_performed', 'error'],
+      [() => null, 'backup_verify_uncertain', 503, 'uncertain', 'warning'],
+    ];
+    for (const [answer, code, status, ended, variant] of cases) {
+      outcome = answer;
+      const form = await agent.post(url).type('form').send({ _csrf: csrfToken }).expect(302);
+      expect(form.headers.location).toBe(`/settings/backups?notice=${code}`);
+      expect(channel.calls.specifications.at(-1).specification).toEqual({ operation: 'verify', filename: listing[0].filename });
+      const script = await agent.post(url).set('Accept', 'application/json').type('form').send({ _csrf: csrfToken }).expect(status);
+      expect(script.body).toEqual({ status: ended, completedAt: status === 200 ? CHECKED_AT : null, notice: { variant, text: expect.any(String) } });
+      expect(script.text).not.toMatch(/internal detail|integrity check/);
+      const shown = await agent.get(form.headers.location).expect(200);
+      expect(shown.text).toContain(`notice notice--${variant}`);
+    }
+    // A job the worker did not admit verified nothing.
+    await build({ admit: () => { throw new NativeJobError('native_busy', 'busy'); } });
+    const refused = await agent.post(url).set('Accept', 'application/json').type('form').send({ _csrf: csrfToken }).expect(503);
+    expect(refused.body.status).toBe('not_performed');
   });
 
   it('shows a listing that could not be read as unavailable, never as no backups', async () => {
@@ -417,30 +541,28 @@ describe('Settings over the native Backup owner', () => {
     expect(overview.text).not.toContain('None yet');
   });
 
-  // Reads one Settings request made: [listing reads, validation reads].
-  function readsOf(run) {
-    const reads = channel.calls.reads.splice(0);
-    return [reads.filter((r) => r.type === 'backup_list').length, reads.filter((r) => r.type === 'backup_validate').length, run];
-  }
+  // The reads one Settings request made, by type.
+  const readsOf = () => channel.calls.reads.splice(0).map((read) => read.type);
 
   it('pages the Backup table in bounded requests over a large zero-retention inventory (L4-WP3-D04)', async () => {
     const many = inventory(45);
-    const validity = Object.fromEntries(many.map((e, i) => [e.filename, i === 30 ? 'invalid' : 'valid']));
-    await build({ listing: many, validity, retention: 0 });
+    await build({ listing: many, known: { [many[30].filename]: 'failed' }, retention: 0 });
     channel.calls.reads.length = 0;
     const rows = (text) => [...text.matchAll(/<td><code>(creatorcrate-[^<]+)<\/code><\/td>/g)].map((m) => m[1]);
     const link = (text, rel) => text.match(new RegExp(`href="([^"]+)" rel="${rel}"`))?.[1].replaceAll('&amp;', '&') ?? null;
 
     const first = await agent.get('/settings/backups').expect(200);
-    expect(readsOf().slice(0, 2)).toEqual([1, BACKUP_TABLE_PAGE_SIZE]);
+    expect(readsOf()).toEqual(['backup_list']);
     expect(rows(first.text)).toEqual(many.slice(0, 20).map((e) => e.filename));
     expect(first.text).toContain('Backups 1–20 of 45');
     expect(link(first.text, 'prev')).toBe(null);
     const second = await agent.get(link(first.text, 'next')).expect(200);
-    expect(readsOf().slice(0, 2)).toEqual([1, BACKUP_TABLE_PAGE_SIZE]);
+    expect(readsOf()).toEqual(['backup_list']);
     expect(rows(second.text)).toEqual(many.slice(20, 40).map((e) => e.filename));
     expect(second.text).toContain('Backups 21–40 of 45');
-    expect(second.text.match(/status-badge--error">Invalid/g)).toHaveLength(1);
+    expect(second.text.match(/status-badge--error">Failed/g)).toHaveLength(1);
+    // Every page tells of the whole inventory.
+    for (const { text } of [first, second]) expect(text).toContain('0 of 45 verified (1 failed, 44 not verified)');
     const third = await agent.get(link(second.text, 'next')).expect(200);
     expect(rows(third.text)).toEqual(many.slice(40).map((e) => e.filename));
     expect(third.text).toContain('Backups 41–45 of 45');
@@ -454,12 +576,11 @@ describe('Settings over the native Backup owner', () => {
     expect(link(top.text, 'prev')).toBe(null);
     channel.calls.reads.length = 0;
 
-    // The overview counts the whole inventory, validating it page by page.
+    // The overview counts the whole inventory in one read.
     const overview = await agent.get('/settings').expect(200);
-    const [lists, validations] = readsOf();
-    expect([lists, validations]).toEqual([1, 45]);
+    expect(readsOf()).toEqual(['backup_list']);
     expect(overview.text).toMatch(/Backups retained<\/span>\s*<span class="settings-stat-value">45<\/span>/);
-    expect(overview.text).toContain('1 invalid');
+    expect(overview.text).toContain('1 failed, 44 not verified');
   });
 
   it('shows a page the inventory changed under truthfully, never as no backups (L4-WP3-D04)', async () => {
@@ -476,21 +597,24 @@ describe('Settings over the native Backup owner', () => {
       expect(res.text).toContain(listing[0].filename);
       expect(res.text).toContain('Backups 1–2 of 2');
     }
-    // A validation that could not be served makes the page unavailable,
-    // never an invalid Backup.
-    await build({ read: (type, fields) => {
-      if (type === 'backup_list') return listPage(listing, fields);
-      throw new NativeJobError('interrupted', 'retired');
-    } });
-    const unavailable = await agent.get('/settings/backups').expect(200);
-    expect(unavailable.text).toContain('The backups could not be listed right now');
-    expect(unavailable.text).not.toContain('status-badge--error');
   });
 
   it('confirms a selected Backup by its own read, listing nothing (L4-WP3-D04)', async () => {
     channel.calls.reads.length = 0;
-    await agent.get(`/settings/backups/${listing[1].filename}/delete`).expect(200);
-    expect(channel.calls.reads).toEqual([{ type: 'backup_validate', fields: { filename: listing[1].filename } }]);
+    const failed = await agent.get(`/settings/backups/${listing[1].filename}/delete`).expect(200);
+    expect(channel.calls.reads).toEqual([{ type: 'backup_inspect', fields: { filename: listing[1].filename } }]);
+    expect(failed.text).toContain('status-badge--error">Failed');
+    // The reasons the worker reported are shown there, and not in the listing.
+    expect(failed.text).toContain(`<li>${INTEGRITY}</li>`);
+    expect((await agent.get('/settings/backups').expect(200)).text).not.toContain(INTEGRITY);
+    expect(failed.text).toMatch(/class="button button-danger">Delete Backup</);
+    // A Backup nobody verified is offered for Restore, which checks it itself.
+    const restorable = await agent.get(`/settings/backups/${listing[0].filename}/restore`).expect(200);
+    expect(restorable.text).toContain('status-badge--neutral">Not verified');
+    expect(restorable.text).toContain('is checked completely, whether or not it was verified earlier');
+    expect(restorable.text).toMatch(/class="button button-danger">Restore Database</);
+    const refused = await agent.get(`/settings/backups/${listing[1].filename}/restore`).expect(200);
+    expect(refused.text).toMatch(/class="button button-danger" disabled>Restore Database</);
     await agent.get('/settings/backups/creatorcrate-manual.sqlite/delete').expect(404);
     await agent.get('/settings/backups/creatorcrate-manual.sqlite/restore').expect(404);
   });
@@ -535,7 +659,7 @@ describe('Settings over the native Backup owner', () => {
   it('is the only Backup service of a composition with a native connection', async () => {
     const connected = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
-      { maintenanceState: { active: false }, appDataRoot: path.join(tmpDir, 'app'), migrationsDir: MIGRATIONS_DIR, nativeConnection: { recovery: true }, authConfig: AUTH_CONFIG },
+      { maintenanceState: { active: false }, appDataRoot: path.join(tmpDir, 'app'), migrationsDir: MIGRATIONS_DIR, nativeConnection: servingCatalogue({ recovery: true, state: 'ready' }, () => db), authConfig: AUTH_CONFIG },
     );
     // The listing goes to the (absent) worker, so it is unavailable, never an
     // empty directory's.

@@ -27,7 +27,7 @@ import { installationAuthentication } from './helpers/native-authentication-doub
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
@@ -42,7 +42,7 @@ import {
 import { createPreviewService, buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { AUTH_CONFIG } from './helpers/auth.js';
-import { createWorkflowQueryService } from '../src/services/workflow-query-service.js';
+import { createWorkflowQueryService } from './helpers/workflow-queries.js';
 import { Readable } from 'node:stream';
 import http from 'node:http';
 import { makeZip } from './helpers/zip-fixture.js';
@@ -673,7 +673,7 @@ describe('media routes — cache behavior', () => {
     expect(res.headers['cache-control']).toBe('private, max-age=0, must-revalidate');
     expect(res.headers.etag).toBeUndefined();
     const policy = createProjectImageSettingsService({
-      appMetaRepository: createAppMetaRepository(h.db),
+      settings: createAppMetaRepository(h.db),
     }).getPolicy();
     const desired = buildAssetRevisionToken(h.assetRepo.findById(asset.id),
       projectImagePolicyFingerprint(policy, asset));
@@ -1020,7 +1020,7 @@ describe('media routes — revision eligibility parity', () => {
 
       if (testCase.valid) {
         const policy = createProjectImageSettingsService({
-          appMetaRepository: createAppMetaRepository(h.db),
+          settings: createAppMetaRepository(h.db),
         }).getPolicy();
         const expectedRevision = buildAssetRevisionToken(fixture.asset,
           projectImagePolicyFingerprint(policy, fixture.asset));
@@ -2904,7 +2904,7 @@ describe('media routes — explicit image source qualities', () => {
     const bytes = await makePng(1800, 1200);
     const file = writeProjectFile(absPath, 'art.png', bytes);
     const asset = h.indexAsset(project, 'art.png');
-    const settings = createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(h.db) });
+    const settings = createProjectImageSettingsService({ settings: createAppMetaRepository(h.db) });
     const model = buildAssetPreviewModel(asset, settings.getPresentationPolicy());
     return { project, asset, file, bytes, model, sources: model.imageSources,
       base: `/projects/${project.id}/assets/${asset.id}` };
@@ -2993,7 +2993,7 @@ describe('media routes — explicit image source qualities', () => {
     expectControlled(await request(h.app).get(sources.original.url), 409);
     expectControlled(await request(h.app).get(sources.optimized.url), 409);
     await request(h.app).get(`${base}/original`).expect(200);
-    const settings = createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(h.db) });
+    const settings = createProjectImageSettingsService({ settings: createAppMetaRepository(h.db) });
     const next = buildAssetPreviewModel(h.assetRepo.findById(asset.id), settings.getPresentationPolicy()).imageSources;
     expect(next.sourceRevision).not.toBe(sources.sourceRevision);
     expect(next.optimized.revision).not.toBe(sources.optimized.revision);
@@ -3015,7 +3015,7 @@ describe('media routes — explicit image source qualities', () => {
     createAppMetaRepository(h.db).setValue('images.preview.max_dimension', '800');
     expectControlled(await request(h.app).get(sources.optimized.url), 409);
     await request(h.app).get(sources.original.url).expect(200);
-    const settings = createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(h.db) });
+    const settings = createProjectImageSettingsService({ settings: createAppMetaRepository(h.db) });
     const next = buildAssetPreviewModel(asset, settings.getPresentationPolicy()).imageSources;
     expect(next.sourceRevision).toBe(sources.sourceRevision);
     expect(next.optimized.revision).not.toBe(sources.optimized.revision);
@@ -3066,7 +3066,7 @@ describe('media routes — explicit image source qualities', () => {
     const link = path.join(path.dirname(file), 'linked');
     fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
     h.db.prepare('UPDATE assets SET relative_path = ? WHERE id = ?').run('linked/art.png', asset.id);
-    const settings = createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(h.db) });
+    const settings = createProjectImageSettingsService({ settings: createAppMetaRepository(h.db) });
     const linked = buildAssetPreviewModel(h.assetRepo.findById(asset.id), settings.getPresentationPolicy()).imageSources;
     expectControlled(await request(h.app).get(linked.original.url), 404);
     expectControlled(await request(h.app).get(linked.optimized.url), 404);

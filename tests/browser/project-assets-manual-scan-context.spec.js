@@ -9,6 +9,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 // One project whose first category holds a PNG and a Krita file, with a saved
 // PNG extension default. All data is isolated and removed afterward.
@@ -39,14 +40,14 @@ async function fixture() {
         manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
     });
     const project = app.locals.projectService.create({ title: 'Scan Context Browser', status: 'tbd' });
-    const [category] = app.locals.projectAssetCategoryService.list(project.id);
+    const [category] = app.locals.projectAssetCategoryService.listForReorder(project.id);
     const categoryDir = path.join(projectsRoot, project.project_dir, category.directory_slug);
     fs.mkdirSync(categoryDir, { recursive: true });
     await sharp({ create: { width: 12, height: 12, channels: 3, background: '#336699' } })
       .png().toFile(path.join(categoryDir, 'shown.png'));
     fs.writeFileSync(path.join(categoryDir, 'sketch.kra'), 'krita');
     app.locals.assetScanner.scanProjectAssets(project.id);
-    app.locals.pageDefaultsService.saveDefault('projectAssets', 'extension', ['png'], ['png', 'kra']);
+    pageDefaultsOf(db).saveDefault('projectAssets', 'extension', ['png'], ['png', 'kra']);
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     return { baseURL: `http://127.0.0.1:${server.address().port}`, id: project.id, categoryId: category.id, close };

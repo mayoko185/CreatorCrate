@@ -5,9 +5,8 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords, signatureRecords } from '../helpers/release-records.js';
 
 function isoDaysFromToday(days) {
   const date = new Date();
@@ -25,29 +24,27 @@ async function withDashboard(page, run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const { socialPrepSettingsService, releaseSignatureSettingsService } = app.locals;
-    const releaseService = createReleaseService({ db, socialPrepSettingsService, projectService: app.locals.projectService });
+    const records = releaseRecords(db);
     const project = app.locals.projectService.create({ title: 'Edit host project' });
-    const releases = createReleaseRepository(db);
-    socialPrepSettingsService.setPlatforms(['x', 'bluesky', 'patreon']);
-    const alpha = releases.create({ projectId: project.id, title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes' });
-    releaseService.updateRelease(alpha.id, {
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky', 'patreon'] });
+    const alpha = records.create({ projectId: project.id, title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes' });
+    records.save(alpha.id, {
       title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
       plannedDate: isoDaysFromToday(3), plannedTime: '09:30', publishedDate: null,
       patreonUrl: 'https://example.com/alpha', selectedPlatforms: ['x'],
     });
-    const beta = releases.create({ projectId: project.id, title: 'Beta release', description: '', notes: '' });
-    releaseService.updateRelease(beta.id, {
+    const beta = records.create({ projectId: project.id, title: 'Beta release', description: '', notes: '' });
+    records.save(beta.id, {
       title: 'Beta release', description: '', notes: 'Beta notes', plannedDate: null, plannedTime: null,
       publishedDate: null, patreonUrl: null, selectedPlatforms: ['patreon', 'bluesky'],
     });
     // Beta keeps a saved platform that is no longer configured.
-    socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-    const signature = releaseSignatureSettingsService.add({ name: 'Thanks', body: 'Thanks for reading' }).entries[0];
-    releaseSignatureSettingsService.setDefault(signature.id);
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
+    const signature = signatureRecords(db).add({ name: 'Thanks', body: 'Thanks for reading' }).entries[0];
+    signatureRecords(db).setDefault(signature.id);
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    await run({ origin: `http://127.0.0.1:${server.address().port}`, alpha, beta, releaseService, releases, project });
+    await run({ origin: `http://127.0.0.1:${server.address().port}`, alpha, beta, records, releases, project });
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
     closeDatabase(db);
@@ -72,7 +69,7 @@ test('Dashboard edits releases in the shared dialog without navigating', async (
   test.setTimeout(90_000);
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
-  await withDashboard(page, async ({ origin, alpha, beta, releaseService }) => {
+  await withDashboard(page, async ({ origin, alpha, beta, records }) => {
     await page.goto(`${origin}/`);
     const navigations = [];
     page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) navigations.push(frame.url()); });
@@ -159,7 +156,7 @@ test('Dashboard edits releases in the shared dialog without navigating', async (
     const saved = await page.evaluate(() => window.savedEdits[0]);
     expect(saved.releaseId).toBe(String(beta.id));
     expect(saved.values.title).toBe('Beta renamed');
-    const stored = releaseService.findRelease(beta.id);
+    const stored = records.findById(beta.id);
     expect(stored.title).toBe('Beta renamed');
     expect(stored.notes).toBe('Draft notes');
     expect(stored.description).toBe('Thanks for reading');
@@ -216,7 +213,7 @@ test('Dashboard refreshes in place after a saved Edit Release', async ({ page })
   test.setTimeout(90_000);
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
-  await withDashboard(page, async ({ origin, alpha, beta, releaseService }) => {
+  await withDashboard(page, async ({ origin, alpha, beta, records }) => {
     await page.goto(`${origin}/`);
     const navigations = [];
     page.on('framenavigated', (frame) => { if (frame === page.mainFrame()) navigations.push(frame.url()); });
@@ -303,7 +300,7 @@ test('Dashboard refreshes in place after a saved Edit Release', async ({ page })
     await expect(banner.locator('[data-dashboard-sync-message]')).toContainText('The release was saved, but the dashboard couldn’t refresh');
     await expect(page.locator('[data-dashboard-announcer]')).toContainText('The release was saved');
     await expect(page.getByText('could not be saved')).toHaveCount(0);
-    expect(releaseService.findRelease(alpha.id).title).toBe('Alpha after outage');
+    expect(records.findById(alpha.id).title).toBe('Alpha after outage');
     await expect(alphaRow.locator('[data-calendar-info-trigger]').first()).toHaveText('Alpha renamed');
     await page.unroute(dashboardUrl);
     await banner.locator('[data-dashboard-sync-retry]').click();
@@ -331,9 +328,9 @@ test('Edit Release refreshes the Social Posts of a retained scheduling confirmat
   test.setTimeout(90_000);
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
-  await withDashboard(page, async ({ origin, releaseService, releases, project }) => {
-    const gamma = releases.create({ projectId: project.id, title: 'Gamma release', description: '', notes: '' });
-    releaseService.updateRelease(gamma.id, {
+  await withDashboard(page, async ({ origin, records, releases, project }) => {
+    const gamma = records.create({ projectId: project.id, title: 'Gamma release', description: '', notes: '' });
+    records.save(gamma.id, {
       title: 'Gamma release', description: '', notes: '', plannedDate: null, plannedTime: null,
       publishedDate: null, patreonUrl: null, selectedPlatforms: ['x'],
     });

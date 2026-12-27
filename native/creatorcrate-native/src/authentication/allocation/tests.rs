@@ -91,6 +91,11 @@ fn the_writer_sized_reference_allocation_is_reproduced_exactly() {
     assert_eq!(one.settlement, Capacity { total: Need::new(17, 197_760), protected: Need::default() });
     assert_eq!(one.computations, Capacity { total: Need::new(1, 21_486_553), protected: Need::default() });
     assert_eq!(one.total_bytes(), Some(26_123_839));
+    // Beside the production capacities, in the one ledger an installation of
+    // this shape composes.
+    let production = crate::jobs::capacities(&crate::jobs::Limits::production());
+    let beside: u64 = Resource::ALL.iter().map(|resource| production.get(*resource).total.bytes).sum();
+    assert_eq!(beside + 26_123_839, 3_686_071_707);
     let two = Allocation::calculate(facts, 2).unwrap();
     assert_eq!((two.authentication, two.settlement, two.headroom), (one.authentication, one.settlement, one.headroom));
     assert_eq!(two.computations.total, Need::new(2, 42_973_106));

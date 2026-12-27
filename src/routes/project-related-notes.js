@@ -17,7 +17,7 @@
  *   rest of Project Detail still renders. No error detail reaches the page.
  */
 
-export function buildProjectRelatedNotesModel({
+export async function buildProjectRelatedNotesModel({
   projectId,
   noteService,
   markdownRenderer,
@@ -26,12 +26,12 @@ export function buildProjectRelatedNotesModel({
   logError = null,
 }) {
   try {
-    const { notes } = noteService.listRelatedNotesForProject(projectId);
+    const { notes } = await noteService.listRelatedNotesForProject(projectId);
     if (!Array.isArray(notes) || notes.length === 0) {
       return { state: 'empty', notes: [] };
     }
 
-    const assetsById = workflowQueryService.presentProjectRelatedNoteAssets(
+    const assetsById = await workflowQueryService.presentProjectRelatedNoteAssets(
       projectId,
       notes.flatMap((note) => note.assetIds ?? []),
     );

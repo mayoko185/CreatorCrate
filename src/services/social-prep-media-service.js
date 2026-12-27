@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 
+import { HelperRefusal } from '../native/helper-client.js';
 import { closeAssetFile, openAssetFile } from '../storage/asset-file.js';
 import { sanitizeDispositionFilename } from './media-service.js';
 
@@ -23,29 +24,33 @@ function downloadDisposition(filename) {
   return `attachment; filename="${ascii}"; filename*=${utf8}`;
 }
 
-export function createSocialPrepMediaService({ db, projectsRoot, socialPrepRepository } = {}) {
-  if (!db || !projectsRoot || !socialPrepRepository) {
-    throw new Error('createSocialPrepMediaService requires db, projectsRoot, and socialPrepRepository.');
+const notPrepared = () => new SocialPrepMediaError('asset_not_in_preparation', 404, 'The asset is not in this preparation.');
+const unavailable = () => new SocialPrepMediaError('asset_unavailable', 404, 'The asset is unavailable.');
+
+/**
+ * Delivers the files of an attempt's assets. Whether the capability presented
+ * may have an asset, and which file that is now, is CreatorCrate Core's answer
+ * (`socialPrepService.findAsset`); the file is opened here, contained in the
+ * projects root like every other file delivery.
+ */
+export function createSocialPrepMediaService({ projectsRoot, socialPrepService } = {}) {
+  if (!projectsRoot || !socialPrepService) {
+    throw new Error('createSocialPrepMediaService requires projectsRoot and socialPrepService.');
   }
-  const findLiveAsset = db.prepare(`
-    SELECT a.id, a.project_id, a.relative_path, a.filename, a.mime_type, p.project_dir
-    FROM assets a
-    JOIN projects p ON p.id = a.project_id
-    WHERE a.id = ?
-  `);
 
-  function prepareDownload({ sessionId, assetId }) {
-    const snapshot = socialPrepRepository.findSessionAsset(sessionId, assetId);
-    if (!snapshot) throw new SocialPrepMediaError('asset_not_in_preparation', 404, 'The asset is not in this preparation.');
-
-    const liveAsset = findLiveAsset.get(assetId);
-    if (!liveAsset || liveAsset.project_id !== snapshot.project_id) {
-      throw new SocialPrepMediaError('asset_unavailable', 404, 'The asset is unavailable.');
+  async function prepareDownload({ authorization, sessionId, assetId }) {
+    let file;
+    try {
+      file = await socialPrepService.findAsset({ authorization, sessionId, assetId });
+    } catch (err) {
+      if (err instanceof HelperRefusal && err.code === 'asset_not_in_preparation') throw notPrepared();
+      if (err instanceof HelperRefusal && err.code === 'asset_unavailable') throw unavailable();
+      throw err;
     }
 
     let opened;
     try {
-      opened = openAssetFile(projectsRoot, liveAsset.project_dir, liveAsset.relative_path);
+      opened = openAssetFile(projectsRoot, file.projectDir, file.relativePath);
       const stream = fs.createReadStream('', { fd: opened.handle, autoClose: true });
       const cleanup = () => {
         if (!stream.destroyed) stream.destroy();
@@ -54,16 +59,16 @@ export function createSocialPrepMediaService({ db, projectsRoot, socialPrepRepos
         stream,
         cleanup,
         headers: {
-          'Content-Type': safeMimeType(liveAsset.mime_type),
+          'Content-Type': safeMimeType(file.mimeType),
           'Content-Length': String(opened.stat.size),
-          'Content-Disposition': downloadDisposition(liveAsset.filename),
+          'Content-Disposition': downloadDisposition(file.filename),
           'X-Content-Type-Options': 'nosniff',
           'Cache-Control': 'no-store',
         },
       };
     } catch {
       closeAssetFile(opened);
-      throw new SocialPrepMediaError('asset_unavailable', 404, 'The asset is unavailable.');
+      throw unavailable();
     }
   }
 

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDatabase, closeDatabase } from '../src/db.js';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
 import {
   NOTE_PAGE_CREATE_OPERATION as PAGE,
   PROJECT_NOTE_CREATE_OPERATION as PROJECT_NOTE,
@@ -21,10 +21,12 @@ import {
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { ageCreationOperations } from './helpers/native-creation-ledger-double.js';
 
 const PEPPER = '6'.repeat(64);
-const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
+// Longer than any test takes.
+const MARGIN = 10 * 60 * 1000;
 const EVIDENCE_DIR = process.env.NOTES_WP04AF3_EVIDENCE_DIR || null;
 
 function recordEvidence(name, data) {
@@ -40,7 +42,6 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
   let tmpDir;
   let databasePath;
   let db;
-  let clock;
   let app;
   let agent;
   let csrf;
@@ -66,8 +67,8 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
   const deliverJson = (ticket, scope, body) => agent.post('/notes').set('Accept', 'application/json')
     .set('Idempotency-Key', ticket).type('form').send({ _csrf: csrf, ...parentOf(scope), ...body });
   const close = (ticket) => agent.post('/creation-operations/close').set('X-CSRF-Token', csrf).set('Idempotency-Key', ticket).send({});
-  const injectFailure = () => db.exec("CREATE TEMP TRIGGER wp04af3_rollback BEFORE INSERT ON note_creation_operations BEGIN SELECT RAISE(ABORT, 'WP04A-F3 injected failure'); END");
-  const removeFailure = () => db.exec('DROP TRIGGER temp.wp04af3_rollback');
+  const injectFailure = () => db.exec("CREATE TRIGGER wp04af3_rollback BEFORE INSERT ON note_creation_operations BEGIN SELECT RAISE(ABORT, 'WP04A-F3 injected failure'); END");
+  const removeFailure = () => db.exec('DROP TRIGGER wp04af3_rollback');
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wp04af3-issue-'));
@@ -77,13 +78,12 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
     db = openTestDatabase(databasePath);
-    clock = T0;
     app = createApp({
       appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview'),
-    }, { appDataRoot, authentication: installationAuthentication(PEPPER), authConfig: AUTH_CONFIG, creationOperationNow: () => clock });
+    }, { appDataRoot, authentication: installationAuthentication(PEPPER), authConfig: AUTH_CONFIG, creationOperationNow: () => Date.now() });
     ({ agent, csrfToken: csrf } = await authenticate(app));
-    book = app.locals.bookService.createBook({ title: 'Fence Book' });
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Fence Chapter' });
+    book = shelfOf(app).createBook({ title: 'Fence Book' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Fence Chapter' });
     projectId = Number(db.prepare(
       `INSERT INTO projects (title, slug, description, notes, status, patreon_url, project_type)
        VALUES ('Fence Project', 'fence-project', '', '', 'tbd', NULL, 'images')`,
@@ -136,10 +136,10 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
   it('E — an issued deliverable operation fences until its deadline; G — an expired unused one permits intentional fresh issuance', async () => {
     const scope = `book:${book.id}`;
     await enhancedIssue(scope).expect(201);
-    clock += 7 * DAY - 1;
+    ageCreationOperations(db, 7 * DAY - MARGIN);
     expect((await enhancedIssue(scope).expect(409)).body.code).toBe('CREATION_UNRESOLVED');
     expect((await prepare(scope)).ticket).toBeNull();
-    clock += 1;
+    ageCreationOperations(db, MARGIN);
     expect((await enhancedIssue(scope).expect(201)).body.creation.disposition).toBe('issued');
   });
 
@@ -154,7 +154,7 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
     }
     expect(opsFor(scope)[0].state).toBe('accepted');
     expect((await enhancedIssue(scope).expect(409)).body.creation.counts).toEqual({ accepted: 1, unused: 0 });
-    clock += 30 * DAY;
+    ageCreationOperations(db, 30 * DAY);
     expect((await enhancedIssue(scope).expect(409)).body.creation.counts).toEqual({ accepted: 1, unused: 0 });
     expect((await prepare(scope)).ticket).toBeNull();
     // The original's exact retry is not issuance and is not fenced.
@@ -177,9 +177,9 @@ describe('WP04A-F3 authoritative New Page issuance (native and enhanced)', () =>
   it('I — another parent, another owner and the Project Note type are not blocked (N: Project Note keeps open issuance)', async () => {
     await enhancedIssue(`book:${book.id}`).expect(201);
     expect((await enhancedIssue(`chapter:${chapter.id}`).expect(201)).body.creation.disposition).toBe('issued');
-    const other = app.locals.bookService.createBook({ title: 'Other Book' });
+    const other = shelfOf(app).createBook({ title: 'Other Book' });
     await enhancedIssue(`book:${other.id}`).expect(201);
-    const { orchestrator } = graphCreation(app, { database: db, installation: PEPPER, now: () => clock });
+    const { orchestrator } = graphCreation(app, { database: db, installation: PEPPER, now: () => Date.now() });
     const otherAuth = { enabled: true, authenticated: true, username: 'someone-else' };
     const ownerB = orchestrator.resolveOwnerKey({ auth: otherAuth });
     expect(orchestrator.issue({ ownerKey: ownerB, operationType: PAGE, scope: `book:${book.id}`, context: { auth: otherAuth } }).disposition).toBe('issued');

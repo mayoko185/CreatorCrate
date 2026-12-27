@@ -1,0 +1,46 @@
+{# How the Settings pages word what is known of a Backup's validity. A result
+   is that of one completed check of the file as it was then, so its time is
+   always shown and nothing here says that a Backup is intact now. #}
+{% macro badge(status) -%}
+  {% if status == 'verified' -%}
+    <span class="status-badge status-badge--success">Verified</span>
+  {%- elif status == 'failed' -%}
+    <span class="status-badge status-badge--error">Failed</span>
+  {%- elif status == 'verifying' -%}
+    <span class="status-badge status-badge--draft">Verifying</span>
+  {%- elif status == 'unavailable' -%}
+    <span class="status-badge status-badge--warning">Unavailable</span>
+  {%- else -%}
+    <span class="status-badge status-badge--neutral">Not verified</span>
+  {%- endif %}
+{%- endmacro %}
+
+{% macro state(verification, clockFormat) %}
+  {{ badge(verification.status) }}
+  {% if verification.completedAt %}
+    <span class="backup-verification-time">Checked {{ verification.completedAt | formatIsoTimestamp(clockFormat) }}</span>
+  {% endif %}
+{% endmacro %}
+
+{# Why a Backup failed its last verification, as an entry of the detail list
+   of a page that shows only that Backup. A listing carries no reasons. #}
+{% macro failureReasons(verification) %}
+  {% if verification.status == 'failed' and verification.errors | length > 0 %}
+    <dt>Failure reasons</dt>
+    <dd>
+      <ul class="backup-verification-errors">
+        {% for reason in verification.errors %}<li>{{ reason }}</li>{% endfor %}
+      </ul>
+    </dd>
+  {% endif %}
+{% endmacro %}
+
+{# The counts besides the verified ones that are not zero, as one phrase. #}
+{% macro others(counts) -%}
+  {% set parts = [] %}
+  {%- if counts.failed > 0 %}{% set parts = (parts.push(counts.failed ~ ' failed'), parts) %}{% endif -%}
+  {%- if counts.verifying > 0 %}{% set parts = (parts.push(counts.verifying ~ ' being verified'), parts) %}{% endif -%}
+  {%- if counts.unverified > 0 %}{% set parts = (parts.push(counts.unverified ~ ' not verified'), parts) %}{% endif -%}
+  {%- if counts.unavailable > 0 %}{% set parts = (parts.push(counts.unavailable ~ ' unavailable'), parts) %}{% endif -%}
+  {{ parts | join(', ') }}
+{%- endmacro %}

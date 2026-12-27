@@ -7,7 +7,7 @@
 //   [2] holder-inside flag [3] holder-release flag
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './creation-ledger.js';
 import { createWidgetAdapter, WIDGET_TYPE } from './creation-fixture-domain.js';
 import { createCreationServiceDouble, createIssuingOrchestrator } from './native-authentication-double.js';
 

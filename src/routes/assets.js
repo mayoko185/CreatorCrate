@@ -14,7 +14,8 @@ import {
   AssetCategoryValidationError,
   parseEnabledField,
 } from '../services/asset-category-validation.js';
-import { handlePageDefaultsPost } from './page-defaults.js';
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
+import { describeChangeFailure, handlePageDefaultsPost } from './page-defaults.js';
 import { PageDefaultValidationError } from '../services/page-defaults-service.js';
 import {
   buildAssetBrowserQueryString,
@@ -52,6 +53,7 @@ import {
   resolveAssetBrowserPresentation,
   resolveProjectAssetsScopedDefaults,
 } from './project-assets-shared.js';
+import { asyncRoute } from './async-route.js';
 
 
 
@@ -102,43 +104,6 @@ function validateProjectAssetsDefaultsScope({ rawBody }) {
 
   return { scope: selectedScope };
 }
-
-function saveProjectAssetsDefaults({
-  pageDefaultsService,
-  validatedValues,
-  optionCatalogues,
-  projectId,
-  scope,
-}) {
-  for (const [option, value] of Object.entries(validatedValues)) {
-    const optionCatalogue = optionCatalogues?.[option];
-    if (scope === 'project') {
-      pageDefaultsService.saveProjectDefault(
-        ASSET_PAGE_DEFAULTS_PAGE,
-        option,
-        value,
-        optionCatalogue,
-        { projectId },
-      );
-    } else {
-      pageDefaultsService.saveDefault(ASSET_PAGE_DEFAULTS_PAGE, option, value, optionCatalogue);
-    }
-  }
-
-  pageDefaultsService.setPageDefaultScope(ASSET_PAGE_DEFAULTS_PAGE, scope, { projectId });
-  return pageDefaultsService.resolvePageDefaults(
-    ASSET_PAGE_DEFAULTS_PAGE,
-    {},
-    optionCatalogues,
-    { projectId },
-  );
-}
-
-
-
-
-
-
 
 const REMOVE_MISSING_ASSETS_ERROR_STATUS = Object.freeze({
   PROJECT_NOT_FOUND: 404,
@@ -278,7 +243,6 @@ const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
  */
 export function createAssetsRouter({
   appName,
-  db,
   projectService,
   assetScanner,
   workflowQueryService,
@@ -384,12 +348,12 @@ export function createAssetsRouter({
   // WP10B: the Project Assets confirmation submits this same form with
   // Accept: application/json and receives the service's own result instead of
   // a redirect. The scope is always the whole project, whatever the page shows.
-  router.post('/:id/assets/remove-missing', (req, res, next) => {
+  router.post('/:id/assets/remove-missing', asyncRoute(async (req, res, next) => {
     try {
       const enhanced = isEnhancedAssetRequest(req);
       const pageDefaultsService = enhanced ? null : getPageDefaultsService(req);
       const id = parseId(req.params.id);
-      if (id === null || !projectService.findById(id)) {
+      if (id === null || !await projectService.find(id)) {
         return enhanced ? sendRemoveMissingAssetsJsonFailure(res, { code: 'PROJECT_NOT_FOUND' }) : next(createNotFound());
       }
 
@@ -404,7 +368,7 @@ export function createAssetsRouter({
 
       if (enhanced) return res.json(buildRemoveMissingAssetsJson(id, result));
 
-      return res.redirect(buildAssetsRedirectUrl(
+      return res.redirect(await buildAssetsRedirectUrl(
         workflowQueryService,
         id,
         readProjectAssetsReturnQuery(req, id),
@@ -419,7 +383,7 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   function sendProjectAssetsDefaultsRequestError(req, res, next, id, errors) {
     if (isEnhancedAssetRequest(req)) {
@@ -444,7 +408,7 @@ export function createAssetsRouter({
   // submitted default field is ignored, so an activation never saves the
   // current controls, never creates project override rows, and never resets.
   // A non-enhanced request returns to its unchanged filtering context.
-  function activateProjectAssetsDefaultsScope(req, res, next, id) {
+  async function activateProjectAssetsDefaultsScope(req, res, next, id) {
     const enhanced = isEnhancedAssetRequest(req);
     const scope = req.body?.scope;
     if (scope !== 'global' && scope !== 'project') {
@@ -458,15 +422,12 @@ export function createAssetsRouter({
     const context = { projectId: id };
     let activation;
     try {
-      const activate = () => pageDefaultsService.activatePageDefaultScope(
-        ASSET_PAGE_DEFAULTS_PAGE, scope, context,
-      );
-      activation = typeof db?.transaction === 'function' ? db.transaction(activate)() : activate();
+      activation = await pageDefaultsService.activatePageDefaultScope(ASSET_PAGE_DEFAULTS_PAGE, scope, context);
     } catch (err) {
       if (enhanced) {
         res.status(500).json({
           status: 'error',
-          message: 'Project Assets defaults scope could not be changed. No changes were made.',
+          message: describeChangeFailure(err, 'Project Assets defaults scope could not be changed. No changes were made.').message,
         });
         return;
       }
@@ -480,7 +441,7 @@ export function createAssetsRouter({
     }
 
     try {
-      const optionCatalogues = buildProjectAssetsDefaultOptionCatalogues(workflowQueryService);
+      const optionCatalogues = await buildProjectAssetsDefaultOptionCatalogues(workflowQueryService);
       res.json({
         status: 'success',
         message: PROJECT_ASSETS_NOTICES.defaultsScopeActivated,
@@ -501,16 +462,16 @@ export function createAssetsRouter({
     }
   }
 
-  router.post('/:id/assets/defaults', (req, res, next) => {
+  router.post('/:id/assets/defaults', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
-    if (id === null || !projectService.findById(id)) return next(createNotFound());
+    if (id === null || !await projectService.find(id)) return next(createNotFound());
 
     // WP3: the request names its operation. No intent (the existing autosave
     // form) or 'save' is the full defaults save; 'activate-scope' only
     // switches the active scope; anything else is refused before any write.
     const intent = req.body?.intent;
     if (intent === PROJECT_ASSETS_DEFAULTS_INTENTS.activateScope) {
-      activateProjectAssetsDefaultsScope(req, res, next, id);
+      await activateProjectAssetsDefaultsScope(req, res, next, id);
       return;
     }
     if (intent !== undefined && intent !== PROJECT_ASSETS_DEFAULTS_INTENTS.save) {
@@ -521,26 +482,16 @@ export function createAssetsRouter({
     }
 
     const pageDefaultsService = getPageDefaultsService(req);
-    const optionCatalogues = buildProjectAssetsDefaultOptionCatalogues(workflowQueryService);
-    let effectiveValues;
 
-    handlePageDefaultsPost(req, res, next, {
-      db,
+    await handlePageDefaultsPost(req, res, next, {
       pageDefaultsService,
       page: ASSET_PAGE_DEFAULTS_PAGE,
       successMessage: PROJECT_ASSETS_NOTICES.defaultsSaved,
       saveErrorMessage: 'Project Assets defaults could not be saved. No changes were made.',
-      optionCatalogues,
       validateSubmission: validateProjectAssetsDefaultsScope,
-      saveValidatedValues: ({ validatedValues, submission }) => {
-        effectiveValues = saveProjectAssetsDefaults({
-          pageDefaultsService,
-          validatedValues,
-          optionCatalogues,
-          projectId: id,
-          scope: submission.scope,
-        });
-      },
+      save: ({ submittedValues, submission }) => pageDefaultsService.savePageDefaults(
+        ASSET_PAGE_DEFAULTS_PAGE, submittedValues, { scope: submission.scope, projectId: id },
+      ),
       onValidationError: ({ submittedValues, errors, submission }) => {
         retainAdmittedWork(req, renderProjectAssetsPage(req, res, {
           appName,
@@ -557,18 +508,19 @@ export function createAssetsRouter({
           allowSavedDefaultsRedirect: false,
         }).catch(next));
       },
-      onSuccess: () => {
-        res.redirect(buildProjectAssetsDefaultsSuccessUrl(req, id, effectiveValues));
+      // Every option was saved for the scope now in use, so these are in effect.
+      onSuccess: ({ savedValues }) => {
+        res.redirect(buildProjectAssetsDefaultsSuccessUrl(req, id, savedValues));
       },
     });
-  });
+  }));
 
   // WP1 Reset defaults: removes saved defaults for one scope. It never touches
   // the current filter controls or the return URL's query; the client decides
   // what to show from the authoritative saved state in the answer.
-  router.post('/:id/assets/defaults/reset', (req, res, next) => {
+  router.post('/:id/assets/defaults/reset', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
-    if (id === null || !projectService.findById(id)) return next(createNotFound());
+    if (id === null || !await projectService.find(id)) return next(createNotFound());
 
     const enhanced = isEnhancedAssetRequest(req);
     const pageDefaultsService = getPageDefaultsService(req);
@@ -599,13 +551,13 @@ export function createAssetsRouter({
     let reset;
     try {
       reset = scope === 'project'
-        ? pageDefaultsService.resetProjectPageDefaults(ASSET_PAGE_DEFAULTS_PAGE, context)
-        : pageDefaultsService.resetGlobalPageDefaults(ASSET_PAGE_DEFAULTS_PAGE);
+        ? await pageDefaultsService.resetProjectPageDefaults(ASSET_PAGE_DEFAULTS_PAGE, context)
+        : (await pageDefaultsService.resetGlobalPageDefaults(ASSET_PAGE_DEFAULTS_PAGE)).reset;
     } catch (err) {
       if (enhanced) {
         res.status(500).json({
           status: 'error',
-          message: 'Project Assets defaults could not be reset. No changes were made.',
+          message: describeChangeFailure(err, 'Project Assets defaults could not be reset. No changes were made.').message,
         });
         return;
       }
@@ -619,7 +571,7 @@ export function createAssetsRouter({
     }
 
     try {
-      const optionCatalogues = buildProjectAssetsDefaultOptionCatalogues(workflowQueryService);
+      const optionCatalogues = await buildProjectAssetsDefaultOptionCatalogues(workflowQueryService);
       res.json({
         status: 'success',
         message: PROJECT_ASSETS_NOTICES.defaultsReset,
@@ -638,11 +590,11 @@ export function createAssetsRouter({
         reset,
       });
     }
-  });
+  }));
 
-  router.post('/:id/assets/nsfw-filter', (req, res, next) => {
+  router.post('/:id/assets/nsfw-filter', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
-    if (id === null || !projectService.findById(id)) return next(createNotFound());
+    if (id === null || !await projectService.find(id)) return next(createNotFound());
 
     const enhanced = isEnhancedAssetRequest(req);
     let enabled;
@@ -672,12 +624,12 @@ export function createAssetsRouter({
     }
 
     try {
-      getNsfwFilterSettingsService(req).setEnabled(enabled);
+      await getNsfwFilterSettingsService(req).setEnabled(enabled);
     } catch (err) {
       if (enhanced) {
         res.status(500).json({
           status: 'error',
-          message: 'NSFW filter could not be updated. The previous setting was kept.',
+          message: describeChangeFailure(err, 'NSFW filter could not be updated. The previous setting was kept.').message,
         });
         return;
       }
@@ -694,19 +646,19 @@ export function createAssetsRouter({
     }
 
     res.redirect(readProjectAssetsNsfwReturnUrl(req, id));
-  });
+  }));
 
   // POST /projects/:projectId/assets/auto-rename/preview — Build a signed,
   // read-only plan for one complete concrete category. The order is supplied
   // as one strict JSON array and the service remains authoritative for
   // membership and category state.
-  router.post('/:projectId/assets/auto-rename/preview', (req, res, next) => {
+  router.post('/:projectId/assets/auto-rename/preview', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const projectId = parseId(req.params.projectId);
       if (projectId === null) return refuseMissingAutoRenameProject(req, res, next);
 
-      const project = projectService.findById(projectId);
+      const project = await projectService.find(projectId);
       if (!project) return refuseMissingAutoRenameProject(req, res, next);
 
       const body = req.body || {};
@@ -802,7 +754,7 @@ export function createAssetsRouter({
             return res.json({ ...buildAutoRenamePreviewJson(projectId, planModel), dialogHtml });
           });
         }
-        const cancelUrl = buildAssetsRedirectUrl(
+        const cancelUrl = await buildAssetsRedirectUrl(
           workflowQueryService,
           projectId,
           context,
@@ -844,19 +796,19 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/auto-rename/apply — Apply only the
   // server-recomputed plan represented by the opaque signed token. The route
   // deliberately extracts no destination path or proposed filename from the
   // request.
-  router.post('/:projectId/assets/auto-rename/apply', (req, res, next) => {
+  router.post('/:projectId/assets/auto-rename/apply', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const projectId = parseId(req.params.projectId);
       if (projectId === null) return refuseMissingAutoRenameProject(req, res, next);
 
-      const project = projectService.findById(projectId);
+      const project = await projectService.find(projectId);
       if (!project) return refuseMissingAutoRenameProject(req, res, next);
 
       const body = req.body || {};
@@ -914,7 +866,7 @@ export function createAssetsRouter({
       });
       if (isEnhancedAssetRequest(req)) return res.json({ ...applied, attemptId: attempt.id });
 
-      return res.redirect(buildAssetsRedirectUrl(
+      return res.redirect(await buildAssetsRedirectUrl(
         workflowQueryService,
         projectId,
         buildAutoRenameReturnContext(body),
@@ -928,17 +880,17 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // GET /projects/:projectId/assets/auto-rename/state — Read-only current
   // membership and paths of one concrete category, JSON only. An Apply whose
   // outcome is unknown is reconciled from this, so nothing is ever re-sent.
   // The paths are database observations only; with ?attempt= the answer also
   // says what that one reviewed Apply attempt did, if this process ran it.
-  router.get('/:projectId/assets/auto-rename/state', (req, res, next) => {
+  router.get('/:projectId/assets/auto-rename/state', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
-      const project = projectId === null ? null : projectService.findById(projectId);
+      const project = projectId === null ? null : await projectService.find(projectId);
       if (!project) return sendAutoRenameJsonError(res, 404, AUTO_RENAME_ERROR_CODES.PROJECT_NOT_FOUND, 'Project not found.');
 
       const categoryId = parseCanonicalPositiveId(req.query.categoryId);
@@ -950,7 +902,7 @@ export function createAssetsRouter({
       if (attemptId !== undefined && !(typeof attemptId === 'string' && AUTO_RENAME_ATTEMPT_PATTERN.test(attemptId))) {
         return sendAutoRenameJsonError(res, 422, 'AUTO_RENAME_ATTEMPT_INVALID', 'The Auto Rename attempt is invalid.');
       }
-      const category = workflowQueryService.getProjectAutoRenameCategory(projectId, { category: String(categoryId) });
+      const category = await workflowQueryService.getProjectAutoRenameCategory(projectId, { category: String(categoryId) });
       if (category?.effectiveCategory?.id !== categoryId) {
         return sendAutoRenameJsonError(res, 422, AUTO_RENAME_ERROR_CODES.CATEGORY_INVALID,
           AUTO_RENAME_PREVIEW_MESSAGES[AUTO_RENAME_ERROR_CODES.CATEGORY_INVALID]);
@@ -969,10 +921,10 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // GET /projects/:projectId/assets/:assetId — Minimal asset viewer page
-  router.get('/:projectId/assets/:assetId', async (req, res, next) => {
+  router.get('/:projectId/assets/:assetId', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
@@ -980,16 +932,16 @@ export function createAssetsRouter({
         return next(createNotFound());
       }
 
-      const data = workflowQueryService.getProjectAssetViewer(projectId, assetId, req.query);
+      const data = await workflowQueryService.getProjectAssetViewer(projectId, assetId, req.query);
       if (!data) {
         return next(createNotFound());
       }
 
-      const assetTagEditor = getAssetTagEditorData(req, data.asset);
+      const assetTagEditor = await getAssetTagEditorData(req, data.asset);
 
       let primaryImage;
       try {
-        primaryImage = projectPrimaryImageService.getPrimaryImage(projectId);
+        primaryImage = await projectPrimaryImageService.getPrimaryImage(projectId);
       } catch (err) {
         return await handlePrimaryImageFailure(err, { next });
       }
@@ -1014,12 +966,12 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/:assetId/delete — Permanently delete
   // the viewed asset from disk and the index through the existing one-lock
   // batch service operation.
-  router.post('/:projectId/assets/:assetId/delete', (req, res, next) => {
+  router.post('/:projectId/assets/:assetId/delete', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const projectId = parseId(req.params.projectId);
@@ -1028,7 +980,7 @@ export function createAssetsRouter({
       // Accept: application/json; the same service call runs once.
       const enhanced = isEnhancedAssetRequest(req);
       if (projectId === null || assetId === null) {
-        return enhanced ? sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
+        return enhanced ? await sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
       }
 
       // F2: the form carries the reviewed-state token the page rendered for
@@ -1050,16 +1002,19 @@ export function createAssetsRouter({
         });
       } catch (err) {
         if (enhanced) {
-          // Read in the same synchronous turn as the service's throw, with no
-          // await between: the service is synchronous and held the project
-          // lock until it threw, so nothing else can have changed this row.
-          const record = readAssetRecordPresence(db, projectId, assetId);
-          return sendAssetDeleteJsonFailure(res, err, {
+          // Read as soon as the service has thrown. It held the project's
+          // coordination only until then, so another request may have
+          // deleted the row since; the answer describes the row, and both
+          // answers ask for the project folder to be inspected.
+          const record = await readAssetRecordPresence(workflowQueryService, projectId, assetId);
+          return await sendAssetDeleteJsonFailure(res, err, {
             projectId,
             assetId,
             record,
-            projectExists: Boolean(projectService.findById(projectId)),
-            assetsUrl: () => buildAssetsRedirectUrl(workflowQueryService, projectId, req.body, {}, pageDefaultsService),
+            // Unread, it is not said to be gone: what became of the file is
+            // told either way.
+            projectExists: await projectService.find(projectId).then(Boolean, () => true),
+            assetsUrl: async () => await buildAssetsRedirectUrl(workflowQueryService, projectId, req.body, {}, pageDefaultsService),
           });
         }
         return handleAssetActionFailure(err, {
@@ -1069,7 +1024,7 @@ export function createAssetsRouter({
       }
 
       if (enhanced) {
-        return res.json(buildAssetDeleteJson(projectId, assetId, result, () => buildAssetsRedirectUrl(
+        return res.json(await buildAssetDeleteJson(projectId, assetId, result, async () => await buildAssetsRedirectUrl(
           workflowQueryService,
           projectId,
           req.body,
@@ -1078,7 +1033,7 @@ export function createAssetsRouter({
         )));
       }
 
-      return res.redirect(buildAssetsRedirectUrl(
+      return res.redirect(await buildAssetsRedirectUrl(
         workflowQueryService,
         projectId,
         req.body,
@@ -1088,11 +1043,11 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/:assetId/primary-image — Set the
   // displayed eligible asset as the project's retained primary image.
-  router.post('/:projectId/assets/:assetId/primary-image', async (req, res, next) => {
+  router.post('/:projectId/assets/:assetId/primary-image', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
@@ -1115,7 +1070,7 @@ export function createAssetsRouter({
       if (enhanced) {
         return res.json(buildProjectPrimaryImageJson('primary-image-set', projectId, assetId, stored?.asset_id ?? assetId));
       }
-      res.redirect(buildAssetViewerRedirectUrl(
+      res.redirect(await buildAssetViewerRedirectUrl(
         workflowQueryService,
         projectId,
         assetId,
@@ -1125,11 +1080,11 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/:assetId/primary-image/remove — Remove
   // only the selection that still points at the displayed asset.
-  router.post('/:projectId/assets/:assetId/primary-image/remove', (req, res, next) => {
+  router.post('/:projectId/assets/:assetId/primary-image/remove', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
@@ -1141,7 +1096,7 @@ export function createAssetsRouter({
       try {
         // The displayed asset is the expected selection: the service clears
         // only a selection that still points at it (STALE_CLEAR otherwise).
-        projectPrimaryImageService.clearPrimaryImage(projectId, assetId);
+        await projectPrimaryImageService.clearPrimaryImage(projectId, assetId);
       } catch (err) {
         if (enhanced) return sendProjectPrimaryImageJsonFailure(res, err);
         return handlePrimaryImageFailure(err, {
@@ -1151,7 +1106,7 @@ export function createAssetsRouter({
       }
 
       if (enhanced) return res.json(buildProjectPrimaryImageJson('primary-image-removed', projectId, assetId, null));
-      res.redirect(buildAssetViewerRedirectUrl(
+      res.redirect(await buildAssetViewerRedirectUrl(
         workflowQueryService,
         projectId,
         assetId,
@@ -1161,11 +1116,11 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/:assetId/book-primary-image — Set the displayed
   // asset as a book primary image after confirming the viewer URL owns it.
-  router.post('/:projectId/assets/:assetId/book-primary-image', async (req, res, next) => {
+  router.post('/:projectId/assets/:assetId/book-primary-image', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
@@ -1173,9 +1128,9 @@ export function createAssetsRouter({
       if (projectId === null || assetId === null) {
         return enhanced ? sendPrimaryImageIdentityRefusal(res, projectId) : next(createNotFound());
       }
-      if (!workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body)) {
+      if (!await workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body)) {
         return enhanced
-          ? sendPrimaryImageIdentityRefusal(res, projectService?.findById?.(projectId) ? projectId : null)
+          ? sendPrimaryImageIdentityRefusal(res, await projectService?.find?.(projectId) ? projectId : null)
           : next(createNotFound());
       }
 
@@ -1199,7 +1154,7 @@ export function createAssetsRouter({
       if (enhanced) {
         return res.json(buildBookPrimaryImageJson('book-primary-image-set', projectId, assetId, bookId, stored?.asset_id ?? assetId));
       }
-      return res.redirect(buildAssetViewerRedirectUrl(
+      return res.redirect(await buildAssetViewerRedirectUrl(
         workflowQueryService,
         projectId,
         assetId,
@@ -1209,11 +1164,11 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/:assetId/book-primary-image/remove — Remove
   // only a selection that still points at the displayed asset.
-  router.post('/:projectId/assets/:assetId/book-primary-image/remove', async (req, res, next) => {
+  router.post('/:projectId/assets/:assetId/book-primary-image/remove', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
@@ -1221,9 +1176,9 @@ export function createAssetsRouter({
       if (projectId === null || assetId === null) {
         return enhanced ? sendPrimaryImageIdentityRefusal(res, projectId) : next(createNotFound());
       }
-      if (!workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body)) {
+      if (!await workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body)) {
         return enhanced
-          ? sendPrimaryImageIdentityRefusal(res, projectService?.findById?.(projectId) ? projectId : null)
+          ? sendPrimaryImageIdentityRefusal(res, await projectService?.find?.(projectId) ? projectId : null)
           : next(createNotFound());
       }
 
@@ -1248,7 +1203,7 @@ export function createAssetsRouter({
       if (enhanced) {
         return res.json(buildBookPrimaryImageJson('book-primary-image-removed', projectId, assetId, bookId, null));
       }
-      return res.redirect(buildAssetViewerRedirectUrl(
+      return res.redirect(await buildAssetViewerRedirectUrl(
         workflowQueryService,
         projectId,
         assetId,
@@ -1258,13 +1213,13 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/:assetId/rename — Rename a single
   // asset's file in place. Browser-origin forms submit a basename and use the
   // service's extension-preserving operation; viewer-origin forms retain the
   // complete-filename action contract.
-  router.post('/:projectId/assets/:assetId/rename', (req, res, next) => {
+  router.post('/:projectId/assets/:assetId/rename', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const projectId = parseId(req.params.projectId);
@@ -1273,11 +1228,11 @@ export function createAssetsRouter({
       // Accept: application/json; the same checks and service call run.
       const enhanced = isEnhancedAssetRequest(req);
       if (projectId === null || assetId === null) {
-        return enhanced ? sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
+        return enhanced ? await sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
       }
-      const project = projectService.findById(projectId);
+      const project = await projectService.find(projectId);
       if (!project) {
-        return enhanced ? sendAssetFileIdentityRefusal(res, projectService, null) : next(createNotFound());
+        return enhanced ? await sendAssetFileIdentityRefusal(res, projectService, null) : next(createNotFound());
       }
 
       const filename = req.body.filename;
@@ -1318,18 +1273,18 @@ export function createAssetsRouter({
       }
 
       if (enhanced) {
-        return res.json(buildAssetFileActionJson('asset-renamed', projectId, renamed, origin, workflowQueryService, req.body));
+        return res.json(await buildAssetFileActionJson('asset-renamed', projectId, renamed, origin, workflowQueryService, req.body));
       }
 
       const redirectUrl = origin === 'assets'
-        ? buildAssetsRedirectUrl(
+        ? await buildAssetsRedirectUrl(
           workflowQueryService,
           projectId,
           req.body,
           { notice: 'asset-renamed' },
           pageDefaultsService,
         )
-        : buildAssetViewerRedirectUrl(
+        : await buildAssetViewerRedirectUrl(
           workflowQueryService,
           projectId,
           renamed.id,
@@ -1340,20 +1295,20 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:projectId/assets/:assetId/move — Move a single asset
   // into an enabled project category's root directory, or to the project
   // root (Uncategorized). `destinationCategory` accepts only "uncategorized"
   // or a canonical positive-integer category ID string; anything else is
   // rejected here (422) before assetActionService.moveAsset is ever called.
-  router.post('/:projectId/assets/:assetId/move', (req, res, next) => {
+  router.post('/:projectId/assets/:assetId/move', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
       const enhanced = isEnhancedAssetRequest(req);
       if (projectId === null || assetId === null) {
-        return enhanced ? sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
+        return enhanced ? await sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
       }
 
       const rawDestination = req.body.destinationCategory;
@@ -1386,10 +1341,10 @@ export function createAssetsRouter({
       }
 
       if (enhanced) {
-        return res.json(buildAssetFileActionJson('asset-moved', projectId, moved, 'viewer', workflowQueryService, req.body));
+        return res.json(await buildAssetFileActionJson('asset-moved', projectId, moved, 'viewer', workflowQueryService, req.body));
       }
 
-      res.redirect(buildAssetViewerRedirectUrl(
+      res.redirect(await buildAssetViewerRedirectUrl(
         workflowQueryService,
         projectId,
         moved.id,
@@ -1399,80 +1354,56 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:id/scan — The Processing dialog's post-Apply refresh.
   // POST /projects/:id/scan/manual — The asset browser's manual scan form.
   // Both only synchronize the asset index and leave every protected path as
   // recorded. Neither settles recovery: a scan does that only for the
   // reconciliation native recovery requested.
-  router.post(['/:id/scan', '/:id/scan/manual'], handleProjectScan);
+  router.post(['/:id/scan', '/:id/scan/manual'], asyncRoute(handleProjectScan));
 
-  function handleProjectScan(req, res, next) {
+  async function handleProjectScan(req, res, next) {
     const wantsJson = isEnhancedAssetRequest(req);
-    try {
-      const pageDefaultsService = wantsJson ? null : getPageDefaultsService(req);
-      const id = parseId(req.params.id);
-      if (id === null) {
-        if (wantsJson) {
-          return sendAssetJsonError(res, 400, 'INVALID_PROJECT_ID', 'Project ID must be a positive integer.');
-        }
-        return next(createNotFound());
-      }
-
-      // Reject scans for archived projects. Archived projects remain readable
-      // but must not permit manual scans. This server-side guard prevents
-      // bypassing the template-level gating.
-      const project = projectService.findById(id);
-      if (!project) {
-        if (wantsJson) {
-          return sendAssetJsonError(res, 404, 'PROJECT_NOT_FOUND', 'Project not found.');
-        }
-        return next(createNotFound());
-      }
-      if (isProjectArchived(project)) {
-        if (wantsJson) {
-          return sendAssetJsonError(res, 409, 'PROJECT_ARCHIVED', 'This project is archived and read-only.');
-        }
-        return res.redirect(buildAssetsRedirectUrl(
-          workflowQueryService,
-          id,
-          req.body,
-          { scan_error: 'archived' },
-          pageDefaultsService,
-        ));
-      }
-
-      const result = assetScanner.scanProjectAssets(id);
-
+    const id = parseId(req.params.id);
+    if (id === null) {
       if (wantsJson) {
-        return res.json({
-          ok: true,
-          scan: {
-            added: result.added,
-            updated: result.updated,
-            missing: result.removed,
-            total: result.total,
-          },
-        });
+        return sendAssetJsonError(res, 400, 'INVALID_PROJECT_ID', 'Project ID must be a positive integer.');
       }
+      return next(createNotFound());
+    }
 
-      // Scanner field is `removed`; the user-facing label is `Missing` —
-      // CreatorCrate never deletes files merely because a scan no longer
-      // finds them, so the redirect/template vocabulary avoids "removed".
-      res.redirect(buildAssetsRedirectUrl(
-        workflowQueryService,
-        id,
-        req.body,
-        {
-          scan_result: 'ok',
-          added: result.added,
-          updated: result.updated,
-          missing: result.removed,
-          total: result.total,
-        },
-        pageDefaultsService,
-      ));
+    // The redirect reads the catalogue, so it is built outside the scan's own
+    // try: its failure reaches the error handler and is never told as a scan
+    // that failed on the filesystem.
+    const redirectWith = async (outcome) => res.redirect(await buildAssetsRedirectUrl(
+      workflowQueryService,
+      id,
+      req.body,
+      outcome,
+      getPageDefaultsService(req),
+    ));
+
+    // Likewise the lookup, which precedes it.
+    const project = await projectService.find(id);
+    if (!project) {
+      if (wantsJson) {
+        return sendAssetJsonError(res, 404, 'PROJECT_NOT_FOUND', 'Project not found.');
+      }
+      return next(createNotFound());
+    }
+
+    // Reject scans for archived projects. Archived projects remain readable
+    // but must not permit manual scans. This server-side guard prevents
+    // bypassing the template-level gating.
+    const archived = isProjectArchived(project);
+    let result;
+    try {
+      if (!archived) {
+        result = assetScanner.scanProjectAssets(id);
+      } else if (wantsJson) {
+        return sendAssetJsonError(res, 409, 'PROJECT_ARCHIVED', 'This project is archived and read-only.');
+      }
     } catch (err) {
       if (err instanceof ProjectNotFoundError) {
         if (wantsJson) {
@@ -1488,37 +1419,50 @@ export function createAssetsRouter({
         }
         return sendAssetJsonError(res, 500, 'SCAN_FAILED', 'Project scan failed.');
       }
-      // Catch filesystem errors and redirect with an error flag.
       // Use scan_error=filesystem so it can be distinguished from spoofed values.
-      const id = parseId(req.params.id);
-      if (id === null) {
-        return res.redirect('/projects');
-      }
-      const pageDefaultsService = getPageDefaultsService(req);
-      res.redirect(buildAssetsRedirectUrl(
-        workflowQueryService,
-        id,
-        req.body,
-        { scan_error: 'filesystem' },
-        pageDefaultsService,
-      ));
+      return redirectWith({ scan_error: 'filesystem' });
     }
+
+    if (archived) return redirectWith({ scan_error: 'archived' });
+
+    if (wantsJson) {
+      return res.json({
+        ok: true,
+        scan: {
+          added: result.added,
+          updated: result.updated,
+          missing: result.removed,
+          total: result.total,
+        },
+      });
+    }
+
+    // Scanner field is `removed`; the user-facing label is `Missing` —
+    // CreatorCrate never deletes files merely because a scan no longer
+    // finds them, so the redirect/template vocabulary avoids "removed".
+    return redirectWith({
+      scan_result: 'ok',
+      added: result.added,
+      updated: result.updated,
+      missing: result.removed,
+      total: result.total,
+    });
   }
 
   // POST /projects/:id/assets/add-to-release — Bulk-add selected present
   // assets (from the current page-local selection) to one mutable release.
   // Delegates all validation and mutation to releaseService.addAssetsToRelease
-  // — this route never touches the repository or reimplements mutability
-  // rules.
-  router.post('/:id/assets/add-to-release', async (req, res, next) => {
+  // — this route never reimplements mutability rules.
+  router.post('/:id/assets/add-to-release', asyncRoute(async (req, res, next) => {
+    let result;
+    let project = null;
     try {
-      const pageDefaultsService = getPageDefaultsService(req);
       const id = parseId(req.params.id);
       if (id === null) {
         return next(createNotFound());
       }
 
-      const project = projectService.findById(id);
+      project = await projectService.find(id);
       if (!project) {
         return next(createNotFound());
       }
@@ -1530,27 +1474,11 @@ export function createAssetsRouter({
         throw new ReleaseValidationError({ assetIds: 'Invalid asset selection format.' });
       }
 
-      const result = releaseService.addAssetsToRelease(submittedReleaseId, id, normalizedSelection.ids);
-
-      res.redirect(buildAssetsRedirectUrl(
-        workflowQueryService,
-        id,
-        req.body,
-        {
-          bulk_added: result.added,
-          bulk_already: result.alreadyAssociated,
-        },
-        pageDefaultsService,
-      ));
+      result = await releaseService.addAssetsToRelease(submittedReleaseId, id, normalizedSelection.ids);
     } catch (err) {
-      const id = parseId(req.params.id);
-      if (id === null) {
-        return next(createNotFound());
-      }
-      const project = projectService.findById(id);
-      if (!project) {
-        return next(createNotFound());
-      }
+      // Without the project it was the lookup itself that failed.
+      if (!project) return next(err);
+      const { id } = project;
 
       // Any known release-service domain error (ReleaseNotFoundError,
       // ReleaseArchivedError, ReleaseParentArchivedError, ReleasePublishedError,
@@ -1567,7 +1495,7 @@ export function createAssetsRouter({
         try {
           const pageDefaultsService = getPageDefaultsService(req);
           const presentation = resolveAssetBrowserPresentation(req.body, pageDefaultsService, { projectId: id });
-          const data = buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
+          const data = await buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
           if (!data) return next(createNotFound());
           const enrichedAssets = await enrichProjectAssetsForRender(workflowQueryService, project, data, res.locals.clockFormat);
 
@@ -1576,7 +1504,7 @@ export function createAssetsRouter({
 
           return res.status(status).render('projects/assets.njk', {
             appName,
-            ...buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
+            ...await buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
             query: {},
             error: null,
             archivedError: null,
@@ -1590,16 +1518,28 @@ export function createAssetsRouter({
         }
       }
 
-      next(err);
+      return next(err);
     }
-  });
+
+    // The assets are added: what fails from here on never tells otherwise.
+    const id = parseId(req.params.id);
+    const added = { bulk_added: result.added, bulk_already: result.alreadyAssociated };
+    let location = `/projects/${id}/assets?${new URLSearchParams(added)}`;
+    try {
+      location = await buildAssetsRedirectUrl(workflowQueryService, id, req.body, added, getPageDefaultsService(req));
+    } catch {
+      // Back to the project's assets, without the page's own filters.
+    }
+    return res.redirect(location);
+  }));
 
   // POST /projects/:id/assets/create-release — Validate the selected present
   // assets, then preserve the POST body while handing presentation to the
   // canonical Releases host. Release creation and asset association remain
   // owned by POST /releases.
-  router.post('/:id/assets/create-release', async (req, res, next) => {
+  router.post('/:id/assets/create-release', asyncRoute(async (req, res, next) => {
     const body = req.body || {};
+    let project = null;
 
     try {
       const id = parseId(req.params.id);
@@ -1607,7 +1547,7 @@ export function createAssetsRouter({
         return next(createNotFound());
       }
 
-      const project = projectService.findById(id);
+      project = await projectService.find(id);
       if (!project) {
         return next(createNotFound());
       }
@@ -1617,22 +1557,16 @@ export function createAssetsRouter({
         throw new ReleaseValidationError({ assetIds: 'Invalid asset selection format.' });
       }
 
-      releaseService.validateAndNormalizeSelectedAssetIds(
+      await releaseService.validateAndNormalizeSelectedAssetIds(
         id,
         normalizedSelection.ids,
       );
 
       return res.redirect(307, `/releases?new=assets&projectId=${id}`);
     } catch (err) {
-      const id = parseId(req.params.id);
-      if (id === null) {
-        return next(createNotFound());
-      }
-
-      const project = projectService.findById(id);
-      if (!project) {
-        return next(createNotFound());
-      }
+      // Without the project it was the lookup itself that failed.
+      if (!project) return next(err);
+      const { id } = project;
 
       const status = err instanceof ReleaseValidationError
         ? 422
@@ -1642,14 +1576,14 @@ export function createAssetsRouter({
         try {
           const pageDefaultsService = getPageDefaultsService(req);
           const presentation = resolveAssetBrowserPresentation(body, pageDefaultsService, { projectId: id });
-          const data = buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
+          const data = await buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
           if (!data) return next(createNotFound());
           const enrichedAssets = await enrichProjectAssetsForRender(workflowQueryService, project, data, res.locals.clockFormat);
 
           const normalizedSelection = normalizeSelectedAssetIds(body.selectedAssetIds);
           return res.status(status).render('projects/assets.njk', {
             appName,
-            ...buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(body)),
+            ...await buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(body)),
             query: {},
             error: null,
             archivedError: null,
@@ -1665,19 +1599,19 @@ export function createAssetsRouter({
 
       return next(err);
     }
-  });
+  }));
 
   // POST /projects/:id/assets/move-selected — Batch-move selected present
   // assets to one category or Uncategorized. All validation (asset presence,
   // destination validity, intra-batch conflicts) runs inside the service under
   // one project lock. The route only extracts and type-checks form fields.
-  router.post('/:id/assets/move-selected', async (req, res, next) => {
+  router.post('/:id/assets/move-selected', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const id = parseId(req.params.id);
       if (id === null) return next(createNotFound());
 
-      const project = projectService.findById(id);
+      const project = await projectService.find(id);
       if (!project) return next(createNotFound());
 
       const normalizedSelection = normalizeSelectedAssetIds(req.body.selectedAssetIds);
@@ -1687,12 +1621,12 @@ export function createAssetsRouter({
       const renderMoveError = async (status, message, selectedIds = []) => {
         try {
           const presentation = resolveAssetBrowserPresentation(req.body, pageDefaultsService, { projectId: id });
-          const data = buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
+          const data = await buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
           if (!data) return next(createNotFound());
           const enrichedAssets = await enrichProjectAssetsForRender(workflowQueryService, project, data, res.locals.clockFormat);
           return res.status(status).render('projects/assets.njk', {
             appName,
-            ...buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
+            ...await buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
             query: {},
             error: null,
             archivedError: null,
@@ -1742,7 +1676,7 @@ export function createAssetsRouter({
         return renderMoveError(status, describeBatchMoveError(err), normalizedSelection.ids);
       }
 
-      res.redirect(buildAssetsRedirectUrl(
+      res.redirect(await buildAssetsRedirectUrl(
         workflowQueryService,
         id,
         req.body,
@@ -1752,19 +1686,19 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:id/assets/copy-selected — Batch-copy selected present
   // assets to one category or Uncategorized. The route mirrors Move's strict
   // form parsing and browser-context handling; the service owns all project,
   // filesystem, lock, and indexed-row validation.
-  router.post('/:id/assets/copy-selected', async (req, res, next) => {
+  router.post('/:id/assets/copy-selected', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const id = parseId(req.params.id);
       if (id === null) return next(createNotFound());
 
-      const project = projectService.findById(id);
+      const project = await projectService.find(id);
       if (!project) return next(createNotFound());
 
       const normalizedSelection = normalizeSelectedAssetIds(req.body.selectedAssetIds);
@@ -1775,12 +1709,12 @@ export function createAssetsRouter({
       const renderCopyError = async (status, message, selectedIds = []) => {
         try {
           const presentation = resolveAssetBrowserPresentation(req.body, pageDefaultsService, { projectId: id });
-          const data = buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
+          const data = await buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
           if (!data) return next(createNotFound());
           const enrichedAssets = await enrichProjectAssetsForRender(workflowQueryService, project, data, res.locals.clockFormat);
           return res.status(status).render('projects/assets.njk', {
             appName,
-            ...buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
+            ...await buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
             query: {},
             error: null,
             archivedError: null,
@@ -1829,7 +1763,7 @@ export function createAssetsRouter({
         return renderCopyError(status, describeBatchCopyError(err), normalizedSelection.ids);
       }
 
-      return res.redirect(buildAssetsRedirectUrl(
+      return res.redirect(await buildAssetsRedirectUrl(
         workflowQueryService,
         id,
         req.body,
@@ -1839,18 +1773,18 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /projects/:id/assets/delete-selected — Permanently delete selected
   // present assets from disk and the index. The locked service owns all
   // validation, staging, rollback, cascade, and published-release policy.
-  router.post('/:id/assets/delete-selected', async (req, res, next) => {
+  router.post('/:id/assets/delete-selected', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const id = parseId(req.params.id);
       if (id === null) return next(createNotFound());
 
-      const project = projectService.findById(id);
+      const project = await projectService.find(id);
       if (!project) return next(createNotFound());
 
       const body = req.body || {};
@@ -1863,12 +1797,12 @@ export function createAssetsRouter({
       const renderDeleteError = async (status, message, selectedIds = []) => {
         try {
           const presentation = resolveAssetBrowserPresentation(body, pageDefaultsService, { projectId: id });
-          const data = buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
+          const data = await buildAssetBrowserPageData(workflowQueryService, id, project, presentation);
           if (!data) return next(createNotFound());
           const enrichedAssets = await enrichProjectAssetsForRender(workflowQueryService, project, data, res.locals.clockFormat);
           return res.status(status).render('projects/assets.njk', {
             appName,
-            ...buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(body)),
+            ...await buildBrowserRenderModel(project, { ...data, assets: enrichedAssets }, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(body)),
             query: {},
             error: null,
             archivedError: null,
@@ -1916,7 +1850,7 @@ export function createAssetsRouter({
         return renderDeleteError(status, describeBatchDeleteError(err), normalizedSelection.ids);
       }
 
-      return res.redirect(buildAssetsRedirectUrl(
+      return res.redirect(await buildAssetsRedirectUrl(
         workflowQueryService,
         id,
         body,
@@ -1926,7 +1860,7 @@ export function createAssetsRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   return router;
 }
@@ -2076,17 +2010,14 @@ function getTagService(req) {
   return service;
 }
 
-function getAssetTagsForViewer(req, assetId) {
-  return getAssetTagService(req)
-    .listAssetTags(assetId)
-    .map((tag) => ({ id: tag.id, displayName: tag.display_name }));
-}
-
-function getAssetTagEditorData(req, asset) {
-  const assetTags = getAssetTagsForViewer(req, asset.id);
+async function getAssetTagEditorData(req, asset) {
+  const [assigned, tags] = await Promise.all([
+    getAssetTagService(req).listAssetTags(asset.id), getTagService(req).listTags(),
+  ]);
+  const assetTags = assigned.map((tag) => ({ id: tag.id, displayName: tag.display_name }));
   return {
     assetTags,
-    assetTagOptions: getTagService(req).listTags().map((tag) => ({
+    assetTagOptions: tags.map((tag) => ({
       value: String(tag.id),
       label: tag.display_name,
     })),
@@ -2102,7 +2033,7 @@ function getAssetTagEditorData(req, asset) {
   };
 }
 
-function getBookPrimaryImageEditorData(req, assetId) {
+async function getBookPrimaryImageEditorData(req, assetId) {
   const bookService = req?.app?.locals?.bookService;
   const bookPrimaryImageService = req?.app?.locals?.bookPrimaryImageService;
   if (!bookService || !bookPrimaryImageService) {
@@ -2113,12 +2044,12 @@ function getBookPrimaryImageEditorData(req, assetId) {
   }
 
   return {
-    bookPrimaryImageOptions: bookService.listBooks().map((book) => ({
+    bookPrimaryImageOptions: (await bookService.listBooks()).map((book) => ({
       id: book.id,
       value: String(book.id),
       label: book.title,
     })),
-    bookPrimaryImageUsages: bookPrimaryImageService.listBooksForAsset(assetId).map((book) => ({
+    bookPrimaryImageUsages: (await bookPrimaryImageService.listBooksForAsset(assetId)).map((book) => ({
       id: book.id,
       title: book.title,
     })),
@@ -2140,14 +2071,14 @@ export async function buildAssetViewerTagFailureRenderModel({
   errors,
   previewProbe,
 } = {}) {
-  const assetTagEditor = getAssetTagEditorData(req, data.asset);
+  const assetTagEditor = await getAssetTagEditorData(req, data.asset);
   const errorMessages = Object.values(errors || {});
   const viewerEligibility = await probePrimaryImageViewerEligibility(data, previewProbe);
 
   return buildAssetViewerRenderModel(data, {
     ...buildPrimaryImageViewerState(
       data,
-      projectPrimaryImageService.getPrimaryImage(data.project.id),
+      await projectPrimaryImageService.getPrimaryImage(data.project.id),
       viewerEligibility,
     ),
     ...assetTagEditor,
@@ -2669,7 +2600,7 @@ async function renderAutoRenameBrowserError({
       pageDefaultsService,
       { projectId },
     );
-    data = buildAssetBrowserPageData(workflowQueryService, projectId, project, presentation);
+    data = await buildAssetBrowserPageData(workflowQueryService, projectId, project, presentation);
     if (data) {
       data = {
         ...data,
@@ -2686,7 +2617,7 @@ async function renderAutoRenameBrowserError({
   try {
     return await res.status(status).render('projects/assets.njk', {
       appName,
-      ...buildBrowserRenderModel(project, data, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(returnContext)),
+      ...await buildBrowserRenderModel(project, data, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(returnContext)),
       query: {},
       error: null,
       archivedError: null,
@@ -2756,8 +2687,8 @@ function handleAutoRenameFailure(err, {
  * @param {object} rawContext
  * @param {object} [extraQuery]
  */
-function buildAssetViewerRedirectUrl(workflowQueryService, projectId, assetId, rawContext, extraQuery = {}) {
-  const query = buildCanonicalContextQuery(workflowQueryService, projectId, rawContext, extraQuery);
+async function buildAssetViewerRedirectUrl(workflowQueryService, projectId, assetId, rawContext, extraQuery = {}) {
+  const query = await buildCanonicalContextQuery(workflowQueryService, projectId, rawContext, extraQuery);
   const search = buildAssetBrowserQueryString(query);
   return search ? `/projects/${projectId}/assets/${assetId}?${search}` : `/projects/${projectId}/assets/${assetId}`;
 }
@@ -2897,6 +2828,9 @@ function sendProjectPrimaryImageJsonFailure(res, err) {
   if (PROJECT_PRIMARY_IMAGE_JSON_REFUSALS.has(code)) {
     return sendPrimaryImageJsonError(res, PRIMARY_IMAGE_ERROR_STATUS[code], code, PRIMARY_IMAGE_ERROR_MESSAGES[code]);
   }
+  if (err instanceof CatalogueChangeError && err.disposition === 'not_performed') {
+    return sendPrimaryImageJsonError(res, err.status, 'PRIMARY_IMAGE_FAILED', err.message);
+  }
   // A database or unexpected error: no detail leaves the server.
   return sendPrimaryImageJsonError(res, 500, 'PRIMARY_IMAGE_FAILED', PRIMARY_IMAGE_JSON_MESSAGES.projectUnknown, 'unknown');
 }
@@ -2918,6 +2852,9 @@ function sendBookPrimaryImageJsonFailure(res, err) {
   }
   if (BOOK_PRIMARY_IMAGE_JSON_REFUSALS.has(code)) {
     return sendPrimaryImageJsonError(res, BOOK_PRIMARY_IMAGE_ERROR_STATUS[code], code, BOOK_PRIMARY_IMAGE_ERROR_MESSAGES[code]);
+  }
+  if (err instanceof CatalogueChangeError && err.disposition === 'not_performed') {
+    return sendPrimaryImageJsonError(res, err.status, 'BOOK_PRIMARY_IMAGE_FAILED', err.message);
   }
   return sendPrimaryImageJsonError(res, 500, 'BOOK_PRIMARY_IMAGE_FAILED', PRIMARY_IMAGE_JSON_MESSAGES.bookUnknown, 'unknown');
 }
@@ -2979,15 +2916,15 @@ async function handlePrimaryImageFailure(err, {
   let primaryImageState;
   let assetTagEditor;
   try {
-    data = workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body);
+    data = await workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body);
     if (data) {
       const viewerEligibility = await probePrimaryImageViewerEligibility(data, previewProbe);
       primaryImageState = buildPrimaryImageViewerState(
         data,
-        projectPrimaryImageService.getPrimaryImage(projectId),
+        await projectPrimaryImageService.getPrimaryImage(projectId),
         viewerEligibility,
       );
-      assetTagEditor = getAssetTagEditorData(req, data.asset);
+      assetTagEditor = await getAssetTagEditorData(req, data.asset);
     }
   } catch (renderErr) {
     return next(renderErr);
@@ -3046,15 +2983,15 @@ async function handleBookPrimaryImageFailure(err, {
   let primaryImageState;
   let assetTagEditor;
   try {
-    data = workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body);
+    data = await workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body);
     if (data) {
       const viewerEligibility = await probePrimaryImageViewerEligibility(data, previewProbe);
       primaryImageState = buildPrimaryImageViewerState(
         data,
-        projectPrimaryImageService.getPrimaryImage(projectId),
+        await projectPrimaryImageService.getPrimaryImage(projectId),
         viewerEligibility,
       );
-      assetTagEditor = getAssetTagEditorData(req, data.asset);
+      assetTagEditor = await getAssetTagEditorData(req, data.asset);
     }
   } catch (renderErr) {
     return next(renderErr);
@@ -3369,8 +3306,8 @@ function sendAssetFileJsonError(res, status, code, message, outcome) {
 
 // A malformed, unknown or foreign identity in the URL. The project is named
 // missing only when it does not exist; otherwise it is the asset.
-function sendAssetFileIdentityRefusal(res, projectService, projectId) {
-  const projectExists = projectId !== null && Boolean(projectService?.findById?.(projectId));
+async function sendAssetFileIdentityRefusal(res, projectService, projectId) {
+  const projectExists = projectId !== null && Boolean(await projectService?.find?.(projectId));
   return projectExists
     ? sendAssetFileJsonError(res, 404, 'ASSET_NOT_FOUND', ASSET_FILE_JSON_MESSAGES.assetMissing, 'refused')
     : sendAssetFileJsonError(res, 404, 'PROJECT_NOT_FOUND', ASSET_FILE_JSON_MESSAGES.projectMissing, 'refused');
@@ -3412,10 +3349,10 @@ function sendAssetFileJsonFailure(res, err, action) {
 // What the service acknowledged: the updated record as its commit left it.
 // The rest of the page (location, preview URLs, filter context) is server
 // rendered, so the page re-reads it with a GET of its own URL.
-function buildAssetFileActionJson(action, projectId, asset, origin, workflowQueryService, rawContext) {
+async function buildAssetFileActionJson(action, projectId, asset, origin, workflowQueryService, rawContext) {
   let viewerUrl = null;
   try {
-    viewerUrl = buildAssetViewerRedirectUrl(workflowQueryService, projectId, asset.id, rawContext);
+    viewerUrl = await buildAssetViewerRedirectUrl(workflowQueryService, projectId, asset.id, rawContext);
   } catch {
     // The change has committed; a context that cannot be normalized now only
     // omits the canonical URL, it never turns the success into an error.
@@ -3476,11 +3413,10 @@ const ASSET_DELETE_JSON_MESSAGES = Object.freeze({
   unknown: 'The deletion could not be confirmed.',
 });
 
-/** 'present' | 'absent' | 'unknown' — a read-only observation of one asset row. */
-function readAssetRecordPresence(db, projectId, assetId) {
+/** 'present' | 'absent' | 'unknown' — a read-only observation of one asset record. */
+async function readAssetRecordPresence(workflowQueryService, projectId, assetId) {
   try {
-    const row = db.prepare('SELECT 1 AS present FROM assets WHERE id = ? AND project_id = ?').get(assetId, projectId);
-    return row ? 'present' : 'absent';
+    return await workflowQueryService.hasProjectAsset(projectId, assetId) ? 'present' : 'absent';
   } catch {
     return 'unknown';
   }
@@ -3489,15 +3425,15 @@ function readAssetRecordPresence(db, projectId, assetId) {
 // The Project Assets destination for a deleted asset, built by the same
 // canonical builder as the native redirect. A context that cannot be built
 // falls back to the bare Project Assets route; it never undoes the outcome.
-function safeAssetsUrl(build, projectId) {
+async function safeAssetsUrl(build, projectId) {
   try {
-    return build();
+    return await build();
   } catch {
     return `/projects/${projectId}/assets`;
   }
 }
 
-function buildAssetDeleteJson(projectId, assetId, result, buildUrl) {
+async function buildAssetDeleteJson(projectId, assetId, result, buildUrl) {
   return {
     status: 'success',
     outcome: 'deleted',
@@ -3507,11 +3443,11 @@ function buildAssetDeleteJson(projectId, assetId, result, buildUrl) {
     assetId,
     deletedAssetIds: Array.isArray(result?.deletedAssetIds) ? result.deletedAssetIds : [assetId],
     cleanup: 'complete',
-    assetsUrl: safeAssetsUrl(buildUrl, projectId),
+    assetsUrl: await safeAssetsUrl(buildUrl, projectId),
   };
 }
 
-function sendAssetDeleteJsonFailure(res, err, {
+async function sendAssetDeleteJsonFailure(res, err, {
   projectId, assetId, record, projectExists, assetsUrl,
 }) {
   const code = err?.code;
@@ -3530,7 +3466,7 @@ function sendAssetDeleteJsonFailure(res, err, {
         assetId,
         cleanup: 'incomplete',
         message: ASSET_DELETE_JSON_MESSAGES.cleanupIncomplete,
-        assetsUrl: safeAssetsUrl(assetsUrl, projectId),
+        assetsUrl: await safeAssetsUrl(assetsUrl, projectId),
       });
     }
     if (record === 'present') {
@@ -3671,11 +3607,11 @@ export async function buildAssetViewerRenderModel(
     assetTags: [],
     assetTagOptions: [],
     selectedAssetTagIds: [],
-    ...getBookPrimaryImageEditorData(req, data.asset.id),
+    ...await getBookPrimaryImageEditorData(req, data.asset.id),
     context: data.context,
     workflowInspection,
     assetEditDialogOpen: req?.query?.edit === '1',
-    assetEditDialogUrl: buildAssetViewerRedirectUrl(
+    assetEditDialogUrl: await buildAssetViewerRedirectUrl(
       workflowQueryService,
       data.project.id,
       data.asset.id,
@@ -3777,15 +3713,15 @@ async function handleAssetActionFailure(err, {
   let primaryImageState;
   let assetTagEditor;
   try {
-    data = workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body);
+    data = await workflowQueryService.getProjectAssetViewer(projectId, assetId, req.body);
     if (data) {
       const viewerEligibility = await probePrimaryImageViewerEligibility(data, previewProbe);
       primaryImageState = buildPrimaryImageViewerState(
         data,
-        projectPrimaryImageService.getPrimaryImage(projectId),
+        await projectPrimaryImageService.getPrimaryImage(projectId),
         viewerEligibility,
       );
-      assetTagEditor = getAssetTagEditorData(req, data.asset);
+      assetTagEditor = await getAssetTagEditorData(req, data.asset);
     }
   } catch (renderErr) {
     return next(renderErr);
@@ -3831,7 +3767,7 @@ async function handleAssetBrowserActionFailure(err, {
   let data;
   try {
     const presentation = resolveAssetBrowserPresentation(req.body, pageDefaultsService, { projectId });
-    data = buildAssetBrowserPageData(workflowQueryService, projectId, project, presentation);
+    data = await buildAssetBrowserPageData(workflowQueryService, projectId, project, presentation);
     if (data) {
       data = {
         ...data,
@@ -3847,7 +3783,7 @@ async function handleAssetBrowserActionFailure(err, {
 
   return res.status(status).render('projects/assets.njk', {
     appName,
-    ...buildBrowserRenderModel(project, data, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
+    ...await buildBrowserRenderModel(project, data, pageDefaultsService, req, workflowQueryService, null, getProjectAssetsInheritedFilterDefaults(req.body)),
     query: {},
     error: null,
     archivedError: null,

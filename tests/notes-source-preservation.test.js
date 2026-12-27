@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EditorState } from '@codemirror/state';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
@@ -604,8 +604,8 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     const authentication = installationAuthentication(appDataRoot);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
-    const book = app.locals.bookService.createBook({ title: 'Source Book' });
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Source Chapter' });
+    const book = shelfOf(app).createBook({ title: 'Source Book' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Source Chapter' });
   });
 
   afterEach(() => {
@@ -613,8 +613,8 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  const createPage = (content, title = 'Source Page') => app.locals.noteService.createNote({ chapterId: chapter.id, title, content });
-  const stored = (note) => app.locals.noteService.getNote(note.id).content;
+  const createPage = (content, title = 'Source Page') => pagesOf(app).createNote({ chapterId: chapter.id, title, content });
+  const stored = (note) => pagesOf(app).getNote(note.id).content;
   const postBody = (note, body, accept = 'application/json') => agent.post(`/notes/${note.id}`)
     .set('Accept', accept).type('form').send(body.toString());
   const editDialogBaselineJson = (html) => html
@@ -641,12 +641,12 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     const response = await postBody(note, payload).expect(200);
     expect(response.body.status).toBe('success');
     expect(escaped(stored(note))).toBe(escaped(source));
-    expect(app.locals.noteService.getNote(note.id).title).toBe('Renamed Page');
+    expect(pagesOf(app).getNote(note.id).title).toBe('Renamed Page');
     // The saved baseline answered is the exact source, for the next save.
     expect(escaped(response.body.values.content)).toBe(escaped(source));
     // The revision of the previous version holds the same exact source.
-    const [revision] = app.locals.noteService.listNoteRevisions(note.id);
-    expect(escaped(app.locals.noteService.getNoteRevision(note.id, revision.id).content)).toBe(escaped(source));
+    const [revision] = pagesOf(app).listNoteRevisions(note.id);
+    expect(escaped(pagesOf(app).getNoteRevision(note.id, revision.id).content)).toBe(escaped(source));
   });
 
   it('an unchanged save with nothing else changed writes no revision', async () => {
@@ -657,7 +657,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     payload.set('_csrf', csrfToken);
     await postBody(note, payload).expect(200);
     expect(escaped(stored(note))).toBe(escaped(source));
-    expect(app.locals.noteService.listNoteRevisions(note.id)).toHaveLength(0);
+    expect(pagesOf(app).listNoteRevisions(note.id)).toHaveLength(0);
   });
 
   it('an intentional edit is stored exactly as sent, with LF, whitespace untouched', async () => {
@@ -712,7 +712,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     expect(response.body.code).toBe('VALIDATION');
     expect(response.body).not.toHaveProperty('values');
     expect(escaped(stored(note))).toBe(escaped(source));
-    expect(app.locals.noteService.listNoteRevisions(note.id)).toHaveLength(0);
+    expect(pagesOf(app).listNoteRevisions(note.id)).toHaveLength(0);
     // The draft and its baseline are as they were.
     expect(escaped(readAuthoritativeMarkdown(page.form))).toBe(escaped(source));
     page.titleInput.value = 'Fixed';
@@ -784,7 +784,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     expect(first.body.has('content')).toBe(false);
     expect(first.submission.contentIncluded).toBe(false);
     // Committed; its answer is dropped. Another client then replaces the body.
-    app.locals.noteService.updateNote(note.id, { title: 'Renamed', content: '\r\nConcurrent edit  \r\n' });
+    pagesOf(app).updateNote(note.id, { title: 'Renamed', content: '\r\nConcurrent edit  \r\n' });
     const read = await readBaseline(note);
     adopt(page, read);
     expect(escaped(readAuthoritativeMarkdown(page.form))).toBe(escaped('\r\nConcurrent edit  \r\n'));
@@ -807,7 +807,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     const page = await mountCodeMirror('old\r\n', { title: 'T' });
     page.titleInput.value = 'Renamed';
     await send(note, page);
-    app.locals.noteService.updateNote(note.id, { title: 'Renamed', content: 'concurrent\r\n' });
+    pagesOf(app).updateNote(note.id, { title: 'Renamed', content: 'concurrent\r\n' });
     // A newer title only: the body is still the saved one, so it is refreshed.
     page.titleInput.value = 'Newer';
     adopt(page, await readBaseline(note));
@@ -815,7 +815,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     expect(escaped(page.editor.getMarkdown())).toBe(escaped('concurrent\n'));
     // Then a body edit before the next read: kept, over a further concurrent body.
     page.editor.type('mine\n');
-    app.locals.noteService.updateNote(note.id, { title: 'Renamed', content: 'again\r\n' });
+    pagesOf(app).updateNote(note.id, { title: 'Renamed', content: 'again\r\n' });
     adopt(page, await readBaseline(note));
     expect(page.editor.getMarkdown()).toBe('mine\n');
     expect(noteDialogIsDirty(page.form, readNoteDialogBaseline(page.form))).toBe(true);
@@ -832,7 +832,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     const submission = describeNoteDialogSubmission(page.form, list);
     expect(submission).toMatchObject({ contentIncluded: true, content: 'old\nnew\nlast' });
     // Aborted before the server: nothing is posted. Another client writes CRLF.
-    app.locals.noteService.updateNote(note.id, { title: 'T', content: 'old\r\nnew\r\nlast' });
+    pagesOf(app).updateNote(note.id, { title: 'T', content: 'old\r\nnew\r\nlast' });
     adopt(page, await readBaseline(note));
     expect(escaped(stored(note))).toBe(escaped('old\r\nnew\r\nlast'));
     expect(noteDialogSubmissionSaved(submission, readNoteDialogBaseline(page.form))).toBe(false);
@@ -881,7 +881,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     page.titleInput.value = 'Sent';
     const first = await send(note, page);
     expect(first.body.has('content')).toBe(false);
-    app.locals.noteService.updateNote(note.id, { content: 'concurrent\r\n' });
+    pagesOf(app).updateNote(note.id, { content: 'concurrent\r\n' });
     // The title is put back to the old saved one while the read is pending.
     page.titleInput.value = 'T';
     adopt(page, await readBaseline(note), { sent: first.submission });
@@ -895,7 +895,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
 
     page.titleInput.value = 'Again';
     const third = await send(note, page);
-    app.locals.noteService.updateNote(note.id, { content: 'other\r\n' });
+    pagesOf(app).updateNote(note.id, { content: 'other\r\n' });
     page.editor.type('concurrent\nmine');
     adopt(page, await readBaseline(note), { sent: third.submission });
     expect(page.editor.getMarkdown()).toBe('concurrent\nmine');
@@ -914,7 +914,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     const submission = describeNoteDialogSubmission(page.form, list);
     // Aborted before the server; another client writes the equivalent source.
     unconfirmed(page, submission);
-    app.locals.noteService.updateNote(note.id, { title: 'T', content: concurrent });
+    pagesOf(app).updateNote(note.id, { title: 'T', content: concurrent });
     adopt(page, await readBaseline(note), { sent: submission });
     expect(noteDialogSubmissionSaved(submission, readNoteDialogBaseline(page.form))).toBe(false);
     const editor = page.form.__creatorCrateNotesEditor;
@@ -973,8 +973,8 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     expect(retry.response.status).toBe(200);
     expect(escaped(stored(note))).toBe(escaped('old\n'));
     // The committed lost write is kept as a revision.
-    const revisions = app.locals.noteService.listNoteRevisions(note.id);
-    expect(revisions.map((revision) => app.locals.noteService.getNoteRevision(note.id, revision.id).content))
+    const revisions = pagesOf(app).listNoteRevisions(note.id);
+    expect(revisions.map((revision) => pagesOf(app).getNoteRevision(note.id, revision.id).content))
       .toContain('old\nsent');
     confirmed(page, retry);
     expect(editor.bodyUnresolved()).toBe(false);
@@ -1087,7 +1087,7 @@ describe('WP02 POST /notes/:id persists exact source through the real HTTP path'
     expect(first.body.has('content')).toBe(false);
     unconfirmed(page, first.submission);
     expect(page.form.__creatorCrateNotesEditor.bodyUnresolved()).toBe(false);
-    app.locals.noteService.updateNote(note.id, { content: 'concurrent\r\n' });
+    pagesOf(app).updateNote(note.id, { content: 'concurrent\r\n' });
     const retry = await send(note, page);
     expect(retry.body.has('content')).toBe(false);
     expect(escaped(stored(note))).toBe(escaped('concurrent\r\n'));

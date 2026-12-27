@@ -55,9 +55,6 @@ export function createProcessingRecoveryGateRepository(db, {
   const heldRows = new Map();
 
   return {
-    markRecoveryRequired(projectId) {
-      appMeta.setValue(projectKey(projectId), JSON.stringify({ version: 1, since: now().toISOString() }));
-    },
     // Any row, even an unreadable one, keeps the project gated.
     isRecoveryRequired(projectId) {
       const value = appMeta.getValue(projectKey(projectId));

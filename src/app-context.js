@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { managedUploadTracker, beginReplacementMaintenance } from './services/managed-upload-tracker.js';
 import { createApp } from './app.js';
-import { closeDatabase } from './db.js';
+import { closeDatabase, databaseGeneration } from './db.js';
 import { createProjectOperationCoordinator } from './services/project-operation-coordinator.js';
 import { createProcessingJobService } from './services/processing-job-service.js';
 import { createProcessingConcurrencyService } from './services/processing-concurrency-service.js';
 import { createApplicationLogger } from './services/application-logger.js';
+import { createLoggingClient } from './native/logging-client.js';
+import { createNotificationClient } from './native/notification-client.js';
 import { createReleaseNotificationRuntime } from './services/release-notification-runtime.js';
 import { createComicRuntime } from './services/comic-runtime.js';
 import { requireCoreAuthentication } from './auth/native-authority.js';
@@ -80,14 +82,19 @@ export function createApplicationContext(
   // stray same-named key in `opts` can never shadow the shared instance
   // with an independent one — exactly like onDatabaseReplaced below.
   const projectOperationCoordinator = createProjectOperationCoordinator();
-  // This logger deliberately outlives an individual app graph. createApp
-  // rebinds its repository to the candidate database before that graph is
-  // published, so surviving services never write through a closed connection.
+  // This logger deliberately outlives an individual app graph. It serves one
+  // database at a time, which this context alone names (`bind`): the initial
+  // one here, a replacement as its graph is built, and the previous one again
+  // if that fails. A graph rebuilt over the same database keeps the binding,
+  // and with it the day its retention was last attempted. What it asks of
+  // CreatorCrate Core goes through a client of its own, given to nothing else.
   const applicationLogger = activeAppOpts.applicationLogger || createApplicationLogger({
+    client: createLoggingClient({ connection: activeAppOpts.nativeConnection }),
     persistDebug: activeAppOpts.persistDebugLogs,
     console: activeAppOpts.applicationLogConsole,
-    now: activeAppOpts.applicationLogNow,
   });
+  applicationLogger.bind?.(databaseGeneration(initialDb));
+  applicationLogger.prune?.();
   // Processing jobs outlive a single app build: database and auth-context
   // reconstruction must keep routing to this same lifecycle service and logger.
   const processingJobService = createProcessingJobService({ projectOperationCoordinator, applicationLogger });
@@ -103,19 +110,16 @@ export function createApplicationContext(
     || createComicRuntime({ preparation: false });
 
   // Release-notification runtime: transport configuration, the four channel
-  // lanes, Send Test, and scheduled cycles live for the whole process. Its
-  // database-bound collaborators are always resolved from the currently
-  // published graph, never cached, so a live restore cannot leave it holding
-  // the previous database's core or recent-result store.
+  // lanes, Send Test, and scheduled cycles live for the whole process. What it
+  // asks of CreatorCrate Core goes through a client of its own over the
+  // process's connection, which is given to nothing else: a graph gets only the
+  // channels' status and their tests (`settings`).
   let current = null;
   const releaseNotificationRuntime = activeAppOpts.releaseNotificationRuntime
     || createReleaseNotificationRuntime({
       transportConfig: activeAppOpts.releaseNotifications,
+      client: createNotificationClient({ connection: activeAppOpts.nativeConnection }),
       applicationLogger,
-      getServices: () => ({
-        releaseNotificationService: current?.app.locals?.releaseNotificationService,
-        recentResultService: current?.app.locals?.releaseNotificationRecentResultService,
-      }),
     });
 
   function assertNoActiveProcessingJobs() {
@@ -142,7 +146,11 @@ export function createApplicationContext(
   // whichever graph serves it.
   const admittedWork = createAdmittedRequestWork();
 
-  function buildApp(db, opts, applicationLogRepository = opts.applicationLogRepository) {
+  // Of each maintenance that replaces the database, how its owner alone
+  // records an event while it lasts.
+  const maintenanceRecorders = new WeakMap();
+
+  function buildApp(db, opts) {
     const app = appFactory(
       { appName, db, projectsRoot, previewRoot },
       {
@@ -154,27 +162,29 @@ export function createApplicationContext(
         projectOperationCoordinator,
         processingJobService,
         processingConcurrencyService,
-        releaseNotificationRuntime,
+        releaseNotificationChannels: releaseNotificationRuntime.settings,
         comicRuntime,
         startGeneratedImageRebuild: false,
         applicationLogger,
-        ...(applicationLogRepository ? { applicationLogRepository } : {}),
         assertNoActiveProcessingJobs,
+        superseded: () => current !== null && current.app !== published,
         beginReplacement: () => beginReplacement(db, app),
-        beginReplacementAfterRebuild: () => beginReplacementAfterRebuild(db, app),
+        beginReplacementAfterRebuild: () => beginReplacementAfterRebuild(db, app, { replacesDatabase: true }),
         onDatabaseReplaced: replaceDatabase,
+        /**
+         * Appends one event to the log of the database then served, for the
+         * `owner` of the maintenance that replaced it, while it holds it.
+         * Resolves with whether the event was committed.
+         */
+        recordUnderMaintenance: async (owner, event) => (await maintenanceRecorders.get(owner)?.(event)) ?? false,
       }
     );
-    return trackAdmittedHandlers(app);
+    const published = trackAdmittedHandlers(app);
+    return published;
   }
 
   const initialApp = buildApp(initialDb, activeAppOpts);
-  let applicationLogRepository = initialApp.locals?.applicationLogRepository
-    || applicationLogger.getRepository?.()
-    || null;
   current = { db: initialDb, app: initialApp };
-  // Establish current destination identities before any delivery can begin.
-  releaseNotificationRuntime.reconcile();
   // PM-1C1: project ownership adoption is prepared first (lifecycle record)
   // and its background pass signalled before any other background work, so
   // existing unbound projects start binding right after migrations. The
@@ -198,15 +208,20 @@ export function createApplicationContext(
   // Background generated-image work (rebuild runner and publication
   // lifecycle runner), project ownership adoption of one graph, and release
   // notification admission (scheduled cycles, Send Test, lane work), paused
-  // together for replacement. Releasing the notification pause reconciles
-  // destinations against whichever graph is then current.
+  // together for replacement. The first notification cycle after its pause
+  // settles changed destinations in the database then served.
   // F2: the graph's comic media service joins the same pause. It refuses new
   // comic reads and preparations of that graph and cancels its queued and
   // running ones; waitForIdle() settles only when their admission slots,
   // descriptors, decoder workers and rendition children are released, so the
   // shared comic runtime never holds work that could reach a retired database.
-  function pauseGeneratedImageWork(app) {
+  // A pause for another database joins the application's log: its events are
+  // dropped, never told to the next database, but for what the maintenance's
+  // owner itself records.
+  function pauseGeneratedImageWork(app, { replacesDatabase }) {
+    const logging = replacesDatabase ? applicationLogger.pauseForMaintenance?.() : null;
     const pauses = [
+      logging,
       app.locals?.generatedImageRebuildService?.pauseForMaintenance(),
       app.locals?.generatedImagePublicationLifecycle?.pauseForMaintenance(),
       app.locals?.projectOwnershipAdoption?.pauseForMaintenance(),
@@ -215,6 +230,7 @@ export function createApplicationContext(
       releaseNotificationRuntime.pauseForMaintenance(),
     ].filter(Boolean);
     return {
+      record: logging?.record,
       waitForIdle: () => Promise.all(pauses.map((pause) => pause.waitForIdle())),
       release: () => { for (const pause of pauses) pause.release(); },
     };
@@ -242,32 +258,44 @@ export function createApplicationContext(
     }
   }
 
+  // Likewise for notifications: a claim, a send or its settlement under way
+  // belongs to the database as it is, and only the path that waits may replace
+  // it.
+  function assertNoActiveNotificationWork() {
+    if (!releaseNotificationRuntime.isIdle()) {
+      throw new Error('Cannot replace the application context while release notification work is active.');
+    }
+  }
+
   function beginReplacement(db = current.db, app = current.app) {
     const graph = current;
     assertNoActiveComicOperations(app);
-    const pause = pauseGeneratedImageWork(app);
+    assertNoActiveNotificationWork();
+    const pause = pauseGeneratedImageWork(app, { replacesDatabase: true });
     try {
-      return beginReplacementMaintenance(
-        db, () => current === graph && current.db === db && current.app === app,
-        assertNoActiveProcessingJobs, graph,
-        () => { pause.release(); resumeGeneratedImageWork(); },
-      );
+      return maintenanceOver(graph, db, app, pause);
     } catch (error) {
       pause.release();
       throw error;
     }
   }
 
-  async function beginReplacementAfterRebuild(db = current.db, app = current.app) {
+  function maintenanceOver(graph, db, app, pause) {
+    const owner = beginReplacementMaintenance(
+      db, () => current === graph && current.db === db && current.app === app,
+      assertNoActiveProcessingJobs, graph,
+      () => { pause.release(); resumeGeneratedImageWork(); },
+    );
+    if (pause.record) maintenanceRecorders.set(owner, pause.record);
+    return owner;
+  }
+
+  async function beginReplacementAfterRebuild(db = current.db, app = current.app, { replacesDatabase = false } = {}) {
     const graph = current;
-    const pause = pauseGeneratedImageWork(app);
+    const pause = pauseGeneratedImageWork(app, { replacesDatabase });
     try {
       await pause.waitForIdle();
-      return beginReplacementMaintenance(
-        db, () => current === graph && current.db === db && current.app === app,
-        assertNoActiveProcessingJobs, graph,
-        () => { pause.release(); resumeGeneratedImageWork(); },
-      );
+      return maintenanceOver(graph, db, app, pause);
     } catch (error) {
       pause.release();
       throw error;
@@ -289,15 +317,14 @@ export function createApplicationContext(
    */
   function replaceDatabase(newDb, maintenanceOwner) {
     let owner = maintenanceOwner;
-    const previousLoggerRepository = applicationLogRepository || applicationLogger.getRepository?.();
-    const { applicationLogRepository: _previousApplicationLogRepository, ...replacementAppOpts } = activeAppOpts;
+    let unbind;
     let newApp;
-    let replacementApplicationLogRepository;
     try {
       owner ??= beginReplacement();
       managedUploadTracker.assertMaintenanceOwner(owner, current.db, current);
       assertNoActiveProcessingJobs();
-      newApp = buildApp(newDb, replacementAppOpts);
+      unbind = applicationLogger.bind?.(databaseGeneration(newDb));
+      newApp = buildApp(newDb, activeAppOpts);
       // A restored database carries its own ownership rows and adoption
       // record; one that predates PM-1C1 starts the one-time pass, which
       // adopts (never replaces) markers already on disk.
@@ -307,20 +334,14 @@ export function createApplicationContext(
       // A restored database arrives with its publication index already reset
       // and marked for regeneration by the native worker, never for import.
       newApp.locals?.generatedImagePublicationLifecycle?.prepare();
-      replacementApplicationLogRepository = newApp.locals?.applicationLogRepository
-        || applicationLogger.getRepository?.()
-        || null;
     } catch (err) {
-      if (previousLoggerRepository) {
-        applicationLogger.rebindRepository(previousLoggerRepository);
-      }
+      unbind?.();
       if (newDb !== current.db) {
         try { closeDatabase(newDb); } catch { /* best-effort */ }
       }
       if (!maintenanceOwner && current.db.open) owner?.release();
       throw err;
     }
-    applicationLogRepository = replacementApplicationLogRepository;
     current.app.locals?.projectOwnershipAdoption?.stop();
     current.app.locals?.legacyManifestCleanup?.stop();
     current.app.locals?.generatedImageRebuildService?.stop();
@@ -353,21 +374,12 @@ export function createApplicationContext(
   function replaceAuthentication(changes, maintenanceOwner) {
     managedUploadTracker.assertMaintenanceOwner(maintenanceOwner, current.db, current);
     assertNoActiveProcessingJobs();
-    const previousLoggerRepository = applicationLogger.getRepository?.();
     const candidateOpts = { ...activeAppOpts, ...changes };
-    let newApp;
-    try {
-      newApp = buildApp(current.db, candidateOpts, applicationLogRepository);
-      newApp.locals?.projectOwnershipAdoption?.prepare();
-      newApp.locals?.legacyManifestCleanup?.prepare();
-      newApp.locals?.generatedImageRebuildService?.recover({ restartAutomatic: false });
-      newApp.locals?.generatedImagePublicationLifecycle?.prepare();
-    } catch (err) {
-      if (previousLoggerRepository) {
-        applicationLogger.rebindRepository(previousLoggerRepository);
-      }
-      throw err;
-    }
+    const newApp = buildApp(current.db, candidateOpts);
+    newApp.locals?.projectOwnershipAdoption?.prepare();
+    newApp.locals?.legacyManifestCleanup?.prepare();
+    newApp.locals?.generatedImageRebuildService?.recover({ restartAutomatic: false });
+    newApp.locals?.generatedImagePublicationLifecycle?.prepare();
     activeAppOpts = candidateOpts;
     current.app.locals?.projectOwnershipAdoption?.stop();
     current.app.locals?.legacyManifestCleanup?.stop();

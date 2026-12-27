@@ -316,6 +316,35 @@ fn a_fresh_database_receives_every_migration_its_generation_and_the_candidate_sc
     assert_eq!(markers(&database), recorded, "no marker is applied or rewritten again");
 }
 
+/// As a database of an earlier release, or a Backup of one, is completed.
+#[test]
+fn the_reference_data_is_established_once_and_where_it_is_missing() {
+    let scratch = Scratch::new();
+    let database = scratch.path.join("reference.sqlite");
+    let presets = |database: &Path| -> i64 {
+        plain(database).query_row("SELECT COUNT(*) FROM processing_presets WHERE system_key IS NOT NULL", [], |row| row.get(0)).unwrap()
+    };
+    initialize_all(&database, &migrations_dir()).unwrap();
+    assert_eq!(presets(&database), 9);
+    plain(&database).execute_batch("DELETE FROM processing_presets").unwrap();
+    initialize_all(&database, &migrations_dir()).unwrap();
+    assert_eq!(presets(&database), 0, "deleted ones stay deleted");
+    plain(&database).execute_batch("DELETE FROM app_meta WHERE key = 'processing_presets.seed_version_2'").unwrap();
+    let again = initialize_all(&database, &migrations_dir()).unwrap();
+    assert!(again.applied.is_empty());
+    assert_eq!(presets(&database), 9);
+
+    plain(&database)
+        .execute_batch(
+            "DELETE FROM app_meta WHERE key = 'processing_presets.seed_version_2';
+             CREATE TRIGGER broken BEFORE UPDATE ON processing_presets BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        )
+        .unwrap();
+    let refused = initialize_all(&database, &migrations_dir()).unwrap_err();
+    assert_eq!(refused.stage(), "reference", "{refused}");
+    assert!(refused.sqlite().is_some());
+}
+
 #[test]
 fn a_missing_database_is_created_only_when_authorized() {
     let scratch = Scratch::new();

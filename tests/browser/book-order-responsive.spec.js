@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -21,14 +21,14 @@ test('Book hierarchy dialog has narrow, distinct and precise responsive drag fee
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({
+    const book = shelfOf(app).createBook({
       title: 'A long Book title with ordinary words and UnbrokenBookSegment0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ',
     });
     const chapters = [];
     const chapterPages = [];
     const rootPages = [];
     for (let chapterIndex = 0; chapterIndex < 5; chapterIndex += 1) {
-      const chapter = app.locals.chapterService.createChapter({
+      const chapter = shelfOf(app).createChapter({
         bookId: book.id,
         title: `Chapter ${chapterIndex + 1} with a long title and UnbrokenChapterSegment0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ${chapterIndex}`,
       });
@@ -36,7 +36,7 @@ test('Book hierarchy dialog has narrow, distinct and precise responsive drag fee
       const pages = [];
       if (chapterIndex !== 2) {
         for (let pageIndex = 0; pageIndex < 3; pageIndex += 1) {
-          pages.push(app.locals.noteService.createNote({
+          pages.push(pagesOf(app).createNote({
             chapterId: chapter.id,
             title: `Page ${pageIndex + 1} with a long title and UnbrokenPageSegment0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ${chapterIndex}${pageIndex}`,
           }));
@@ -44,14 +44,14 @@ test('Book hierarchy dialog has narrow, distinct and precise responsive drag fee
       }
       chapterPages.push(pages);
       if (chapterIndex < 4) {
-        rootPages.push(app.locals.noteService.createNote({
+        rootPages.push(pagesOf(app).createNote({
           bookId: book.id,
           title: `Root Page ${chapterIndex + 1} with a long title and UnbrokenRootSegment0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ${chapterIndex}`,
         }));
       }
     }
     const emptyChapter = chapters[2];
-    const loadedHierarchy = app.locals.noteService.getBookHierarchy(book.id);
+    const loadedHierarchy = pagesOf(app).getBookHierarchy(book.id);
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -267,7 +267,7 @@ test('Book hierarchy dialog has narrow, distinct and precise responsive drag fee
     const payload = JSON.parse(new URLSearchParams(posts[0].postData()).get('hierarchy'));
     expect(payload.expected).toEqual(loadedHierarchy);
     expect(payload.target).toEqual(submittedTarget);
-    expect(app.locals.noteService.getBookHierarchy(book.id)).toEqual(submittedTarget);
+    expect(pagesOf(app).getBookHierarchy(book.id)).toEqual(submittedTarget);
     expect(errors).toEqual([]);
     expect(failedRequests).toEqual([]);
   } finally {

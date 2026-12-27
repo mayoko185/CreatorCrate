@@ -4,8 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
+import { loggerOver, loggerTo } from './helpers/application-logs.js';
 import { closeDatabase } from '../src/db.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -293,8 +292,8 @@ describe('processing job service', () => {
   });
 
   it('keeps the failed state authoritative when logging throws and uses central logger sanitization', async () => {
-    const repository = { insert: vi.fn() };
-    const applicationLogger = createApplicationLogger({ repository });
+    const insert = vi.fn();
+    const applicationLogger = loggerTo(insert);
     const service = createProcessingJobService({ applicationLogger, projectOperationCoordinator: createProjectOperationCoordinator() });
     const jobId = service.enqueue({
       projectId: 1,
@@ -305,7 +304,7 @@ describe('processing job service', () => {
 
     await settle();
     expect(service.getJob(jobId)).toMatchObject({ state: 'failed', error: { code: 'PROCESSING_FAILED' } });
-    const failed = repository.insert.mock.calls.map(([entry]) => entry).find((entry) => entry.event === 'processing.job.failed');
+    const failed = insert.mock.calls.map(([entry]) => entry).find((entry) => entry.event === 'processing.job.failed');
     expect(failed).toMatchObject({
       level: 'error',
       correlationId: jobId,
@@ -326,7 +325,7 @@ describe('processing job service', () => {
   it('persists requestedCount while redacting request-body data through the real logger and repository', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-job-log-'));
     const db = openTestDatabase(path.join(directory, 'logs.db'));
-    const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
+    const applicationLogger = loggerOver(db);
     const service = createProcessingJobService({ applicationLogger, projectOperationCoordinator: createProjectOperationCoordinator() });
 
     try {

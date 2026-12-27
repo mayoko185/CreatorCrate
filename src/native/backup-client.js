@@ -6,43 +6,46 @@
  * prunes or restores a Backup, and there is no other implementation to fall
  * back to.
  *
- * Creation and deletion change the managed directory: each is one phased
+ * Creation, deletion and explicit verification are each one phased
  * `database_backup` job, submitted and authorized under the calling web
  * request's own authority and CSRF evidence, delivered without any project
  * coordination (it excludes nothing of any project), and followed to its
- * retained outcome. Listing and validation only read: they are the worker's
- * `backup_list` and `backup_validate` reads, authorized from the request's
- * own session evidence as the `GET` pages that show them. Nothing is listed
- * or validated as a whole inventory (L4-WP3-D04): the Settings table reads one
- * bounded keyset page and validates only its Backups, a selected Backup is
- * found by its own validity read, and the overview's counts are aggregated
- * page by page holding only the current page and the counts. Each Backup is
- * validated by its own read, so no read holds a read thread for more than
- * one Backup.
+ * retained outcome. Listing and inspection only read: they are the worker's
+ * `backup_list` and `backup_inspect` reads, authorized from the request's
+ * own session evidence as the `GET` pages that show them.
+ *
+ * No read validates a Backup. Each reports what the worker's session last
+ * established (`verification`), and only `verifyBackup` establishes it, for
+ * one Backup, because someone asked. A `verified` Backup was valid when its
+ * check ended; later corruption of its file is not detected by anything shown
+ * here, and a Restore validates its own copy completely whatever is shown.
+ *
+ * Nothing is listed as a whole inventory (L4-WP3-D04): the Settings table and
+ * the overview each take one bounded listing read, whose counts already cover
+ * every managed Backup, and a selected Backup is found by its own inspection.
  *
  * Every failure tells what it established: a job the worker never authorized
  * did nothing; once authorized, only its retained outcome tells what it did,
  * and a lost or missing outcome is reported as unconfirmed, never as failed.
  */
 import { nativeJobChannel } from './job-delivery.js';
+import { isVerifyOutcome } from './worker-protocol.js';
 import { isManagedBackupFilename } from '../storage/backup-storage.js';
 
 export const BACKUP_JOB_KIND = 'database_backup';
 export const BACKUP_JOB_GRANT = 'database-backup';
-// The worker's page limit (backup::PAGE_LIMIT).
-const PAGE_LIMIT = 100;
-// Backups one Settings table page lists and validates (L4-WP3-D04): the
-// default retention (10) fits one page, and one table request validates at
-// most this many Backups, one read at a time, within the worker's page
-// limit and the Backup read share.
+// Backups one Settings table page lists (L4-WP3-D04): the default retention
+// (10) fits one page, within the worker's page limit (backup::PAGE_LIMIT).
 export const BACKUP_TABLE_PAGE_SIZE = 20;
 const POLL_MS = 20;
 
 /**
  * A Backup operation that did not establish its success.
- * `disposition`: `not_performed` (nothing was created or deleted),
- * `refused` or `not_found` (a deletion that removed nothing) or `uncertain`
- * (what it did is unknown). Its message is internal; Settings shows only its
+ * `disposition`: `not_performed` (nothing was created, deleted or verified),
+ * `refused` or `not_found` (a deletion that removed nothing, or a
+ * verification of nothing that is a Backup), `busy` (a verification refused
+ * for one already running), `unavailable` (a verification that could not tell
+ * whether the Backup is valid) or `uncertain` (what it did is unknown). Its message is internal; Settings shows only its
  * own curated notices.
  */
 export class NativeBackupError extends Error {
@@ -155,6 +158,35 @@ export function createNativeBackupService({ connection = null, channel: given = 
   }
 
   /**
+   * Validates the managed Backup `filename` completely, now. Resolves once
+   * the worker established whether it is valid: `{ filename, status, completedAt,
+   * errors }`, `status` being `verified`, or `failed` for the reasons in
+   * `errors`. The worker runs one such verification at a time and refuses
+   * another at once.
+   */
+  async function verifyBackup(filename) {
+    if (typeof filename !== 'string' || filename === '') {
+      throw new NativeBackupError('refused', 'A Backup verification names its file.');
+    }
+    const summary = await deliver({ operation: 'verify', filename });
+    if (!isVerifyOutcome(summary, filename)) {
+      throw new NativeBackupError('uncertain', 'The native Backup verification reported no usable outcome.', { outcome: summary });
+    }
+    switch (summary.outcome) {
+      case 'verified':
+      case 'failed':
+        return { filename: summary.filename, status: summary.outcome, completedAt: summary.completed_at, errors: [...summary.errors] };
+      case 'not_found': throw new NativeBackupError('not_found', 'The Backup was not found.', { outcome: summary });
+      case 'unavailable': throw new NativeBackupError('unavailable', 'Whether the Backup is valid could not be established.', { outcome: summary });
+      case 'refused': throw new NativeBackupError(
+        ['busy', 'already_verifying'].includes(summary.refusal) ? 'busy' : 'refused',
+        'The Backup verification was refused.', { outcome: summary },
+      );
+      default: throw new NativeBackupError('not_performed', `The Backup was not verified (${summary.outcome}).`, { outcome: summary });
+    }
+  }
+
+  /**
    * The worker's Restore operations, each one phased Backup job
    * under the calling request's own authority, resolving with its retained
    * outcome summary (`outcome`, `refusal`, `token`, `generation`, ...) as
@@ -200,6 +232,10 @@ export function createNativeBackupService({ connection = null, channel: given = 
     return { filename: entry.filename, createdAt: entry.created_at, sizeBytes: entry.size_bytes };
   }
 
+  function verificationOf(verification) {
+    return { status: verification.status, completedAt: verification.completed_at };
+  }
+
   // A listing cursor as the worker answers it, as Settings carries it.
   function cursorOf(key) {
     return key === null ? null : { filename: key.name, modifiedMs: key.modified_ms };
@@ -214,88 +250,66 @@ export function createNativeBackupService({ connection = null, channel: given = 
     return channelOf().read('backup_list', { limit, after: keyOf(after), before: keyOf(before) }, { pollMs, consume: (result) => result });
   }
 
-  async function validityOf(filename) {
-    return channelOf().read('backup_validate', { filename }, { pollMs, consume: (result) => result });
-  }
-
   /**
    * One page of the Settings Backup table (L4-WP3-D04): at most
    * `BACKUP_TABLE_PAGE_SIZE` managed Backups, newest first, the newest older
-   * than `after`, the oldest newer than `before`, or the newest of all, each
-   * validated by its own read. Resolves with `{ backups: [{ filename,
-   * createdAt, sizeBytes, valid }], total, newer, older, next, previous }`:
-   * `total` every managed Backup, `newer` and `older` those on either side of
-   * the page, `next` and `previous` the cursors (`{ filename, modifiedMs }`)
-   * of the older and newer pages, or null. The cursors come from the
-   * worker's page, so a Backup that vanished before its validation (dropped
-   * from `backups`) never shifts the next page. Nothing beyond the page is
-   * held; a listing or validation that could not be served rejects.
+   * than `after`, the oldest newer than `before`, or the newest of all.
+   * Resolves with `{ backups: [{ filename, createdAt, sizeBytes, verification:
+   * { status, completedAt } }], total, newer, older, next, previous,
+   * verificationCounts }`: `total` every managed Backup, `verificationCounts`
+   * how many of them have each status, `newer` and `older` those on either
+   * side of the page, `next` and `previous` the cursors (`{ filename,
+   * modifiedMs }`) of the older and newer pages, or null. A listing that could
+   * not be served rejects.
    */
   async function listBackupPage({ after = null, before = null } = {}) {
     const page = await listPage(BACKUP_TABLE_PAGE_SIZE, { after, before });
-    const backups = [];
-    for (const entry of page.entries) {
-      const validity = await validityOf(entry.filename);
-      if (validity.state === 'absent') continue;
-      backups.push({ ...metadataOf(entry), valid: validity.state === 'valid' });
-    }
     return {
-      backups,
+      backups: page.entries.map((entry) => ({ ...metadataOf(entry), verification: verificationOf(entry.verification) })),
       total: page.total,
       newer: page.newer,
       older: page.older,
       next: cursorOf(page.next),
       previous: cursorOf(page.previous),
+      verificationCounts: { ...page.verification_counts },
     };
   }
 
   /**
-   * The Settings overview's counts over every managed Backup (L4-WP3-D04):
-   * `{ count, invalidCount, latest }`, `latest` the newest Backup's
-   * `{ filename, createdAt, sizeBytes }` or null. The inventory is read page
-   * by page and each Backup validated by its own read, one at a time; only
-   * the current page and the counts are held, never the inventory. A Backup
-   * that vanished before its validation is not counted; one created after
-   * the first page is not seen (no inventory snapshot is claimed). A page or
-   * validation that could not be served rejects, so partial counts are never
-   * reported as complete.
+   * The Settings overview over every managed Backup (L4-WP3-D04): `{ count,
+   * verificationCounts, latest }`, `latest` the newest Backup's `{ filename,
+   * createdAt, sizeBytes }` or null. One listing read counts the whole
+   * inventory in its one pass, so the counts describe the same Backups; one
+   * that could not be served rejects, so partial counts are never reported.
    */
   async function summarizeBackups() {
-    let count = 0;
-    let invalidCount = 0;
-    let latest = null;
-    let after = null;
-    for (;;) {
-      const page = await listPage(PAGE_LIMIT, { after });
-      for (const entry of page.entries) {
-        const validity = await validityOf(entry.filename);
-        if (validity.state === 'absent') continue;
-        count += 1;
-        if (validity.state !== 'valid') invalidCount += 1;
-        if (latest === null) latest = metadataOf(entry);
-      }
-      if (page.next === null) return { count, invalidCount, latest };
-      after = cursorOf(page.next);
-    }
+    const page = await listPage(1);
+    return {
+      count: page.total,
+      verificationCounts: { ...page.verification_counts },
+      latest: page.entries.length > 0 ? metadataOf(page.entries[0]) : null,
+    };
   }
 
   /**
-   * The managed Backup `filename` with its validity, or null when it is not
-   * a Backup the listing presents: found by its own validity read, never by
+   * The managed Backup `filename` with what is known of its validity
+   * (`verification`: `{ status, completedAt, errors }`), or null when it is not
+   * a Backup the listing presents: found by its own inspection, never by
    * listing the others (L4-WP3-D04). A name outside the managed shape is no
    * managed Backup, so it is not found, without asking the worker, which
    * refuses such a name.
    */
   async function findBackup(filename) {
     if (typeof filename !== 'string' || !isManagedBackupFilename(filename)) return null;
-    const validity = await validityOf(filename);
-    if (validity.state === 'absent' || validity.entry === null) return null;
-    return { ...metadataOf(validity.entry), valid: validity.state === 'valid' };
+    const { entry, verification } = await channelOf().read('backup_inspect', { filename }, { pollMs, consume: (result) => result });
+    if (entry === null) return null;
+    return { ...metadataOf(entry), verification: { ...verificationOf(verification), errors: [...verification.errors] } };
   }
 
   return Object.freeze({
     createBackup,
     deleteBackup,
+    verifyBackup,
     prepareRestore,
     installRestore,
     settleRestore,

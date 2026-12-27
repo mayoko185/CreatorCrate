@@ -2,20 +2,14 @@
 // asset_category_default_creation_operations): the stable result identity of
 // keyed Settings Tag and Default Asset category creations. Additive: an
 // upgrade changes no existing Tag or category and adds no identity rows; rows
-// are constrained, immutable and follow their entity, and the readers trust
-// only the pairing.
+// are constrained, immutable and follow their entity. CreatorCrate Core alone
+// writes and reads them (persistence/creation/tests.rs).
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createAssetCategoryDefaultCreationIdentityRecorder,
-  createAssetCategoryDefaultCreationResultReader,
-  createTagCreationIdentityRecorder,
-  createTagCreationResultReader,
-} from '../src/data/settings-creation-identity.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -65,48 +59,40 @@ describe('migration 055 — Settings Tag and Default Asset category creation ide
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('constrains, freezes and cascades Tag identity rows; the reader trusts only the pairing', () => {
+  it('constrains, freezes and cascades Tag identity rows', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const insertTag = db.prepare('INSERT INTO tags (display_name, normalized_name) VALUES (?, ?) RETURNING id');
     const a = insertTag.get('A', 'a').id;
     const b = insertTag.get('B', 'b').id;
-    const recorder = createTagCreationIdentityRecorder(db);
-    const reader = createTagCreationResultReader(db);
+    const recorder = {
+      record: (tagId, operationId) => db.prepare('INSERT INTO tag_creation_operations (tag_id, operation_id) VALUES (?, ?)').run(tagId, operationId),
+    };
     recorder.record(a, OP);
     expect(() => recorder.record(b, OP)).toThrow(/UNIQUE/);
     expect(() => recorder.record(a, OP2)).toThrow(/UNIQUE|PRIMARY/);
-    expect(() => recorder.record(0, OP2)).toThrow(/invalid/);
-    expect(() => recorder.record(b, 'XYZ')).toThrow(/invalid/);
     expect(() => recorder.record(9999, OP2)).toThrow(/FOREIGN KEY/);
     const insert = db.prepare('INSERT INTO tag_creation_operations (tag_id, operation_id) VALUES (?, ?)');
     expect(() => insert.run(b, 'A'.repeat(32))).toThrow(/CHECK/);
     expect(() => insert.run('x', OP2)).toThrow(/CHECK|datatype|mismatch/);
     expect(() => db.prepare('UPDATE tag_creation_operations SET operation_id = ? WHERE tag_id = ?').run(OP2, a)).toThrow(/immutable/);
-    expect(reader.findCreatedTag(a, OP)).toEqual({ id: a, display_name: 'A' });
-    expect(reader.findCreatedTag(a, OP2)).toBeUndefined();
-    expect(reader.findCreatedTag(b, OP)).toBeUndefined();
     db.prepare('DELETE FROM tags WHERE id = ?').run(a);
     expect(db.prepare('SELECT COUNT(*) FROM tag_creation_operations').pluck().get()).toBe(0);
-    expect(reader.findCreatedTag(a, OP)).toBeUndefined();
   });
 
-  it('constrains, freezes and cascades category identity rows; the reader trusts only the pairing', () => {
+  it('constrains, freezes and cascades category identity rows', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const insertCategory = db.prepare(`
       INSERT INTO asset_category_defaults (display_name, directory_slug, display_order) VALUES (?, ?, 500) RETURNING id
     `);
     const a = insertCategory.get('A', 'id072b-a').id;
     const b = insertCategory.get('B', 'id072b-b').id;
-    const recorder = createAssetCategoryDefaultCreationIdentityRecorder(db);
-    const reader = createAssetCategoryDefaultCreationResultReader(db);
-    recorder.record(a, OP);
-    expect(() => recorder.record(b, OP)).toThrow(/UNIQUE/);
-    expect(() => recorder.record(-1, OP2)).toThrow(/invalid/);
-    expect(() => recorder.record(9999, OP2)).toThrow(/FOREIGN KEY/);
+    const insert = db.prepare('INSERT INTO asset_category_default_creation_operations (category_id, operation_id) VALUES (?, ?)');
+    insert.run(a, OP);
+    expect(() => insert.run(b, OP)).toThrow(/UNIQUE/);
+    expect(() => insert.run(b, 'A'.repeat(32))).toThrow(/CHECK/);
+    expect(() => insert.run(9999, OP2)).toThrow(/FOREIGN KEY/);
     expect(() => db.prepare('UPDATE asset_category_default_creation_operations SET category_id = ? WHERE category_id = ?').run(b, a))
       .toThrow(/immutable/);
-    expect(reader.findCreatedCategory(a, OP)).toEqual({ id: a, display_name: 'A', directory_slug: 'id072b-a', enabled: 1 });
-    expect(reader.findCreatedCategory(a, OP2)).toBeUndefined();
     db.prepare('DELETE FROM asset_category_defaults WHERE id = ?').run(a);
     expect(db.prepare('SELECT COUNT(*) FROM asset_category_default_creation_operations').pluck().get()).toBe(0);
   });

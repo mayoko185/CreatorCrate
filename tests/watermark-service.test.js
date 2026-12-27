@@ -8,6 +8,7 @@ import { closeDatabase } from '../src/db.js';
 import { createWatermarkRepository } from '../src/data/watermark-repository.js';
 import { createWatermarkService, WatermarkServiceError } from '../src/services/watermark-service.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingConfigurationOf } from './helpers/processing-configuration.js';
 
 async function png({ width = 20, height = 10, alpha = 1 } = {}) {
   return sharp({
@@ -32,7 +33,7 @@ describe('managed Watermark service', () => {
     storageRoot = path.join(tmpDir, 'watermarks');
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createWatermarkRepository(db);
-    service = createWatermarkService({ repository, storageRoot });
+    service = createWatermarkService({ repository, storageRoot, ...processingConfigurationOf(db) });
   });
 
   afterEach(() => {
@@ -55,15 +56,25 @@ describe('managed Watermark service', () => {
     expect(stored.sha256).toBe(createHash('sha256').update(fs.readFileSync(filePath)).digest('hex'));
     // Migration-014 rows without a filesystem source path remain preserved
     // for historical provenance but are not global source candidates.
-    expect(service.listWatermarks()).toEqual([]);
+    expect(await service.listWatermarks()).toEqual([]);
+    expect(await service.getWatermark(watermark.id)).toEqual(watermark);
     expect(service.resolveForProcessing(watermark.id).watermark).toEqual(watermark);
   });
 
   it('renames without changing storage identity, then replaces bytes under the same stable ID', async () => {
     const created = await service.createWatermark({ displayName: 'Original', pngBytes: await png() });
     const before = repository.findById(created.id);
-    const renamed = service.renameWatermark(created.id, 'Renamed');
+    const renamed = await service.renameWatermark(created.id, ' Renamed ');
     expect(renamed).toMatchObject({ id: created.id, displayName: 'Renamed' });
+    await service.createWatermark({ displayName: 'Other', pngBytes: await png() });
+    await expect(service.renameWatermark(created.id, 'OTHER')).rejects.toMatchObject({
+      name: 'WatermarkServiceError', code: 'WATERMARK_NAME_CONFLICT', message: 'A Watermark with that display name already exists.',
+    });
+    await expect(service.renameWatermark(created.id, '')).rejects.toMatchObject({ code: 'INVALID_WATERMARK_NAME' });
+    await expect(service.renameWatermark(created.id, 5)).rejects.toMatchObject({ code: 'INVALID_WATERMARK_NAME' });
+    await expect(service.renameWatermark(99, 'X')).rejects.toMatchObject({ code: 'WATERMARK_NOT_FOUND' });
+    await expect(service.getWatermark(99)).rejects.toMatchObject({ code: 'WATERMARK_NOT_FOUND' });
+    await expect(service.getWatermark('1')).rejects.toMatchObject({ code: 'INVALID_WATERMARK_ID' });
     expect(repository.findById(created.id).storage_key).toBe(before.storage_key);
 
     const replaced = await service.replaceWatermark(created.id, { pngBytes: await png({ width: 11, height: 7 }) });
@@ -104,7 +115,7 @@ describe('managed Watermark service', () => {
   it('nulls generated asset and artifact provenance without deleting historical outputs', async () => {
     const watermark = await service.createWatermark({ displayName: 'Historical', pngBytes: await png() });
     const projectId = Number(db.prepare(`
-      INSERT INTO projects (title, slug, status) VALUES ('Watermark history', 'watermark-history', 'tbd')
+      INSERT INTO projects (title, slug, status, project_type) VALUES ('Watermark history', 'watermark-history', 'tbd', 'images')
     `).run().lastInsertRowid);
     const assetId = Number(db.prepare(`
       INSERT INTO assets (project_id, relative_path, filename, generated_watermark_id)

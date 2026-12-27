@@ -31,7 +31,7 @@
 //! - `auth_begin` with `"operation": "authorize"` (NAA-WP5-C) resolves one
 //!   web request's own authority from its own evidence: inputs `session`
 //!   and `visitor` (its cookies) and `csrf` (its submitted token), each a
-//!   string or absent; members `"action"` (the one protected request type
+//!   string or absent, or for a helper's action its capability as `session`; members `"action"` (the one protected request type
 //!   it may admit) and that request's target (`"target_job"`,
 //!   `"target_submission"`, `"target_kind"`, `"target_project"`,
 //!   `"target_result_session"`, as the action requires); and, for a keyed
@@ -1793,32 +1793,36 @@ impl<'a> Message<'a> {
         // An issuance's target members are refused for every other action,
         // never ignored.
         let issuance_members = [&self.operation_type, &self.target_scope, &self.target_issuance, &self.target_operation];
-        if !action.issues_creation() && issuance_members.iter().any(|member| !matches!(member, Member::Absent)) {
+        let owned = action.owned_creation();
+        if owned.is_none() && issuance_members.iter().any(|member| !matches!(member, Member::Absent)) {
             return Err(malformed(format!("a \"{}\" authorization names no creation issuance", action.name())));
         }
-        if action.issues_creation() {
-            let recovery = matches!(action, Action::CreationRecover | Action::CreationResume);
-            let exclusive = match (recovery, self.text(&self.target_issuance)) {
-                (false, Some("ordinary")) => false,
-                (false, Some("exclusive")) => true,
-                (true, None) => false,
+        if let Some(owned) = owned {
+            let exclusive = match (owned.issuance, self.text(&self.target_issuance)) {
+                (true, Some("ordinary")) => false,
+                (true, Some("exclusive")) => true,
+                (false, None) if matches!(self.target_issuance, Member::Absent) => false,
                 _ => {
                     return Err(malformed(format!(
                         "a \"{}\" authorization names {}",
                         action.name(),
-                        if recovery { "no \"target_issuance\"" } else { "its \"target_issuance\": \"ordinary\" or \"exclusive\"" }
+                        if owned.issuance { "its \"target_issuance\": \"ordinary\" or \"exclusive\"" } else { "no \"target_issuance\"" }
                     )));
                 }
             };
-            let operation = match (recovery, &self.target_operation) {
+            let operation = match (owned.operation, &self.target_operation) {
                 (true, member) => Some(self.required(member, "target_operation")?),
                 (false, Member::Absent) => None,
                 (false, _) => return Err(malformed(format!("a \"{}\" authorization names no \"target_operation\"", action.name()))),
             };
             return Ok(Target::Creation {
-                submission: self
-                    .identity(&self.target_submission)
-                    .ok_or_else(|| malformed(format!("a \"{}\" authorization names its \"target_submission\"", action.name())))?,
+                submission: match (owned.submitted, &self.target_submission) {
+                    (true, member) => Some(self.identity(member).ok_or_else(|| {
+                        malformed(format!("a \"{}\" authorization names its \"target_submission\"", action.name()))
+                    })?),
+                    (false, Member::Absent) => None,
+                    (false, _) => return Err(malformed(format!("a \"{}\" authorization names no \"target_submission\"", action.name()))),
+                },
                 operation_type: self.required(&self.operation_type, "operation_type")?,
                 scope: self.required(&self.target_scope, "target_scope")?,
                 exclusive,
@@ -1826,10 +1830,10 @@ impl<'a> Message<'a> {
             });
         }
         Ok(match action {
-            Action::JobSubmit => Target::Submission {
+            Action::JobSubmit | Action::HelperChange => Target::Submission {
                 submission: self
                     .identity(&self.target_submission)
-                    .ok_or_else(|| malformed("a \"job_submit\" authorization names its \"target_submission\""))?,
+                    .ok_or_else(|| malformed(format!("a \"{}\" authorization names its \"target_submission\"", action.name())))?,
                 kind: optional_text(&self.target_kind)?,
                 project: optional_text(&self.target_project)?,
             },
@@ -1841,11 +1845,34 @@ impl<'a> Message<'a> {
                     .and_then(owners::parse_decimal)
                     .ok_or_else(|| malformed("a result's authorization names its \"target_result_session\" as a canonical decimal string"))?,
             },
-            Action::RecoveryView | Action::RecoveryObligations | Action::BackupList | Action::BackupValidate => Target::None,
+            Action::RecoveryView | Action::RecoveryObligations | Action::BackupList | Action::BackupInspect => Target::None,
             Action::RecoveryResult if matches!(self.target_job, Member::Absent) => Target::None,
             Action::RecoveryResult => Target::Job(job()?),
-            Action::CreationIssue | Action::CreationPrepare | Action::CreationRecover | Action::CreationResume => {
-                unreachable!("an issuance's target is named above")
+            Action::CatalogueProjects
+            | Action::CatalogueAssets
+            | Action::CatalogueLibrary
+            | Action::CatalogueRelease
+            | Action::CataloguePicker
+            | Action::CatalogueTags
+            | Action::CatalogueOptions
+            | Action::CatalogueSettings
+            | Action::CatalogueProcessing
+            | Action::CatalogueBooks
+            | Action::CatalogueNotes
+            | Action::CatalogueBookExport
+            | Action::CatalogueReleases
+            | Action::HelperRead => Target::Catalogue {
+                read: self.required(&self.target_kind, "target_kind")?,
+                subject: optional_text(&self.target_project)?,
+            },
+            Action::CreationIssue
+            | Action::CreationPrepare
+            | Action::CreationRecover
+            | Action::CreationResume
+            | Action::CreationStatus
+            | Action::CreationList
+            | Action::CreationClose => {
+                unreachable!("an owned creation's target is named above")
             }
         })
     }

@@ -20,7 +20,7 @@ import { installationAuthentication } from './helpers/native-authentication-doub
 import { openTestDatabase } from './helpers/database.js';
 
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
+const T0 = Date.now();
 const URL_PATH = '/processing/presets';
 
 const CONFIGS = Object.freeze({
@@ -83,8 +83,8 @@ describe('ID-07.2e Save as preset creation', () => {
   const body = (operationType = 'convert', displayName = 'My preset', config = CONFIGS[operationType]) => ({ operationType, displayName, config });
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
   const deletePreset = (id) => agent.post(`${URL_PATH}/${id}/delete`).set('X-CSRF-Token', csrf).send({});
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.2e injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.2e injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id072e-http-'));
@@ -298,6 +298,35 @@ describe('ID-07.2e Save as preset creation', () => {
       expect(replay.body).toMatchObject({ preset: { id: first.body.preset.id }, creation: { replayed: true } });
     }
     expect(graph().presets).toHaveLength(1);
+  });
+
+  it('settings Core cannot take or the authority cannot bind are refused before admission', async () => {
+    const nested = (depth) => { let value = {}; for (let at = 1; at < depth; at += 1) value = { a: value }; return value; };
+    const refused = async (config) => {
+      const op = await issue('convert');
+      const text = typeof config === 'string' ? config : JSON.stringify(config);
+      const res = await send(op.ticket, `{"operationType":"convert","displayName":"Odd","config":${text}}`);
+      expect(opRow(op.operationId).state).toBe(res.body.creation.disposition === 'input-invalid' ? 'issued' : 'rejected');
+      return res.body;
+    };
+    expect(await refused(nested(65))).toMatchObject({ code: 'CREATION_INPUT_INVALID', errors: { config: 'Preset settings are nested too deeply.' } });
+    // Nested as deeply as Core reads, it is the preset rule's to refuse.
+    expect(await refused(nested(64))).toMatchObject({ creation: { disposition: 'rejected', outcomeCode: 'PRESET_INVALID' } });
+    // Each number is written with 21 digits: over what can be fingerprinted.
+    expect(await refused(`{"a":[${Array(15_000).fill('1e20').join(',')}]}`))
+      .toMatchObject({ code: 'CREATION_INPUT_INVALID', errors: { config: 'Preset settings are too large.' } });
+    expect(graph().presets).toEqual([]);
+  });
+
+  it('keeps an unpaired surrogate and every number exactly as submitted', async () => {
+    const op = await issue('workflow-prompt');
+    const text = '{"operationType":"workflow-prompt","displayName":"Exact","config":{"positive":[{"type":"remove","text":"\\ud800 \\u00e9 \\ud83d\\ude00"}]}}';
+    const saved = await send(op.ticket, text).expect(201);
+    expect(saved.body.preset.config.positive[0].text).toBe('\ud800 é \ud83d\ude00');
+    const watermark = await issue('watermark');
+    const config = { ...CONFIGS.watermark, scale: 1e-7, windowAspect: 22935929738152.062 };
+    expect((await send(watermark.ticket, body('watermark', 'Numbers', config)).expect(201)).body.preset.config).toMatchObject({ scale: 1e-7, windowAspect: 22935929738152.062 });
+    expect(JSON.parse(graph().presets.at(-1).config_json)).toMatchObject({ scale: 1e-7, windowAspect: 22935929738152.062 });
   });
 
   it('malformed input admits nothing; unkeyed requests are answered 428 and write nothing', async () => {

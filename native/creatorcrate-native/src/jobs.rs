@@ -1347,6 +1347,23 @@ pub type CreationBinding = crate::authentication::admission::CreationBinding;
 #[cfg(not(target_os = "linux"))]
 pub type CreationBinding = ();
 
+/// The owner of the Pages the authorizing request deleted, as its authority
+/// derived it.
+#[cfg(target_os = "linux")]
+pub type DeletedPagesOwner = crate::authentication::security::PageUndoOwnerKey;
+#[cfg(not(target_os = "linux"))]
+pub type DeletedPagesOwner = ();
+
+/// What the authorizing request's own authority says of a specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Nothing,
+    /// It is a keyed creation, exactly this one.
+    Creation(CreationBinding),
+    /// Whose deleted Pages it may be about.
+    DeletedPages(DeletedPagesOwner),
+}
+
 /// How a gated job's specification was accepted (NAA-WP5-C). The page that
 /// authorizes execution is the specification's actual acceptance, so its
 /// request's own authority is admitted there, not at the job's submission.
@@ -1356,9 +1373,8 @@ pub enum SpecificationAuthority {
     /// request-bound authority exists (the dormant compositions).
     #[default]
     Unbound,
-    /// Under the authorizing request's own admitted authority, with the
-    /// binding of the keyed creation it carried, if any.
-    Authorized { creation: Option<CreationBinding> },
+    /// Under the authorizing request's own admitted authority.
+    Authorized(Bound),
 }
 
 impl Eq for Specification {}
@@ -1521,8 +1537,9 @@ pub enum ProceedError {
     /// The storage for the declared specification could not be allocated.
     Unavailable { declared: usize },
     /// A keyed creation's binding (NAA-WP5-C-C1, F04) authorizes only the
-    /// specification of a category catalogue job: never another
-    /// continuation, synchronous body or legacy job.
+    /// specification of a job that takes keyed creations (a category
+    /// catalogue job or a catalogue change): never another continuation,
+    /// synchronous body or legacy job.
     CreationMisplaced,
 }
 
@@ -6459,8 +6476,8 @@ impl Engine {
         }
         #[cfg(target_os = "linux")]
         if authorize
-            && matches!(admission, SpecificationAuthority::Authorized { creation: Some(_) })
-            && !matches!(&job.step, Some(Suspension::Gated(continuation)) if continuation.kind() == crate::category::management::KIND)
+            && matches!(admission, SpecificationAuthority::Authorized(Bound::Creation(_)))
+            && !matches!(&job.step, Some(Suspension::Gated(continuation)) if [crate::category::management::KIND, crate::changes::KIND].contains(&continuation.kind()))
         {
             return Err(ProceedError::CreationMisplaced);
         }

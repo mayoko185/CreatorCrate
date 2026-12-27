@@ -36,9 +36,11 @@ import {
   readProjectOwnershipMarker,
   serializeProjectOwnershipMarker,
 } from '../src/storage/project-ownership-marker.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { snapshotTree } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
+import { duringCompetingWrite } from './helpers/write-lock.js';
 
 function projectInput(title) {
   return {
@@ -76,7 +78,7 @@ describe('PM-1C1 project ownership adoption', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
     coordinator = createProjectOperationCoordinator();
@@ -170,7 +172,7 @@ describe('PM-1C1 project ownership adoption', () => {
       assetCategoryService,
       projectOperationCoordinator: coordinator,
       previewCategorySettingsService: createPreviewCategorySettingsService({
-        appMetaRepository: createAppMetaRepository(db),
+        settings: createAppMetaRepository(db),
         assetCategoryService,
       }),
       projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
@@ -296,7 +298,7 @@ describe('PM-1C1 project ownership adoption', () => {
 
     it('includes archived projects and ignores directories with no DB project', async () => {
       const project = legacyProject('Alpha');
-      projectService.archive(project.id);
+      archiveProjectRecord(db, project.id);
       const orphan = path.join(projectsRoot, '000999-orphan');
       fs.mkdirSync(orphan);
       fs.writeFileSync(path.join(orphan, MANIFEST_FILENAME), '{}');
@@ -588,6 +590,43 @@ describe('PM-1C1 project ownership adoption', () => {
       const adoption = await startup({ batchSize: 1 });
       for (const project of projects) expectBoundToMarker(project);
       expect(adoption.readiness()).toMatchObject({ initialPassComplete: true });
+    });
+  });
+
+  // ── another process writing the same database ─────────────────────────
+
+  describe('while another process writes the database', () => {
+    const during = (operation) => duringCompetingWrite(db.name, operation);
+
+    it('initialize waits for the other write and starts the pass', async () => {
+      legacyProject('Alpha');
+      expect(await during(() => adoptionRepository.initialize()))
+        .toMatchObject({ value: { phase: 'running', cursor: 0 }, waited: true });
+      expect(adoptionRepository.get()).toMatchObject({ phase: 'running', cursor: 0 });
+    });
+
+    it('commitStep waits for the other write and advances the cursor', async () => {
+      const project = legacyProject('Alpha');
+      adoptionRepository.initialize();
+      const classification = { status: 'retryable', reason: 'inspection-failed' };
+      expect(await during(() => adoptionRepository.commitStep(project.id, 'retryable', classification)))
+        .toMatchObject({ value: { cursor: project.id, counts: { retryable: 1 } }, waited: true });
+      expect(adoptionRepository.getClassification(project.id)).toMatchObject(classification);
+    });
+
+    it('complete waits for the other write and completes the pass', async () => {
+      adoptionRepository.initialize();
+      expect(await during(() => adoptionRepository.complete()))
+        .toMatchObject({ value: { phase: 'completed' }, waited: true });
+      expect(adoptionRepository.isInitialPassComplete()).toBe(true);
+    });
+
+    it('a new installation completes its pass at once and reports no failure', async () => {
+      const adoption = createAdoption();
+      adoption.prepare();
+      await during(() => { adoption.signal(); return adoption.waitForIdle(); });
+      expect(logs.map((entry) => entry.event)).toEqual(['projects.ownership.adoption_pass_completed']);
+      expect(timers).toEqual([]);
     });
   });
 

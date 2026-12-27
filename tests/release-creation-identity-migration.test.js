@@ -8,9 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createReleaseCreationIdentityRecorder, createReleaseCreationResultReader,
-} from '../src/data/release-creation-identity.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -62,22 +59,17 @@ describe('migration 051 — release creation identity', () => {
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('constrains, freezes and cascades identity rows; the reader trusts only the pairing', () => {
+  it('constrains, freezes and cascades identity rows', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
-    const { project, ids: [first, second] } = seedReleases();
-    const recorder = createReleaseCreationIdentityRecorder(db);
-    const reader = createReleaseCreationResultReader(db);
-    recorder.record(first, OP);
-    expect(() => recorder.record(second, OP)).toThrow(/UNIQUE/);
-    expect(() => recorder.record(second, 'XYZ')).toThrow(/invalid/);
+    const { ids: [first, second] } = seedReleases();
+    const record = db.prepare('INSERT INTO release_creation_operations (release_id, operation_id) VALUES (?, ?)');
+    record.run(first, OP);
+    expect(() => record.run(second, OP)).toThrow(/UNIQUE/);
+    expect(() => record.run(second, 'XYZ')).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO release_creation_operations (release_id, operation_id) VALUES (?, ?)').run(second, 'A'.repeat(32))).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO release_creation_operations (release_id, operation_id) VALUES (?, ?)').run(9999, 'cd'.repeat(16))).toThrow(/FOREIGN KEY/);
     expect(() => db.prepare('UPDATE release_creation_operations SET operation_id = ? WHERE release_id = ?').run('ef'.repeat(16), first)).toThrow(/immutable/);
-    expect(reader.findCreatedRelease(first, OP)).toEqual({ id: first, project_id: project, title: 'R1' });
-    expect(reader.findCreatedRelease(second, OP)).toBeUndefined();
     db.prepare('DELETE FROM releases WHERE id = ?').run(first);
     expect(db.prepare('SELECT COUNT(*) FROM release_creation_operations').pluck().get()).toBe(0);
-    db.prepare("INSERT INTO releases (id, project_id, title) VALUES (?, ?, 'Reused')").run(first, project);
-    expect(reader.findCreatedRelease(first, OP)).toBeUndefined();
   });
 });

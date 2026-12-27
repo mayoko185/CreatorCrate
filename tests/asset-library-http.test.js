@@ -5,15 +5,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { openDatabase, closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
-import { createWorkflowQueryService } from '../src/services/workflow-query-service.js';
+import { createWorkflowQueryService } from './helpers/workflow-queries.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { extractCsrfToken } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { archiveProjectRecord, catalogueRecords } from './helpers/catalogue-records.js';
+import { categoryDefaultsOf, pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
 
 function projectInput(title, overrides = {}) {
   return {
@@ -50,7 +53,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);
-    tagRepository = createTagRepository(db);
+    tagRepository = catalogueRecords(db);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot });
   });
 
@@ -64,7 +67,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
   }
 
   function createCategory({ displayName, directorySlug, displayOrder = 0, enabled = true }) {
-    return assetCategoryRepository.addDefault({
+    return categoryDefaultsOf(db).addDefault({
       displayName,
       directorySlug,
       displayOrder,
@@ -99,9 +102,9 @@ describe('cross-project Asset Viewer HTTP route', () => {
     });
   }
 
-  function installAssetLibraryPageSpy() {
-    const projectOptionCatalogueService = app.locals.projectOptionCatalogueService;
+  function installAssetLibraryPageSpy(projectOptionCatalogueService = createTestProjectOptionCatalogueService(db)) {
     const workflowQueryService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
     });
@@ -145,14 +148,13 @@ describe('cross-project Asset Viewer HTTP route', () => {
     // fallback Grid is omitted from the canonical destination.
     ['/asset-viewer?resetFilters=1&view=grid', 302, '/asset-viewer'],
   ])('reuses the first page when neutral defaults leave the effective query unchanged: %s', async (url, status, location) => {
-    const catalogueService = app.locals.projectOptionCatalogueService;
-    const statusCatalogue = vi.spyOn(catalogueService, 'getStatusCatalogue');
-    const projectTypeCatalogue = vi.spyOn(catalogueService, 'getProjectTypeCatalogue');
+    const catalogueService = createTestProjectOptionCatalogueService(db);
+    const catalogues = vi.spyOn(catalogueService, 'getCatalogues');
     writeAssetViewerDefaults({
       category: 'all', tag: 'all', extension: 'all', presence: 'all',
     });
 
-    const { getAssetLibraryPage, observedInputs } = installAssetLibraryPageSpy();
+    const { getAssetLibraryPage, observedInputs } = installAssetLibraryPageSpy(catalogueService);
 
     const response = await request(app).get(url).expect(status);
 
@@ -162,17 +164,17 @@ describe('cross-project Asset Viewer HTTP route', () => {
     expect(observedInputs[0]).toMatchObject({
       categories: [], tags: [], extensions: [], presence: 'all', pageSize: 25,
     });
-    expect(statusCatalogue).toHaveBeenCalledTimes(1);
-    expect(projectTypeCatalogue).toHaveBeenCalledTimes(1);
+    expect(catalogues).toHaveBeenCalledTimes(1);
   });
 
   it('reuses one Project option presentation for an invalid native Defaults POST and reloads it next request', async () => {
-    const catalogueService = app.locals.projectOptionCatalogueService;
-    const status = catalogueService.addOption('status', {
+    const records = catalogueRecords(db);
+    const catalogueService = createTestProjectOptionCatalogueService(db);
+    const status = records.addOption('status', {
       name: 'Defaults Review',
       color: '#123456',
     });
-    const projectType = catalogueService.addOption('projectType', {
+    const projectType = records.addOption('projectType', {
       name: 'Defaults Illustration',
       color: '#654321',
     });
@@ -187,6 +189,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
     tagRepository.assignToAsset(asset.id, secondTag.id);
 
     const workflowQueryService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService: catalogueService,
     });
@@ -195,8 +198,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
       'buildAssetLibraryProjectOptionPresentation',
     );
     const getAssetLibraryPage = vi.spyOn(workflowQueryService, 'getAssetLibraryPage');
-    const statusCatalogue = vi.spyOn(catalogueService, 'getStatusCatalogue');
-    const projectTypeCatalogue = vi.spyOn(catalogueService, 'getProjectTypeCatalogue');
+    const catalogues = vi.spyOn(catalogueService, 'getCatalogues');
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       projectOptionCatalogueService: catalogueService,
       workflowQueryService,
@@ -219,8 +221,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
       }))
       .expect(422);
 
-    expect(statusCatalogue).toHaveBeenCalledTimes(1);
-    expect(projectTypeCatalogue).toHaveBeenCalledTimes(1);
+    expect(catalogues).toHaveBeenCalledTimes(1);
     expect(buildProjectOptionPresentation).toHaveBeenCalledTimes(1);
     expect(getAssetLibraryPage).toHaveBeenCalledTimes(2);
     const pagePresentations = getAssetLibraryPage.mock.calls
@@ -239,25 +240,25 @@ describe('cross-project Asset Viewer HTTP route', () => {
     expect(invalid.text).toContain('--project-badge-bg: #654321;');
     expect(invalid.text).toContain('>Defaults Illustration</span>');
 
-    catalogueService.updateOptionColor('status', { value: status.value, color: '#ABCDEF' });
-    catalogueService.updateOptionColor('projectType', { value: projectType.value, color: '#FEDCBA' });
+    records.updateOptionColor('status', { value: status.value, color: '#ABCDEF' });
+    records.updateOptionColor('projectType', { value: projectType.value, color: '#FEDCBA' });
     const fresh = await request(app).get('/asset-viewer?sort=modified').expect(200);
 
     expect(fresh.text).toContain('--project-badge-bg: #ABCDEF;');
     expect(fresh.text).toContain('--project-badge-bg: #FEDCBA;');
     expect(fresh.text).not.toContain('--project-badge-bg: #123456;');
     expect(fresh.text).not.toContain('--project-badge-bg: #654321;');
-    expect(statusCatalogue).toHaveBeenCalledTimes(2);
-    expect(projectTypeCatalogue).toHaveBeenCalledTimes(2);
+    expect(catalogues).toHaveBeenCalledTimes(2);
   });
 
   it('keeps rich Project badges current across separate explicit-filter requests', async () => {
+    const records = catalogueRecords(db);
     const catalogueService = app.locals.projectOptionCatalogueService;
-    const status = catalogueService.addOption('status', {
+    const status = records.addOption('status', {
       name: 'HTTP Bespoke Review',
       color: '#123456',
     });
-    const projectType = catalogueService.addOption('projectType', {
+    const projectType = records.addOption('projectType', {
       name: 'HTTP Sequential Art',
       color: '#654321',
     });
@@ -266,8 +267,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
       projectType: projectType.value,
     }));
     createAsset(project.id, 'catalogue.png');
-    const statusCatalogue = vi.spyOn(catalogueService, 'getStatusCatalogue');
-    const projectTypeCatalogue = vi.spyOn(catalogueService, 'getProjectTypeCatalogue');
+    const catalogues = vi.spyOn(catalogueService, 'getCatalogues');
 
     const first = await request(app).get('/asset-viewer?sort=modified').expect(200);
     expect(first.text).toContain('--project-badge-bg: #123456;');
@@ -275,16 +275,15 @@ describe('cross-project Asset Viewer HTTP route', () => {
     expect(first.text).toContain('--project-badge-bg: #654321;');
     expect(first.text).toContain('>HTTP Sequential Art</span>');
 
-    catalogueService.updateOptionColor('status', { value: status.value, color: '#ABCDEF' });
-    catalogueService.updateOptionColor('projectType', { value: projectType.value, color: '#FEDCBA' });
+    records.updateOptionColor('status', { value: status.value, color: '#ABCDEF' });
+    records.updateOptionColor('projectType', { value: projectType.value, color: '#FEDCBA' });
 
     const second = await request(app).get('/asset-viewer?sort=modified').expect(200);
     expect(second.text).toContain('--project-badge-bg: #ABCDEF;');
     expect(second.text).toContain('--project-badge-bg: #FEDCBA;');
     expect(second.text).not.toContain('--project-badge-bg: #123456;');
     expect(second.text).not.toContain('--project-badge-bg: #654321;');
-    expect(statusCatalogue).toHaveBeenCalledTimes(2);
-    expect(projectTypeCatalogue).toHaveBeenCalledTimes(2);
+    expect(catalogues).toHaveBeenCalledTimes(2);
   });
 
   function markMissing(projectId) {
@@ -303,7 +302,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
   // WP9a F6: every Save / Reset defaults carries the generation it was prepared
   // from, as the rendered form's hidden field does. Read at send time.
   function withDefaultsGeneration(body) {
-    const generation = String(app.locals.pageDefaultsService.getMutationGeneration('assetViewer'));
+    const generation = String(pageDefaultsOf(db).getMutationGeneration('assetViewer'));
     if (typeof body === 'string') return `${body}${body ? '&' : ''}defaultsGeneration=${generation}`;
     return { ...body, defaultsGeneration: generation };
   }
@@ -444,7 +443,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
     const alpha = createProject('Alpha Project');
     const beta = createProject('Beta Project');
     const archived = createProject('Archived Project');
-    projectRepository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
     const alphaSource = assignCategory(alpha.id, { displayName: 'Source', directorySlug: 'source' });
     const betaSource = assignCategory(beta.id, { displayName: 'Source', directorySlug: 'source' });
 
@@ -708,7 +707,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
     }
 
     const deleted = tagRepository.create({ displayName: 'Deleted Filter Tag', normalizedName: 'deleted-filter-secret' });
-    tagRepository.deleteById(deleted.id);
+    tagRepository.deleteTag(deleted.id);
     const redirect = await request(app)
       .get(`/asset-viewer?tag=${deleted.id}&search=keep`)
       .expect(302);
@@ -1984,8 +1983,8 @@ describe('cross-project Asset Viewer HTTP route', () => {
       writePageDefault('calendar', 'weekStart', 'sunday');
       writePageDefault('logs', 'pageSize', '100');
       writePageDefault('projectAssets', 'view', 'list');
-      app.locals.pageDefaultsService.saveProjectDefault('projectAssets', 'sort', 'size', undefined, { projectId: alpha.id });
-      app.locals.nsfwFilterSettingsService.setEnabled(true);
+      pageDefaultsOf(db).saveProjectDefault('projectAssets', 'sort', 'size', undefined, { projectId: alpha.id });
+      catalogueRecords(db).setNsfwFilter(true);
       const assetViewerKeys = new Set(NINE.map((field) => PAGE_DEFAULT_DEFINITIONS.assetViewer[field].key));
       const unrelatedBefore = appMetaRows().filter((row) => !assetViewerKeys.has(row.key));
       const projectRowsBefore = db.prepare('SELECT * FROM project_page_defaults ORDER BY 1, 2, 3').all();
@@ -2019,7 +2018,7 @@ describe('cross-project Asset Viewer HTTP route', () => {
       expect(appMetaRows().find((row) => row.key === generationKey)).toEqual({ key: generationKey, value: '1' });
       expect(response.body.authority.generation).toBe(1);
       expect(db.prepare('SELECT * FROM project_page_defaults ORDER BY 1, 2, 3').all()).toEqual(projectRowsBefore);
-      expect(app.locals.nsfwFilterSettingsService.isEnabled()).toBe(true);
+      expect(savedSettingsOf(db).isEnabled()).toBe(true);
 
       const refreshed = await request(app).get(response.body.refreshUrl).expect(200);
       const authority = authorityFrom(refreshed.text);
@@ -2310,23 +2309,17 @@ describe('cross-project Asset Viewer HTTP route', () => {
         writeAssetViewerDefaults({ view: 'list' });
         const generation = (await readAuthority()).generation;
         const before = appMetaRows();
-        const service = app.locals.pageDefaultsService;
-        const originalSave = service.saveDefault;
-        let calls = 0;
-        service.saveDefault = (...args) => {
-          calls += 1;
-          if (calls === 5) throw new Error('disk full');
-          return originalSave(...args);
-        };
+        db.exec(`CREATE TRIGGER forced_write_failure BEFORE INSERT ON app_meta WHEN NEW.key = 'page_defaults.asset_viewer.page_size'
+          BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
         const failedSave = await deliverSave(saveBody(nineFor(tag), generation, 'op-rollback')).expect(500);
-        service.saveDefault = originalSave;
+        db.exec('DROP TRIGGER forced_write_failure');
         expect(failedSave.body.operation).toMatchObject({ id: 'op-rollback', result: 'failed', committed: false });
         expect(appMetaRows()).toEqual(before);
 
-        const originalReset = service.resetGlobalPageDefaults;
-        service.resetGlobalPageDefaults = () => { throw new Error('locked'); };
+        db.exec(`CREATE TRIGGER forced_reset_failure BEFORE DELETE ON app_meta
+          BEGIN SELECT RAISE(ABORT, 'locked'); END`);
         const failedReset = await deliverReset(resetBody(generation, 'op-reset-rollback')).expect(500);
-        service.resetGlobalPageDefaults = originalReset;
+        db.exec('DROP TRIGGER forced_reset_failure');
         expect(failedReset.body.operation).toMatchObject({ id: 'op-reset-rollback', result: 'failed', committed: false });
         expect(appMetaRows()).toEqual(before);
 

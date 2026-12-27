@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 test('WP6A whole-card reorder, controls, isolation, reconciliation and reinitialization', async ({ page }) => {
   page.setDefaultTimeout(10_000);
@@ -33,8 +34,8 @@ test('WP6A whole-card reorder, controls, isolation, reconciliation and reinitial
     const order = kind => cards(kind).evaluateAll(nodes => nodes.map(node => node.dataset.projectOptionValue));
     const live = kind => region(kind).locator('[data-project-option-reorder-live]');
     const read = kind => (kind === 'status'
-      ? app.locals.projectOptionCatalogueService.getStatusCatalogue()
-      : app.locals.projectOptionCatalogueService.getProjectTypeCatalogue()).map(option => option.value);
+      ? catalogueRecords(db).getStatusCatalogue()
+      : catalogueRecords(db).getProjectTypeCatalogue()).map(option => option.value);
     const settled = async kind => {
       await expect(region(kind).locator('[data-project-option-list]')).not.toHaveAttribute('aria-busy', 'true');
       await expect.poll(() => order(kind)).toEqual(read(kind));
@@ -213,7 +214,7 @@ test('WP6A whole-card reorder, controls, isolation, reconciliation and reinitial
 
     // Validation returns authoritative markup even when the server catalogue changed.
     const baseline = read('status');
-    app.locals.projectOptionCatalogueService.addOption('status', { name: 'New concurrent option', color: '#123456' });
+    catalogueRecords(db).addOption('status', { name: 'New concurrent option', color: '#123456' });
     response = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/reorder'));
     await cards('status').first().focus();
     await page.keyboard.press('ArrowDown');

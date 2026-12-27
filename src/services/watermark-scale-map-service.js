@@ -1,6 +1,11 @@
-import { validateScaleMap, WatermarkEngineError } from './watermark-engine.js';
-
-const REFERENCE_SCALE_MAP_SYSTEM_KEY = 'reference-watermark-scale-map';
+/**
+ * The canonical Watermark scale map: the one definition every Watermark run
+ * uses, read and changed by CreatorCrate Core, which alone validates and
+ * orders it (native/creatorcrate-native/src/persistence/watermarks.rs). An
+ * empty map is valid: it leaves every image to the manual scale.
+ */
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
+import { CatalogueReadError } from '../native/catalogue-client.js';
 
 export class WatermarkScaleMapServiceError extends Error {
   constructor(message, { code, cause } = {}) {
@@ -10,90 +15,49 @@ export class WatermarkScaleMapServiceError extends Error {
   }
 }
 
-function compareScaleMapKeys(left, right) {
-  if (left === 'default') return right === 'default' ? 0 : 1;
-  if (right === 'default') return -1;
-  const [leftWidth, leftHeight] = left.split('x').map(Number);
-  const [rightWidth, rightHeight] = right.split('x').map(Number);
-  return leftWidth - rightWidth || leftHeight - rightHeight;
-}
-
 /**
- * Empty maps are valid because the engine validator accepts them: they simply
- * leave every image to the existing manual-scale fallback.
+ * @param {object} deps
+ * @param {object} deps.reads - Core's processing reads (catalogue-client.js)
+ * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
  */
-export function normalizeScaleMapDefinition(definition) {
-  validateScaleMap(definition);
-  return Object.fromEntries(Object.entries(definition).sort(([left], [right]) => compareScaleMapKeys(left, right)));
-}
-
-function canonicalDefinitionJson(definition) {
-  return JSON.stringify(normalizeScaleMapDefinition(definition));
-}
-
-function publicRecord(record) {
-  let parsed;
-  try {
-    parsed = JSON.parse(record.definition_json);
-  } catch (cause) {
-    throw new WatermarkScaleMapServiceError('Stored scale map definition is invalid.', {
-      code: 'SCALE_MAP_INVALID',
-      cause,
-    });
-  }
-  try {
-    return {
-      definition: normalizeScaleMapDefinition(parsed),
-    };
-  } catch (cause) {
-    throw new WatermarkScaleMapServiceError('Stored scale map definition is invalid.', {
-      code: 'SCALE_MAP_INVALID',
-      cause,
-    });
-  }
-}
-
-export function createWatermarkScaleMapService({ repository } = {}) {
-  if (!repository
-    || typeof repository.findBySystemKey !== 'function'
-    || typeof repository.replaceDefinition !== 'function') {
-    throw new Error('createWatermarkScaleMapService requires a scale-map repository.');
+export function createWatermarkScaleMapService({ reads, changes } = {}) {
+  if (typeof reads?.scaleMaps !== 'function' || typeof changes?.replaceScaleMap !== 'function') {
+    throw new TypeError('createWatermarkScaleMapService requires the Core processing reads and changes.');
   }
 
-  function requireCanonicalRecord() {
-    const record = repository.findBySystemKey(REFERENCE_SCALE_MAP_SYSTEM_KEY);
-    if (!record) throw new WatermarkScaleMapServiceError('Canonical scale map not found.', { code: 'SCALE_MAP_NOT_FOUND' });
-    return record;
-  }
-
-  function normalizeInputDefinition(definition) {
-    try {
-      return canonicalDefinitionJson(definition);
-    } catch (cause) {
-      if (cause instanceof WatermarkEngineError) {
-        throw new WatermarkScaleMapServiceError(cause.message, { code: cause.code, cause });
-      }
-      throw cause;
+  async function getScaleMap() {
+    const [canonical] = await reads.scaleMaps({ canonical: true });
+    if (!canonical) throw new WatermarkScaleMapServiceError('Canonical scale map not found.', { code: 'SCALE_MAP_NOT_FOUND' });
+    if (canonical.definition === null) {
+      throw new WatermarkScaleMapServiceError('Stored scale map definition is invalid.', { code: 'SCALE_MAP_INVALID' });
     }
-  }
-
-  function replaceScaleMapWithOutcome(definition) {
-    const current = requireCanonicalRecord();
-    const definitionJson = normalizeInputDefinition(definition);
-    if (canonicalDefinitionJson(publicRecord(current).definition) === definitionJson) {
-      return { scaleMap: publicRecord(current), changed: false };
-    }
-    const record = repository.replaceDefinition(current.id, definitionJson);
-    if (!record) throw new WatermarkScaleMapServiceError('Canonical scale map not found.', { code: 'SCALE_MAP_NOT_FOUND' });
-    return { scaleMap: publicRecord(record), changed: true };
+    return { definition: canonical.definition };
   }
 
   return {
-    getScaleMap() { return publicRecord(requireCanonicalRecord()); },
-    replaceScaleMap(definition) { return replaceScaleMapWithOutcome(definition).scaleMap; },
-    replaceScaleMapWithOutcome,
-    resolveForProcessing() {
-      const scaleMap = publicRecord(requireCanonicalRecord());
+    getScaleMap,
+    /** `{ scaleMap, entryCount, changed }`: whether the definition means anything else than before. */
+    async replaceScaleMap(definition) {
+      let outcome;
+      try {
+        outcome = await changes.replaceScaleMap(definition);
+      } catch (cause) {
+        if (!(cause instanceof CatalogueChangeRefusal)) throw cause;
+        const [message = 'The scale map was not changed.'] = Object.values(cause.fields ?? {});
+        throw new WatermarkScaleMapServiceError(message, { code: cause.code, cause });
+      }
+      const { scale_map: { entries }, changed } = outcome;
+      try {
+        return { scaleMap: await getScaleMap(), entryCount: entries, changed };
+      } catch (error) {
+        // The change stands; what was submitted is its definition.
+        if (!(error instanceof CatalogueReadError || error instanceof WatermarkScaleMapServiceError)) throw error;
+        return { scaleMap: { definition }, entryCount: entries, changed };
+      }
+    },
+    /** The definition one planned operation runs with, from its plan to its execution. */
+    async resolveForProcessing() {
+      const scaleMap = await getScaleMap();
       return { scaleMap, definition: scaleMap.definition };
     },
   };

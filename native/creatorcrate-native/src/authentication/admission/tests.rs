@@ -149,18 +149,38 @@ fn actions_are_a_closed_set_with_fixed_purposes() {
     let writes: Vec<_> = ACTIONS.iter().filter(|(action, _)| action.purpose() == Purpose::Write).map(|(_, name)| *name).collect();
     assert_eq!(
         writes,
-        ["job_submit", "job_cancel", "job_proceed", "report_release", "creation_issue", "creation_prepare", "creation_recover"]
+        [
+            "job_submit",
+            "job_cancel",
+            "job_proceed",
+            "report_release",
+            "creation_issue",
+            "creation_prepare",
+            "creation_recover",
+            "creation_close"
+        ]
     );
     // Every original issuance is a state change with its own CSRF; only the
     // read-only resume of an accepted operation needs none.
-    let issuing: Vec<_> = ACTIONS.iter().filter(|(action, _)| action.issues_creation()).map(|(_, name)| *name).collect();
-    assert_eq!(issuing, ["creation_issue", "creation_prepare", "creation_recover", "creation_resume"]);
+    let issuing: Vec<_> = ACTIONS.iter().filter(|(action, _)| action.owned_creation().is_some()).map(|(_, name)| *name).collect();
+    assert_eq!(
+        issuing,
+        [
+            "creation_issue",
+            "creation_prepare",
+            "creation_recover",
+            "creation_resume",
+            "creation_status",
+            "creation_list",
+            "creation_close"
+        ]
+    );
     assert_eq!(Action::CreationPrepare.purpose(), Purpose::Write);
     assert_eq!(Action::CreationResume.purpose(), Purpose::Read);
     // The managed Backup listing and validation only read; creating or
     // deleting a Backup is a CSRF-protected job.
     assert_eq!(Action::BackupList.purpose(), Purpose::Read);
-    assert_eq!(Action::BackupValidate.purpose(), Purpose::Read);
+    assert_eq!(Action::BackupInspect.purpose(), Purpose::Read);
 }
 
 /// Acceptance before revocation: the transition waits for the acceptance
@@ -251,6 +271,8 @@ fn a_creation_binding_binds_every_part() {
 #[test]
 fn an_authorization_is_fixed_size() {
     assert!(std::mem::size_of::<Authorization>() <= 128, "{}", std::mem::size_of::<Authorization>());
+    assert_eq!(std::mem::size_of::<Action>(), 1);
+    assert_eq!(ACTIONS.len(), 35);
 }
 
 mod service;

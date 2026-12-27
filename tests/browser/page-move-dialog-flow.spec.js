@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
@@ -38,15 +38,16 @@ async function withPage(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { noteService, chapterService, bookService } = app.locals;
-    const book = bookService.createBook({ title: 'Source Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Source Chapter' });
-    const sameBookChapter = chapterService.createChapter({ bookId: book.id, title: 'Sibling Chapter' });
-    const otherBook = bookService.createBook({ title: 'Other Book' });
-    const otherChapter = chapterService.createChapter({ bookId: otherBook.id, title: 'Other Chapter' });
-    const resident = noteService.createNote({ chapterId: otherChapter.id, title: 'Resident Page', content: '' });
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Source Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Source Chapter' });
+    const sameBookChapter = shelf.createChapter({ bookId: book.id, title: 'Sibling Chapter' });
+    const otherBook = shelf.createBook({ title: 'Other Book' });
+    const otherChapter = shelf.createChapter({ bookId: otherBook.id, title: 'Other Chapter' });
+    const resident = noteRecords.createNote({ chapterId: otherChapter.id, title: 'Resident Page', content: '' });
     const project = db.prepare("INSERT INTO projects (title, slug, description, notes, status, project_type) VALUES ('Alpha', 'alpha', '', '', 'tbd', 'images')").run().lastInsertRowid;
-    const note = noteService.createNote({ chapterId: chapter.id, title: 'Original Title', content: 'Original body' });
+    const note = noteRecords.createNote({ chapterId: chapter.id, title: 'Original Title', content: 'Original body' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const hostPath = `/notes/${note.id}`;
     const movePath = `${hostPath}/move`;
@@ -77,7 +78,7 @@ async function withPage(page, run) {
     await dialog.locator('.notes-workspace-disclosure--move > summary').click();
 
     const t = {
-      app, db, origin, book, chapter, sameBookChapter, otherBook, otherChapter, resident, project, note, hostPath, movePath, log, dialog, editor, noteService,
+      app, db, origin, book, chapter, sameBookChapter, otherBook, otherChapter, resident, project, note, hostPath, movePath, log, dialog, editor, noteRecords,
       title: dialog.locator('[name="title"]'),
       save: dialog.getByRole('button', { name: 'Save', exact: true }),
       close: dialog.getByRole('button', { name: 'Close Edit Page' }),
@@ -89,7 +90,7 @@ async function withPage(page, run) {
       feedback: page.locator('[data-dialog-feedback]'),
       sidebarNav: page.locator('.notes-page-detail-sidebar .notes-book-nav'),
       markdown: () => dialog.locator('#note-form').evaluate((form) => form.__creatorCrateNotesEditor.getMarkdown()),
-      saved: () => noteService.getNote(note.id),
+      saved: () => noteRecords.getNote(note.id),
       choose: (value) => dialog.locator('#note-move-target').evaluate((select, next) => { select.value = next; }, value),
       type: async (text) => {
         await editor.click();
@@ -169,7 +170,7 @@ test('a move keeps every unsaved edit unsaved, and a later Save lands on the mov
     await expect(t.dialog.locator('.notes-book-nav')).toHaveAttribute('aria-label', 'Contents of Other Book');
     await expect(t.target).toHaveValue(`chapter:${t.otherChapter.id}`);
     await expect(page.locator('.notes-page-detail-sidebar .notes-book-cover-link')).toHaveAttribute('href', `/notes/books/${t.otherBook.id}`);
-    const order = t.noteService.listNotesForChapter(t.otherChapter.id).map((item) => item.id);
+    const order = t.noteRecords.listNotesForChapter(t.otherChapter.id).map((item) => item.id);
     expect(order).toEqual([t.resident.id, t.note.id]);
 
     // The guard still sees the draft: Escape asks, and Keep Editing keeps it.
@@ -237,12 +238,12 @@ test('a refusal stays local, keeps the draft and the choice, and sends nothing a
   await withPage(page, async (t) => {
     await t.title.fill('Draft Title');
     // Stale: another tab removes this Chapter after the page was read.
-    const stale = t.app.locals.chapterService.createChapter({ bookId: t.otherBook.id, title: 'Doomed Chapter' });
+    const stale = shelfOf(t.app).createChapter({ bookId: t.otherBook.id, title: 'Doomed Chapter' });
     await page.evaluate(({ id }) => {
       const select = document.querySelector('#note-move-target');
       select.add(new Option('Chapter: Other Book / Doomed Chapter', `chapter:${id}`));
     }, { id: stale.id });
-    t.app.locals.chapterService.deleteChapter(stale.id);
+    shelfOf(t.app).deleteChapter(stale.id);
     await t.choose(`chapter:${stale.id}`);
     await t.move.click();
 

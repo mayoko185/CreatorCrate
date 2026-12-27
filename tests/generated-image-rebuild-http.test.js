@@ -12,6 +12,7 @@ import { GENERATED_IMAGE_REBUILD_KEY } from '../src/data/generated-image-rebuild
 import { authenticate, getDisabledModeCsrf, AUTH_CONFIG } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 
 describe('generated-image rebuild Settings actions', () => {
   let root;
@@ -205,7 +206,7 @@ describe('generated-image rebuild Settings actions', () => {
     app = context.app;
     const originalApp = app;
     const auth = await authenticate(context.handleRequest);
-    context.generatedImageRebuildService.queueManual();
+    await catalogueChangesOf(context.db).queueImageRebuild();
     context.generatedImageRebuildService.signal();
     await started;
     const pending = auth.agent.post('/settings/backups/test.sqlite/restore').type('form')
@@ -286,7 +287,7 @@ describe('generated-image rebuild Settings actions', () => {
       const auth = mode === 'enable'
         ? await getDisabledModeCsrf(context.handleRequest, root)
         : await authenticate(context.handleRequest);
-      context.generatedImageRebuildService.queueManual();
+      await catalogueChangesOf(context.db).queueImageRebuild();
       context.generatedImageRebuildService.signal();
       await started;
       let settled = false;

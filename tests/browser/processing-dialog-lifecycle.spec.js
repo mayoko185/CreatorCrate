@@ -9,10 +9,12 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { createProcessingRecoveryGateRepository } from '../../src/data/processing-recovery-gate-repository.js';
+import { requireRecovery } from '../helpers/processing-recovery-evidence.js';
 import { createProcessingJobService } from '../../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { createPngChunk } from '../../src/services/workflow-prompt-editor.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { processingServicesOf, storePreset } from '../helpers/processing-configuration.js';
 
 function deferred() {
   let resolve;
@@ -125,10 +127,9 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
     fs.writeFileSync(sourcePath, executeWorkflowPrompt
       ? withPngTextChunk(sourcePng, 'parameters', 'sunset portrait\nNegative prompt: blurry\nSteps: 20')
       : sourcePng);
-    const presets = workflowPresets.map((preset) => app.locals.processingPresetService.createPreset({
-      operationType: 'workflow-prompt',
-      ...preset,
-    }));
+    const presets = await Promise.all(workflowPresets
+      .map((preset) => storePreset(db, { operationType: 'workflow-prompt', ...preset }))
+      .map((id) => processingServicesOf(db).presets.getPreset(id)));
     const secondSourcePath = path.join(projectsRoot, project.project_dir, 'final', 'second.jpg');
     await sharp({
       create: { width: 12, height: 12, channels: 3, background: '#993366' },
@@ -1305,7 +1306,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until r
     // Race: this dialog holds a valid Preview when another run gates the
     // project, so the server refuses the direct Apply itself.
     await previewWorkflow(page, dialog, fixture);
-    createProcessingRecoveryGateRepository(fixture.db).markRecoveryRequired(fixture.project.id);
+    requireRecovery(fixture.db, fixture.project.id);
     const gatedApply = page.waitForResponse((response) => (
       response.request().method() === 'POST' && requestPath(response.request()) === applyPath
     ));

@@ -9,8 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
+import { createCreationOperationRepository } from './helpers/creation-ledger.js';
 import {
   CreationExecutionScopeError,
   CreationRefusal,
@@ -21,6 +20,7 @@ import {
 } from './helpers/creation-fixture-domain.js';
 import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 const PEPPER = '3'.repeat(64);
 const T0 = 1_800_000_000_000;
@@ -233,7 +233,7 @@ describe('transaction-scoped adapter access (ID-F1 / F2)', () => {
         retained.insert = handle.prepare(INSERT_ESCAPE);
         retained.count = handle.prepare('SELECT COUNT(*) FROM fixture_widgets').pluck();
         retained.nested = handle.transaction((title, key) => retained.insert.run(title, key));
-        retained.tags = createTagRepository(handle);
+        retained.tags = catalogueRecords(handle);
         retained.tag = retained.tags.create({ displayName: 'Scoped', normalizedName: 'scoped' });
         expect(handle.inTransaction).toBe(true);
         return normal.create(context);
@@ -298,7 +298,7 @@ describe('transaction-scoped adapter access (ID-F1 / F2)', () => {
           insertPart.run(widgetId, 99, 'discarded');
           throw new Error('inner savepoint failure');
         });
-        const tags = createTagRepository(handle);
+        const tags = catalogueRecords(handle);
         const createGraph = handle.transaction(() => {
           const widgetId = Number(insertWidget.run(intent.title, operationId).lastInsertRowid);
           addParts.immediate(widgetId, intent.parts);
@@ -323,7 +323,7 @@ describe('transaction-scoped adapter access (ID-F1 / F2)', () => {
   it('I (refusal): a refusal thrown inside a nested repository transaction still rolls back the whole adapter savepoint', () => {
     build(createWidgetAdapter({}, {
       create({ db: handle, operationId }) {
-        const tags = createTagRepository(handle);
+        const tags = catalogueRecords(handle);
         handle.transaction(() => {
           handle.prepare(INSERT_ESCAPE).run('nested refusal', operationId);
           tags.create({ displayName: 'Nope', normalizedName: 'nope' });

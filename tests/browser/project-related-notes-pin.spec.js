@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -38,8 +38,8 @@ test.beforeAll(async () => {
 
   const project = app.locals.projectService.create({ title: 'Pin Project', status: 'tbd' });
   const other = app.locals.projectService.create({ title: 'Second Project', status: 'tbd' });
-  const book = app.locals.bookService.createBook({ title: 'Lore' });
-  const create = (input) => app.locals.noteService.createNote({ bookId: book.id, ...input });
+  const book = shelfOf(app).createBook({ title: 'Lore' });
+  const create = (input) => pagesOf(app).createNote({ bookId: book.id, ...input });
   const alpha = create({ title: 'Alpha Page', content: 'Alpha body text.', projectIds: [project.id] });
   const beta = create({ title: 'Beta Page', content: 'Beta body text.', projectIds: [project.id, other.id] });
   const longProject = app.locals.projectService.create({ title: 'Long Project', status: 'tbd' });

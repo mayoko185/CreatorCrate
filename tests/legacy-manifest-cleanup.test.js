@@ -35,8 +35,9 @@ import {
   removeProvenLegacyManifestEntry,
 } from '../src/storage/legacy-manifest-cleanup.js';
 import { PROJECT_OWNERSHIP_MARKER_FILENAME } from '../src/storage/project-ownership-marker.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { openTestDatabase } from './helpers/database.js';
+import { duringCompetingWrite } from './helpers/write-lock.js';
 
 function projectInput(title) {
   return {
@@ -85,7 +86,7 @@ describe('PM-2 legacy manifest cleanup', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
     coordinator = createProjectOperationCoordinator();
@@ -179,7 +180,7 @@ describe('PM-2 legacy manifest cleanup', () => {
       assetCategoryService,
       projectOperationCoordinator: coordinator,
       previewCategorySettingsService: createPreviewCategorySettingsService({
-        appMetaRepository: createAppMetaRepository(db),
+        settings: createAppMetaRepository(db),
         assetCategoryService,
       }),
       projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
@@ -894,6 +895,51 @@ describe('PM-2 legacy manifest cleanup', () => {
       expect(meta).not.toContain('secret');
       expect(meta).not.toContain(projectsRoot);
       expect(JSON.stringify(logs)).not.toContain('secret');
+    });
+  });
+
+  // ── another process writing the same database ─────────────────────────
+
+  describe('while another process writes the database', () => {
+    const during = (operation) => duringCompetingWrite(db.name, operation);
+    const retained = { status: 'retained', reasons: ['manifest-divergent'] };
+
+    it('initialize waits for the other write and starts the pass', async () => {
+      expect(await during(() => cleanupRepository.initialize()))
+        .toMatchObject({ value: { phase: 'running', cursor: 0 }, waited: true });
+      expect(cleanupRepository.get()).toMatchObject({ phase: 'running', cursor: 0 });
+    });
+
+    it('commitStep waits for the other write and advances the cursor', async () => {
+      const project = createProject('Step');
+      cleanupRepository.initialize();
+      expect(await during(() => cleanupRepository.commitStep(project.id, { removed: 1 }, retained)))
+        .toMatchObject({ value: { cursor: project.id, counts: { removed: 1 } }, waited: true });
+      expect(cleanupRepository.getEntry(project.id)).toMatchObject(retained);
+    });
+
+    it('commitRetry waits for the other write and records the result', async () => {
+      const project = createProject('Retry');
+      cleanupRepository.initialize();
+      expect(await during(() => cleanupRepository.commitRetry(project.id, { removed: 1 }, retained)))
+        .toMatchObject({ value: { counts: { removed: 1 } }, waited: true });
+      expect(cleanupRepository.getEntry(project.id)).toMatchObject(retained);
+    });
+
+    it('complete waits for the other write and completes the pass', async () => {
+      cleanupRepository.initialize();
+      expect(await during(() => cleanupRepository.complete()))
+        .toMatchObject({ value: { phase: 'completed' }, waited: true });
+      expect(cleanupRepository.get()).toMatchObject({ phase: 'completed' });
+    });
+
+    it('a new installation completes its pass at once and reports no failure', async () => {
+      completeAdoptionPass();
+      const cleanup = createCleanup();
+      cleanup.prepare();
+      await during(() => { cleanup.signal(); return cleanup.waitForIdle(); });
+      expect(logs.map((entry) => entry.event)).toEqual(['projects.legacy_manifest.cleanup_pass_completed']);
+      expect(timers).toEqual([]);
     });
   });
 });

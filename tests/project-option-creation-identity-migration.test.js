@@ -10,13 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
 import {
-  createProjectOptionCreationIdentityRecorder,
-  createProjectOptionCreationResultReader,
-} from '../src/data/project-option-creation-identity.js';
-import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
-} from '../src/services/project-option-catalogue-service.js';
+} from '../src/services/project-option-catalogue-reader.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -32,6 +28,17 @@ function copyBefore(dir) {
   }
   return dir;
 }
+
+const recorderOf = (db) => ({
+  record: (catalogue, value, operationId) => db.prepare(
+    'INSERT INTO project_option_creation_operations (catalogue, option_value, operation_id) VALUES (?, ?, ?) RETURNING id',
+  ).pluck().get(catalogue, value, operationId),
+});
+const readerOf = (db) => ({
+  findCreatedOption: (id, operationId) => db.prepare(
+    'SELECT catalogue, option_value AS value FROM project_option_creation_operations WHERE id = ? AND operation_id = ?',
+  ).get(id, operationId),
+});
 
 describe('migration 057 — Project option creation identity', () => {
   let tmpDir;
@@ -75,17 +82,14 @@ describe('migration 057 — Project option creation identity', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     withEntry(PROJECT_STATUS_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
     withEntry(PROJECT_TYPE_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
-    const recorder = createProjectOptionCreationIdentityRecorder(db);
-    const reader = createProjectOptionCreationResultReader(db);
+    const recorder = recorderOf(db);
+    const reader = readerOf(db);
     const id = recorder.record('status', 'on-hold', OP_A);
     expect(Number.isSafeInteger(id) && id > 0).toBe(true);
     // The same value in the other catalogue is a different option.
     const typeId = recorder.record('projectType', 'on-hold', OP_B);
     expect(() => recorder.record('status', 'on-hold', OP_C)).toThrow(/UNIQUE/);
     expect(() => recorder.record('status', 'other', OP_A)).toThrow(/UNIQUE/);
-    expect(() => recorder.record('nope', 'x', OP_C)).toThrow(/invalid/);
-    expect(() => recorder.record('status', 'Not A Slug', OP_C)).toThrow(/invalid/);
-    expect(() => recorder.record('status', 'x', 'XYZ')).toThrow(/invalid/);
     const insert = db.prepare('INSERT INTO project_option_creation_operations (catalogue, option_value, operation_id) VALUES (?, ?, ?)');
     expect(() => insert.run('releases', 'x', OP_C)).toThrow(/CHECK/);
     expect(() => insert.run('status', 'Bad Value', OP_C)).toThrow(/CHECK/);
@@ -106,7 +110,7 @@ describe('migration 057 — Project option creation identity', () => {
     db = openTestDatabase(path.join(tmpDir, 'retire.db'));
     withEntry(PROJECT_STATUS_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
     withEntry(PROJECT_TYPE_CATALOGUE_KEY, { value: 'on-hold', label: 'On hold', color: '#123456' });
-    const recorder = createProjectOptionCreationIdentityRecorder(db);
+    const recorder = recorderOf(db);
     const statusId = recorder.record('status', 'on-hold', OP_A);
     recorder.record('projectType', 'on-hold', OP_B);
     const initial = rows();
@@ -130,7 +134,7 @@ describe('migration 057 — Project option creation identity', () => {
     const reused = recorder.record('status', 'on-hold', OP_C);
     expect(reused).toBeGreaterThan(initial[1].id);
     expect(reused).not.toBe(statusId);
-    expect(createProjectOptionCreationResultReader(db).findCreatedOption(statusId, OP_A)).toBeUndefined();
+    expect(readerOf(db).findCreatedOption(statusId, OP_A)).toBeUndefined();
 
     // A document that no longer lists entries retires every row of that catalogue.
     setStored(PROJECT_TYPE_CATALOGUE_KEY, 'not json');

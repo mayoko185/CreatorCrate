@@ -36,10 +36,6 @@ export function createProjectPrimaryImageRepository(db) {
       provenance = excluded.provenance
     RETURNING ${REFERENCE_COLUMNS.join(', ')}
   `);
-  const clearIfMatchesStmt = db.prepare(`
-    DELETE FROM project_primary_images
-    WHERE project_id = ? AND asset_id = ?
-  `);
 
   return {
     /**
@@ -52,21 +48,6 @@ export function createProjectPrimaryImageRepository(db) {
     },
 
     /**
-     * Find retained references for several projects in one query.
-     * @param {number[]} projectIds
-     * @returns {Array<{project_id: number, asset_id: number, provenance: 'manual'|'automatic'}>}
-     */
-    findByProjectIds(projectIds) {
-      if (!Array.isArray(projectIds) || projectIds.length === 0) return [];
-
-      const uniqueProjectIds = [...new Set(projectIds)];
-      const placeholders = uniqueProjectIds.map(() => '?').join(', ');
-      return db.prepare(`${SELECT_REFERENCES}
-        WHERE project_id IN (${placeholders})
-        ORDER BY project_id ASC`).all(...uniqueProjectIds);
-    },
-
-    /**
      * Set or replace the one selected reference for a project.
      * @param {number} projectId
      * @param {number} assetId
@@ -76,16 +57,6 @@ export function createProjectPrimaryImageRepository(db) {
     setPrimaryImage(projectId, assetId, provenance = PRIMARY_IMAGE_PROVENANCE.MANUAL) {
       assertSupportedProvenance(provenance);
       return upsertStmt.get(projectId, assetId, provenance);
-    },
-
-    /**
-     * Remove a selection only when it still points at the expected asset.
-     * @param {number} projectId
-     * @param {number} expectedAssetId
-     * @returns {boolean} whether a matching row was removed
-     */
-    clearPrimaryImageIfMatches(projectId, expectedAssetId) {
-      return clearIfMatchesStmt.run(projectId, expectedAssetId).changes === 1;
     },
   };
 }

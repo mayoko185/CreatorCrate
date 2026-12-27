@@ -28,7 +28,7 @@
 //!
 //! **Retirement.** Once retired, nothing more is accepted, reads not yet
 //! started end unserved, and each thread finishes the read it is serving (a
-//! Backup read stops at its next observation of the retirement), closes its
+//! Backup listing stops at its next observation of the retirement), closes its
 //! connection and ends. [`Reads::join_by`] waits for that until
 //! the retirement's deadline at the latest and reports whether every thread
 //! ended; [`Reads::closed_cleanly`] holds only once every thread ended and
@@ -54,11 +54,11 @@
 //! message is bounded ([`MAX_ERROR_BYTES`]) so every answer is deliverable.
 //!
 //! **Backup reads.** A Backup read ([`BackupRead`], `crate::backup::READS`)
-//! inspects only the managed Backup files, so it is given no connection and
-//! no read transaction of the application database: it never opens or holds
-//! a live reader, and a validation never pins the live database's WAL
-//! checkpointing. It may take as long as one Backup's integrity check, so
-//! it is bounded within the service's own capacity rather than given any of
+//! looks only at the managed Backup directory, so it is given no connection
+//! and no read transaction of the application database: it never opens or
+//! holds a live reader and never pins the live database's WAL checkpointing.
+//! It opens and validates no Backup, but a listing passes every entry of the
+//! directory, whose storage may be slow, so it is bounded within the service's own capacity rather than given any of
 //! its own: at most [`BACKUP_READ_THREADS`] are served at once, fewer than
 //! the read threads, and at most [`BACKUP_READS`] are held at once, fewer
 //! than the read capacity, each counted from its acceptance until its entry
@@ -67,10 +67,29 @@
 //! oldest queued read it may serve, so an ordinary read never waits behind a
 //! Backup read that may not be served yet, and Backup reads are served
 //! oldest first among themselves. Its retirement is observed while it runs
-//! ([`Serving::retirement`]): a Backup read interrupts its integrity check
-//! or its listing once the service retires, and is answered as unserved,
-//! never as an invalid Backup. Backup reads hold no capacity ordinary reads
+//! ([`Serving::retirement`]): a listing ends once the service retires, and
+//! is answered as unserved, never as a partial one. Backup reads hold no capacity ordinary reads
 //! cannot use while none is held.
+//!
+//! **Paged reads.** A read whose complete result may exceed one reply
+//! ([`PagedRead`]) writes it into one storage of fixed capacity
+//! ([`snapshot`]) inside its one read transaction, which closes before any
+//! of it is delivered: what is delivered is one snapshot, however long its
+//! delivery takes and whatever commits meanwhile. Its acceptance reserves
+//! that complete storage, and at most [`PAGED_READS`] hold one at once,
+//! half the read capacity. Its result is reported as `{ "delivery": "paged",
+//! "bytes", "format" }` and then taken page by page, in order
+//! ([`Reads::page_with`]), until it is released or expires, [`READ_RETENTION`]
+//! after its completion, which taking a page never extends. The thread that
+//! wrote it is free from its completion on, and the service's lock is never
+//! held while a result is written.
+//!
+//! A paged read that fails returns its reservation at once and keeps only its
+//! failure, which its client is told like any other
+//! (`read_snapshot_too_large` for a result beyond the ceiling: it is never
+//! shortened). Retirement and suspension end a paged read between two of its
+//! records and discard every retained result, so none outlives the database
+//! generation it was read from.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
@@ -81,11 +100,15 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::jobs::resources::{READ_RESULT_BYTES, READS};
+use crate::jobs::resources::{PAGED_READ_BYTES, PAGED_READS, READ_RESULT_BYTES, READS, SNAPSHOT_TABLE_BYTES};
 use crate::jobs::{Class, Ledger, Need, Reservation, Resource};
 use crate::persistence::{StopSignal, Store};
+
+pub mod snapshot;
+
+use snapshot::{Halt, Snapshot};
 
 /// Read threads of one session. A provisional implementation value (RS-01).
 pub const READ_THREADS: usize = 2;
@@ -104,6 +127,12 @@ pub const READ_RETENTION: Duration = Duration::from_secs(60);
 /// The longest message of a failed read, before JSON escaping; a failure
 /// reply with it stays far below the protocol frame.
 pub const MAX_ERROR_BYTES: usize = 1024;
+/// The version of the retained records' format ([`snapshot`]).
+pub const SNAPSHOT_FORMAT: u64 = 1;
+/// A result beyond the ceiling of a retained one.
+pub const SNAPSHOT_TOO_LARGE: &str = "read_snapshot_too_large";
+/// The storage of a result could not be allocated.
+pub const SNAPSHOT_ALLOCATION_FAILED: &str = "read_snapshot_allocation_failed";
 
 /// A read's answer: its result, or the error code and message its client
 /// receives.
@@ -114,6 +143,10 @@ pub type Read = Box<dyn FnOnce(&Store) -> Answer + Send>;
 /// One Backup read: given no database connection, only what it observes of
 /// the service ([`Serving`]).
 pub type BackupRead = Box<dyn FnOnce(&Serving<'_>) -> Answer + Send>;
+/// One read whose complete result is retained and delivered in pages: given
+/// the read thread's connection, inside one read transaction, and the
+/// storage it writes to.
+pub type PagedRead = Box<dyn FnOnce(&Store, &mut Snapshot<'_>) -> Result<(), Halt> + Send>;
 
 /// What a Backup read is given while a read thread serves it.
 pub struct Serving<'a> {
@@ -126,19 +159,13 @@ impl Serving<'_> {
     pub fn retirement(&self) -> StopSignal {
         StopSignal::new(Arc::clone(&self.shared.retiring))
     }
-
-    /// Reports that a connection the read opened did not close, so the
-    /// service is never reported closed cleanly after it.
-    pub fn close_failed(&self) {
-        let _ = writeln!(io::stderr(), "creatorcrate-native-worker: a Backup read's connection did not close");
-        self.shared.lock().close_failed = true;
-    }
 }
 
 /// What an accepted read runs.
 enum Work {
     Database(Read),
     Backup(BackupRead),
+    Paged(PagedRead),
 }
 
 /// Why a read was not accepted. Nothing was reserved.
@@ -178,6 +205,61 @@ pub struct Unknown {
     pub expired: bool,
 }
 
+/// One page of a retained result: its records as they are stored, each ended
+/// by a line feed, and where the next page starts.
+#[derive(Clone, Copy, Debug)]
+pub struct Page<'a> {
+    pub records: &'a [u8],
+    pub next: u64,
+}
+
+/// Why no page was delivered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageRefused {
+    Unknown(Unknown),
+    /// The read retains no paged result, or the page is not its next one.
+    Invalid,
+}
+
+/// One retained result: complete, never written again, and delivered from
+/// `next` on.
+struct SnapshotSlot {
+    read: u64,
+    completed: Instant,
+    next: usize,
+    bytes: Vec<u8>,
+}
+
+/// The service's retained results, inline, with the reservation that holds
+/// the table itself for the service's lifetime. A paged read occupies a slot
+/// only while it holds its own reservation, so one is always free for it.
+struct SnapshotTable {
+    slots: [Option<SnapshotSlot>; PAGED_READS],
+    _reservation: Reservation,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const _: () = {
+    assert!(size_of::<Instant>() == 16 && size_of::<Vec<u8>>() == 24);
+    assert!(size_of::<SnapshotSlot>() == 56 && size_of::<Option<SnapshotSlot>>() == 56);
+    assert!(size_of::<SnapshotTable>() as u64 == SNAPSHOT_TABLE_BYTES);
+};
+
+impl SnapshotTable {
+    fn of(&mut self, read: u64) -> Option<&mut Option<SnapshotSlot>> {
+        self.slots.iter_mut().find(|slot| slot.as_ref().is_some_and(|slot| slot.read == read))
+    }
+
+    fn take(&mut self, read: u64) -> Option<SnapshotSlot> {
+        self.of(read).and_then(Option::take)
+    }
+
+    fn put(&mut self, slot: SnapshotSlot) {
+        let free = self.slots.iter_mut().find(|slot| slot.is_none());
+        *free.expect("a paged read's reservation leaves it a slot") = Some(slot);
+    }
+}
+
 enum State {
     /// With the code a failure of the read itself is answered with.
     Queued(Work, &'static str),
@@ -193,14 +275,33 @@ struct Entry {
     /// A Backup read, counted against [`BACKUP_READS`] for as long as the
     /// entry exists.
     backup: bool,
-    /// Released with the entry.
-    _reservation: Reservation,
+    /// A read whose result is retained in pages, counted against
+    /// [`PAGED_READS`] while it holds its reservation.
+    paged: bool,
+    /// Released with the entry, or, for a paged read that failed, with its
+    /// storage: only its failure is kept then.
+    reservation: Option<Reservation>,
 }
+
+impl Entry {
+    /// Returns the reservation of a paged read that will never write its
+    /// result: only its failure is kept.
+    fn release_unwritten(&mut self) {
+        if self.paged {
+            self.reservation = None;
+        }
+    }
+}
+
+/// What a completed read thread's work leaves: an answer, with the storage
+/// of a paged read's result.
+type Served = Result<(Value, Option<Vec<u8>>), (&'static str, String)>;
 
 struct Inner {
     next: u64,
     queue: VecDeque<u64>,
     entries: HashMap<u64, Entry>,
+    snapshots: SnapshotTable,
     /// Reads being served now.
     serving: usize,
     /// Backup reads being served now, at most [`BACKUP_READ_THREADS`].
@@ -253,6 +354,9 @@ impl Reads {
         ledger: Arc<Ledger>,
         retention: Duration,
     ) -> io::Result<Reads> {
+        let table = ledger
+            .reserve(Class::Ordinary, &[(Resource::Reads, Need::new(0, SNAPSHOT_TABLE_BYTES))])
+            .map_err(|_| io::Error::other("the read service's fixed capacity is not available"))?;
         let shared = Arc::new(Shared {
             database: database.to_owned(),
             ledger,
@@ -262,6 +366,7 @@ impl Reads {
                 next: 1,
                 queue: VecDeque::with_capacity(READS),
                 entries: HashMap::with_capacity(READS),
+                snapshots: SnapshotTable { slots: [const { None }; PAGED_READS], _reservation: table },
                 serving: 0,
                 serving_backups: 0,
                 retired: false,
@@ -331,6 +436,14 @@ impl Reads {
         self.accept(unavailable, Work::Backup(read))
     }
 
+    /// Accepts the paged read `read`, answered with `unavailable` and the
+    /// reason if the database cannot be read, and returns its number. Refused
+    /// for capacity also while [`PAGED_READS`] hold a result or are to write
+    /// one.
+    pub fn submit_paged(&self, unavailable: &'static str, read: PagedRead) -> Result<u64, Refused> {
+        self.accept(unavailable, Work::Paged(read))
+    }
+
     fn accept(&self, unavailable: &'static str, work: Work) -> Result<u64, Refused> {
         let mut inner = self.shared.lock_pruned();
         if inner.retired {
@@ -345,10 +458,21 @@ impl Reads {
         if backup && inner.entries.values().filter(|entry| entry.backup).count() >= BACKUP_READS {
             return Err(Refused::Capacity);
         }
+        // A failed paged read has returned its reservation, but its failure
+        // still takes one of the places the service keeps its entries in.
+        if inner.entries.len() >= READS {
+            return Err(Refused::Capacity);
+        }
+        let paged = matches!(work, Work::Paged(_));
+        let storing = |entry: &&Entry| entry.paged && entry.reservation.is_some();
+        if paged && inner.entries.values().filter(storing).count() >= PAGED_READS {
+            return Err(Refused::Capacity);
+        }
+        let bytes = if paged { PAGED_READ_BYTES } else { READ_RESULT_BYTES };
         let reservation = self
             .shared
             .ledger
-            .reserve(Class::Ordinary, &[(Resource::Reads, Need::new(1, READ_RESULT_BYTES))])
+            .reserve(Class::Ordinary, &[(Resource::Reads, Need::new(1, bytes))])
             .map_err(|_| Refused::Capacity)?;
         let id = inner.next;
         inner.next += 1;
@@ -358,7 +482,8 @@ impl Reads {
                 state: State::Queued(work, unavailable),
                 released: false,
                 backup,
-                _reservation: reservation,
+                paged,
+                reservation: Some(reservation),
             },
         );
         inner.queue.push_back(id);
@@ -396,6 +521,27 @@ impl Reads {
         }))
     }
 
+    /// Gives `consume` the page of read `id`'s retained result at `offset`,
+    /// which must be where the last page ended (0 for the first), borrowed
+    /// while the service's lock is held under the rules of
+    /// [`Reads::query_with`]. A page is delivered once; the retention runs
+    /// from the completion, whenever pages are taken.
+    pub fn page_with<R>(&self, id: u64, offset: u64, consume: impl FnOnce(Page<'_>) -> R) -> Result<R, PageRefused> {
+        let mut inner = self.shared.lock_pruned();
+        if inner.entries.get(&id).is_none_or(|entry| entry.released) {
+            return Err(PageRefused::Unknown(inner.unknown(id)));
+        }
+        let slot = inner.snapshots.of(id).and_then(Option::as_mut).ok_or(PageRefused::Invalid)?;
+        if offset != slot.next as u64 || slot.next >= slot.bytes.len() {
+            return Err(PageRefused::Invalid);
+        }
+        let records = snapshot::page(&slot.bytes, slot.next);
+        let next = slot.next + records.len();
+        let consumed = consume(Page { records, next: next as u64 });
+        slot.next = next;
+        Ok(consumed)
+    }
+
     /// Ends the read `id`; its reservation is returned once nothing of it
     /// is retained. A read still queued never runs; one being served is
     /// discarded, with its reservation, once its thread has finished it.
@@ -412,9 +558,10 @@ impl Reads {
             return Ok(());
         }
         let entry = inner.entries.remove(&id);
+        let retained = inner.snapshots.take(id);
         inner.queue.retain(|queued| *queued != id);
         drop(inner);
-        drop(entry);
+        drop((retained, entry));
         Ok(())
     }
 
@@ -431,6 +578,7 @@ impl Reads {
         let now = Instant::now();
         for id in queued {
             if let Some(entry) = inner.entries.get_mut(&id) {
+                entry.release_unwritten();
                 entry.state = State::Done(
                     Err((
                         "read_unavailable",
@@ -440,7 +588,9 @@ impl Reads {
                 );
             }
         }
+        let discarded = inner.discard_retained("the session ended before the result was delivered");
         drop(inner);
+        drop(discarded);
         self.shared.work.notify_all();
         self.shared.done.notify_all();
     }
@@ -460,13 +610,16 @@ impl Reads {
         let now = Instant::now();
         for id in queued {
             if let Some(entry) = inner.entries.get_mut(&id) {
+                entry.release_unwritten();
                 entry.state = State::Done(
                     Err(("read_unavailable", "the application database is being replaced".to_owned())),
                     now,
                 );
             }
         }
+        let discarded = inner.discard_retained("the application database is being replaced");
         drop(inner);
+        drop(discarded);
         self.shared.work.notify_all();
         self.shared.done.notify_all();
     }
@@ -643,6 +796,20 @@ impl Inner {
             expired: id > 0 && id < self.next,
         }
     }
+
+    /// Takes every retained result, answering its read as unavailable with
+    /// `reason`, for the caller to drop once it holds no lock.
+    fn discard_retained(&mut self, reason: &str) -> [Option<(SnapshotSlot, Option<Reservation>)>; PAGED_READS] {
+        let now = Instant::now();
+        std::array::from_fn(|index| {
+            let slot = self.snapshots.slots[index].take()?;
+            let reservation = self.entries.get_mut(&slot.read).and_then(|entry| {
+                entry.state = State::Done(Err(("read_unavailable", reason.to_owned())), now);
+                entry.reservation.take()
+            });
+            Some((slot, reservation))
+        })
+    }
 }
 
 impl Shared {
@@ -650,11 +817,22 @@ impl Shared {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Locks the service with expired results already removed.
+    /// Locks the service with expired results already removed. The storage
+    /// of an expired paged result is released without the lock.
     fn lock_pruned(&self) -> MutexGuard<'_, Inner> {
         let mut inner = self.lock();
         let now = Instant::now();
         let retention = self.retention;
+        let expired: [Option<SnapshotSlot>; PAGED_READS] = std::array::from_fn(|index| {
+            inner.snapshots.slots[index]
+                .take_if(|slot| now.saturating_duration_since(slot.completed) >= retention)
+        });
+        if expired.iter().any(Option::is_some) {
+            let entries = expired.each_ref().map(|slot| slot.as_ref().and_then(|slot| inner.entries.remove(&slot.read)));
+            drop(inner);
+            drop((expired, entries));
+            inner = self.lock();
+        }
         inner.entries.retain(|_, entry| match entry.state {
             State::Done(_, at) => now.saturating_duration_since(at) < retention,
             _ => true,
@@ -715,22 +893,44 @@ fn serve(shared: &Shared) {
         drop(inner);
         let answer = run(shared, &mut store, work, unavailable)
             .map_err(|(code, message)| (code, bounded(message)));
+        let completed = Instant::now();
         let mut inner = shared.lock();
         inner.serving -= 1;
         inner.serving_backups -= usize::from(backup);
-        // The answer of a read released meanwhile is discarded with it.
+        let ending = inner.retired || inner.suspended;
+        // The answer of a read released meanwhile is discarded with it, and
+        // the storage and reservation of a paged read that retains no result
+        // are released: all of it once the lock is.
+        let mut unused = (None, None);
         let discarded = match inner.entries.get(&id).map(|entry| entry.released) {
-            Some(true) => inner.entries.remove(&id),
+            Some(true) => {
+                unused.0 = answer.ok().and_then(|(_, bytes)| bytes);
+                inner.entries.remove(&id)
+            }
             Some(false) => {
+                let (answer, retained) = match answer {
+                    Ok((_, Some(bytes))) if ending => {
+                        unused.0 = Some(bytes);
+                        (Err(("read_unavailable", "the session ended before the result was delivered".to_owned())), None)
+                    }
+                    Ok((value, bytes)) => (Ok(value), bytes),
+                    Err(failure) => (Err(failure), None),
+                };
                 if let Some(entry) = inner.entries.get_mut(&id) {
-                    entry.state = State::Done(answer, Instant::now());
+                    if entry.paged && retained.is_none() {
+                        unused.1 = entry.reservation.take();
+                    }
+                    entry.state = State::Done(answer, completed);
+                }
+                if let Some(bytes) = retained {
+                    inner.snapshots.put(SnapshotSlot { read: id, completed, next: 0, bytes });
                 }
                 None
             }
             None => None,
         };
         drop(inner);
-        drop(discarded);
+        drop((unused, discarded));
         shared.done.notify_all();
         // A Backup read queued behind this one may be served now, by any
         // thread.
@@ -740,17 +940,66 @@ fn serve(shared: &Shared) {
     }
 }
 
-fn run(shared: &Shared, store: &mut Option<Store>, work: Work, unavailable: &'static str) -> Answer {
-    let read = match work {
-        Work::Database(read) => read,
+fn run(shared: &Shared, store: &mut Option<Store>, work: Work, unavailable: &'static str) -> Served {
+    match work {
+        Work::Database(read) => {
+            let answer = transacted(shared, store, unavailable, read)?;
+            within(answer, unavailable).map(|value| (value, None))
+        }
         Work::Backup(read) => {
             // No connection of the application database is opened or used.
-            return match panic::catch_unwind(AssertUnwindSafe(|| read(&Serving { shared }))) {
-                Ok(answer) => within(answer, unavailable),
+            match panic::catch_unwind(AssertUnwindSafe(|| read(&Serving { shared }))) {
+                Ok(answer) => within(answer, unavailable).map(|value| (value, None)),
                 Err(_payload) => Err((unavailable, "the read failed unexpectedly".to_owned())),
-            };
+            }
         }
-    };
+        Work::Paged(read) => {
+            // The storage first: nothing waits for memory inside a transaction.
+            let mut snapshot = reserve_snapshot(shared).ok_or_else(|| {
+                (SNAPSHOT_ALLOCATION_FAILED, "the memory of a complete result is not available; try again shortly".to_owned())
+            })?;
+            let written = transacted(shared, store, unavailable, |connection: &Store| read(connection, &mut snapshot))?;
+            match written {
+                Ok(()) => {
+                    let bytes = snapshot.into_bytes();
+                    let value = json!({ "delivery": "paged", "bytes": bytes.len(), "format": SNAPSHOT_FORMAT });
+                    Ok((value, Some(bytes)))
+                }
+                Err(Halt::TooLarge) => Err((
+                    SNAPSHOT_TOO_LARGE,
+                    format!("the complete result exceeds {} bytes", snapshot::CEILING_BYTES),
+                )),
+                Err(Halt::Busy) => {
+                    Err((SNAPSHOT_ALLOCATION_FAILED, "what the read holds beside its result is not available; try again shortly".to_owned()))
+                }
+                Err(Halt::Stopped) => {
+                    Err(("read_unavailable", "the session ended before the read was complete".to_owned()))
+                }
+                Err(Halt::Database(error)) => {
+                    close(shared, store);
+                    Err((unavailable, format!("the database cannot be read: {error}")))
+                }
+            }
+        }
+    }
+}
+
+fn reserve_snapshot(shared: &Shared) -> Option<Snapshot<'_>> {
+    #[cfg(test)]
+    if tests::paged::refuse_allocation(&shared.database) {
+        return None;
+    }
+    Snapshot::reserve(&shared.retiring).map(|snapshot| snapshot.charging(&shared.ledger))
+}
+
+/// Runs `read` in one read transaction of the thread's connection, opened if
+/// it has none. The transaction has ended when this returns.
+fn transacted<T>(
+    shared: &Shared,
+    store: &mut Option<Store>,
+    unavailable: &'static str,
+    read: impl FnOnce(&Store) -> T,
+) -> Result<T, (&'static str, String)> {
     let unreadable = |detail: String| (unavailable, format!("the database cannot be read: {detail}"));
     if store.is_none() {
         let generation = shared.lock().generation.clone();
@@ -760,18 +1009,17 @@ fn run(shared: &Shared, store: &mut Option<Store>, work: Work, unavailable: &'st
         );
     }
     let connection = store.as_ref().expect("opened above");
-    let answer = match panic::catch_unwind(AssertUnwindSafe(|| connection.read(read))) {
-        Ok(Ok(answer)) => answer,
+    match panic::catch_unwind(AssertUnwindSafe(|| connection.read(read))) {
+        Ok(Ok(answer)) => Ok(answer),
         Ok(Err(error)) => {
             close(shared, store);
-            return Err(unreadable(error.to_string()));
+            Err(unreadable(error.to_string()))
         }
         Err(_payload) => {
             close(shared, store);
-            return Err((unavailable, "the read failed unexpectedly".to_owned()));
+            Err((unavailable, "the read failed unexpectedly".to_owned()))
         }
-    };
-    within(answer, unavailable)
+    }
 }
 
 /// `answer` if its result fits what its acceptance reserved.

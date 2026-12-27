@@ -6,15 +6,13 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { decode as decodeBmp, encode as encodeBmp } from '@nktkas/bmp';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createProcessingPresetRepository } from '../src/data/processing-preset-repository.js';
-import { createWatermarkScaleMapRepository } from '../src/data/watermark-scale-map-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
 import {
@@ -27,10 +25,7 @@ import {
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
-import { createProcessingPresetService } from '../src/services/processing-preset-service.js';
-import { createWatermarkScaleMapService } from '../src/services/watermark-scale-map-service.js';
+import { loggerOver, loggerTo } from './helpers/application-logs.js';
 import { createAssetScanner } from '../src/services/asset-scanner.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { inspectSourceAnimation } from '../src/services/source-animation.js';
@@ -53,6 +48,7 @@ import {
 import { stagingWorkspaces, stageArtifact, stageNames } from './helpers/processing-staging.js';
 import { processingRecoveryEvidenceDependencies, mutationGroups, unresolvedEvidence } from './helpers/processing-recovery-evidence.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingServicesOf } from './helpers/processing-configuration.js';
 
 // Live SMB timeline (as modelled for Watermark and archives): a file's creating descriptor
 // reports its write times T1; once that descriptor closes, the pathname reports later mtime/ctime
@@ -167,7 +163,7 @@ describe('asset processing service', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository,
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create(validProjectInput());
     projectDir = resolveProjectDir(projectsRoot, project.project_dir);
@@ -2930,7 +2926,7 @@ describe('asset processing service', () => {
   });
 
   it('cleans a published output when the post-write index update fails', async () => {
-    const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
+    const applicationLogger = loggerOver(db);
     processingService = createProcessingService({ applicationLogger });
     const source = writeIndexedImage('Final/recovery.png');
     const applySpy = vi.spyOn(assetRepository, 'applyAssetConversions')
@@ -3200,24 +3196,10 @@ describe('asset processing service', () => {
       'parameters',
       'Positive prompt: portrait\nNegative prompt: blurry\nSteps: 20',
     );
-    const scaleMapService = createWatermarkScaleMapService({
-      repository: createWatermarkScaleMapRepository(db),
-    });
-    const presetService = createProcessingPresetService({
-      repository: createProcessingPresetRepository(db),
-      scaleMapService,
-      watermarkService: {
-        getWatermark(id) {
-          if (id !== 1) throw Object.assign(new Error('Watermark not found.'), { code: 'WATERMARK_NOT_FOUND' });
-          return { id };
-        },
-        resolveForProcessing(id) { return { watermark: this.getWatermark(id) }; },
-      },
-    });
-    presetService.seedReferencePresets();
-    const benji = presetService.listPresets({ operationType: 'workflow-prompt' })
+    const presetService = processingServicesOf(db).presets;
+    const benji = (await presetService.listPresets({ operationType: 'workflow-prompt' }))
       .find((preset) => preset.systemKey === 'workflow-benji');
-    const resolved = presetService.resolvePresetForExecution(benji.id);
+    const resolved = await presetService.resolvePresetForExecution(benji.id);
 
     const result = await processingService.editWorkflowPrompts(project.id, [source.id], resolved.options);
 
@@ -8537,9 +8519,7 @@ describe('recovery diagnostic summaries', () => {
       ], { restored: false, cleanupSucceeded: false }),
     });
     const inserted = [];
-    const logger = createApplicationLogger({
-      repository: { insert: (record) => inserted.push(record), prune: () => {} },
-    });
+    const logger = loggerTo((record) => inserted.push(record));
 
     logger.error({
       subsystem: 'processing',

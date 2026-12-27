@@ -4,9 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase, openDatabase } from '../src/db.js';
-import { BookError, createBookRepository } from '../src/data/book-repository.js';
-import { ChapterError, createChapterRepository } from '../src/data/chapter-repository.js';
-import { createNoteRepository } from '../src/data/note-repository.js';
+import { createBookRepository } from '../src/data/book-repository.js';
+import { bookRecords } from './helpers/book-records.js';
+import { noteRecords, noteServiceOf } from './helpers/note-records.js';
+import { bookRecords } from './helpers/book-records.js';
 import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -105,7 +106,7 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('backfills existing Notes without losing IDs, associations, content, timestamps, or sequence history', () => {
+  it('backfills existing Notes without losing IDs, associations, content, timestamps, or sequence history', async () => {
     db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), createLegacyMigrationsDir(tmpDir));
 
     const projectId = Number(db.prepare(`
@@ -232,45 +233,43 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
     expect(nextNoteId).toBe(deletedHighNoteId + 1);
 
     const bookRepository = createBookRepository(db);
-    const chapterRepository = createChapterRepository(db);
-    const noteRepository = createNoteRepository(db);
+    const shelf = bookRecords(db);
+    const service = noteServiceOf(db);
+    const pages = noteRecords(db);
     expect(bookRepository.findById(bookId)).toMatchObject({ title: 'Notes', sort_order: 0 });
-    expect(chapterRepository.findById(chapterId)).toMatchObject({
+    expect(shelf.getChapter(chapterId)).toMatchObject({
       book_id: bookId,
       title: 'Unfiled',
       sort_order: 0,
     });
-    expect(noteRepository.listForChapter(chapterId).map((note) => note.id)).toEqual([
+    expect(pages.listNotesForChapter(chapterId).map((note) => note.id)).toEqual([
       secondNoteId,
       thirdNoteId,
       firstNoteId,
       nextNoteId,
     ]);
-    expect(noteRepository.reorder(chapterId, [firstNoteId, thirdNoteId, secondNoteId, nextNoteId])
+    await service.reorderNotes(chapterId, [firstNoteId, thirdNoteId, secondNoteId, nextNoteId]);
+    expect(pages.listNotesForChapter(chapterId)
       .map((note) => [note.id, note.sort_order])).toEqual([
       [firstNoteId, 0],
       [thirdNoteId, 1],
       [secondNoteId, 2],
       [nextNoteId, 3],
     ]);
-    expect(noteRepository.deleteById(thirdNoteId)).toBe(true);
-    expect(noteRepository.listForChapter(chapterId).map((note) => [note.id, note.sort_order]))
+    await service.deleteNote(thirdNoteId);
+    expect(pages.listNotesForChapter(chapterId).map((note) => [note.id, note.sort_order]))
       .toEqual([
         [firstNoteId, 0],
         [secondNoteId, 1],
         [nextNoteId, 2],
       ]);
-    const newChapter = chapterRepository.create({ bookId, title: 'Filed' });
-    expect(noteRepository.moveToChapter(secondNoteId, newChapter.id))
+    const newChapter = bookRecords(db).createChapter({ bookId, title: 'Filed' });
+    expect(await service.moveNoteToChapter(secondNoteId, newChapter.id))
       .toMatchObject({ chapter_id: newChapter.id, sort_order: 0 });
-    expect(noteRepository.listForChapter(chapterId).map((note) => [note.id, note.sort_order]))
+    expect(pages.listNotesForChapter(chapterId).map((note) => [note.id, note.sort_order]))
       .toEqual([[firstNoteId, 0], [nextNoteId, 1]]);
-    expect(noteRepository.listForChapter(newChapter.id).map((note) => [note.id, note.sort_order]))
+    expect(pages.listNotesForChapter(newChapter.id).map((note) => [note.id, note.sort_order]))
       .toEqual([[secondNoteId, 0]]);
-    expect(() => chapterRepository.deleteAndCompact(chapterId)).toThrow(ChapterError);
-    expect(() => chapterRepository.deleteAndCompact(chapterId)).toThrow(/contains Notes/);
-    expect(() => bookRepository.deleteAndCompact(bookId)).toThrow(BookError);
-    expect(() => bookRepository.deleteAndCompact(bookId)).toThrow(/contains chapters/);
     expect(() => db.prepare('DELETE FROM books WHERE id = ?').run(bookId)).toThrow(/FOREIGN KEY/i);
     expect(() => db.prepare('DELETE FROM chapters WHERE id = ?').run(chapterId)).toThrow(/FOREIGN KEY/i);
   });

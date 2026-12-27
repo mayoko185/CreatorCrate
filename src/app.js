@@ -33,12 +33,7 @@ import {
   createReleaseNotificationSettingsRouter,
   RELEASE_NOTIFICATION_SETTINGS_PATH,
 } from './routes/release-notification-settings.js';
-import { createReleaseNotificationService } from './services/release-notification-service.js';
-import { createReleaseNotificationRecentResultService } from './services/release-notification-recent-result-service.js';
-import {
-  createReleaseNotificationRuntime,
-  createReleaseUrlBuilder,
-} from './services/release-notification-runtime.js';
+import { createReleaseNotificationRuntime } from './services/release-notification-runtime.js';
 import { createDownloadsRouter } from './routes/downloads.js';
 import { createProjectService } from './services/project-service.js';
 import { createProjectDirectoryOwnershipRepository } from './data/project-directory-ownership-repository.js';
@@ -49,27 +44,20 @@ import { createGeneratedArtifactRepository } from './data/generated-artifact-rep
 import { createGeneratedImagePublicationRepository } from './data/generated-image-publication-repository.js';
 import { createGeneratedImagePublicationLifecycleRepository } from './data/generated-image-publication-lifecycle-repository.js';
 import { createWatermarkRepository } from './data/watermark-repository.js';
-import { createWatermarkScaleMapRepository } from './data/watermark-scale-map-repository.js';
-import { createProcessingPresetRepository } from './data/processing-preset-repository.js';
-import { createNoteRepository } from './data/note-repository.js';
-import { createChapterRepository } from './data/chapter-repository.js';
 import { createBookRepository } from './data/book-repository.js';
-import { createBookContentRepository } from './data/book-content-repository.js';
 import { createBookPrimaryImageRepository } from './data/book-primary-image-repository.js';
-import { createBookPagePreviewSettingsRepository } from './data/book-page-preview-settings-repository.js';
+import { createApplicationSettingsService } from './services/application-settings-service.js';
+import { createAssetCategoryDefaultService } from './services/asset-category-default-service.js';
 import { createAssetCategoryService } from './services/asset-category-service.js';
+import { requestSettings, runWithRequestSettings } from './native/request-settings.js';
+import { asyncRoute } from './routes/async-route.js';
 import { createAssetBrowserPreferenceRepository } from './data/asset-browser-preference-repository.js';
 import { createProcessingRecoveryGateRepository } from './data/processing-recovery-gate-repository.js';
 import { createProcessingRecoveryEvidenceRepository } from './data/processing-recovery-evidence-repository.js';
 import { createAppMetaRepository } from './data/app-meta-repository.js';
-import { APPLICATION_LOG_DEFAULT_PAGE_SIZE, createApplicationLogRepository } from './data/application-log-repository.js';
-import { createProjectPageDefaultRepository } from './data/project-page-default-repository.js';
 import { createProjectRepository } from './data/project-repository.js';
-import { createTagRepository } from './data/tag-repository.js';
 import { createProjectPrimaryImageRepository } from './data/project-primary-image-repository.js';
-import { createSocialPrepRepository } from './data/social-prep-repository.js';
 import { createAssetBrowserPreferenceService } from './services/asset-browser-preference-service.js';
-import { createNoteDeletionSnapshotRepository } from './data/note-deletion-snapshot-repository.js';
 import { createNoteService } from './services/note-service.js';
 import { createNoteCreationAdapters } from './services/note-creation-operations.js';
 import { createReleaseCreationAdapters } from './services/release-creation-operations.js';
@@ -88,7 +76,12 @@ import { createNativeCreationOperations } from './services/native-creation-opera
 import { createConnectedRecovery } from './native/connected-recovery.js';
 import { nativeJobChannel } from './native/job-delivery.js';
 import { createNativeBackupService } from './native/backup-client.js';
-import { openDatabase, assertMigrationsApplied, closeDatabase } from './db.js';
+import { createCatalogueChanges } from './native/catalogue-changes.js';
+import { createHelperClient } from './native/helper-client.js';
+import { CatalogueReadError, createCatalogueReads } from './native/catalogue-client.js';
+import { openDatabase, assertMigrationsApplied, closeDatabase, databaseGeneration } from './db.js';
+import { createHealthProbe } from './native/health-client.js';
+import { createLoggingClient } from './native/logging-client.js';
 import { requestAuthorizer, runWithRequestAuthority } from './native/request-authority.js';
 import { createCreationOperationOrchestrator } from './services/creation-operation-orchestrator.js';
 import { createCreationOperationsRouter } from './routes/creation-operations.js';
@@ -96,6 +89,7 @@ import { createBookService } from './services/book-service.js';
 import { createChapterService } from './services/chapter-service.js';
 import { createMarkdownRenderer } from './services/markdown-renderer.js';
 import { createPageDefaultsService } from './services/page-defaults-service.js';
+import { createProjectOptionCatalogueReader } from './services/project-option-catalogue-reader.js';
 import { createProjectOptionCatalogueService } from './services/project-option-catalogue-service.js';
 import { createReleaseSignatureSettingsService } from './services/release-signature-settings-service.js';
 import { createOpenLocallySettingsService } from './services/open-locally-settings-service.js';
@@ -111,7 +105,7 @@ import { createProjectOwnershipRecoveryService } from './services/project-owners
 import { createLegacyManifestCleanupService } from './services/legacy-manifest-cleanup-service.js';
 import { createSourceAnimationService } from './services/source-animation-service.js';
 import { createAssetRepository } from './data/asset-repository.js';
-import { formatIsoTimestamp, formatSqliteTimestamp, formatStoredTime } from './util/date.js';
+import { effectiveTimeZone, formatIsoTimestamp, formatSqliteTimestamp, formatStoredTime } from './util/date.js';
 import { createSocialPrepService } from './services/social-prep-service.js';
 import { createPreviewCategorySettingsService } from './services/preview-category-settings-service.js';
 import { createNsfwFilterSettingsService } from './services/nsfw-filter-settings-service.js';
@@ -178,6 +172,12 @@ export function resolveAssetMode(nodeEnv) {
   if (nodeEnv === 'production') return ASSET_MODES.PRODUCTION;
   if (nodeEnv === 'development') return ASSET_MODES.DEVELOPMENT;
   return ASSET_MODES.TEST;
+}
+
+// The project whose own settings the pages under `path` may show, or null.
+function projectOfPath(path) {
+  const id = Number(/^\/projects\/([1-9]\d*)(?:\/|$)/.exec(path)?.[1]);
+  return Number.isSafeInteger(id) ? id : null;
 }
 
 function resolveAppAssetMode(opts) {
@@ -320,7 +320,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const applicationUnavailable = typeof opts.applicationUnavailable === 'function'
     ? opts.applicationUnavailable
     : () => null;
-  const healthRouter = createHealthRouter({ db, maintenanceState, unavailable: applicationUnavailable });
+  const healthRouter = createHealthRouter({
+    probe: createHealthProbe(nativeConnection), maintenanceState, unavailable: applicationUnavailable, superseded: opts.superseded,
+  });
   // During maintenance, health reporting must terminate on its existing route
   // before session resolution can touch the retiring database; so must an
   // application refusing requests, whose graph is not the authoritative one.
@@ -347,99 +349,74 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // instance is passed to the Settings router too.
   const appMetaRepository = opts.appMetaRepository || createAppMetaRepository(db);
   app.locals.appMetaRepository = appMetaRepository;
-  // The logger, not future worker packages, owns the database persistence
-  // contract. An app-context supplied logger keeps its identity across a live
-  // restore and is rebound here before any rebuilt app is exposed.
-  const applicationLogRepository = opts.applicationLogRepository || createApplicationLogRepository(db);
-  const applicationLogger = opts.applicationLogger || createApplicationLogger({
-    repository: applicationLogRepository,
-    persistDebug: opts.persistDebugLogs,
-    console: opts.applicationLogConsole,
-    now: opts.applicationLogNow,
-  });
-  applicationLogger.rebindRepository(applicationLogRepository);
-  applicationLogger.prune();
+  // The application context's logger outlives this graph, and that context
+  // alone says which database it serves. A standalone app has one of its own.
+  let { applicationLogger } = opts;
+  if (!applicationLogger) {
+    applicationLogger = createApplicationLogger({
+      client: createLoggingClient({ connection: nativeConnection }),
+      persistDebug: opts.persistDebugLogs,
+      console: opts.applicationLogConsole,
+    });
+    applicationLogger.bind(databaseGeneration(db));
+    applicationLogger.prune();
+  }
   app.locals.applicationLogger = applicationLogger;
-  app.locals.applicationLogRepository = applicationLogRepository;
 
-  // Release notifications: the WP1 core and the recent-result store are bound
-  // to this graph's database. The runtime (transport configuration, lanes,
-  // Send Test, scheduled cycles) outlives graph rebuilds and is supplied by
-  // the application context; a standalone app gets an unstarted one bound to
-  // this graph so the Settings page still works.
-  const releaseNotificationService = opts.releaseNotificationService || createReleaseNotificationService({
-    db,
-    releaseUrlForId: createReleaseUrlBuilder(opts.releaseNotifications?.baseUrl),
-  });
-  const releaseNotificationRecentResultService = opts.releaseNotificationRecentResultService
-    || createReleaseNotificationRecentResultService({ appMetaRepository });
-  const releaseNotificationRuntime = opts.releaseNotificationRuntime || createReleaseNotificationRuntime({
-    transportConfig: opts.releaseNotifications,
-    applicationLogger,
-    getServices: () => ({
-      releaseNotificationService,
-      recentResultService: releaseNotificationRecentResultService,
-    }),
-  });
-  app.locals.releaseNotificationService = releaseNotificationService;
-  app.locals.releaseNotificationRecentResultService = releaseNotificationRecentResultService;
-  // WP1 revalidates at claim and send time; this only cancels stale work
-  // promptly after a release/project mutation. It never throws.
-  const onReleaseNotificationStateChanged = (releaseId = null) => {
-    releaseNotificationRuntime.invalidateStale(releaseNotificationService, releaseId);
-  };
+  // Release notifications: what the Settings page shows of the channels and
+  // the test it sends are the application context's, whose runtime (lanes,
+  // scheduled cycles) outlives graph rebuilds. The application's own
+  // notification work is that context's alone and no part of any graph; a
+  // standalone app has the channels without it.
+  const releaseNotificationChannels = opts.releaseNotificationChannels
+    || createReleaseNotificationRuntime({ transportConfig: opts.releaseNotifications, applicationLogger }).settings;
   const assetCategoryRepository = opts.assetCategoryRepository || createAssetCategoryRepository(db);
   const assetCategoryService = opts.assetCategoryService || createAssetCategoryService(assetCategoryRepository);
   const assetBrowserPreferenceRepository =
-    opts.assetBrowserPreferenceRepository || createAssetBrowserPreferenceRepository(db, { appMetaRepository });
-  const previewCategorySettingsService =
-    opts.previewCategorySettingsService || createPreviewCategorySettingsService({
-      appMetaRepository,
-      assetCategoryService,
-    });
-  app.locals.previewCategorySettingsService = previewCategorySettingsService;
-
-  const projectPageDefaultRepository =
-    opts.projectPageDefaultRepository || createProjectPageDefaultRepository(db);
-  app.locals.projectPageDefaultRepository = projectPageDefaultRepository;
-
+    opts.assetBrowserPreferenceRepository || createAssetBrowserPreferenceRepository(db);
   const projectRepository = opts.projectRepository || createProjectRepository(db);
+  // The application catalogue its pages show, read by CreatorCrate Core, and
+  // the changes of its records that Core decides.
+  const catalogueReads = createCatalogueReads({ connection: nativeConnection });
+  const catalogueChanges = opts.catalogueChanges || createCatalogueChanges({ connection: nativeConnection });
   const projectOptionCatalogueService = opts.projectOptionCatalogueService
-    || createProjectOptionCatalogueService({
-      db,
-      appMetaRepository,
-      projectRepository,
-      projectPageDefaultRepository,
-    });
+    || createProjectOptionCatalogueService({ options: catalogueReads.options, changes: catalogueChanges });
   app.locals.projectOptionCatalogueService = projectOptionCatalogueService;
+  // The settings pages read and change them through Core: `requestSettings` is
+  // what it read for the web request at hand. Work of this process that has no
+  // request, or that needs a value inside a transaction of its own, still
+  // reads the stored values through this graph's connection. Those readers are
+  // composed over `appMetaRepository` below, each beside the work that needs
+  // it; none of them serves a page.
+  const settingsChange = { settings: requestSettings, changes: catalogueChanges };
+  const previewCategorySettingsService = opts.previewCategorySettingsService
+    || createPreviewCategorySettingsService(settingsChange);
+  app.locals.previewCategorySettingsService = previewCategorySettingsService;
+  // What this process's own project writes check options by.
+  const projectOptionCatalogueReader = createProjectOptionCatalogueReader({ appMetaRepository });
   const releaseSignatureSettingsService = opts.releaseSignatureSettingsService
-    || createReleaseSignatureSettingsService({ db, appMetaRepository });
+    || createReleaseSignatureSettingsService(settingsChange);
   app.locals.releaseSignatureSettingsService = releaseSignatureSettingsService;
 
-  const pageDefaultsService = opts.pageDefaultsService || createPageDefaultsService({
-    appMetaRepository,
-    projectPageDefaultRepository,
-    projectOptionCatalogueService,
-  });
+  const pageDefaultsService = opts.pageDefaultsService || createPageDefaultsService(settingsChange);
   app.locals.pageDefaultsService = pageDefaultsService;
 
-  // Phase: Open locally v2 — one app-scoped settings service over the shared
-  // app-meta repository. Owns the configured Windows projects root used to
-  // build v2 "Open locally" URIs; the Settings UI is a later phase.
+  // The configured Windows projects root used to build v2 "Open locally" URIs.
   const openLocallySettingsService =
-    opts.openLocallySettingsService || createOpenLocallySettingsService({ appMetaRepository });
+    opts.openLocallySettingsService || createOpenLocallySettingsService(settingsChange);
   app.locals.openLocallySettingsService = openLocallySettingsService;
 
   const socialPrepSettingsService =
-    opts.socialPrepSettingsService || createSocialPrepSettingsService({ appMetaRepository });
+    opts.socialPrepSettingsService || createSocialPrepSettingsService(settingsChange);
   app.locals.socialPrepSettingsService = socialPrepSettingsService;
 
   const noteRevisionSettingsService = opts.noteRevisionSettingsService
-    || createNoteRevisionSettingsService({ appMetaRepository });
+    || createNoteRevisionSettingsService({ settings: requestSettings });
   app.locals.noteRevisionSettingsService = noteRevisionSettingsService;
   const clockFormatSettingsService = opts.clockFormatSettingsService
-    || createClockFormatSettingsService({ appMetaRepository });
+    || createClockFormatSettingsService({ settings: requestSettings });
   app.locals.clockFormatSettingsService = clockFormatSettingsService;
+  app.locals.applicationSettingsService = opts.applicationSettingsService || createApplicationSettingsService(settingsChange);
   // PM-1B: one project-directory ownership repository per application graph,
   // shared by every service that performs ownership-sensitive project-root
   // work: filesystem mutations (project rename/delete, category folders,
@@ -476,7 +453,10 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     projectDirectoryOwnershipRepository, nativePendingPaths,
   });
   app.locals.projectImageSettingsService = opts.projectImageSettingsService
-    || createProjectImageSettingsService({ appMetaRepository, sourceAnimationService });
+    || createProjectImageSettingsService({ settings: requestSettings, sourceAnimationService });
+  // Generated images are made, and made again, also with no request behind it.
+  const generationImageSettings = opts.projectImageSettingsService
+    || createProjectImageSettingsService({ settings: appMetaRepository, sourceAnimationService });
 
   // One process-local coordinator shared by the scanner and the asset action
   // service so a scan and a rename/move can never interleave for the same
@@ -486,17 +466,20 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // construct createApp directly without app-context.
   const projectOperationCoordinator = opts.projectOperationCoordinator || createProjectOperationCoordinator();
 
-  const tagRepository = opts.tagRepository || createTagRepository(db);
   const projectService = createProjectService(db, projectsRoot, {
+    catalogueReads,
+    catalogueChanges,
     assetCategoryService,
     assetBrowserPreferenceRepository,
     applicationLogger,
-    pageDefaultsService,
-    projectOptionCatalogueService,
+    // A project created without a status or type gets the saved default, which
+    // its own transaction reads.
+    pageDefaultsService: createPageDefaultsService({
+      settings: appMetaRepository, projectOptionCatalogueService: projectOptionCatalogueReader,
+    }),
+    projectOptionCatalogueService: projectOptionCatalogueReader,
     projectRepository,
-    tagRepository,
     projectDirectoryOwnershipRepository,
-    onReleaseNotificationStateChanged,
     // Native processing jobs run inside the project's coordination, so with
     // them the project lifecycle takes it too. Recovery takes none: a project
     // changed meanwhile is refused when its job is authorized.
@@ -507,9 +490,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const assetBrowserPreferenceService =
     opts.assetBrowserPreferenceService ||
     createAssetBrowserPreferenceService({
-      preferenceRepository: assetBrowserPreferenceRepository,
-      projectRepository: projectService.repository,
-      assetCategoryRepository,
+      ...settingsChange,
+      reads: catalogueReads.projects,
     });
   app.locals.assetBrowserPreferenceService = assetBrowserPreferenceService;
 
@@ -547,7 +529,10 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     projectService,
     assetCategoryService,
     projectOperationCoordinator,
-    previewCategorySettingsService,
+    // A scan chooses a project's preview in the transaction that reconciles
+    // it, also when no request asked for it.
+    previewCategorySettingsService: opts.previewCategorySettingsService
+      || createPreviewCategorySettingsService({ settings: appMetaRepository }),
     projectPrimaryImageRepository,
     projectDirectoryOwnershipRepository,
     applicationLogger,
@@ -558,41 +543,15 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const bookRepository = opts.bookRepository || createBookRepository(db);
   const bookPrimaryImageRepository = opts.bookPrimaryImageRepository
     || createBookPrimaryImageRepository(db);
-  const noteRepository = opts.noteRepository || createNoteRepository(db);
-  const chapterRepository = opts.chapterRepository || createChapterRepository(db);
-  const bookContentRepository = opts.bookContentRepository || createBookContentRepository(db);
-  const bookPagePreviewSettingsRepository = opts.bookPagePreviewSettingsRepository
-    || createBookPagePreviewSettingsRepository(db);
   const bookPagePreviewSettingsService = opts.bookPagePreviewSettingsService
-    || createBookPagePreviewSettingsService({
-      repository: bookPagePreviewSettingsRepository,
-      bookRepository,
-    });
+    || createBookPagePreviewSettingsService({ reads: catalogueReads.books, ...settingsChange });
   const noteService = opts.noteService || createNoteService({
-    db,
-    noteRepository,
-    projectRepository: projectService.repository,
-    assetRepository: assetScanner.repository,
-    chapterRepository,
-    bookRepository,
-    bookContentRepository,
-    noteRevisionSettingsService,
-    applicationLogger,
-    bookPagePreviewSettingsRepository,
-    noteDeletionSnapshotRepository: opts.noteDeletionSnapshotRepository
-      || createNoteDeletionSnapshotRepository(db),
+    reads: catalogueReads.notes, changes: catalogueChanges, applicationLogger,
   });
-  const chapterService = opts.chapterService || createChapterService({
-    db,
-    chapterRepository,
-    bookRepository,
-    bookContentRepository,
-    applicationLogger,
-  });
+  const notesHierarchy = { reads: catalogueReads.books, changes: catalogueChanges, applicationLogger };
+  const chapterService = opts.chapterService || createChapterService(notesHierarchy);
   const markdownRenderer = opts.markdownRenderer || createMarkdownRenderer();
-  app.locals.noteRepository = noteRepository;
   app.locals.noteService = noteService;
-  app.locals.bookPagePreviewSettingsRepository = bookPagePreviewSettingsRepository;
   app.locals.bookPagePreviewSettingsService = bookPagePreviewSettingsService;
   app.locals.chapterService = chapterService;
   app.locals.markdownRenderer = markdownRenderer;
@@ -623,15 +582,15 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     repository: creationOperationRepository,
     service: app.locals.creationOperationService,
     adapters: [
-      ...createNoteCreationAdapters(),
-      ...createReleaseCreationAdapters(),
+      ...createNoteCreationAdapters({ reads: catalogueReads }),
+      ...createReleaseCreationAdapters({ reads: catalogueReads }),
       ...createBookCreationAdapters(),
-      ...createChapterCreationAdapters(),
+      ...createChapterCreationAdapters({ reads: catalogueReads.books }),
       ...createReleaseSignatureCreationAdapters(),
       ...createSettingsCreationAdapters(),
       ...createProjectOptionCreationAdapters(),
-      ...createProcessingPresetCreationAdapters(),
-      ...createSocialPrepCreationAdapters({ ...(opts.now ? { now: opts.now } : {}), nativePendingPaths }),
+      ...createProcessingPresetCreationAdapters({ reads: catalogueReads.processing }),
+      ...createSocialPrepCreationAdapters({ reads: catalogueReads.releases }),
       // ID-07.2c: disabled Project categories (database-only), registered
       // with the Project category routes they serve. In the native
       // composition the worker admits and completes the type (L3-D2).
@@ -653,22 +612,15 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     ...(opts.creationOperationNow ? { now: opts.creationOperationNow } : {}),
   });
 
-  const tagService = opts.tagService || createTagService({ tagRepository, applicationLogger });
-  const projectTagService = opts.projectTagService || createProjectTagService({
-    tagRepository,
-    projectRepository: projectService.repository,
-    applicationLogger,
-  });
-  const assetTagService = opts.assetTagService || createAssetTagService({
-    tagRepository,
-    assetRepository: assetScanner.repository,
-    applicationLogger,
-  });
+  const tagging = { tags: catalogueReads.tags, changes: catalogueChanges, applicationLogger };
+  const tagService = opts.tagService || createTagService(tagging);
+  const projectTagService = opts.projectTagService || createProjectTagService(tagging);
+  const assetTagService = opts.assetTagService || createAssetTagService(tagging);
   app.locals.tagService = tagService;
   app.locals.projectTagService = projectTagService;
   app.locals.assetTagService = assetTagService;
   const nsfwFilterSettingsService = opts.nsfwFilterSettingsService || createNsfwFilterSettingsService({
-    appMetaRepository,
+    ...settingsChange,
     tagService,
   });
   app.locals.nsfwFilterSettingsService = nsfwFilterSettingsService;
@@ -689,6 +641,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectsRoot,
       applicationLogger,
       nativePendingPaths,
+      catalogueReads,
       // With native processing a category's directory is deleted natively
       // (WP3-D5); the client is constructed below with the other native clients.
       ...(nativeProcessing ? {
@@ -751,6 +704,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.locals.assetProcessingScopeService = assetProcessingScopeService;
   const generatedArtifactRepository = opts.generatedArtifactRepository || createGeneratedArtifactRepository(db);
   app.locals.generatedArtifactRepository = generatedArtifactRepository;
+  // The processing configuration is read and changed through Core; only what
+  // goes with a Watermark's file is read and written over this connection.
+  const processingConfiguration = { reads: catalogueReads.processing, changes: catalogueChanges };
   const watermarkRepository = opts.watermarkRepository || createWatermarkRepository(db);
   const watermarkStorageRoot = projectsRoot
     ? path.join(projectsRoot, 'watermarks')
@@ -759,30 +715,18 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     repository: watermarkRepository,
     projectsRoot,
     storageRoot: watermarkStorageRoot,
+    ...processingConfiguration,
     sharpImplementation: opts.sharpImplementation,
   });
   if (projectsRoot && typeof watermarkService.ensureRoot === 'function') watermarkService.ensureRoot();
   app.locals.watermarkRepository = watermarkRepository;
   app.locals.watermarkService = watermarkService;
   app.locals.watermarkSourceRoot = watermarkStorageRoot;
-  const watermarkDefaultService = opts.watermarkDefaultService || createWatermarkDefaultService({ appMetaRepository, watermarkService });
+  const watermarkDefaultService = opts.watermarkDefaultService || createWatermarkDefaultService({ ...processingConfiguration, watermarkService });
   app.locals.watermarkDefaultService = watermarkDefaultService;
-  const watermarkScaleMapRepository = opts.watermarkScaleMapRepository || createWatermarkScaleMapRepository(db);
-  const watermarkScaleMapService = opts.watermarkScaleMapService || createWatermarkScaleMapService({
-    repository: watermarkScaleMapRepository,
-  });
-  app.locals.watermarkScaleMapRepository = watermarkScaleMapRepository;
+  const watermarkScaleMapService = opts.watermarkScaleMapService || createWatermarkScaleMapService(processingConfiguration);
   app.locals.watermarkScaleMapService = watermarkScaleMapService;
-  const processingPresetRepository = opts.processingPresetRepository || createProcessingPresetRepository(db);
-  const processingPresetService = opts.processingPresetService || createProcessingPresetService({
-    repository: processingPresetRepository,
-    scaleMapService: watermarkScaleMapService,
-  });
-  // A version marker makes these editable examples a one-time database setup,
-  // rather than hidden application defaults recreated by every restart. An
-  // injected service owns its own lifecycle (useful for focused tests).
-  if (!opts.processingPresetService) processingPresetService.seedReferencePresets();
-  app.locals.processingPresetRepository = processingPresetRepository;
+  const processingPresetService = opts.processingPresetService || createProcessingPresetService(processingConfiguration);
   app.locals.processingPresetService = processingPresetService;
 
   // Preview is advisory and intentionally does not use the project-operation
@@ -835,7 +779,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectOperationCoordinator,
       processingConcurrencyService,
       watermarkService,
-      scaleMapService: watermarkScaleMapService,
       watermarkScaleMap: opts.watermarkScaleMap,
       alreadyCoordinatedCapability: processingJobExecutionCapability,
       projectDirectoryOwnershipRepository,
@@ -910,7 +853,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectOperationCoordinator,
       signingKey: opts.autoRenameSigningKey,
       applicationLogger,
-      projectImageSettingsService: app.locals.projectImageSettingsService,
+      projectImageSettingsService: generationImageSettings,
       sourceAnimationService,
       projectDirectoryOwnershipRepository,
       nativePendingPaths,
@@ -930,7 +873,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     opts.previewService ||
     (previewRoot
       ? createPreviewService({ db, projectsRoot, previewRoot,
-        projectImageSettingsService: app.locals.projectImageSettingsService,
+        projectImageSettingsService: generationImageSettings,
         processingConcurrencyService,
         comicSourceProvider: () => app.locals.comicMediaService,
         comicAdmissionLimits: () => opts.comicRuntime?.admission?.limits,
@@ -953,7 +896,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const generatedImageRebuildService = opts.generatedImageRebuildService || (previewService && projectsRoot
     ? createGeneratedImageRebuildService({
       repository: createGeneratedImageRebuildRepository(db, appMetaRepository),
-      imageSettings: app.locals.projectImageSettingsService,
+      imageSettings: generationImageSettings,
       previewService, maintenanceState, managedUploadTracker,
       applicationLogger,
       // Capacity only: Preview Service alone acquires the pool's permits.
@@ -975,6 +918,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.locals.generatedImagePublicationLifecycle = generatedImagePublicationLifecycle;
 
   const projectPrimaryImageService = createProjectPrimaryImageService({
+    reads: catalogueReads.projects,
+    changes: catalogueChanges,
     db,
     projectRepository: projectService.repository,
     assetRepository: assetScanner.repository,
@@ -987,6 +932,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
   const bookPrimaryImageService = opts.bookPrimaryImageService || createBookPrimaryImageService({
     db,
+    reads: catalogueReads.books,
+    changes: catalogueChanges,
     bookRepository,
     assetRepository: assetScanner.repository,
     bookPrimaryImageRepository,
@@ -998,43 +945,29 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.locals.bookPrimaryImageRepository = bookPrimaryImageRepository;
   app.locals.bookPrimaryImageService = bookPrimaryImageService;
 
-  const bookService = opts.bookService || createBookService({
-    bookRepository,
-    bookPrimaryImageService,
-    bookContentRepository,
-    chapterRepository,
-    noteRepository,
-    applicationLogger,
-  });
+  const bookService = opts.bookService || createBookService({ ...notesHierarchy, bookRepository, bookPrimaryImageService });
   app.locals.bookRepository = bookRepository;
   app.locals.bookService = bookService;
 
-  const releaseService = opts.releaseService || createReleaseService({ db, applicationLogger, socialPrepSettingsService,
-    projectImageSettingsService: app.locals.projectImageSettingsService, onReleaseNotificationStateChanged,
-    projectService });
-  const socialPrepRepository = opts.socialPrepRepository || createSocialPrepRepository(db);
-  app.locals.socialPrepRepository = socialPrepRepository;
-  const socialPrepService = opts.socialPrepService || createSocialPrepService({
-    db,
-    socialPrepRepository,
-    socialPrepSettingsService,
-    releaseService,
-    now: opts.now,
-    nativePendingPaths,
+  const releaseService = opts.releaseService || createReleaseService({
+    catalogueReads,
+    changes: catalogueChanges,
+    applicationLogger,
+    projectImageSettingsService: app.locals.projectImageSettingsService,
   });
-  app.locals.socialPrepService = socialPrepService;
+  const socialPrepService = opts.socialPrepService || createSocialPrepService({
+    helper: createHelperClient({ authority: nativeAuthority, connection: nativeConnection }),
+  });
   const assetWorkflowMetadataService = opts.assetWorkflowMetadataService || (projectsRoot
     ? createAssetWorkflowMetadataService({ db, projectsRoot })
     : null);
   app.locals.assetWorkflowMetadataService = assetWorkflowMetadataService;
   const workflowQueryService = opts.workflowQueryService || createWorkflowQueryService({
-    db,
+    catalogueReads,
     projectImageSettingsService: app.locals.projectImageSettingsService,
     projectOptionCatalogueService,
     assetWorkflowMetadataService,
-    projectPrimaryImageRepository,
     assetBrowserPreferenceService,
-    tagRepository,
     pageDefaultsService,
   });
 
@@ -1096,7 +1029,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
 
   const bookExportService = opts.bookExportService || createBookExportService({
-    db,
+    reads: catalogueReads.books,
     managedMediaService: app.locals.managedMediaService,
     mediaService,
     tempRoot: opts.bookExportTempRoot,
@@ -1105,6 +1038,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const bookImportOrchestrationService = opts.bookImportOrchestrationService
     || createBookImportOrchestrationService({
       db,
+      changes: catalogueChanges,
       managedImageService: app.locals.managedImageService,
       applicationLogger,
     });
@@ -1170,15 +1104,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // Native-helper redemption uses its short-lived capability instead of browser cookies/CSRF.
   // Keep this after maintenance, security headers, and body parsing, but before browser auth.
   app.use(createSocialPrepCapabilityRouter({
-    db,
     projectsRoot,
-    now: opts.now,
     socialPrepService,
-    socialPrepRepository,
     applicationLogger,
-    releaseService,
-    projectService,
-    openLocallySettingsService,
   }));
 
   // Every native request this web request causes is authorized from
@@ -1236,10 +1164,26 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // already fully handled above and never reach this middleware.
   app.use(requireAuth);
 
-  app.use((_req, res, next) => {
-    res.locals.clockFormat = clockFormatSettingsService.getClockFormat();
-    next();
-  });
+  app.use('/health', healthRouter);
+  // Images and their bytes show no setting. Their routes, with four path
+  // segments under /projects, are no other router's.
+  app.use('/managed-assets', createManagedMediaRouter({ managedMediaService: app.locals.managedMediaService }));
+  // The comic manifest/page routes use this graph's one comic media service
+  // (built above with the shared comic runtime); never one per request.
+  if (mediaService || comicMediaService) {
+    app.use('/projects', createMediaRouter({ mediaService, comicMediaService }));
+  }
+
+  // What every page below shows of the settings, read once for the request,
+  // with those of the project its path names.
+  app.use(asyncRoute((req, res, next) => {
+    // Taken now: a router the request is passed on to sees a shorter path.
+    const projectId = projectOfPath(req.path);
+    return runWithRequestSettings(() => catalogueReads.settings.application(projectId), () => {
+      res.locals.clockFormat = clockFormatSettingsService.getClockFormat();
+      next();
+    });
+  }));
 
   app.use('/creation-operations', createCreationOperationsRouter({
     orchestrator: app.locals.creationOperationOrchestrator,
@@ -1252,18 +1196,14 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.use('/', createIndexRouter({
     appName,
     workflowQueryService,
-    pageDefaultsService,
-    tagService,
     projectService,
   }));
-  app.use('/health', healthRouter);
   app.use('/projects', createProjectsRouter({
     appName,
-    db,
     projectService,
     workflowQueryService,
   }));
-  app.use('/asset-viewer', createAssetLibraryRouter({ appName, db, workflowQueryService }));
+  app.use('/asset-viewer', createAssetLibraryRouter({ appName, workflowQueryService }));
   app.use('/assets', createAssetLibraryCompatibilityRouter());
   // Managed resources are application-global. Project execution endpoints are
   // added by the same router only when rooted processing dependencies exist.
@@ -1286,6 +1226,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     alreadyCoordinatedProcessingExecutor,
     applicationLogger,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
+    catalogueChanges,
   }));
 
   if (nativeRecovery) {
@@ -1298,17 +1239,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     }));
   }
 
-  // Media routes stay before the asset browser/viewer router. The media
-  // routes have four path segments under /projects; the viewer route has
-  // three, but this ordering protects the media contract from future route
-  // broadening.
-  app.use('/managed-assets', createManagedMediaRouter({ managedMediaService: app.locals.managedMediaService }));
-  // A3.3c-2: the comic manifest/page routes use this graph's one comic media
-  // service (built above with the shared comic runtime); never one per request.
-  if (mediaService || comicMediaService) {
-    app.use('/projects', createMediaRouter({ mediaService, comicMediaService }));
-  }
-
   // The Assets and category-management routers combine database-backed browser
   // queries with filesystem-backed scanning and mutation handlers. Rootless
   // applications intentionally do not construct those filesystem services, so
@@ -1318,7 +1248,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
     app.use('/projects', createAssetsRouter({
       appName,
-      db,
       projectService,
       assetScanner,
       workflowQueryService,
@@ -1344,6 +1273,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       releaseService,
       projectAssetCategoryService,
       assetBrowserPreferenceService,
+      catalogueChanges,
       creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
       nativeCategoryManagement,
     }));
@@ -1378,11 +1308,11 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.use('/downloads', createDownloadsRouter({ downloadsRoot: opts.downloadsRoot }));
 
   app.use('/releases', createSocialPrepActivationRouter({
-    socialPrepService, socialPrepRepository,
+    catalogueChanges,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
   }));
   app.use('/releases', createReleasesRouter({
-    appName, db, releaseService, projectService, workflowQueryService,
+    appName, releaseService, projectService, workflowQueryService, catalogueChanges,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
   }));
 
@@ -1392,12 +1322,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
   // Mount after /releases to retain its /releases/calendar compatibility redirect.
   app.use('/calendar', createCalendarRouter({
-    appName, db, workflowQueryService, pageDefaultsService, projectService,
+    appName, workflowQueryService, pageDefaultsService, projectService,
     projectTagService, nsfwFilterSettingsService,
   }));
 
   app.use('/notes', createNotesRouter({
-    db,
+    assetPicker: catalogueReads.picker,
     managedImageService: app.locals.managedImageService,
     managedMediaService: app.locals.managedMediaService,
     appName,
@@ -1407,11 +1337,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     bookExportService,
     bookImportOrchestrationService,
     chapterService,
+    catalogueChanges,
     noteService,
     markdownRenderer,
     projectService,
-    assetRepository: assetScanner.repository,
-    tagRepository,
+    assetReads: catalogueReads.assets,
+    tags: catalogueReads.tags,
     nsfwFilterSettingsService,
     projectImageSettingsService: app.locals.projectImageSettingsService,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
@@ -1426,9 +1357,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
   app.use(RELEASE_NOTIFICATION_SETTINGS_PATH, createReleaseNotificationSettingsRouter({
     appName,
-    releaseNotificationService,
-    recentResultService: releaseNotificationRecentResultService,
-    releaseNotificationRuntime,
+    notifications: {
+      read: () => catalogueReads.settings.releaseNotifications(effectiveTimeZone()),
+      save: catalogueChanges.saveReleaseNotifications,
+      recordTest: catalogueChanges.recordNotificationTest,
+    },
+    channels: releaseNotificationChannels,
     applicationLogger,
   }));
 
@@ -1458,7 +1392,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     // handshake identity, but that Core is no longer the running one.
     runningCoreVersion: () => (nativeConnection.state === 'ready' ? nativeConnection.identity?.version ?? null : null),
     db,
-    assetCategoryService,
+    catalogueChanges,
+    settingsReads: catalogueReads.settings,
+    assetCategoryDefaultService: opts.assetCategoryDefaultService || createAssetCategoryDefaultService(settingsChange),
     backupService,
     maintenanceState,
     processingJobService,
@@ -1480,9 +1416,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     authSettings: opts.authSettings,
     assetBrowserPreferenceService,
     previewCategorySettingsService,
-    applicationLogRepository,
-    applicationLogDefaultPageSize: APPLICATION_LOG_DEFAULT_PAGE_SIZE,
     applicationLogger,
+    recordUnderMaintenance: opts.recordUnderMaintenance,
     nativeSecurity,
     hostedDatabase,
     blockApplication: opts.blockApplication,
@@ -1505,6 +1440,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
     const status = err.status || err.statusCode || 500;
     const isClientError = status >= 400 && status < 500;
+    // A catalogue read that has no answer now says what to do about it.
+    const presentable = isClientError || err instanceof CatalogueReadError;
 
     // Unexpected server errors (5xx) may contain sensitive error-state
     // pages or stack traces. Prevent caching so stale error pages never
@@ -1537,13 +1474,13 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       // a missing record never highlights a section the request never reached.
       res.render('error.njk', {
         status,
-        message: isClientError ? err.message : 'Something went wrong.',
+        message: presentable ? err.message : 'Something went wrong.',
         shell: buildShellModel({ appName, path: req.path, noActive: true }),
       });
       return;
     }
 
-    res.json({ status: 'error', message: isClientError ? err.message : 'Internal server error.' });
+    res.json({ status: 'error', message: presentable ? err.message : 'Internal server error.' });
   });
 
   app.use((err, req, _res, next) => {

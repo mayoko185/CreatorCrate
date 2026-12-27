@@ -8,7 +8,7 @@ import {
 } from '../services/project-asset-category-capabilities.js';
 
 import { buildPageDefaultsDialogModel } from './page-defaults.js';
-import { buildProjectEditDialogFormModel } from './project-create-form.js';
+import { buildProjectEditDialogFormModel, readProjectFormSources } from './project-create-form.js';
 import {
   buildProjectAssetsReleaseCreateFormModel,
   getReleasePlatformChoices,
@@ -111,9 +111,9 @@ function normalizeProjectAssetsDefaultsScope(scope) {
   return scope === 'project' ? 'project' : 'global';
 }
 
-export function buildProjectAssetsDefaultOptionCatalogues(workflowQueryService) {
-  const extensionValues = workflowQueryService?.getProjectAssetsDefaultExtensions?.() || [];
-  const tags = workflowQueryService?.getProjectTagFilterOptions?.() || [];
+export async function buildProjectAssetsDefaultOptionCatalogues(workflowQueryService) {
+  const extensionValues = await workflowQueryService?.getProjectAssetsDefaultExtensions?.() || [];
+  const tags = await workflowQueryService?.getProjectTagFilterOptions?.() || [];
 
   return {
     extension: [
@@ -233,7 +233,7 @@ export function resolveProjectAssetCategoryNotice(code) {
     : null;
 }
 
-export function buildProjectAssetCategoryManagementModel({
+export async function buildProjectAssetCategoryManagementModel({
   projectId,
   projectAssetCategoryService,
   assetBrowserPreferenceService,
@@ -245,8 +245,8 @@ export function buildProjectAssetCategoryManagementModel({
   preferenceError = null,
   enabledControl = null,
 } = {}) {
-  const categories = projectAssetCategoryService.list(projectId);
-  const assetBrowserPreference = buildProjectAssetBrowserPreferenceModel({
+  const categories = await projectAssetCategoryService.list(projectId);
+  const assetBrowserPreference = await buildProjectAssetBrowserPreferenceModel({
     projectId,
     preferenceService: assetBrowserPreferenceService,
     categories,
@@ -311,11 +311,11 @@ export async function renderProjectAssetsPage(req, res, {
   const id = projectId === null ? parseId(req.params.id) : projectId;
   if (id === null) return next ? next(createNotFound()) : null;
 
-  const project = projectService.findById(id);
+  const project = await projectService.find(id);
   if (!project) return next ? next(createNotFound()) : null;
 
   const pageDefaultsService = getPageDefaultsService(req);
-  const projectAssetsDefaultOptionCatalogues = buildProjectAssetsDefaultOptionCatalogues(
+  const projectAssetsDefaultOptionCatalogues = await buildProjectAssetsDefaultOptionCatalogues(
     workflowQueryService,
   );
   // Package B: a validated Reset discards every request-time filter, sort,
@@ -344,7 +344,7 @@ export async function renderProjectAssetsPage(req, res, {
   // Validated Reset intent reuses bare-navigation defaults, including the
   // effective saved/default View. Other non-bare requests remain authoritative GETs.
   if (allowSavedDefaultsRedirect && (resetFilters || isBareAssetBrowserRequest(query))) {
-    const resolution = assetBrowserPreferenceService.resolveEffectiveCategory(id);
+    const resolution = await assetBrowserPreferenceService.resolveEffectiveCategory(id);
     const effective = resolution && resolution.effective;
     if (!effective || (effective.kind !== 'all' && effective.kind !== 'category')) {
       throw new Error('assetBrowserPreferenceService returned an invalid effective category resolution.');
@@ -378,7 +378,7 @@ export async function renderProjectAssetsPage(req, res, {
     }
   }
 
-  const data = buildAssetBrowserPageData(
+  const data = await buildAssetBrowserPageData(
     workflowQueryService,
     id,
     project,
@@ -389,7 +389,7 @@ export async function renderProjectAssetsPage(req, res, {
   const enrichedAssets = await enrichProjectAssetsForRender(workflowQueryService, project, data, res.locals.clockFormat);
 
   const nsfwFilterEnabled = getNsfwFilterSettingsService(req).isEnabled();
-  const renderModel = buildBrowserRenderModel(
+  const renderModel = await buildBrowserRenderModel(
     project,
     { ...data, assets: enrichedAssets },
     pageDefaultsService,
@@ -404,7 +404,7 @@ export async function renderProjectAssetsPage(req, res, {
   const pageUrl = renderModel.pageUrl({});
   const defaultsUrl = appendQueryValue(pageUrl, 'defaults', '1');
   const queryNotice = buildProjectAssetsQueryNotice(query);
-  const categoryManagement = buildProjectAssetCategoryManagementModel({
+  const categoryManagement = await buildProjectAssetCategoryManagementModel({
     projectId: id,
     projectAssetCategoryService,
     assetBrowserPreferenceService,
@@ -784,7 +784,7 @@ function buildAssetsPageUrl(
   };
 }
 
-export function buildBrowserRenderModel(
+export async function buildBrowserRenderModel(
   project,
   data,
   pageDefaultsService,
@@ -793,7 +793,7 @@ export function buildBrowserRenderModel(
   nsfwFilterEnabled = null,
   inheritedFilterDefaults = [],
 ) {
-  const projectAssetsDefaultOptionCatalogues = buildProjectAssetsDefaultOptionCatalogues(
+  const projectAssetsDefaultOptionCatalogues = await buildProjectAssetsDefaultOptionCatalogues(
     workflowQueryService,
   );
   const effectiveNsfwFilterEnabled = nsfwFilterEnabled === null
@@ -825,13 +825,11 @@ export function buildBrowserRenderModel(
     project,
     // Edit Project opens in place on Project Assets (archived projects are
     // read-only and offer no Edit action).
-    projectEditForm: isProjectArchived(project) ? null : buildProjectEditDialogFormModel({
-      tagService: req?.app?.locals?.tagService,
-      pageDefaultsService,
-    }),
+    projectEditForm: !req || isProjectArchived(project)
+      ? null : buildProjectEditDialogFormModel(await readProjectFormSources(req)),
     // New Release from the selected assets also opens in place.
     ...(req && !isProjectArchived(project) ? {
-      releaseCreateForm: buildProjectAssetsReleaseCreateFormModel(project, 'bulk-select-form'),
+      releaseCreateForm: await buildProjectAssetsReleaseCreateFormModel(project, 'bulk-select-form'),
       releaseSignatureConfiguration: getReleaseSignatureConfiguration(req),
       platformChoices: getReleasePlatformChoices(req),
     } : {}),
@@ -959,17 +957,17 @@ export function buildBrowserRenderModel(
     slideshowSequenceJson: JSON.stringify((data.slideshowSequence || []).map((entry) => ({ ...entry, projectName: project.title }))).replace(/<\//g, '<\\/'),
     // Complete project membership, independent of the rendered filter or page:
     // a refresh confirms a deletion from this list, never from the visible HTML.
-    projectAssetIdsJson: JSON.stringify(workflowQueryService?.getProjectAssetIds?.(project.id) ?? null),
+    projectAssetIdsJson: JSON.stringify(await workflowQueryService?.getProjectAssetIds?.(project.id) ?? null),
   };
 }
 
-export function buildAssetBrowserPageData(
+export async function buildAssetBrowserPageData(
   workflowQueryService,
   projectId,
   project,
   presentation,
 ) {
-  const data = buildAssetsPageData(
+  const data = await buildAssetsPageData(
     workflowQueryService,
     projectId,
     project,
@@ -986,7 +984,7 @@ export function buildAssetBrowserPageData(
   };
 }
 
-export function buildCanonicalContextQuery(
+export async function buildCanonicalContextQuery(
   workflowQueryService,
   projectId,
   rawContext,
@@ -998,7 +996,7 @@ export function buildCanonicalContextQuery(
     ? resolveAssetBrowserPresentation(rawContext, pageDefaultsService, { projectId })
     : null;
   const normalizedRawContext = presentation ? presentation.query : rawContext;
-  const contextResult = workflowQueryService.getProjectAssetBrowserContext(projectId, normalizedRawContext);
+  const contextResult = await workflowQueryService.getProjectAssetBrowserContext(projectId, normalizedRawContext);
   const context = contextResult
     ? (contextResult.context || contextResult.filters)
     : {
@@ -1036,14 +1034,14 @@ export function buildCanonicalContextQuery(
   return query;
 }
 
-export function buildAssetsRedirectUrl(
+export async function buildAssetsRedirectUrl(
   workflowQueryService,
   projectId,
   rawContext,
   extraQuery = {},
   pageDefaultsService = null,
 ) {
-  const query = buildCanonicalContextQuery(
+  const query = await buildCanonicalContextQuery(
     workflowQueryService,
     projectId,
     rawContext,
@@ -1065,7 +1063,7 @@ function isSmallNonNegativeInt(value) {
   return typeof value === 'string' && /^\d{1,7}$/.test(value);
 }
 
-function buildAssetsPageData(
+async function buildAssetsPageData(
   workflowQueryService,
   projectId,
   project,
@@ -1076,7 +1074,7 @@ function buildAssetsPageData(
   const hasTagQuery = hasConcreteTagQuery(categoryQuery);
   const hasConcreteCategory = parseCanonicalPositiveId(categoryQuery.category) !== null;
   if (hasConcreteCategory && hasNonDefaultCategoryBrowserControls(categoryQuery)) {
-    return buildCategoryBrowserPageData(workflowQueryService, projectId, project, categoryQuery);
+    return await buildCategoryBrowserPageData(workflowQueryService, projectId, project, categoryQuery);
   }
   if (
     hasTagQuery
@@ -1086,18 +1084,18 @@ function buildAssetsPageData(
       || parseCanonicalPositiveId(categoryQuery.category) === null
     ))
   ) {
-    const ordinary = workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery);
+    const ordinary = await workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery);
     return ordinary
       ? { ...ordinary, categoryCapabilities: noProjectAssetCategoryCapabilities() }
       : ordinary;
   }
 
-  const categorySurface = workflowQueryService.getProjectAutoRenameCategory(projectId, categoryQuery);
+  const categorySurface = await workflowQueryService.getProjectAutoRenameCategory(projectId, categoryQuery);
   const category = categorySurface?.effectiveCategory;
   const canRenderCompleteCategory = Boolean(category && !isProjectArchived(project) && categorySurface);
 
   if (!canRenderCompleteCategory) {
-    const ordinary = workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery);
+    const ordinary = await workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery);
     return ordinary
       ? { ...ordinary, categoryCapabilities: noProjectAssetCategoryCapabilities() }
       : ordinary;
@@ -1107,7 +1105,7 @@ function buildAssetsPageData(
     category: String(category.id),
     view: categorySurface.view,
   };
-  const shell = workflowQueryService.getProjectAssetBrowser(projectId, safeCategoryQuery);
+  const shell = await workflowQueryService.getProjectAssetBrowser(projectId, safeCategoryQuery);
   if (!shell) return shell;
 
   const completeContext = {
@@ -1151,13 +1149,13 @@ function buildAssetsPageData(
 // every sort exposes the same category capabilities. Real subsets paginate;
 // their capabilities carry the complete category order in the active sort so
 // hidden and off-page assets keep their positions around the visible ones.
-function buildCategoryBrowserPageData(workflowQueryService, projectId, project, categoryQuery) {
-  let rendered = workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery);
+async function buildCategoryBrowserPageData(workflowQueryService, projectId, project, categoryQuery) {
+  let rendered = await workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery);
   if (!rendered) return rendered;
 
   const categoryMembership = isProjectArchived(project)
     ? null
-    : workflowQueryService.getProjectAutoRenameCategory(projectId, {
+    : await workflowQueryService.getProjectAutoRenameCategory(projectId, {
       category: String(rendered.filters?.category ?? ''),
       view: rendered.filters?.view,
     }, {
@@ -1169,7 +1167,7 @@ function buildCategoryBrowserPageData(workflowQueryService, projectId, project, 
     && rendered.total === categoryMembership.total
     && rendered.assets.length < rendered.total
   ) {
-    const complete = workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery, {
+    const complete = await workflowQueryService.getProjectAssetBrowser(projectId, categoryQuery, {
       renderAllMatches: true,
     });
     if (complete) rendered = complete;

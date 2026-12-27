@@ -5,9 +5,8 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords, signatureRecords } from '../helpers/release-records.js';
 
 const MONTH = '2031-07';
 
@@ -21,29 +20,27 @@ async function withReleases(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const { socialPrepSettingsService, releaseSignatureSettingsService } = app.locals;
-    const releaseService = createReleaseService({ db, socialPrepSettingsService, projectService: app.locals.projectService });
+    const records = releaseRecords(db);
     const project = app.locals.projectService.create({ title: 'Calendar edit project' });
-    const releases = createReleaseRepository(db);
-    socialPrepSettingsService.setPlatforms(['x', 'bluesky', 'patreon']);
-    const alpha = releases.create({ projectId: project.id, title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes' });
-    releaseService.updateRelease(alpha.id, {
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky', 'patreon'] });
+    const alpha = records.create({ projectId: project.id, title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes' });
+    records.save(alpha.id, {
       title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
       plannedDate: `${MONTH}-10`, plannedTime: '09:30', publishedDate: null,
       patreonUrl: 'https://example.com/alpha', selectedPlatforms: ['x'],
     });
-    const beta = releases.create({ projectId: project.id, title: 'Beta release', description: '', notes: '' });
-    releaseService.updateRelease(beta.id, {
+    const beta = records.create({ projectId: project.id, title: 'Beta release', description: '', notes: '' });
+    records.save(beta.id, {
       title: 'Beta release', description: '', notes: 'Beta notes', plannedDate: `${MONTH}-20`, plannedTime: null,
       publishedDate: null, patreonUrl: null, selectedPlatforms: ['patreon', 'bluesky'],
     });
     // Beta keeps a saved platform that is no longer configured.
-    socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-    const signature = releaseSignatureSettingsService.add({ name: 'Thanks', body: 'Thanks for reading' }).entries[0];
-    releaseSignatureSettingsService.setDefault(signature.id);
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
+    const signature = signatureRecords(db).add({ name: 'Thanks', body: 'Thanks for reading' }).entries[0];
+    signatureRecords(db).setDefault(signature.id);
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    await run({ origin: `http://127.0.0.1:${server.address().port}`, alpha, beta, releaseService });
+    await run({ origin: `http://127.0.0.1:${server.address().port}`, alpha, beta, records });
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
     closeDatabase(db);
@@ -93,7 +90,7 @@ async function clickCalendarEdit(page, surface, releaseId) {
 test('Calendar edits releases from grid and list in the shared dialog without navigating', async ({ page }) => {
   test.setTimeout(90_000);
   const { errors, navigations } = watchPage(page);
-  await withReleases(async ({ origin, alpha, beta, releaseService }) => {
+  await withReleases(async ({ origin, alpha, beta, records }) => {
     const calendarUrl = `${origin}/calendar?month=${MONTH}&status=planned&weekStart=sunday`;
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(calendarUrl);
@@ -172,7 +169,7 @@ test('Calendar edits releases from grid and list in the shared dialog without na
     const saved = await page.evaluate(() => window.savedEdits[0]);
     expect(saved.releaseId).toBe(String(beta.id));
     expect(saved.values.title).toBe('Beta renamed');
-    expect(releaseService.findRelease(beta.id)).toMatchObject({ title: 'Beta renamed', notes: 'Draft notes', description: 'Thanks for reading' });
+    expect(records.findById(beta.id)).toMatchObject({ title: 'Beta renamed', notes: 'Draft notes', description: 'Thanks for reading' });
 
     // List view (switched in place) edits through the same dialog.
     await page.locator('.calendar-view-switcher a[aria-label="List view"]').click();
@@ -235,7 +232,7 @@ test('Calendar edits releases from grid and list in the shared dialog without na
 test('Release Detail edits through the shared async dialog without reloading', async ({ page }) => {
   test.setTimeout(90_000);
   const { errors, navigations } = watchPage(page);
-  await withReleases(async ({ origin, alpha, releaseService }) => {
+  await withReleases(async ({ origin, alpha, records }) => {
     const detailUrl = `${origin}/releases/${alpha.id}`;
     await page.goto(detailUrl);
     navigations.length = 0;
@@ -292,7 +289,7 @@ test('Release Detail edits through the shared async dialog without reloading', a
     await expect(dialog).toBeHidden();
     await expect(page.locator('[data-dialog-feedback]')).toContainText('Release updated.');
     await expect.poll(() => page.evaluate(() => window.savedEdits.length)).toBe(1);
-    expect(releaseService.findRelease(alpha.id)).toMatchObject({
+    expect(records.findById(alpha.id)).toMatchObject({
       notes: 'Detail draft', patreon_url: 'https://example.com/alpha-2', published_date: `${MONTH}-11`,
     });
 
@@ -314,7 +311,7 @@ test('Release Detail edits through the shared async dialog without reloading', a
 test('Release Detail ?edit=1 deep link loads, resets and saves through the shared dialog', async ({ page }) => {
   test.setTimeout(90_000);
   const { errors, navigations } = watchPage(page);
-  await withReleases(async ({ origin, alpha, releaseService }) => {
+  await withReleases(async ({ origin, alpha, records }) => {
     // The JSON edit model's title differs from the page markup, so the form
     // can only show it after the controller's normal JSON load.
     const loads = [];
@@ -378,7 +375,7 @@ test('Release Detail ?edit=1 deep link loads, resets and saves through the share
     expect(new URL((await refreshPromise).url()).searchParams.has('edit')).toBe(false);
     await expect(dialog).toBeHidden();
     await expect(page.locator('.app-section-title')).toContainText('Deep linked');
-    expect(releaseService.findRelease(alpha.id)).toMatchObject({ title: 'Deep linked', notes: 'Deep draft' });
+    expect(records.findById(alpha.id)).toMatchObject({ title: 'Deep linked', notes: 'Deep draft' });
 
     // Reopening loads the saved release.
     await trigger.click();
@@ -449,8 +446,8 @@ test('Calendar Edit links name the canonical deep link and open it in a new tab'
 
 // Archive availability follows the authoritative JSON edit model, not the
 // eligibility the page happened to render with.
-function setAlphaPublished(releaseService, alpha, publishedDate) {
-  releaseService.updateRelease(alpha.id, {
+function setAlphaPublished(records, alpha, publishedDate) {
+  records.save(alpha.id, {
     title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
     plannedDate: `${MONTH}-10`, plannedTime: '09:30', publishedDate,
     patreonUrl: 'https://example.com/alpha', selectedPlatforms: ['x'],
@@ -468,8 +465,8 @@ async function expectArchive(dialog, url) {
 test('Archive becomes available after a published release is unpublished, without a reload', async ({ page }) => {
   test.setTimeout(90_000);
   const { errors, navigations } = watchPage(page);
-  await withReleases(async ({ origin, alpha, releaseService }) => {
-    setAlphaPublished(releaseService, alpha, `${MONTH}-11`);
+  await withReleases(async ({ origin, alpha, records }) => {
+    setAlphaPublished(records, alpha, `${MONTH}-11`);
     const detailUrl = `${origin}/releases/${alpha.id}`;
     await page.goto(detailUrl);
     navigations.length = 0;
@@ -490,7 +487,7 @@ test('Archive becomes available after a published release is unpublished, withou
     await form.locator('[name="publishedDate"]').fill('');
     await dialog.locator('footer [data-dialog-submit]').click();
     await expect(dialog).toBeHidden();
-    expect(releaseService.findRelease(alpha.id).published_date).toBeNull();
+    expect(records.findById(alpha.id).published_date).toBeNull();
 
     // Reopen: Archive is available with this release's target.
     await trigger.click();
@@ -508,17 +505,17 @@ test('Archive becomes available after a published release is unpublished, withou
     await expect(confirmation).toContainText('This cannot be undone.');
     await page.keyboard.press('Escape');
     await expect(confirmation).toBeHidden();
-    expect(releaseService.findRelease(alpha.id).archived_at ?? null).toBeNull();
+    expect(records.findById(alpha.id).archived_at ?? null).toBeNull();
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
 
     // Eligibility changes on the server before the next opening, both ways.
-    setAlphaPublished(releaseService, alpha, `${MONTH}-12`);
+    setAlphaPublished(records, alpha, `${MONTH}-12`);
     await trigger.click();
     await expect(form.locator('[name="publishedDate"]')).toHaveValue(`${MONTH}-12`);
     await expectArchive(dialog, null);
     await page.keyboard.press('Escape');
-    setAlphaPublished(releaseService, alpha, null);
+    setAlphaPublished(records, alpha, null);
     await trigger.click();
     await expect(form.locator('[name="publishedDate"]')).toHaveValue('');
     await expectArchive(dialog, archiveUrl);
@@ -534,7 +531,7 @@ test('Archive becomes available after a published release is unpublished, withou
     await expect(confirmation).toContainText('This cannot be undone.');
     await page.keyboard.press('Escape');
     await expect(confirmation).toBeHidden();
-    expect(releaseService.findRelease(alpha.id)).toBeTruthy();
+    expect(records.findById(alpha.id)).toBeTruthy();
     await page.keyboard.press('Escape');
 
     expect(await page.locator('form[action$="/archive"]').count()).toBe(1);
@@ -548,7 +545,7 @@ test('Archive becomes available after a published release is unpublished, withou
 test('Archive availability and target follow the release loaded on Calendar and the ?edit=1 deep link', async ({ page }) => {
   test.setTimeout(90_000);
   const { errors, navigations } = watchPage(page);
-  await withReleases(async ({ origin, alpha, beta, releaseService }) => {
+  await withReleases(async ({ origin, alpha, beta, records }) => {
     const calendarUrl = `${origin}/calendar?month=${MONTH}&status=all&weekStart=sunday`;
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto(calendarUrl);
@@ -571,7 +568,7 @@ test('Archive availability and target follow the release loaded on Calendar and 
 
     // Calendar only offers Edit on unpublished releases, so Beta becomes
     // ineligible on the server after the page rendered.
-    releaseService.updateRelease(beta.id, {
+    records.save(beta.id, {
       title: 'Beta release', description: '', notes: 'Beta notes', plannedDate: `${MONTH}-20`, plannedTime: null,
       publishedDate: `${MONTH}-21`, patreonUrl: null, selectedPlatforms: ['bluesky'],
     });
@@ -588,7 +585,7 @@ test('Archive availability and target follow the release loaded on Calendar and 
     expect(navigations).toEqual([]);
     expect(await duplicateIds(page)).toEqual([]);
 
-    setAlphaPublished(releaseService, alpha, `${MONTH}-11`);
+    setAlphaPublished(records, alpha, `${MONTH}-11`);
     // Deep link to a published release: Archive is unavailable; once the
     // server unpublishes it, the next Edit opening offers it.
     await page.goto(`${origin}/releases/${alpha.id}?edit=1`);
@@ -596,7 +593,7 @@ test('Archive availability and target follow the release loaded on Calendar and 
     await expectArchive(dialog, null);
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
-    setAlphaPublished(releaseService, alpha, null);
+    setAlphaPublished(records, alpha, null);
     await page.locator(`[data-release-edit-id="${alpha.id}"]`).click();
     await expect(page.locator('#release-edit-form [name="publishedDate"]')).toHaveValue('');
     await expectArchive(dialog, `/releases/${alpha.id}/archive`);
@@ -619,8 +616,8 @@ async function saveEdit(page, fields) {
 test('Calendar refreshes in place after an Edit Release save and keeps the active Calendar', async ({ page }) => {
   test.setTimeout(120_000);
   const { errors, navigations } = watchPage(page);
-  await withReleases(async ({ origin, alpha, beta, releaseService }) => {
-    const projectId = releaseService.findRelease(alpha.id).project_id;
+  await withReleases(async ({ origin, alpha, beta, records }) => {
+    const projectId = records.findById(alpha.id).project_id;
     const calendarUrl = `${origin}/calendar?month=${MONTH}&status=planned&weekStart=sunday&view=grid&project=${projectId}`;
     await page.setViewportSize({ width: 1280, height: 520 });
     await page.goto(calendarUrl);

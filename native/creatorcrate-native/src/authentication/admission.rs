@@ -42,13 +42,28 @@
 //! authorization for one action or target is refused for every other
 //! (`authority_mismatch`), whatever purpose the two share, and a creation
 //! binding is admitted only for the authorizing `job_proceed` page.
+//!
+//! **Capabilities.** The posting helper has no session and no cookie. What it
+//! may do is [`Purpose::Capability`], a closed set of actions of its own,
+//! each authorized by the capability its request presents and nothing else.
+//! The authority derives the capability's digest and hands that to the one
+//! acceptance; whether it is any session's, and what that session still
+//! allows, the operation decides in its own transaction. It gives no
+//! operator's authority: a capability is refused for every other action, and
+//! every other authorization is refused for these ([`Action::admits`]).
+//!
+//! **Work without a request.** The application's own notification work
+//! (`crate::notifications`) and its observations (`crate::observations`) are
+//! not admitted here at all, nor is the question whether the database answers
+//! (`crate::health`): none is an [`Action`], so no authorization can be
+//! resolved for it and none is ever taken for it.
 
 use std::fmt;
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use sha2::{Digest as _, Sha256};
 
-use super::security::IssuanceOwner;
+use super::security::{IssuanceOwner, PageUndoOwnerKey};
 use super::throttle::Clock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +147,7 @@ impl Gate {
         }
         if !authorization.binding.matches(&presented)
             || (authorization.creation.is_some() && presented.action != Action::JobProceed)
-            || authorization.issuance.is_some() != presented.action.issues_creation()
+            || !presented.action.admits(authorization.owner)
         {
             return Err(Refused::Mismatch);
         }
@@ -180,6 +195,9 @@ pub(crate) enum Purpose {
     /// New work, control and every other state change: the request's own
     /// CSRF evidence, verified.
     Write,
+    /// What the holder of a capability may do: that capability. No browser
+    /// ever sends one by itself, so no CSRF evidence goes with it.
+    Capability,
 }
 
 /// The one protected action an authorization is resolved for: a closed set,
@@ -215,14 +233,42 @@ pub(crate) enum Action {
     /// (a `GET` page with `resumeOperation`): as the outgoing page, no CSRF,
     /// and only an accepted operation's verification ticket.
     CreationResume,
+    /// The standing of one of the owner's operations the Core completes
+    /// (`crate::creations`): a read, so no CSRF.
+    CreationStatus,
+    /// A page of the owner's operations of one such type and scope: a read.
+    CreationList,
+    /// The closing of one of them: a state change.
+    CreationClose,
     /// A page of the managed Backup listing (Settings `GET` pages): an
     /// application read, as the outgoing `GET`, so no CSRF.
     BackupList,
-    /// One managed Backup's validity, for the same pages: a read.
-    BackupValidate,
+    /// One managed Backup, for the same pages: a read.
+    BackupInspect,
+    /// The catalogue reads (`crate::catalogue`), each bound to the read and
+    /// the project or release it names: application reads, so no CSRF.
+    CatalogueProjects,
+    CatalogueAssets,
+    CatalogueLibrary,
+    CatalogueRelease,
+    CataloguePicker,
+    CatalogueTags,
+    CatalogueOptions,
+    CatalogueSettings,
+    CatalogueProcessing,
+    CatalogueBooks,
+    CatalogueNotes,
+    /// Everything of the Books an export takes. The page that asks for one is
+    /// a form's; Web checks that form's CSRF evidence before it reads.
+    CatalogueBookExport,
+    CatalogueReleases,
+    /// What the holder of a Social Preparation capability reads, and changes,
+    /// of the one session it is for (`crate::helper`).
+    HelperRead,
+    HelperChange,
 }
 
-const ACTIONS: [(Action, &str); 17] = [
+const ACTIONS: [(Action, &str); 35] = [
     (Action::JobSubmit, "job_submit"),
     (Action::JobCancel, "job_cancel"),
     (Action::JobProceed, "job_proceed"),
@@ -238,8 +284,26 @@ const ACTIONS: [(Action, &str); 17] = [
     (Action::CreationPrepare, "creation_prepare"),
     (Action::CreationRecover, "creation_recover"),
     (Action::CreationResume, "creation_resume"),
+    (Action::CreationStatus, "creation_status"),
+    (Action::CreationList, "creation_list"),
+    (Action::CreationClose, "creation_close"),
     (Action::BackupList, "backup_list"),
-    (Action::BackupValidate, "backup_validate"),
+    (Action::BackupInspect, "backup_inspect"),
+    (Action::CatalogueProjects, "catalogue_projects"),
+    (Action::CatalogueAssets, "catalogue_assets"),
+    (Action::CatalogueLibrary, "catalogue_library"),
+    (Action::CatalogueRelease, "catalogue_release"),
+    (Action::CataloguePicker, "catalogue_picker"),
+    (Action::CatalogueTags, "catalogue_tags"),
+    (Action::CatalogueOptions, "catalogue_options"),
+    (Action::CatalogueSettings, "catalogue_settings"),
+    (Action::CatalogueProcessing, "catalogue_processing"),
+    (Action::CatalogueBooks, "catalogue_books"),
+    (Action::CatalogueNotes, "catalogue_notes"),
+    (Action::CatalogueBookExport, "catalogue_book_export"),
+    (Action::CatalogueReleases, "catalogue_releases"),
+    (Action::HelperRead, "helper_read"),
+    (Action::HelperChange, "helper_change"),
 ];
 
 impl Action {
@@ -252,6 +316,8 @@ impl Action {
         ACTIONS.iter().find(|(action, _)| *action == self).map_or("", |(_, name)| name)
     }
 
+    /// Every action is named, so that a new one has no purpose until it is
+    /// given one.
     pub(crate) fn purpose(self) -> Purpose {
         match self {
             Action::JobSubmit
@@ -260,16 +326,122 @@ impl Action {
             | Action::ReportRelease
             | Action::CreationIssue
             | Action::CreationPrepare
-            | Action::CreationRecover => Purpose::Write,
-            _ => Purpose::Read,
+            | Action::CreationRecover
+            | Action::CreationClose => Purpose::Write,
+            Action::HelperRead | Action::HelperChange => Purpose::Capability,
+            Action::JobQuery
+            | Action::JobStatus
+            | Action::ResultRead
+            | Action::ReportRead
+            | Action::RecoveryView
+            | Action::RecoveryObligations
+            | Action::RecoveryResult
+            | Action::CreationResume
+            | Action::CreationStatus
+            | Action::CreationList
+            | Action::BackupList
+            | Action::BackupInspect
+            | Action::CatalogueProjects
+            | Action::CatalogueAssets
+            | Action::CatalogueLibrary
+            | Action::CatalogueRelease
+            | Action::CataloguePicker
+            | Action::CatalogueTags
+            | Action::CatalogueOptions
+            | Action::CatalogueSettings
+            | Action::CatalogueProcessing
+            | Action::CatalogueBooks
+            | Action::CatalogueNotes
+            | Action::CatalogueBookExport
+            | Action::CatalogueReleases => Purpose::Read,
         }
     }
 
-    /// Whether it issues a creation ticket, original or recovery: its
-    /// authorization carries the owner the authority derived for it.
-    pub(crate) fn issues_creation(self) -> bool {
-        matches!(self, Action::CreationIssue | Action::CreationPrepare | Action::CreationRecover | Action::CreationResume)
+    /// What it names of a creation ledger operation, if it acts for a creation
+    /// owner: its authorization then carries the owner the authority derived
+    /// for it.
+    pub(crate) fn owned_creation(self) -> Option<OwnedCreation> {
+        let named = |submitted, issuance, operation| Some(OwnedCreation { submitted, issuance, operation });
+        match self {
+            Action::CreationIssue | Action::CreationPrepare => named(true, true, false),
+            Action::CreationRecover | Action::CreationResume | Action::CreationClose => named(true, false, true),
+            Action::CreationStatus => named(false, false, true),
+            Action::CreationList => named(false, false, false),
+            _ => None,
+        }
     }
+
+    /// Whether it may be about the requester's own deleted Pages, so that its
+    /// authorization carries their owner: a read of the Pages, and the page
+    /// that authorizes a specification.
+    pub(crate) fn concerns_deleted_pages(self) -> bool {
+        matches!(self, Action::JobProceed | Action::CatalogueNotes)
+    }
+
+    /// Whether an authorization with `owner` is one for this action. A
+    /// requester that can own no deletion has none of that kind.
+    fn admits(self, owner: Option<Owner>) -> bool {
+        match owner {
+            Some(Owner::Creation(_)) => self.owned_creation().is_some(),
+            Some(Owner::DeletedPages(_)) => self.concerns_deleted_pages(),
+            Some(Owner::Capability(_)) => self.purpose() == Purpose::Capability,
+            None => self.owned_creation().is_none() && self.purpose() != Purpose::Capability,
+        }
+    }
+}
+
+/// Whom a request acts for, as the authority derived it from the request's
+/// own evidence; never taken from the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// Of keyed creations (NAA-TKT-D02, D03).
+    Creation(IssuanceOwner),
+    /// Of the Pages it deleted.
+    DeletedPages(PageUndoOwnerKey),
+    /// Of whatever the capability with this digest is for.
+    Capability(CapabilityDigest),
+}
+
+/// The SHA-256 of a Social Preparation capability, as the application stores
+/// it: a launch intent, or the bearer token one was redeemed for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapabilityDigest([u8; 32]);
+
+impl fmt::Debug for CapabilityDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CapabilityDigest(..)")
+    }
+}
+
+impl CapabilityDigest {
+    /// Of a presented `capability`: 32 bytes in unpadded base64url. Nothing
+    /// else is one.
+    pub(crate) fn of(capability: &str) -> Option<CapabilityDigest> {
+        let form = capability.len() == 43 && capability.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        form.then(|| CapabilityDigest(Sha256::digest(capability.as_bytes()).into()))
+    }
+
+    /// Whether `stored`, a digest in lowercase hexadecimal, is this one;
+    /// compared in constant time.
+    pub(crate) fn is(&self, stored: &str) -> bool {
+        let own = self.hex();
+        own.len() == stored.len() && own.bytes().zip(stored.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+
+    pub(crate) fn hex(&self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+/// What a request about its owner's creations names beside a type and scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedCreation {
+    /// A submission number: it is accepted as a job.
+    pub(crate) submitted: bool,
+    /// Whether its issuance is ordinary or exclusive.
+    pub(crate) issuance: bool,
+    /// One operation.
+    pub(crate) operation: bool,
 }
 
 /// What a protected request addresses, as both its authorization request
@@ -284,10 +456,15 @@ pub(crate) enum Target<'a> {
     Submission { submission: u64, kind: Option<&'a str>, project: Option<&'a str> },
     /// One retained result (and its report) of one job.
     Result { job: u64, session: u64 },
-    /// One creation-ticket issuance: its submission number, the registered
-    /// type and target scope it names, whether it asks exclusive issuance
-    /// and, for a recovery, the operation it names.
-    Creation { submission: u64, operation_type: &'a str, scope: &'a str, exclusive: bool, operation: Option<&'a str> },
+    /// One catalogue read: its name and the project or release it is about,
+    /// as `crate::catalogue` writes them. What it filters by is no
+    /// authority and is not bound.
+    Catalogue { read: &'a str, subject: Option<&'a str> },
+    /// One request for a creation owner ([`OwnedCreation`]): its submission
+    /// number if it is accepted as a job, the registered type and target
+    /// scope it names, whether it asks exclusive issuance and the operation
+    /// it names, if any.
+    Creation { submission: Option<u64>, operation_type: &'a str, scope: &'a str, exclusive: bool, operation: Option<&'a str> },
 }
 
 /// The action and target one authorization is for: fixed-size, compared in
@@ -341,9 +518,17 @@ impl Binding {
                 field(&job.to_be_bytes());
                 field(&session.to_be_bytes());
             }
+            Target::Catalogue { read, subject } => {
+                field(b"catalogue");
+                field(read.as_bytes());
+                text(&mut field, subject);
+            }
             Target::Creation { submission, operation_type, scope, exclusive, operation } => {
                 field(b"creation");
-                field(&submission.to_be_bytes());
+                match submission {
+                    Some(submission) => field(&submission.to_be_bytes()),
+                    None => field(b"-"),
+                }
                 field(operation_type.as_bytes());
                 field(scope.as_bytes());
                 field(if exclusive { b"exclusive".as_slice() } else { b"ordinary".as_slice() });
@@ -370,6 +555,9 @@ pub(crate) enum Principal {
     Operator,
     /// Authentication disabled: a browser visitor.
     Visitor,
+    /// Whoever presents a capability, whether authentication is enabled or
+    /// not.
+    Helper,
 }
 
 impl Principal {
@@ -377,6 +565,7 @@ impl Principal {
         match self {
             Principal::Operator => "operator",
             Principal::Visitor => "visitor",
+            Principal::Helper => "helper",
         }
     }
 }
@@ -421,9 +610,8 @@ pub(crate) struct Authorization {
     csrf: bool,
     binding: Binding,
     creation: Option<CreationBinding>,
-    /// For a creation-ticket issuance: the owner the authority derived from
-    /// the request's own evidence (NAA-TKT-D02, D03).
-    issuance: Option<IssuanceOwner>,
+    /// For an action that has one ([`Action::admits`]).
+    owner: Option<Owner>,
 }
 
 impl Authorization {
@@ -434,9 +622,9 @@ impl Authorization {
         csrf: bool,
         binding: Binding,
         creation: Option<CreationBinding>,
-        issuance: Option<IssuanceOwner>,
+        owner: Option<Owner>,
     ) -> Authorization {
-        Authorization { revision, principal, expires_ms, csrf, binding, creation, issuance }
+        Authorization { revision, principal, expires_ms, csrf, binding, creation, owner }
     }
 
     pub(crate) fn action(&self) -> Action {
@@ -474,9 +662,9 @@ impl Admitting<'_> {
         self.authorization.creation.take()
     }
 
-    /// The issuance owner, taken by the one issuance acceptance it is for.
-    pub(crate) fn take_issuance(&mut self) -> Option<IssuanceOwner> {
-        self.authorization.issuance.take()
+    /// The owner, taken by the one acceptance it is for.
+    pub(crate) fn take_owner(&mut self) -> Option<Owner> {
+        self.authorization.owner.take()
     }
 }
 
@@ -505,7 +693,10 @@ impl CreationBinding {
     }
 }
 
-/// The values a keyed disabled category creation's specification carries.
+/// The values a keyed creation's specification carries. Its intent is, for a
+/// disabled category, the display name and the directory slug; for every other
+/// type, its canonical encoding (`crate::changes::Intent::canonical`) in the
+/// place of the display name, and no directory slug.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CreationParts<'a> {
     pub(crate) owner_key: &'a str,

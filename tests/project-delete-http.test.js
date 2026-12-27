@@ -7,6 +7,7 @@ import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
 
 // WP11A-2: the existing Project Delete route answers the Edit Project
 // dialog's enhanced submission (Accept: application/json) as JSON, with the
@@ -187,7 +188,7 @@ describe('Project Delete — enhanced JSON and native', () => {
   describe('H3 — service eligibility (unchanged)', () => {
     it('deletes an archived project, as the service always has', async () => {
       const project = createProject();
-      app.locals.projectService.archive(project.id);
+      archiveProjectRecord(db, project.id);
       const response = await postJson(deleteRoute(project.id));
       expect(response.status).toBe(200);
       expect(response.body.outcome).toBe('deleted');

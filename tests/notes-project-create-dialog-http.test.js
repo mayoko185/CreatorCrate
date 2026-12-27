@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
@@ -70,10 +70,10 @@ describe('GET /notes/projects/:projectId/new (Project Detail Create Note dialog)
 
   const getDialog = (id = projectId) => agent.get(`/notes/projects/${id}/new`);
   const createBooks = () => {
-    const lore = app.locals.bookService.createBook({ title: 'Lore Book' });
-    const first = app.locals.chapterService.createChapter({ bookId: lore.id, title: 'First Chapter' });
-    const second = app.locals.chapterService.createChapter({ bookId: lore.id, title: 'Second Chapter' });
-    const bare = app.locals.bookService.createBook({ title: 'Bare Book' });
+    const lore = shelfOf(app).createBook({ title: 'Lore Book' });
+    const first = shelfOf(app).createChapter({ bookId: lore.id, title: 'First Chapter' });
+    const second = shelfOf(app).createChapter({ bookId: lore.id, title: 'Second Chapter' });
+    const bare = shelfOf(app).createBook({ title: 'Bare Book' });
     return { lore, first, second, bare };
   };
 
@@ -182,16 +182,16 @@ describe('GET /notes/projects/:projectId/new (Project Detail Create Note dialog)
     });
 
     it('offers a Book that has no Chapters as its direct Pages only', async () => {
-      const bare = app.locals.bookService.createBook({ title: 'Solo Book' });
+      const bare = shelfOf(app).createBook({ title: 'Solo Book' });
       const { text: html } = await getDialog().expect(200);
       expect(nativeOptions(html, 'note-location-target').map((option) => option.value)).toEqual(['', `book:${bare.id}`]);
     });
 
     it('escapes and keeps long or similarly named destinations distinct', async () => {
       const long = 'A'.repeat(180);
-      const book = app.locals.bookService.createBook({ title: `${long} <Saga>` });
-      app.locals.bookService.createBook({ title: `${long} <Saga> II` });
-      app.locals.chapterService.createChapter({ bookId: book.id, title: 'Part & One' });
+      const book = shelfOf(app).createBook({ title: `${long} <Saga>` });
+      shelfOf(app).createBook({ title: `${long} <Saga> II` });
+      shelfOf(app).createChapter({ bookId: book.id, title: 'Part & One' });
       const { text: html } = await getDialog().expect(200);
       const labels = nativeOptions(html, 'note-location-target').map((option) => option.label);
       expect(labels).toContain(`Book: ${long} &lt;Saga&gt; (direct Pages)`);

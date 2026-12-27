@@ -2,15 +2,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf, logsOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { BookContentIntegrityError } from '../src/services/book-service.js';
 import { expectBookCoverForm } from './helpers/book-cover-form.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedBookPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 function expectBookSections(dialog, { edit = false, hasCover = false } = {}) {
   expect(dialog).toContain('class="app-dialog project-form-dialog app-dialog--refined"');
@@ -288,7 +288,7 @@ describe('Book HTTP routes', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     fs.mkdirSync(appDataRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    tagRepository = createTagRepository(db);
+    tagRepository = catalogueRecords(db);
     const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
@@ -303,7 +303,7 @@ describe('Book HTTP routes', () => {
   });
 
   it('hosts New Chapter on Book detail and opens it through the direct URL', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Chapter Host' });
+    const book = shelfOf(app).createBook({ title: 'Chapter Host' });
     const detail = await agent.get('/notes/books/' + book.id).expect(200);
     expectNewChapterDialog(detail.text, book.id, false);
     const direct = await agent.get('/notes/books/' + book.id + '/chapters/new').expect(200);
@@ -338,7 +338,7 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders a single Book without Change book order and with an explicit Edit Book action', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Single Book' });
+    const book = shelfOf(app).createBook({ title: 'Single Book' });
 
     const response = await agent.get('/notes').expect(200);
 
@@ -358,8 +358,8 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders Books in canonical order and does not load legacy Notes into the landing', async () => {
-    const first = app.locals.bookService.createBook({ title: 'First Book' });
-    const second = app.locals.bookService.createBook({ title: 'Second Book' });
+    const first = shelfOf(app).createBook({ title: 'First Book' });
+    const second = shelfOf(app).createBook({ title: 'Second Book' });
     const chapterId = Number(db.prepare(`
       INSERT INTO chapters (book_id, title, sort_order)
       VALUES (?, 'Legacy Chapter', 0)
@@ -368,7 +368,7 @@ describe('Book HTTP routes', () => {
       INSERT INTO notes (book_id, chapter_id, title, content, sort_order)
       VALUES (?, ?, 'Legacy Flat Note', '', 0)
     `).run(first.id, chapterId);
-    app.locals.bookService.reorderBooks([second.id, first.id]);
+    shelfOf(app).reorderBooks([second.id, first.id]);
 
     const response = await agent.get('/notes').expect(200);
     const booksList = response.text.match(/<ul class="notes-book-shelf" aria-label="Books">[\s\S]*?<\/ul>/)?.[0] || '';
@@ -406,16 +406,16 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders available, unavailable, and absent Book covers without changing Book order', async () => {
-    const availableBook = app.locals.bookService.createBook({ title: 'Available Cover' });
-    const unavailableBook = app.locals.bookService.createBook({ title: 'Unavailable Cover' });
-    const noCoverBook = app.locals.bookService.createBook({ title: 'No Cover' });
+    const availableBook = shelfOf(app).createBook({ title: 'Available Cover' });
+    const unavailableBook = shelfOf(app).createBook({ title: 'Unavailable Cover' });
+    const noCoverBook = shelfOf(app).createBook({ title: 'No Cover' });
     const availableProjectId = insertProject(db, 'Available Cover Project');
     const unavailableProjectId = insertProject(db, 'Unavailable Cover Project');
     const availableAssetId = insertPreviewAsset(db, availableProjectId, 'available-cover.png');
     const unavailableAssetId = insertPreviewAsset(db, unavailableProjectId, 'unavailable-cover.png');
 
-    app.locals.bookPrimaryImageService.setPrimaryImage(availableBook.id, availableAssetId);
-    app.locals.bookPrimaryImageService.setPrimaryImage(unavailableBook.id, unavailableAssetId);
+    shelfOf(app).selectCover(availableBook.id, availableAssetId);
+    shelfOf(app).selectCover(unavailableBook.id, unavailableAssetId);
     db.prepare('UPDATE assets SET is_present = 0, missing_since = datetime(\'now\') WHERE id = ?')
       .run(unavailableAssetId);
 
@@ -451,13 +451,13 @@ describe('Book HTTP routes', () => {
 
 
   it('applies the existing effective-asset NSFW blur policy to Book covers in one batch', async () => {
-    const nsfwTag = app.locals.tagService.createTag({ name: 'NSFW' });
-    const directBook = app.locals.bookService.createBook({ title: 'Direct NSFW cover' });
-    const inheritedBook = app.locals.bookService.createBook({ title: 'Inherited NSFW cover' });
-    const safeBook = app.locals.bookService.createBook({ title: 'Safe cover' });
-    const unavailableBook = app.locals.bookService.createBook({ title: 'Unavailable NSFW cover' });
-    const noImageBook = app.locals.bookService.createBook({ title: 'No image cover' });
-    const managedBook = app.locals.bookService.createBook({ title: 'Managed cover' });
+    const nsfwTag = catalogueRecords(db).createTag({ name: 'NSFW' });
+    const directBook = shelfOf(app).createBook({ title: 'Direct NSFW cover' });
+    const inheritedBook = shelfOf(app).createBook({ title: 'Inherited NSFW cover' });
+    const safeBook = shelfOf(app).createBook({ title: 'Safe cover' });
+    const unavailableBook = shelfOf(app).createBook({ title: 'Unavailable NSFW cover' });
+    const noImageBook = shelfOf(app).createBook({ title: 'No image cover' });
+    const managedBook = shelfOf(app).createBook({ title: 'Managed cover' });
     const managedCover = app.locals.managedAssetRepository.insertCommitted({
       id: 'managed-cover', storageKey: 'book-covers/managed-cover/source.png',
       namespace: 'book-covers', mimeType: 'image/png', sizeBytes: 20,
@@ -473,15 +473,15 @@ describe('Book HTTP routes', () => {
     const safeAssetId = insertPreviewAsset(db, safeProjectId, 'safe.png');
     const unavailableAssetId = insertPreviewAsset(db, unavailableProjectId, 'unavailable-nsfw.png');
 
-    app.locals.bookPrimaryImageService.setPrimaryImage(directBook.id, directAssetId);
-    app.locals.bookPrimaryImageService.setPrimaryImage(inheritedBook.id, inheritedAssetId);
-    app.locals.bookPrimaryImageService.setPrimaryImage(safeBook.id, safeAssetId);
-    app.locals.bookPrimaryImageService.setPrimaryImage(unavailableBook.id, unavailableAssetId);
-    app.locals.assetTagService.replaceAssetTags(directAssetId, [nsfwTag.id]);
-    app.locals.projectTagService.replaceProjectTags(inheritedProjectId, [nsfwTag.id]);
+    shelfOf(app).selectCover(directBook.id, directAssetId);
+    shelfOf(app).selectCover(inheritedBook.id, inheritedAssetId);
+    shelfOf(app).selectCover(safeBook.id, safeAssetId);
+    shelfOf(app).selectCover(unavailableBook.id, unavailableAssetId);
+    catalogueRecords(db).replaceAssetTags(directAssetId, [nsfwTag.id]);
+    catalogueRecords(db).replaceProjectTags(inheritedProjectId, [nsfwTag.id]);
     db.prepare('UPDATE assets SET is_present = 0, missing_since = datetime(\'now\') WHERE id = ?')
       .run(unavailableAssetId);
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    catalogueRecords(db).setNsfwFilter(true);
 
     const assetTagLookups = vi.spyOn(tagRepository, 'listForAssetIds');
     const projectTagLookups = vi.spyOn(tagRepository, 'listForProjectIds');
@@ -511,7 +511,7 @@ describe('Book HTTP routes', () => {
 
     assetTagLookups.mockClear();
     projectTagLookups.mockClear();
-    app.locals.nsfwFilterSettingsService.setEnabled(false);
+    catalogueRecords(db).setNsfwFilter(false);
 
     const disabled = await agent.get('/notes').expect(200);
 
@@ -521,14 +521,14 @@ describe('Book HTTP routes', () => {
   });
 
   it('keeps Book detail primary-image NSFW blur consistent with the Books index', async () => {
-    const nsfwTag = app.locals.tagService.createTag({ name: 'NSFW' });
-    const book = app.locals.bookService.createBook({ title: 'Detail NSFW cover' });
+    const nsfwTag = catalogueRecords(db).createTag({ name: 'NSFW' });
+    const book = shelfOf(app).createBook({ title: 'Detail NSFW cover' });
     const projectId = insertProject(db, 'Detail NSFW project');
     const assetId = insertPreviewAsset(db, projectId, 'detail-nsfw.png');
 
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
-    app.locals.assetTagService.replaceAssetTags(assetId, [nsfwTag.id]);
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    shelfOf(app).selectCover(book.id, assetId);
+    catalogueRecords(db).replaceAssetTags(assetId, [nsfwTag.id]);
+    catalogueRecords(db).setNsfwFilter(true);
 
     const indexCapture = captureBooksIndexLocals(app);
     const index = await agent.get('/notes').expect(200);
@@ -544,18 +544,18 @@ describe('Book HTTP routes', () => {
     expect(findBookCoverImage(index.text, assetId, 'thumbnail')).toContain('asset-image--nsfw-blurred');
     expect(findBookCoverImage(detail.text, assetId, 'preview')).toContain('asset-image--nsfw-blurred');
 
-    app.locals.nsfwFilterSettingsService.setEnabled(false);
+    catalogueRecords(db).setNsfwFilter(false);
     const disabled = await agent.get(`/notes/books/${book.id}`).expect(200);
 
     expect(findBookCoverImage(disabled.text, assetId, 'preview')).not.toContain('asset-image--nsfw-blurred');
   });
 
   it('hosts top-level Book ordering on Notes before dynamic Book detail routing', async () => {
-    const first = app.locals.bookService.createBook({ title: 'Order First Book' });
-    const second = app.locals.bookService.createBook({ title: 'Order Second Book' });
-    const third = app.locals.bookService.createBook({ title: 'Order Third Book' });
+    const first = shelfOf(app).createBook({ title: 'Order First Book' });
+    const second = shelfOf(app).createBook({ title: 'Order Second Book' });
+    const third = shelfOf(app).createBook({ title: 'Order Third Book' });
     const orderedBooks = [third, first, second];
-    app.locals.bookService.reorderBooks(orderedBooks.map((book) => book.id));
+    shelfOf(app).reorderBooks(orderedBooks.map((book) => book.id));
 
     const response = await agent.get('/notes/books/order').expect(200);
 
@@ -615,14 +615,14 @@ describe('Book HTTP routes', () => {
       .type('form')
       .send({ _csrf: csrfToken, title: '  Trimmed Book  ' })
       .expect(428);
-    expect(app.locals.bookService.listBooks()).toEqual([]);
+    expect(shelfOf(app).listBooks()).toEqual([]);
 
     const response = await keyedBookPost(agent)
       .type('form')
       .send({ _csrf: csrfToken, title: '  Trimmed Book  ' })
       .expect(303);
 
-    const [book] = app.locals.bookService.listBooks();
+    const [book] = shelfOf(app).listBooks();
     expect(book.title).toBe('Trimmed Book');
     expect(response.headers.location).toBe(`/notes/books/${book.id}`);
   });
@@ -648,11 +648,11 @@ describe('Book HTTP routes', () => {
       expect(response.text).toContain(title ? 'Title must be 200 characters or fewer.' : 'Title is required.');
     }
 
-    expect(app.locals.bookService.listBooks()).toEqual([]);
+    expect(shelfOf(app).listBooks()).toEqual([]);
   });
 
   it('preserves the populated Books host on direct New Book and validation responses', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Existing Book' });
+    const book = shelfOf(app).createBook({ title: 'Existing Book' });
     const direct = await agent.get('/notes/books/new').expect(200);
     const invalid = await agent.post('/notes/books').field('_csrf', csrfToken).field('title', '   ')
       .attach('cover', Buffer.from('cover bytes'), 'cover.png').expect(422);
@@ -661,11 +661,11 @@ describe('Book HTTP routes', () => {
       expect(response.text).toContain(`<a href="/notes/books/${book.id}">Existing Book</a>`);
     }
     expect(invalid.text).toContain('value="   "');
-    expect(app.locals.bookService.listBooks()).toHaveLength(1);
+    expect(shelfOf(app).listBooks()).toHaveLength(1);
   });
 
   it('renders Book details and returns 404 for missing or malformed Book IDs', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Detail Book' });
+    const book = shelfOf(app).createBook({ title: 'Detail Book' });
 
     const renderCapture = captureBookDetailLocals(app);
     const response = await agent.get(`/notes/books/${book.id}`).expect(200);
@@ -765,21 +765,21 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders Page previews in place of the redundant outline while retaining the polished Book sidebar', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Sidebar Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Sidebar Chapter' });
-    const chapterPage = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Sidebar Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Sidebar Chapter' });
+    const chapterPage = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Sidebar Chapter Page',
       content: 'Nested content',
     });
-    const directPage = app.locals.noteService.createNote({
+    const directPage = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Sidebar Direct Page',
       content: 'Direct content',
     });
     const projectId = insertProject(db, 'Sidebar Cover Project');
     const assetId = insertPreviewAsset(db, projectId, 'sidebar-cover.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
 
     const attachPrimaryImages = vi.spyOn(app.locals.bookPrimaryImageService, 'attachPrimaryImages');
     const renderCapture = captureBookDetailLocals(app);
@@ -817,11 +817,11 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders unavailable and absent Book primary-image fallbacks in the detail sidebar', async () => {
-    const unavailableBook = app.locals.bookService.createBook({ title: 'Unavailable Sidebar Cover' });
-    const noImageBook = app.locals.bookService.createBook({ title: 'No Sidebar Cover' });
+    const unavailableBook = shelfOf(app).createBook({ title: 'Unavailable Sidebar Cover' });
+    const noImageBook = shelfOf(app).createBook({ title: 'No Sidebar Cover' });
     const projectId = insertProject(db, 'Unavailable Sidebar Cover Project');
     const assetId = insertPreviewAsset(db, projectId, 'unavailable-sidebar-cover.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(unavailableBook.id, assetId);
+    shelfOf(app).selectCover(unavailableBook.id, assetId);
     db.prepare('UPDATE assets SET is_present = 0, missing_since = datetime(\'now\') WHERE id = ?')
       .run(assetId);
 
@@ -837,8 +837,8 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders a Book with Chapters and no direct Pages', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Chapter Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter One' });
+    const book = shelfOf(app).createBook({ title: 'Chapter Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter One' });
 
     const renderCapture = captureBookDetailLocals(app);
     const response = await agent.get(`/notes/books/${book.id}`).expect(200);
@@ -861,8 +861,8 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders direct Pages with canonical links and no Chapters', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Pages Book' });
-    const page = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Direct Pages Book' });
+    const page = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Direct Page',
       content: 'Direct content',
@@ -887,36 +887,36 @@ describe('Book HTTP routes', () => {
   });
 
   it('renders mixed Book contents and previews direct and Chapter Pages while excluding other Books', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Mixed Book' });
-    const otherBook = app.locals.bookService.createBook({ title: 'Other Book' });
-    const pageA = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Mixed Book' });
+    const otherBook = shelfOf(app).createBook({ title: 'Other Book' });
+    const pageA = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Page A',
       content: 'Page A content',
     });
-    const chapterX = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter X' });
-    const chapterPage = app.locals.noteService.createNote({
+    const chapterX = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter X' });
+    const chapterPage = pagesOf(app).createNote({
       chapterId: chapterX.id,
       title: 'Chapter X Page A',
       content: 'Nested content A',
     });
-    const chapterPageSecond = app.locals.noteService.createNote({
+    const chapterPageSecond = pagesOf(app).createNote({
       chapterId: chapterX.id,
       title: 'Chapter X Page B',
       content: 'Nested content B',
     });
-    const pageB = app.locals.noteService.createNote({
+    const pageB = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Page B',
       content: 'Page B content',
     });
-    const chapterY = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Y' });
-    const chapterYPage = app.locals.noteService.createNote({
+    const chapterY = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Y' });
+    const chapterYPage = pagesOf(app).createNote({
       chapterId: chapterY.id,
       title: 'Chapter Y Page',
       content: 'Nested content Y',
     });
-    const otherBookPage = app.locals.noteService.createNote({
+    const otherBookPage = pagesOf(app).createNote({
       bookId: otherBook.id,
       title: 'Other Book Page',
       content: 'Other content',
@@ -939,7 +939,8 @@ describe('Book HTTP routes', () => {
         pages: [chapterYPage],
       },
     ];
-    const listBookContents = vi.spyOn(app.locals.bookService, 'listBookContents').mockReturnValue(contents);
+    const getBookContents = vi.spyOn(app.locals.bookService, 'getBookContents')
+      .mockResolvedValue({ book: shelfOf(app).getBook(book.id), contents, unplaced: 0 });
     const listChapters = vi.spyOn(app.locals.chapterService, 'listChapters');
     const listPages = vi.spyOn(app.locals.noteService, 'listNotesForBook');
     const renderCapture = captureBookDetailLocals(app);
@@ -950,7 +951,7 @@ describe('Book HTTP routes', () => {
     const navigator = response.text.match(/<nav class="notes-book-nav"[\s\S]*?<\/nav>/)?.[0] || '';
     const previews = response.text.match(/<section class="notes-detail-panel notes-page-previews"[\s\S]*?<\/section>/)?.[0] || '';
 
-    expect(listBookContents).toHaveBeenCalledWith(book.id);
+    expect(getBookContents).toHaveBeenCalledWith(book.id);
     expect(listChapters).not.toHaveBeenCalled();
     expect(listPages).not.toHaveBeenCalled();
     expect(chapterX.id).toBe(pageA.id);
@@ -1118,13 +1119,13 @@ describe('Book HTTP routes', () => {
     expect(orderPage.text).not.toContain('orderedChapterIds');
     expect(orderPage.text).not.toContain('orderedNoteIds');
     expect(orderPage.text).not.toContain('orderedItems');
-    expect(listBookContents).toHaveBeenCalledTimes(2);
+    expect(getBookContents).toHaveBeenCalledTimes(2);
     expect(listChapters).not.toHaveBeenCalled();
     expect(listPages).not.toHaveBeenCalled();
   });
 
   it('renders controlled empty and one-item Book order pages', async () => {
-    const emptyBook = app.locals.bookService.createBook({ title: 'Empty Order Book' });
+    const emptyBook = shelfOf(app).createBook({ title: 'Empty Order Book' });
     const empty = await agent.get(`/notes/books/${emptyBook.id}/order`).expect(200);
     expect(empty.text).toContain('This Book has no Chapters or Pages to order yet.');
     const emptyOrderDialog = empty.text.match(/<dialog\b[^>]*id="book-order-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -1134,8 +1135,8 @@ describe('Book HTTP routes', () => {
     expect(empty.text).not.toContain('data-book-hierarchy-container="root"');
     expect(empty.text.match(/<form id="notes-book-order-form"/g)).toHaveLength(1);
 
-    const oneBook = app.locals.bookService.createBook({ title: 'One Item Order Book' });
-    const page = app.locals.noteService.createNote({
+    const oneBook = shelfOf(app).createBook({ title: 'One Item Order Book' });
+    const page = pagesOf(app).createNote({
       bookId: oneBook.id,
       title: 'Only Order Page',
       content: 'Only content',
@@ -1150,9 +1151,9 @@ describe('Book HTTP routes', () => {
   });
 
   it('enables Reorder book contents for one Chapter and one direct Page', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Two Contents Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
-    const page = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Two Contents Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter' });
+    const page = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Direct Page',
       content: 'Direct content',
@@ -1175,9 +1176,9 @@ describe('Book HTTP routes', () => {
   });
 
   it('enables Reorder book contents when one Chapter contains a Page', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Nested Page Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
-    const chapterPage = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Nested Page Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter' });
+    const chapterPage = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Chapter Page',
       content: 'Nested content',
@@ -1208,12 +1209,12 @@ describe('Book HTTP routes', () => {
   });
 
   it('propagates BookContentIntegrityError without falling back to legacy child queries', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Corrupt Book' });
+    const book = shelfOf(app).createBook({ title: 'Corrupt Book' });
     const integrityError = new BookContentIntegrityError('Book contents are inconsistent.', {
       code: 'CONTENT_ITEM_NOT_FOUND',
     });
-    const listBookContents = vi.spyOn(app.locals.bookService, 'listBookContents')
-      .mockImplementation(() => { throw integrityError; });
+    const getBookContents = vi.spyOn(app.locals.bookService, 'getBookContents')
+      .mockRejectedValue(integrityError);
     const listChapters = vi.spyOn(app.locals.chapterService, 'listChapters');
     const listPages = vi.spyOn(app.locals.noteService, 'listNotesForBook');
 
@@ -1221,7 +1222,7 @@ describe('Book HTTP routes', () => {
     const response = await agent.get(`/notes/books/${book.id}`).expect(500);
 
     expect(response.text).toContain('<p class="error-status">500</p>');
-    const logs = app.locals.applicationLogRepository
+    const logs = logsOf(app)
       .findPage({ level: 'error', kind: 'diagnostic', subsystem: 'http' })
       .filter((entry) => entry.event === 'runtime.http.unhandled_error');
     expect(logs).toHaveLength(1);
@@ -1240,25 +1241,24 @@ describe('Book HTTP routes', () => {
         code: 'CONTENT_ITEM_NOT_FOUND',
       },
     });
-    expect(listBookContents).toHaveBeenCalledWith(book.id);
+    expect(getBookContents).toHaveBeenCalledWith(book.id);
     expect(listChapters).not.toHaveBeenCalled();
     expect(listPages).not.toHaveBeenCalled();
   });
 
 
   it('preserves final 500 responses when an injected runtime logger throws', async () => {
-    const normalBook = app.locals.bookService.createBook({ title: 'Normal logger failure' });
+    const normalBook = shelfOf(app).createBook({ title: 'Normal logger failure' });
     const normalError = new BookContentIntegrityError('Book contents are inconsistent.', {
       bookId: normalBook.id,
     });
-    vi.spyOn(app.locals.bookService, 'listBookContents')
-      .mockImplementation(() => { throw normalError; });
+    vi.spyOn(app.locals.bookService, 'getBookContents').mockRejectedValue(normalError);
 
     const normalResponse = await agent
       .get(`/notes/books/${normalBook.id}`)
       .set('Accept', 'application/json')
       .expect(500);
-    const normalLogs = app.locals.applicationLogRepository
+    const normalLogs = logsOf(app)
       .findPage({ level: 'error', kind: 'diagnostic', subsystem: 'http' })
       .filter((entry) => entry.event === 'runtime.http.unhandled_error');
     expect(normalLogs).toHaveLength(1);
@@ -1268,7 +1268,7 @@ describe('Book HTTP routes', () => {
       .type('form')
       .send({ _csrf: csrfToken, title: 'Missing' })
       .expect(404);
-    const logsAfter4xx = app.locals.applicationLogRepository
+    const logsAfter4xx = logsOf(app)
       .findPage({ level: 'error', kind: 'diagnostic', subsystem: 'http' })
       .filter((entry) => entry.event === 'runtime.http.unhandled_error');
     expect(logsAfter4xx).toHaveLength(1);
@@ -1278,12 +1278,11 @@ describe('Book HTTP routes', () => {
       error: vi.fn(() => { throw loggerFailure; }),
       info: vi.fn(),
       warn: vi.fn(),
-      rebindRepository: vi.fn(),
-      prune: vi.fn(),
+      record: vi.fn(async () => false),
     };
     const failingProjectsRoot = path.join(tmpDir, 'projects');
     const failingAppDataRoot = path.join(tmpDir, 'app');
-    const failingTagRepository = createTagRepository(db);
+    const failingTagRepository = catalogueRecords(db);
     const authentication = installationAuthentication(failingAppDataRoot);
     const failingApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: failingProjectsRoot },
@@ -1295,12 +1294,11 @@ describe('Book HTTP routes', () => {
       },
     );
     const { agent: failingAgent } = await getDisabledModeCsrf(failingApp, failingAppDataRoot);
-    const failingBook = failingApp.locals.bookService.createBook({ title: 'Throwing logger failure' });
+    const failingBook = shelfOf(failingApp).createBook({ title: 'Throwing logger failure' });
     const failingError = new BookContentIntegrityError('Book contents are inconsistent.', {
       bookId: failingBook.id,
     });
-    vi.spyOn(failingApp.locals.bookService, 'listBookContents')
-      .mockImplementation(() => { throw failingError; });
+    vi.spyOn(failingApp.locals.bookService, 'getBookContents').mockRejectedValue(failingError);
 
     const failingResponse = await failingAgent
       .get(`/notes/books/${failingBook.id}`)
@@ -1316,10 +1314,10 @@ describe('Book HTTP routes', () => {
   });
 
   it.each([false, true])('hosts Edit Book with cover=%s and preserves the update redirect', async (hasCover) => {
-    const book = app.locals.bookService.createBook({ title: 'Before' });
+    const book = shelfOf(app).createBook({ title: 'Before' });
     if (hasCover) {
       const assetId = insertPreviewAsset(db, insertProject(db, 'Edit Cover'));
-      app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+      shelfOf(app).selectCover(book.id, assetId);
     }
 
     const detail = await agent.get(`/notes/books/${book.id}`).expect(200);
@@ -1369,11 +1367,11 @@ describe('Book HTTP routes', () => {
       .expect(302);
 
     expect(response.headers.location).toBe(`/notes/books/${book.id}`);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('After');
+    expect(shelfOf(app).getBook(book.id).title).toBe('After');
   });
 
   it('threads an exact Books-list invocation through the Edit Book host, validation retry, and successful save', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Before list edit' });
+    const book = shelfOf(app).createBook({ title: 'Before list edit' });
     const returnTo = '/notes?sort=title&page=3&filter=active#book-17';
 
     const hosted = await agent
@@ -1399,7 +1397,7 @@ describe('Book HTTP routes', () => {
       .send({ _csrf: csrfToken, title: 'After list edit', returnTo })
       .expect(302);
     expect(saved.headers.location).toBe(returnTo);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('After list edit');
+    expect(shelfOf(app).getBook(book.id).title).toBe('After list edit');
   });
 
   it.each([
@@ -1409,7 +1407,7 @@ describe('Book HTTP routes', () => {
     ['unrelated local path', '/calendar?month=2026-07'],
     ['Book detail path', '/notes/books/1?page=3'],
   ])('rejects an %s Edit Book return destination', async (_label, returnTo) => {
-    const book = app.locals.bookService.createBook({ title: 'Safe Book edit' });
+    const book = shelfOf(app).createBook({ title: 'Safe Book edit' });
 
     const hosted = await agent
       .get(`/notes/books/${book.id}/edit`)
@@ -1426,9 +1424,9 @@ describe('Book HTTP routes', () => {
   });
 
   it('updates a Book title without disturbing its Chapters or direct Pages', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Container Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Existing Chapter' });
-    const directPage = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Container Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Existing Chapter' });
+    const directPage = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Existing Direct Page',
       content: 'Direct content',
@@ -1440,15 +1438,15 @@ describe('Book HTTP routes', () => {
       .send({ _csrf: csrfToken, title: 'Renamed Container Book' })
       .expect(302);
 
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Renamed Container Book');
-    expect(app.locals.chapterService.listChapters(book.id)).toEqual(
+    expect(shelfOf(app).getBook(book.id).title).toBe('Renamed Container Book');
+    expect(shelfOf(app).listChapters(book.id)).toEqual(
       expect.arrayContaining([expect.objectContaining({
         id: chapter.id,
         book_id: book.id,
         title: 'Existing Chapter',
       })]),
     );
-    expect(app.locals.noteService.listNotesForBook(book.id)).toEqual(
+    expect(pagesOf(app).listNotesForBook(book.id)).toEqual(
       expect.arrayContaining([expect.objectContaining({
         id: directPage.id,
         book_id: book.id,
@@ -1458,7 +1456,7 @@ describe('Book HTTP routes', () => {
   });
 
   it('rerenders Book edit validation errors and returns 404 for missing Books', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Stored title' });
+    const book = shelfOf(app).createBook({ title: 'Stored title' });
 
     const invalid = await agent
       .post(`/notes/books/${book.id}`)
@@ -1473,7 +1471,7 @@ describe('Book HTTP routes', () => {
     expect(invalid.text).not.toContain('notes-hierarchy');
     expect(invalid.text).toContain(`<form id="book-delete-form" method="post" action="/notes/books/${book.id}/delete" data-dialog-secondary-action>`);
     expect(invalid.text).not.toContain('form="book-form">Edit</button>');
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Stored title');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Stored title');
     for (const id of ['999999', '01', 'invalid', '0']) {
       await agent.get('/notes/books/' + id + '/edit').expect(404);
       await agent.post('/notes/books/' + id).type('form').send({ _csrf: csrfToken, title: '' }).expect(404);
@@ -1482,9 +1480,9 @@ describe('Book HTTP routes', () => {
   });
 
   it('preserves submitted invalid titles and persisted Book context in the edit host', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Persisted context' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Existing Chapter' });
-    const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Existing Page', content: 'Content' });
+    const book = shelfOf(app).createBook({ title: 'Persisted context' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Existing Chapter' });
+    const page = pagesOf(app).createNote({ bookId: book.id, title: 'Existing Page', content: 'Content' });
     const title = '<script>' + 'x'.repeat(201);
     const response = await agent.post('/notes/books/' + book.id).type('form')
       .send({ _csrf: csrfToken, title }).expect(422);
@@ -1496,12 +1494,12 @@ describe('Book HTTP routes', () => {
     expect(bookOrderDialog).toContain('<h3 class="notes-book-content-title">' + chapter.title + '</h3>');
     expect(bookOrderDialog).toContain('<h3 class="notes-book-content-title">' + page.title + '</h3>');
     expect(response.text).toContain('Reorder book contents');
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Persisted context');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Persisted context');
     await agent.post('/notes/books/' + book.id).type('form').send({ title: 'No CSRF' }).expect(403);
   });
 
   it('requires CSRF to delete empty Books and returns 404 for missing or malformed Books', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Empty Book' });
+    const book = shelfOf(app).createBook({ title: 'Empty Book' });
 
     await agent
       .post(`/notes/books/${book.id}/delete`)
@@ -1509,7 +1507,7 @@ describe('Book HTTP routes', () => {
       .send({})
       .expect(403);
 
-    expect(app.locals.bookService.getBook(book.id)).toMatchObject({ title: 'Empty Book' });
+    expect(shelfOf(app).getBook(book.id)).toMatchObject({ title: 'Empty Book' });
 
     const response = await agent
       .post(`/notes/books/${book.id}/delete`)
@@ -1518,15 +1516,15 @@ describe('Book HTTP routes', () => {
       .expect(302);
 
     expect(response.headers.location).toBe('/notes');
-    expect(app.locals.bookService.listBooks()).toEqual([]);
+    expect(shelfOf(app).listBooks()).toEqual([]);
     await agent.post('/notes/books/999999/delete').type('form').send({ _csrf: csrfToken }).expect(404);
     await agent.post('/notes/books/01/delete').type('form').send({ _csrf: csrfToken }).expect(404);
   });
 
   it('returns a conflict when deleting a non-empty Book', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Non-empty Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
-    const chaptersBeforeDelete = app.locals.chapterService.listChapters(book.id);
+    const book = shelfOf(app).createBook({ title: 'Non-empty Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter' });
+    const chaptersBeforeDelete = shelfOf(app).listChapters(book.id);
 
     const response = await agent
       .post(`/notes/books/${book.id}/delete`)
@@ -1535,21 +1533,21 @@ describe('Book HTTP routes', () => {
       .expect(409);
 
     expect(response.text).toContain('<p class="error-status">409</p>');
-    expect(response.text).toContain('cannot be deleted while it contains chapters');
+    expect(response.text).toContain('cannot be deleted while it contains Chapters or Pages');
     expect(response.text).not.toContain('SQLITE_CONSTRAINT');
-    expect(app.locals.bookService.getBook(book.id)).toMatchObject({ title: 'Non-empty Book' });
-    expect(app.locals.chapterService.listChapters(book.id)).toEqual(chaptersBeforeDelete);
-    expect(app.locals.chapterService.getChapter(chapter.id)).toMatchObject({ title: 'Chapter', book_id: book.id });
+    expect(shelfOf(app).getBook(book.id)).toMatchObject({ title: 'Non-empty Book' });
+    expect(shelfOf(app).listChapters(book.id)).toEqual(chaptersBeforeDelete);
+    expect(shelfOf(app).getChapter(chapter.id)).toMatchObject({ title: 'Chapter', book_id: book.id });
   });
 
   it('answers an enhanced Delete Book with JSON for each outcome', async () => {
     const json = (url, body) => agent.post(url).set('Accept', 'application/json').type('form').send(body);
-    const first = app.locals.bookService.createBook({ title: 'Deleted Book' });
-    const kept = app.locals.bookService.createBook({ title: 'Kept Book' });
+    const first = shelfOf(app).createBook({ title: 'Deleted Book' });
+    const kept = shelfOf(app).createBook({ title: 'Kept Book' });
 
     const refused = await json(`/notes/books/${first.id}/delete`, {}).expect(403);
     expect(refused.body).toMatchObject({ status: 'error' });
-    expect(app.locals.bookService.getBook(first.id).title).toBe('Deleted Book');
+    expect(shelfOf(app).getBook(first.id).title).toBe('Deleted Book');
 
     const deleted = await json(`/notes/books/${first.id}/delete`, { _csrf: csrfToken }).expect(200);
     expect(deleted.body).toEqual({
@@ -1558,25 +1556,25 @@ describe('Book HTTP routes', () => {
       book: { id: first.id, title: 'Deleted Book' },
       redirectUrl: '/notes',
     });
-    expect(app.locals.bookService.listBooks().map((book) => book.id)).toEqual([kept.id]);
+    expect(shelfOf(app).listBooks().map((book) => book.id)).toEqual([kept.id]);
 
     const missing = await json(`/notes/books/${first.id}/delete`, { _csrf: csrfToken }).expect(404);
     expect(missing.body).toEqual({
       status: 'error', code: 'BOOK_NOT_FOUND', message: 'This Book is no longer available.',
     });
 
-    const chapter = app.locals.chapterService.createChapter({ bookId: kept.id, title: 'Chapter' });
+    const chapter = shelfOf(app).createChapter({ bookId: kept.id, title: 'Chapter' });
     const nonEmpty = await json(`/notes/books/${kept.id}/delete`, { _csrf: csrfToken }).expect(409);
     expect(nonEmpty.body).toMatchObject({ status: 'error', code: 'BOOK_NOT_EMPTY' });
     expect(nonEmpty.body.message).toContain('still contains Chapters');
-    expect(app.locals.chapterService.getChapter(chapter.id).book_id).toBe(kept.id);
-    app.locals.chapterService.deleteChapter(chapter.id);
+    expect(shelfOf(app).getChapter(chapter.id).book_id).toBe(kept.id);
+    shelfOf(app).deleteChapter(chapter.id);
 
-    const direct = app.locals.noteService.createNote({ bookId: kept.id, title: 'Direct Page', content: '' });
+    const direct = pagesOf(app).createNote({ bookId: kept.id, title: 'Direct Page', content: '' });
     const holdsPage = await json(`/notes/books/${kept.id}/delete`, { _csrf: csrfToken }).expect(409);
     expect(holdsPage.body).toMatchObject({ status: 'error', code: 'BOOK_NOT_EMPTY' });
-    expect(app.locals.noteService.getNote(direct.id).book_id).toBe(kept.id);
-    app.locals.noteService.deleteNote(direct.id);
+    expect(pagesOf(app).getNote(direct.id).book_id).toBe(kept.id);
+    pagesOf(app).deleteNote(direct.id);
 
     const original = app.locals.bookService.deleteBook;
     app.locals.bookService.deleteBook = () => { throw new Error('SQLITE_BUSY: internal detail'); };
@@ -1590,14 +1588,14 @@ describe('Book HTTP routes', () => {
     } finally {
       app.locals.bookService.deleteBook = original;
     }
-    expect(app.locals.bookService.getBook(kept.id).title).toBe('Kept Book');
+    expect(shelfOf(app).getBook(kept.id).title).toBe('Kept Book');
   });
 
   it('reorders Books with CSRF protection and renders the resulting order on the landing', async () => {
     const books = [
-      app.locals.bookService.createBook({ title: 'First Book' }),
-      app.locals.bookService.createBook({ title: 'Second Book' }),
-      app.locals.bookService.createBook({ title: 'Third Book' }),
+      shelfOf(app).createBook({ title: 'First Book' }),
+      shelfOf(app).createBook({ title: 'Second Book' }),
+      shelfOf(app).createBook({ title: 'Third Book' }),
     ];
     const orderedIds = [books[2].id, books[0].id, books[1].id];
 
@@ -1614,7 +1612,7 @@ describe('Book HTTP routes', () => {
       .expect(302);
 
     expect(response.headers.location).toBe('/notes?notice=book_reordered');
-    expect(app.locals.bookService.listBooks().map((book) => book.id)).toEqual(orderedIds);
+    expect(shelfOf(app).listBooks().map((book) => book.id)).toEqual(orderedIds);
 
     const landing = await agent.get('/notes').expect(200);
     const positions = orderedIds.map((id) => landing.text.indexOf(`/notes/books/${id}`));
@@ -1623,9 +1621,9 @@ describe('Book HTTP routes', () => {
 
   it('returns explicit JSON authority for immediate Book reorder success and rejection', async () => {
     const books = [
-      app.locals.bookService.createBook({ title: 'JSON First Book' }),
-      app.locals.bookService.createBook({ title: 'JSON Second Book' }),
-      app.locals.bookService.createBook({ title: 'JSON Third Book' }),
+      shelfOf(app).createBook({ title: 'JSON First Book' }),
+      shelfOf(app).createBook({ title: 'JSON Second Book' }),
+      shelfOf(app).createBook({ title: 'JSON Third Book' }),
     ];
     const orderedIds = [books[2].id, books[0].id, books[1].id];
 
@@ -1653,7 +1651,7 @@ describe('Book HTTP routes', () => {
     });
     expect(rejected.body.message).toContain('invalid');
     expect(rejected.headers.location).toBeUndefined();
-    expect(app.locals.bookService.listBooks().map((book) => book.id)).toEqual(orderedIds);
+    expect(shelfOf(app).listBooks().map((book) => book.id)).toEqual(orderedIds);
 
     const reorder = vi.spyOn(app.locals.bookService, 'reorderBooks')
       .mockImplementationOnce(() => { throw new Error('simulated persistence failure'); });
@@ -1674,9 +1672,9 @@ describe('Book HTTP routes', () => {
   });
 
   it('rerenders the Books landing for malformed IDs or an invalid reorder permutation', async () => {
-    const first = app.locals.bookService.createBook({ title: 'First Book' });
-    const second = app.locals.bookService.createBook({ title: 'Second Book' });
-    const before = app.locals.bookService.listBooks().map((book) => book.id);
+    const first = shelfOf(app).createBook({ title: 'First Book' });
+    const second = shelfOf(app).createBook({ title: 'Second Book' });
+    const before = shelfOf(app).listBooks().map((book) => book.id);
 
     for (const orderedBookIds of [`${first.id},01`, `${first.id},${first.id}`]) {
       const response = await agent
@@ -1686,7 +1684,7 @@ describe('Book HTTP routes', () => {
         .expect(422);
 
       expect(response.text).toContain('submitted book order is invalid');
-      expect(app.locals.bookService.listBooks().map((book) => book.id)).toEqual(before);
+      expect(shelfOf(app).listBooks().map((book) => book.id)).toEqual(before);
     }
 
     expect(second.id).toBeGreaterThan(first.id);

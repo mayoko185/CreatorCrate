@@ -3,15 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import {
   createBookImportAssociationRepository,
 } from '../src/data/book-import-association-repository.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { closeDatabase } from '../src/db.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
+import { applicationLogsOf, loggerOver } from './helpers/application-logs.js';
 import {
   createBookImportAssociationPersistenceService,
 } from '../src/services/book-import-association-persistence-service.js';
@@ -20,6 +19,7 @@ import {
 } from '../src/services/book-import-orchestration-service.js';
 import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const WHEN = '2026-09-18 12:00:00';
@@ -129,15 +129,13 @@ describe('Book import orchestration', () => {
   }
 
   function realLogger() {
-    return createApplicationLogger({
-      repository: createApplicationLogRepository(db),
-      console: { error() {} },
-    });
+    return loggerOver(db);
   }
 
   function service(overrides = {}) {
     return createBookImportOrchestrationService({
       db,
+      changes: catalogueChangesOf(db),
       managedImageService: managedImages,
       applicationLogger: realLogger(),
       ...overrides,
@@ -159,9 +157,9 @@ describe('Book import orchestration', () => {
     const logSpy = vi.fn((input) => {
       expect(db.inTransaction).toBe(false);
       expect(db.prepare('SELECT COUNT(*) FROM managed_assets').pluck().get()).toBe(2);
-      return persistedLogger.info(input);
+      return persistedLogger.record(input);
     });
-    const logger = { info: logSpy };
+    const logger = { record: logSpy };
 
     const resolvedProjects = [projectLocator()];
     const resolvedAssets = [assetLocator()];
@@ -280,7 +278,7 @@ describe('Book import orchestration', () => {
     expect(assetSpy.mock.calls.some(([, relativePath]) => relativePath === 'art/orphan.png'))
       .toBe(false);
     expect(logSpy).toHaveBeenCalledOnce();
-    const activity = createApplicationLogRepository(db).findPage({ kind: 'activity' });
+    const activity = applicationLogsOf(db).findPage({ kind: 'activity' });
     expect(activity).toHaveLength(1);
     expect(activity[0]).toMatchObject({ event: 'book.imported', subsystem: 'notes' });
     expect(JSON.parse(activity[0].context_json)).toEqual({
@@ -294,6 +292,86 @@ describe('Book import orchestration', () => {
     for (const row of storedManaged) {
       expect(fs.readFileSync(path.join(managedRoot, row.storage_key))).toEqual(animated);
     }
+  });
+
+  it('keeps the connections of revisions ascending when the archive names them in another order', async () => {
+    const animated = await makeAnimatedWebp(2);
+    const [first, second] = ['alpha', 'beta'].map((slug) => insertProjectAsset(slug));
+    expect(first.project.id).toBeLessThan(second.project.id);
+    expect(first.asset.id).toBeLessThan(second.asset.id);
+    const named = () => associations({
+      projects: ['beta', 'gone-2', 'alpha', 'gone-1'].map((slug) => projectLocator(slug)),
+      assets: [assetLocator('beta'), assetLocator('beta', 'art/none.png'), assetLocator('alpha'), assetLocator('gone-1')],
+      unresolvedProjectCount: 1,
+      unresolvedAssetCount: 2,
+    });
+    const repository = { ...createBookImportAssociationRepository(db) };
+    const insertProject = vi.spyOn(repository, 'insertPageProject');
+    const insertAsset = vi.spyOn(repository, 'insertPageAsset');
+
+    const result = await service({
+      associationPersistenceService: createBookImportAssociationPersistenceService({ db, repository }),
+    }).importValidatedPlan(plan([
+      book('covered', {
+        cover: { kind: 'managed', media: media(animated) }, pageAssociations: named(), revisionAssociations: named(),
+      }),
+      book('coverless', { pageAssociations: named(), revisionAssociations: named() }),
+    ]));
+
+    expect(db.prepare('SELECT project_ids_json, asset_ids_json FROM note_revisions ORDER BY id').all()).toEqual(Array(2).fill({
+      project_ids_json: JSON.stringify([first.project.id, second.project.id]),
+      asset_ids_json: JSON.stringify([first.asset.id, second.asset.id]),
+    }));
+
+    // The Pages are connected, and everything is reported, in the archive's order.
+    const pageIds = db.prepare('SELECT id FROM notes ORDER BY id').pluck().all();
+    expect(insertProject.mock.calls)
+      .toEqual(pageIds.flatMap((id) => [[id, second.project.id], [id, first.project.id]]));
+    expect(insertAsset.mock.calls)
+      .toEqual(pageIds.flatMap((id) => [[id, second.asset.id], [id, first.asset.id]]));
+    const reportOf = (key) => {
+      const scopes = [null, `${key}-revision`];
+      const told = (revisionKey, locator) => ({ sourceBookKey: key, pageKey: `${key}-page`, revisionKey, locator });
+      return {
+        resolvedProjectAssociationCount: 4,
+        resolvedAssetAssociationCount: 4,
+        unresolvedProjectLocators: scopes.flatMap((scope) => ['gone-2', 'gone-1'].map((slug) => told(scope, projectLocator(slug)))),
+        unresolvedAssetLocators: scopes.flatMap((scope) => [
+          told(scope, assetLocator('beta', 'art/none.png')), told(scope, assetLocator('gone-1')),
+        ]),
+        historicalUnresolvedProjectCount: 2,
+        historicalUnresolvedAssetCount: 4,
+      };
+    };
+    const [covered, coverless] = [reportOf('covered'), reportOf('coverless')];
+    expect(result.books.map((entry) => entry.associations)).toEqual([covered, coverless]);
+    expect(result.associations).toEqual(Object.fromEntries(Object.keys(covered).map((name) => [
+      name, Array.isArray(covered[name]) ? [...covered[name], ...coverless[name]] : covered[name] + coverless[name],
+    ])));
+  });
+
+  it('keeps each connection of a revision once and still counts every locator that resolved', async () => {
+    const animated = await makeAnimatedWebp(2);
+    const [first, second] = ['alpha', 'beta'].map((slug) => insertProjectAsset(slug));
+    const projectRepository = createProjectRepository(db);
+    const { findBySlug } = projectRepository;
+    vi.spyOn(projectRepository, 'findBySlug')
+      .mockImplementation((slug) => findBySlug.call(projectRepository, slug.replace('other-', '')));
+    const slugs = ['beta', 'alpha', 'other-beta'];
+    const result = await service({
+      associationPersistenceService: createBookImportAssociationPersistenceService({ db, projectRepository }),
+    }).importValidatedPlan(plan([book('covered', {
+      cover: { kind: 'managed', media: media(animated) },
+      revisionAssociations: associations({
+        projects: slugs.map((slug) => projectLocator(slug)), assets: slugs.map((slug) => assetLocator(slug)),
+      }),
+    })]));
+
+    expect(db.prepare('SELECT project_ids_json, asset_ids_json FROM note_revisions').all()).toEqual([{
+      project_ids_json: JSON.stringify([first.project.id, second.project.id]),
+      asset_ids_json: JSON.stringify([first.asset.id, second.asset.id]),
+    }]);
+    expect(result.associations).toMatchObject({ resolvedProjectAssociationCount: 3, resolvedAssetAssociationCount: 3 });
   });
 
   it('rolls back all Books and compensates all media after a later-Book association write failure', async () => {
@@ -310,7 +388,7 @@ describe('Book import orchestration', () => {
       },
     };
     const associationPersistenceService = createBookImportAssociationPersistenceService({ db, repository });
-    const applicationLogger = { info: vi.fn(() => true) };
+    const applicationLogger = { record: vi.fn(async () => true) };
 
     await expect(service({ associationPersistenceService, applicationLogger })
       .importValidatedPlan(plan([
@@ -328,7 +406,7 @@ describe('Book import orchestration', () => {
     expect(db.prepare('SELECT COUNT(*) FROM notes').pluck().get()).toBe(0);
     expect(db.prepare('SELECT COUNT(*) FROM note_projects').pluck().get()).toBe(0);
     expect(db.prepare('SELECT COUNT(*) FROM managed_assets').pluck().get()).toBe(0);
-    expect(applicationLogger.info).not.toHaveBeenCalled();
+    expect(applicationLogger.record).not.toHaveBeenCalled();
   });
 
   it('does not downgrade an Asset resolver fault to unresolved', async () => {
@@ -340,7 +418,7 @@ describe('Book import orchestration', () => {
     const associationPersistenceService = createBookImportAssociationPersistenceService({
       db, assetRepository,
     });
-    const applicationLogger = { info: vi.fn(() => true) };
+    const applicationLogger = { record: vi.fn(async () => true) };
 
     await expect(service({ associationPersistenceService, applicationLogger })
       .importValidatedPlan(plan([book('fault', {
@@ -349,13 +427,13 @@ describe('Book import orchestration', () => {
       })]))).rejects.toMatchObject({ code: 'IMPORT_PERSISTENCE_FAILED' });
     expect(db.prepare('SELECT COUNT(*) FROM books').pluck().get()).toBe(0);
     expect(db.prepare('SELECT COUNT(*) FROM managed_assets').pluck().get()).toBe(0);
-    expect(applicationLogger.info).not.toHaveBeenCalled();
+    expect(applicationLogger.record).not.toHaveBeenCalled();
   });
 
   it('keeps the committed import and media when post-commit activity throws', async () => {
     const animated = await makeAnimatedWebp(2);
     const result = await service({
-      applicationLogger: { info() { throw new Error('Injected activity failure'); } },
+      applicationLogger: { record() { throw new Error('Injected activity failure'); } },
     }).importValidatedPlan(plan([book('activity-failure', {
       cover: { kind: 'managed', media: media(animated) },
     })]));

@@ -1,27 +1,32 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+// The preset service over CreatorCrate Core itself: what the dialogs list, how
+// a change and its refusal are told, and how a preset is resolved for one
+// execution. What a preset may hold, the bundle rules and the system presets
+// are Core's own tests (native/creatorcrate-native/src/presets/tests.rs and
+// persistence/presets/tests.rs); keyed creation and import are the
+// processing-preset-*-http tests.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createProcessingPresetRepository } from '../src/data/processing-preset-repository.js';
-import {
-  createProcessingPresetService,
-  ProcessingPresetServiceError,
-} from '../src/services/processing-preset-service.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { CatalogueReadError } from '../src/native/catalogue-client.js';
+import { createProcessingPresetService, ProcessingPresetServiceError } from '../src/services/processing-preset-service.js';
 import { applyPromptRules } from '../src/services/workflow-prompt-editor.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingServicesOf, storePreset } from './helpers/processing-configuration.js';
+
+const CONVERT = { format: 'png', originalHandling: 'keep', quality: 85 };
 
 describe('processing preset service', () => {
   let tmpDir;
   let db;
-  let repository;
   let service;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-preset-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    repository = createProcessingPresetRepository(db);
-    service = createProcessingPresetService({ repository });
+    service = processingServicesOf(db).presets;
   });
 
   afterEach(() => {
@@ -29,315 +34,91 @@ describe('processing preset service', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('seeds the audited reference map and nine mutable structured presets exactly once', () => {
-    expect(service.seedReferencePresets()).toBe(true);
-    expect(service.seedReferencePresets()).toBe(false);
+  const stored = (id) => db.prepare('SELECT * FROM processing_presets WHERE id = ?').get(id);
+  const seeded = async (systemKey) => (await service.listPresets()).find((preset) => preset.systemKey === systemKey);
 
-    const scaleMap = db.prepare(`
-      SELECT system_key, definition_json FROM watermark_scale_maps
-      WHERE system_key = 'reference-watermark-scale-map'
-    `).get();
-    expect(scaleMap.system_key).toBe('reference-watermark-scale-map');
-    expect(JSON.parse(scaleMap.definition_json)).toEqual({
-        '1365x768': 0.35, '1248x832': 0.35, '2496x1664': 0.35, '5376x3072': 0.35, '4992x3328': 0.35,
-        '1024x1024': 0.37, '2048x2048': 0.37, '2304x2304': 0.37, '3072x3072': 0.37, '4096x4096': 0.37,
-        '1600x2592': 0.31, '2560x6144': 0.28, '832x1248': 0.32, '1365x2048': 0.32, '1664x2496': 0.32,
-        '3328x4992': 0.32, default: 0.1,
-
-    });
-    const presets = service.listPresets();
-    expect(presets).toHaveLength(9);
-    expect(presets.map(({ systemKey }) => systemKey)).toEqual(expect.arrayContaining([
-      'watermark-patreon', 'watermark-social', 'convert-webp-85-delete-originals',
-      'convert-webp-85-move-originals', 'workflow-general', 'workflow-benji', 'workflow-max',
-      'workflow-oliver', 'workflow-rory',
-    ]));
-    expect(presets.find(({ systemKey }) => systemKey === 'watermark-patreon')).toMatchObject({
+  it('lists the nine system presets of an initialized database in their public form', async () => {
+    const presets = await service.listPresets();
+    expect(presets.map(({ systemKey }) => systemKey).sort()).toEqual([
+      'convert-webp-85-delete-originals', 'convert-webp-85-move-originals', 'watermark-patreon', 'watermark-social',
+      'workflow-benji', 'workflow-general', 'workflow-max', 'workflow-oliver', 'workflow-rory',
+    ]);
+    expect(await seeded('watermark-patreon')).toEqual({
+      id: expect.any(Number),
+      operationType: 'watermark',
+      displayName: 'Patreon Watermark',
+      systemKey: 'watermark-patreon',
+      configVersion: 1,
+      config: expect.objectContaining({
+        mode: 'patreon', outputCategorySlug: 'wm', primaryFormat: 'png', secondaryFormat: null, resizedFormat: null, opacity: 1,
+      }),
       watermarkId: null,
-      config: expect.objectContaining({ mode: 'patreon', outputCategorySlug: 'wm', primaryFormat: 'png', secondaryFormat: null, resizedFormat: null, unresizedSuffix: '_wm', resizedSuffix: '_lq_wm' }),
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
     });
-    expect(presets.find(({ systemKey }) => systemKey === 'watermark-social')).toMatchObject({
-      watermarkId: null,
-      config: expect.objectContaining({ mode: 'social', outputCategorySlug: 'wm-lq', maxDimension: 1100, primaryFormat: null, secondaryFormat: null, resizedFormat: 'png', unresizedSuffix: '_wm', resizedSuffix: '_lq_wm', deleteSource: true }),
+    expect((await seeded('watermark-social')).config).toMatchObject({
+      mode: 'social', outputCategorySlug: 'wm-lq', maxDimension: 1100, primaryFormat: null, resizedFormat: 'png', deleteSource: true,
     });
-    expect(presets.filter(({ operationType }) => operationType === 'watermark')).toEqual(
-      expect.not.arrayContaining([expect.objectContaining({ scaleMapId: expect.anything() })]),
-    );
-    expect(db.prepare(`
-      SELECT scale_map_id FROM processing_presets
-      WHERE system_key IN ('watermark-patreon', 'watermark-social')
-      ORDER BY system_key
-    `).pluck().all()).toEqual([null, null]);
+    const workflow = await service.listPresets({ operationType: 'workflow-prompt' });
+    expect(workflow.map(({ displayName }) => displayName)).toEqual(['Benji', 'General', 'Max', 'Oliver', 'Rory']);
+    await expect(service.listPresets({ operationType: 'archive' })).rejects.toMatchObject({ code: 'INVALID_PRESET_OPERATION' });
+    expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get('processing_presets.seed_version_2')).toEqual({ value: '1' });
   });
 
-  it('normalizes a legacy stored single suffix without rewriting the database row', () => {
-    const result = db.prepare(`
-      INSERT INTO processing_presets (operation_type, display_name, config_version, config_json)
-      VALUES ('watermark', 'Legacy suffix', 1, ?)
-    `).run(JSON.stringify({ mode: 'custom', singleSuffix: '_legacy' }));
+  it('keeps the system presets the user\'s: a deleted one stays deleted', async () => {
+    const { id } = await seeded('workflow-general');
+    await service.deletePreset(id);
+    expect(await seeded('workflow-general')).toBeUndefined();
+    await expect(service.deletePreset(id)).rejects.toMatchObject({ code: 'PRESET_NOT_FOUND' });
+  });
 
-    const preset = service.getPreset(Number(result.lastInsertRowid));
+  it('tells stored settings as they are normalized now without rewriting them', async () => {
+    const legacy = JSON.stringify({ mode: 'custom', singleSuffix: '_legacy' });
+    const preset = await service.getPreset(storePreset(db, { operationType: 'watermark', displayName: 'Legacy suffix', config: legacy }));
     expect(preset.config).toMatchObject({ unresizedSuffix: '_legacy', resizedSuffix: '_lq_wm' });
     expect(preset.config).not.toHaveProperty('singleSuffix');
-    expect(JSON.parse(db.prepare('SELECT config_json FROM processing_presets WHERE id = ?').get(result.lastInsertRowid).config_json))
-      .toEqual({ mode: 'custom', singleSuffix: '_legacy' });
+    expect(stored(preset.id).config_json).toBe(legacy);
+
+    const rules = { positive: [{ type: 'append', text: ' tail' }], negative: [] };
+    const id = storePreset(db, { operationType: 'workflow-prompt', displayName: 'Legacy rules', config: rules });
+    expect((await service.getPreset(id)).config).toEqual(rules);
+    expect(applyPromptRules('head', (await service.resolvePresetForExecution(id)).options.positive)).toBe('head tail');
   });
 
-  it('seeds safely around single, case-insensitive, and multiple user display-name collisions', () => {
-    const userGeneral = service.createPreset({
-      operationType: 'workflow-prompt', displayName: 'general',
-      config: { positive: { rules: [{ type: 'append', text: ' user' }] } },
-    });
-    const userBenji = service.createPreset({
-      operationType: 'workflow-prompt', displayName: 'Benji', config: {},
-    });
-    const userConvert = service.createPreset({
-      operationType: 'convert', displayName: 'WebP 85 — Delete Originals',
-      config: { format: 'webp', quality: 77, originalHandling: 'keep' },
-    });
-
-    expect(service.seedReferencePresets()).toBe(true);
-
-    const presets = service.listPresets();
-    const seeded = presets.filter((preset) => preset.systemKey);
-    expect(service.getPreset(userGeneral.id).config.positive).toEqual([{ type: 'append', text: ' user' }]);
-    expect(service.getPreset(userBenji.id).displayName).toBe('Benji');
-    expect(service.getPreset(userConvert.id).config.quality).toBe(77);
-    expect(seeded).toHaveLength(9);
-    expect(seeded.find((preset) => preset.systemKey === 'workflow-general')).toMatchObject({
-      displayName: 'General (CreatorCrate)',
-    });
-    expect(seeded.find((preset) => preset.systemKey === 'workflow-benji')).toMatchObject({
-      displayName: 'Benji (CreatorCrate)',
-    });
-    expect(seeded.find((preset) => preset.systemKey === 'convert-webp-85-delete-originals')).toMatchObject({
-      displayName: 'WebP 85 — Delete Originals (CreatorCrate)',
-    });
-    expect(db.prepare("SELECT COUNT(*) AS count FROM watermark_scale_maps WHERE system_key = 'reference-watermark-scale-map'").get())
-      .toEqual({ count: 1 });
-    expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get('processing_presets.seed_version_2')).toEqual({ value: '1' });
-
-    expect(service.seedReferencePresets()).toBe(false);
-    expect(service.listPresets().filter((preset) => preset.systemKey)).toHaveLength(9);
+  it('renames and replaces, telling whether anything changed', async () => {
+    const id = storePreset(db, { operationType: 'convert', displayName: 'Mine', config: CONVERT });
+    expect(await service.renamePreset(id, ' Mine ')).toMatchObject({ changed: false, preset: { displayName: 'Mine' } });
+    expect(await service.renamePreset(id, 'Yours')).toMatchObject({ changed: true, preset: { id, displayName: 'Yours', config: CONVERT } });
+    expect(await service.replacePreset(id, { config: { quality: 85, originalHandling: 'keep', format: 'png' } })).toMatchObject({ changed: false });
+    const replaced = await service.replacePreset(id, { config: { format: 'gif', originalHandling: 'move' } });
+    expect(replaced).toMatchObject({ changed: true, preset: { config: { format: 'gif', originalHandling: 'move', quality: 85 } } });
+    expect(stored(id).config_json).toBe('{"format":"gif","originalHandling":"move","quality":85}');
   });
 
-  it('does not recreate a seeded preset after a successful seed marker is written', () => {
-    service.seedReferencePresets();
-    const general = service.listPresets().find((preset) => preset.systemKey === 'workflow-general');
-
-    service.deletePreset(general.id);
-
-    expect(service.seedReferencePresets()).toBe(false);
-    expect(service.listPresets().find((preset) => preset.systemKey === 'workflow-general')).toBeUndefined();
-  });
-
-  it('supports CRUD while rejecting runtime scope and resource fields from configurations', () => {
-    const convert = service.createPreset({
-      operationType: 'convert', displayName: 'Default',
-      config: { format: 'webp', quality: 85, originalHandling: 'move' },
-    });
-    const workflow = service.createPreset({
-      operationType: 'workflow-prompt', displayName: 'Default',
-      config: { positive: { rules: [{ type: 'replace', search: '', replacement: 'prefix' }] } },
-    });
-    const watermark = service.createPreset({
-      operationType: 'watermark', displayName: 'Default',
-      config: { mode: 'custom', scale: 0.3, outputFormat: 'png' },
-    });
-    expect(service.listPresets({ operationType: 'convert' })).toEqual([expect.objectContaining({ id: convert.id })]);
-    expect(service.renamePreset(convert.id, 'Renamed').displayName).toBe('Renamed');
-    expect(service.replacePreset(convert.id, { config: { format: 'webp', quality: 90, originalHandling: 'delete' } }).config)
-      .toEqual({ format: 'webp', originalHandling: 'delete', quality: 90 });
-    expect(service.deletePreset(workflow.id)).toMatchObject({ id: workflow.id });
-    expect(service.getPreset(watermark.id).operationType).toBe('watermark');
-    expect(() => service.createPreset({
-      operationType: 'convert', displayName: 'Scoped',
-      config: { format: 'webp', quality: 85, originalHandling: 'move', projectId: 1 },
-    })).toThrow(expect.objectContaining({ code: 'PRESET_FIELD_NOT_ALLOWED' }));
-    expect(() => service.createPreset({
-      operationType: 'watermark', displayName: 'Unsafe path',
-      config: { mode: 'custom', watermarkPath: 'G:\\outside.png' },
-    })).toThrow(expect.objectContaining({ code: 'PRESET_FIELD_NOT_ALLOWED' }));
-  });
-
-  it('validates the complete bundle before mutating any presets', () => {
-    expect(() => service.importPresetBundle({
-      creatorcrate: 'processing-presets',
-      version: 1,
-      operationType: 'convert',
-      presets: [
-        { displayName: 'Valid A', config: { format: 'webp', quality: 85, originalHandling: 'keep' } },
-        { displayName: 'Malformed B', config: { format: 'webp', quality: 0, originalHandling: 'keep' } },
-        { displayName: 'Valid C', config: { format: 'png', quality: 85, originalHandling: 'delete' } },
-      ],
-    })).toThrow(ProcessingPresetServiceError);
-
-    expect(service.listPresets({ operationType: 'convert' })).toEqual([]);
-  });
-
-  it('imports all entries with deterministic case-insensitive collision suffixes', () => {
-    service.createPreset({ operationType: 'convert', displayName: 'Foo', config: { format: 'webp', quality: 85, originalHandling: 'keep' } });
-    service.createPreset({ operationType: 'convert', displayName: 'Foo (1)', config: { format: 'webp', quality: 85, originalHandling: 'keep' } });
-
-    const imported = service.importPresetBundle({
-      creatorcrate: 'processing-presets',
-      version: 1,
-      operationType: 'convert',
-      presets: [
-        { displayName: 'foo', config: { format: 'webp', quality: 80, originalHandling: 'keep' } },
-        { displayName: 'Bar', config: { format: 'png', quality: 70, originalHandling: 'delete' } },
-        { displayName: 'Foo', config: { format: 'webp', quality: 75, originalHandling: 'move' } },
-      ],
-    });
-
-    expect(imported).toMatchObject({ imported: 3, renamed: 2 });
-    expect(imported.presets.map(({ displayName }) => displayName)).toEqual(['foo (2)', 'Bar', 'Foo (3)']);
-    expect(imported.presets.every(({ systemKey }) => systemKey === null)).toBe(true);
-
-    const duplicateBundle = service.importPresetBundle({
-      operationType: 'convert',
-      presets: [
-        { displayName: 'Baz', config: { format: 'webp', quality: 85, originalHandling: 'keep' } },
-        { displayName: 'Baz', config: { format: 'webp', quality: 86, originalHandling: 'keep' } },
-      ],
-    });
-    expect(duplicateBundle.presets.map(({ displayName }) => displayName)).toEqual(['Baz', 'Baz (1)']);
-  });
-
-  it('never overwrites a seeded/system preset during import', () => {
-    service.seedReferencePresets();
-    const systemPreset = service.listPresets({ operationType: 'convert' })
-      .find(({ systemKey }) => systemKey === 'convert-webp-85-delete-originals');
-
-    const imported = service.importPresetBundle({
-      creatorcrate: 'processing-presets',
-      version: 1,
-      operationType: 'convert',
-      presets: [{
-        displayName: systemPreset.displayName,
-        config: { format: 'webp', quality: 77, originalHandling: 'keep' },
-      }],
-    });
-
-    expect(imported.presets[0]).toMatchObject({
-      displayName: `${systemPreset.displayName} (1)`,
-      systemKey: null,
-      config: { quality: 77, originalHandling: 'keep' },
-    });
-    expect(service.getPreset(systemPreset.id)).toMatchObject({
-      displayName: systemPreset.displayName,
-      systemKey: systemPreset.systemKey,
-      config: systemPreset.config,
-    });
-  });
-
-  it('preserves Workflow rule order and Watermark portability boundaries', () => {
-    const workflow = service.importPresetBundle({
-      creatorcrate: 'processing-presets',
-      version: 1,
-      operationType: 'workflow-prompt',
-      presets: [{
-        displayName: 'Rules',
-        config: {
-          positive: [
-            { type: 'remove', text: 'remove' },
-            { type: 'replace', search: '', replacement: 'replace' },
-            { type: 'append', text: 'append' },
-          ],
-          negative: [{ type: 'prepend', text: 'prepend' }],
-        },
-      }],
-    });
-    expect(workflow.presets[0].config).toEqual({
-      positive: [
-        { type: 'remove', text: 'remove' },
-        { type: 'replace', search: '', replacement: 'replace' },
-        { type: 'append', text: 'append' },
-      ],
-      negative: [{ type: 'prepend', text: 'prepend' }],
-    });
-
-    const watermark = service.importPresetBundle({
-      creatorcrate: 'processing-presets',
-      version: 1,
-      operationType: 'watermark',
-      presets: [{ displayName: 'Portable Watermark', config: { mode: 'custom', outputFormat: 'png', scale: 0.3 } }],
-    }).presets[0];
-    expect(watermark).toMatchObject({ operationType: 'watermark', watermarkId: null });
-    expect(watermark.config).not.toHaveProperty('watermarkId');
-    expect(watermark.config).not.toHaveProperty('watermarkAssetId');
-    expect(watermark.config).not.toHaveProperty('scaleMapId');
-    expect(watermark.config).not.toHaveProperty('scaleMap');
-  });
-
-  it('fails closed for corrupted config and uses explicit resource override precedence for resolution', () => {
-    service.seedReferencePresets();
-    const patreon = service.listPresets().find(({ systemKey }) => systemKey === 'watermark-patreon');
-    expect(() => service.resolvePresetForExecution(patreon.id)).toThrow(expect.objectContaining({ code: 'WATERMARK_REQUIRED' }));
-    const resolved = service.resolvePresetForExecution(patreon.id, { watermarkId: 1 });
-    expect(resolved).toMatchObject({ watermarkId: 1, options: { watermarkId: 1 } });
-    expect(resolved).not.toHaveProperty('scaleMap');
-    expect(resolved).not.toHaveProperty('scaleMapId');
-    expect(resolved.options).not.toHaveProperty('scaleMapId');
-    db.prepare('UPDATE processing_presets SET config_json = ? WHERE id = ?').run('{broken', patreon.id);
-    expect(() => service.getPreset(patreon.id)).toThrow(expect.objectContaining({ code: 'PRESET_INVALID' }));
-  });
-
-  it('requires a global runtime Watermark ID for Patreon and Social presets', () => {
-    service.seedReferencePresets();
-    for (const systemKey of ['watermark-patreon', 'watermark-social']) {
-      const preset = service.listPresets().find((candidate) => candidate.systemKey === systemKey);
-      const resolved = service.resolvePresetForExecution(preset.id, { watermarkId: 1 });
-      // The planner resolves the selected Watermark; preset resolution reads none.
-      expect(resolved).toMatchObject({ watermarkId: 1 });
-      expect(resolved).not.toHaveProperty('watermark');
-      expect(resolved).not.toHaveProperty('scaleMapId');
-      expect(resolved.options).toMatchObject({ watermarkId: 1 });
-      expect(resolved.options).not.toHaveProperty('watermarkAssetId');
+  it('refuses with the codes and messages of the preset rules, changing nothing', async () => {
+    const id = storePreset(db, { operationType: 'convert', displayName: 'Mine', config: CONVERT });
+    const before = stored(id);
+    const refused = (work, code, message) => expect(work).rejects.toMatchObject({ name: 'ProcessingPresetServiceError', code, message });
+    await refused(service.renamePreset(id, 'WEBP 85 — move originals'), 'PRESET_NAME_CONFLICT', 'A preset with that operation type and display name already exists.');
+    await refused(service.renamePreset(id, ' '), 'INVALID_PRESET_NAME', 'Preset display name is invalid.');
+    await refused(service.renamePreset(id, 5), 'INVALID_PRESET_NAME', 'Preset display name must be a string.');
+    await refused(service.renamePreset(999, 'X'), 'PRESET_NOT_FOUND', 'Processing preset not found.');
+    await refused(service.renamePreset('1', 'X'), 'INVALID_PRESET_ID', 'presetId must be a positive integer.');
+    await refused(service.replacePreset(id, { config: { ...CONVERT, quality: 96 } }), 'INVALID_QUALITY', 'Quality must be an integer from 1 to 95.');
+    for (const config of [undefined, null, [], 'x']) {
+      await refused(service.replacePreset(id, { config }), 'INVALID_PRESET_CONFIG', 'Preset configuration must be an object.');
     }
+    for (const field of ['watermarkId', 'scaleMapId', 'assetIds', 'directory', 'scope']) {
+      await refused(
+        service.replacePreset(id, { config: { ...CONVERT, [field]: 1 } }),
+        'PRESET_FIELD_NOT_ALLOWED',
+        'Convert preset configuration contains an unsupported or runtime-only field.',
+      );
+    }
+    expect(stored(id)).toEqual(before);
   });
 
-  it('preserves workflow command rule semantics without exposing Scale Map deletion', () => {
-    service.seedReferencePresets();
-    const general = service.listPresets().find(({ systemKey }) => systemKey === 'workflow-general');
-    const result = applyPromptRules(
-      '<lora:Illustrious\\concept\\erection_under_clothes.safetensors:1.0>, masterwork, test',
-      general.config.positive,
-    );
-    expect(result).toContain('<lora:Illustrious/concept/erection_under_clothes:0.8>');
-    expect(result).not.toContain('masterwork, ');
-  });
-
-  it('matches the supplied workflow command transformations for all five usable presets', () => {
-    service.seedReferencePresets();
-    const byKey = Object.fromEntries(service.listPresets({ operationType: 'workflow-prompt' })
-      .map((preset) => [preset.systemKey, preset]));
-    expect(applyPromptRules('<lora:Mayoko\\benji\\benji_run15_2026-03-23_1392-40.safetensors:0.8>', byKey['workflow-benji'].config.positive))
-      .toBe('<lora:Mayoko/benji/benji_run15_2026-03-23_1392-40:0.7>');
-    expect(applyPromptRules('bad', byKey['workflow-benji'].config.negative)).toBe('extra abs, bad');
-    expect(applyPromptRules('<lora:Mayoko\\max\\max_run5_2026-03-23_1600_40.safetensors:0.8>', byKey['workflow-max'].config.positive))
-      .toBe('<lora:Mayoko/max/max_run5_2026-03-23_1600_40:0.7>');
-    expect(applyPromptRules('bad', byKey['workflow-max'].config.negative)).toBe('red penis, bad');
-    expect(applyPromptRules('<lora:Mayoko\\oliver\\oliver_run3_2026-05-04-1360-40.safetensors:0.8>', byKey['workflow-oliver'].config.positive))
-      .toBe('<lora:Mayoko/oliver/oliver_run3_2026-05-04-1360-40:0.7>');
-    expect(applyPromptRules('<lora:Mayoko\\rory\\rory_run2_2026-06-1280.safetensors:0.8>', byKey['workflow-rory'].config.positive))
-      .toBe('<lora:Mayoko/rory/rory_run2_2026-06-1280:0.7>');
-  });
-
-  it('keeps Watermark identity runtime-only on saved presets', () => {
-    const preset = service.createPreset({
-      operationType: 'watermark', displayName: 'Runtime-only', watermarkId: 1,
-      config: { mode: 'custom', scale: 0.3, outputFormat: 'png' },
-    });
-    expect(service.getPreset(preset.id)).toMatchObject({ id: preset.id, watermarkId: null });
-    expect(() => service.resolvePresetForExecution(preset.id)).toThrow(expect.objectContaining({ code: 'WATERMARK_REQUIRED' }));
-    expect(service.resolvePresetForExecution(preset.id, { watermarkId: 1 })).toMatchObject({
-      watermarkId: 1,
-      options: { watermarkId: 1 },
-    });
-  });
-
-  it('stores disabled workflow rules with their configuration and executes presets without them', () => {
+  it('keeps disabled workflow rules and the order of all of them', async () => {
     const config = {
       positive: [
         { type: 'remove', text: 'cat', enabled: false },
@@ -346,81 +127,82 @@ describe('processing preset service', () => {
       ],
       negative: [{ type: 'prepend', text: 'bad, ', enabled: false }],
     };
-    const created = service.createPreset({ operationType: 'workflow-prompt', displayName: 'Toggles', config });
-    expect(created.configVersion).toBe(1);
-    expect(created.config).toEqual(config);
-    expect(service.getPreset(created.id).config).toEqual(config);
-    expect(JSON.parse(db.prepare('SELECT config_json FROM processing_presets WHERE id = ?').get(created.id).config_json))
-      .toEqual(config);
-
-    const resolved = service.resolvePresetForExecution(created.id);
+    const id = storePreset(db, { operationType: 'workflow-prompt', displayName: 'Toggles', config });
+    const resolved = await service.resolvePresetForExecution(id);
     expect(resolved.options).toEqual(config);
     expect(applyPromptRules('one cat', resolved.options.positive)).toBe('the cat');
     expect(applyPromptRules('worse', resolved.options.negative)).toBe('worse');
 
-    // Re-enabling through the existing replace path restores the rule unchanged.
-    const reenabled = { ...config, positive: config.positive.map(({ enabled, ...rule }) => rule) };
-    const outcome = service.replacePresetWithOutcome(created.id, { config: reenabled });
-    expect(outcome.changed).toBe(true);
-    expect(outcome.preset.config.positive).toEqual([
-      { type: 'remove', text: 'cat' },
-      { type: 'replace', search: 'one', replacement: 'the' },
-      { type: 'append', text: ' post' },
-    ]);
-    expect(applyPromptRules('one cat', outcome.preset.config.positive)).toBe('the  post');
+    const positive = config.positive.map(({ enabled, ...rule }) => rule);
+    const outcome = await service.replacePreset(id, { config: { ...config, positive } });
+    expect(outcome).toMatchObject({ changed: true, preset: { config: { positive } } });
     // An explicit enabled: true is the same stored configuration as an absent one.
-    expect(service.replacePresetWithOutcome(created.id, {
-      config: { ...reenabled, positive: reenabled.positive.map((rule) => ({ ...rule, enabled: true })) },
-    }).changed).toBe(false);
-
-    expect(() => service.createPreset({
-      operationType: 'workflow-prompt', displayName: 'Bad toggle',
-      config: { positive: [{ type: 'remove', text: 'x', enabled: 'false' }] },
-    })).toThrow(expect.objectContaining({ code: 'INVALID_PROMPT_RULE' }));
+    expect((await service.replacePreset(id, { config: { ...config, positive: positive.map((rule) => ({ ...rule, enabled: true })) } })).changed)
+      .toBe(false);
   });
 
-  it('loads legacy workflow preset rows without enabled as enabled, without rewriting them', () => {
-    const legacyJson = JSON.stringify({ positive: [{ type: 'append', text: ' tail' }], negative: [] });
-    const result = db.prepare(`
-      INSERT INTO processing_presets (operation_type, display_name, config_version, config_json)
-      VALUES ('workflow-prompt', 'Legacy rules', 1, ?)
-    `).run(legacyJson);
-    const id = Number(result.lastInsertRowid);
-
-    const preset = service.getPreset(id);
-    expect(preset.config).toEqual({ positive: [{ type: 'append', text: ' tail' }], negative: [] });
-    expect(applyPromptRules('head', service.resolvePresetForExecution(id).options.positive)).toBe('head tail');
-    expect(db.prepare('SELECT config_json FROM processing_presets WHERE id = ?').get(id).config_json).toBe(legacyJson);
+  it('matches the supplied workflow command transformations for the usable system presets', async () => {
+    const byKey = Object.fromEntries((await service.listPresets({ operationType: 'workflow-prompt' })).map((preset) => [preset.systemKey, preset]));
+    const general = applyPromptRules('<lora:Illustrious\\concept\\erection_under_clothes.safetensors:1.0>, masterwork, test', byKey['workflow-general'].config.positive);
+    expect(general).toContain('<lora:Illustrious/concept/erection_under_clothes:0.8>');
+    expect(general).not.toContain('masterwork, ');
+    for (const [key, before, after] of [
+      ['workflow-benji', '<lora:Mayoko\\benji\\benji_run15_2026-03-23_1392-40.safetensors:0.8>', '<lora:Mayoko/benji/benji_run15_2026-03-23_1392-40:0.7>'],
+      ['workflow-max', '<lora:Mayoko\\max\\max_run5_2026-03-23_1600_40.safetensors:0.8>', '<lora:Mayoko/max/max_run5_2026-03-23_1600_40:0.7>'],
+      ['workflow-oliver', '<lora:Mayoko\\oliver\\oliver_run3_2026-05-04-1360-40.safetensors:0.8>', '<lora:Mayoko/oliver/oliver_run3_2026-05-04-1360-40:0.7>'],
+      ['workflow-rory', '<lora:Mayoko\\rory\\rory_run2_2026-06-1280.safetensors:0.8>', '<lora:Mayoko/rory/rory_run2_2026-06-1280:0.7>'],
+    ]) expect(applyPromptRules(before, byKey[key].config.positive), key).toBe(after);
+    expect(applyPromptRules('bad', byKey['workflow-benji'].config.negative)).toBe('extra abs, bad');
   });
 
-  it('accepts version 2 bundles only for workflow presets and keeps version 1 importable', () => {
-    const disabledConfig = { positive: [{ type: 'remove', text: 'x', enabled: false }], negative: [] };
-    const v2 = service.importPresetBundle({
-      creatorcrate: 'processing-presets', version: 2, operationType: 'workflow-prompt',
-      presets: [{ displayName: 'Portable toggles', config: disabledConfig }],
+  it('requires a global runtime Watermark ID and keeps it runtime-only', async () => {
+    const { id } = await seeded('watermark-patreon');
+    await expect(service.resolvePresetForExecution(id)).rejects.toMatchObject({ code: 'WATERMARK_REQUIRED' });
+    await expect(service.resolvePresetForExecution(id, { watermarkId: null })).rejects.toMatchObject({ code: 'WATERMARK_REQUIRED' });
+    await expect(service.resolvePresetForExecution(id, { watermarkId: '4' })).rejects.toMatchObject({ code: 'INVALID_WATERMARK_ID' });
+    await expect(service.resolvePresetForExecution(id, [])).rejects.toMatchObject({ code: 'INVALID_PRESET_RESOURCES' });
+    expect(await service.resolvePresetForExecution(id, { watermarkId: 4 })).toMatchObject({
+      watermarkId: 4, options: { mode: 'patreon', watermarkId: 4 },
     });
-    expect(v2.presets[0].config).toEqual(disabledConfig);
+    expect((await service.getPreset(id)).watermarkId).toBeNull();
+  });
 
-    const v1 = service.importPresetBundle({
-      creatorcrate: 'processing-presets', version: 1, operationType: 'workflow-prompt',
-      presets: [{ displayName: 'Old bundle', config: { positive: [{ type: 'append', text: 'y' }] } }],
+  it('lists a preset whose stored settings cannot be used as invalid and never executes it', async () => {
+    const id = storePreset(db, { operationType: 'convert', displayName: 'Broken', config: '{"format":"tiff"}' });
+    expect((await service.listPresets({ operationType: 'convert' })).find((preset) => preset.id === id)).toEqual({
+      id, operationType: 'convert', displayName: 'Broken', systemKey: null, invalid: true,
     });
-    expect(v1.presets[0].config).toEqual({ positive: [{ type: 'append', text: 'y' }], negative: [] });
-
-    for (const bundle of [
-      { version: 2, operationType: 'convert', presets: [{ displayName: 'C', config: { format: 'webp', quality: 85, originalHandling: 'keep' } }] },
-      { version: 2, operationType: 'watermark', presets: [] },
-      { version: 3, operationType: 'workflow-prompt', presets: [] },
-      { version: '2', operationType: 'workflow-prompt', presets: [] },
-    ]) {
-      expect(() => service.importPresetBundle({ creatorcrate: 'processing-presets', ...bundle }))
-        .toThrow(expect.objectContaining({ code: 'INVALID_PRESET_BUNDLE' }));
+    for (const work of [service.getPreset(id), service.resolvePresetForExecution(id), service.renamePreset(id, 'X'), service.replacePreset(id, { config: CONVERT })]) {
+      await expect(work).rejects.toMatchObject({ code: 'PRESET_INVALID', message: 'Stored preset configuration is invalid.' });
     }
-    expect(service.listPresets({ operationType: 'convert' })).toEqual([]);
+    await service.deletePreset(id);
+    expect(stored(id)).toBeUndefined();
+  });
+});
+
+describe('processing preset service without an answer from Core', () => {
+  const told = { preset: { id: 3, operation_type: 'convert', display_name: 'Kept' }, changed: true };
+
+  it('reports a committed change although the preset cannot be read afterwards', async () => {
+    const reads = { presets: vi.fn(), preset: vi.fn(async () => { throw new CatalogueReadError(503, 'native_busy', 'busy'); }) };
+    const service = createProcessingPresetService({ reads, changes: { renamePreset: vi.fn(async () => told) } });
+    expect(await service.renamePreset(3, 'Kept')).toEqual({
+      preset: { id: 3, operationType: 'convert', displayName: 'Kept' }, changed: true,
+    });
+    // Deleted meanwhile.
+    reads.preset.mockResolvedValueOnce(null);
+    expect((await service.renamePreset(3, 'Kept')).preset.displayName).toBe('Kept');
   });
 
-  it('does not expose preset storage corruption as executable options', () => {
-    expect(() => service.createPreset({ operationType: 'invalid', displayName: 'No', config: {} }))
-      .toThrow(ProcessingPresetServiceError);
+  it('keeps an unanswered read or change its own error', async () => {
+    const unconfirmed = new CatalogueChangeError('uncertain');
+    const service = createProcessingPresetService({
+      reads: { presets: vi.fn(async () => { throw new CatalogueReadError(503, 'x', 'y'); }), preset: vi.fn() },
+      changes: { renamePreset: vi.fn(), deletePreset: vi.fn(async () => { throw unconfirmed; }) },
+    });
+    await expect(service.listPresets()).rejects.toBeInstanceOf(CatalogueReadError);
+    await expect(service.deletePreset(3)).rejects.toBe(unconfirmed);
+    expect(() => createProcessingPresetService({})).toThrow(TypeError);
+    expect(new ProcessingPresetServiceError('x', { code: 'Y' })).toMatchObject({ code: 'Y' });
   });
 });

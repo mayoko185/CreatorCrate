@@ -35,6 +35,8 @@ import {
   renderProjectAssetsPage,
   resolveProjectAssetCategoryNotice,
 } from './project-assets-shared.js';
+import { asyncRoute } from './async-route.js';
+import { describeChangeFailure } from './page-defaults.js';
 
 /**
  * In the native composition (`nativeCategoryManagement`,
@@ -54,6 +56,7 @@ export function createProjectAssetCategoryManagementRouter({
   releaseService,
   projectAssetCategoryService,
   assetBrowserPreferenceService,
+  catalogueChanges,
   creationOperationOrchestrator = null,
   nativeCategoryManagement = null,
 } = {}) {
@@ -65,13 +68,13 @@ export function createProjectAssetCategoryManagementRouter({
   }
 
   const router = express.Router({ mergeParams: true });
-function loadCategoryProject(req, next) {
+async function loadCategoryProject(req, next) {
   const projectId = parseId(req.params.projectId);
   if (projectId === null) {
     next(createNotFound());
     return null;
   }
-  const project = projectService.findById(projectId);
+  const project = await projectService.find(projectId);
   if (!project) {
     next(createNotFound());
     return null;
@@ -86,8 +89,11 @@ function readCategoryAssetsContext(req, projectId) {
   return req.body && typeof req.body === 'object' ? req.body : {};
 }
 
-function buildCategoryAssetsRedirect(req, projectId, notice) {
-  return buildAssetsRedirectUrl(
+// Reads the catalogue, so it can fail on its own. A handler builds the redirect
+// of a committed change outside the try of that change: the failure then
+// reaches the error handler instead of being told as the change's.
+async function buildCategoryAssetsRedirect(req, projectId, notice) {
+  return await buildAssetsRedirectUrl(
     workflowQueryService,
     projectId,
     readCategoryAssetsContext(req, projectId),
@@ -130,7 +136,7 @@ function renderCategoryAssetsPage(req, res, next, project, {
 
 // The server-rendered Manage Categories dialog body, as the enhanced answers
 // carry it. `callback(error, html)`; a model failure is reported the same way.
-function renderCategoryManagementFragment(req, res, project, {
+async function renderCategoryManagementFragment(req, res, project, {
   notice = null,
   addValues = { enabled: true },
   addErrors = {},
@@ -142,7 +148,7 @@ function renderCategoryManagementFragment(req, res, project, {
   let categoryManagement;
   let categoryManagementReturnUrl;
   try {
-    categoryManagement = buildProjectAssetCategoryManagementModel({
+    categoryManagement = await buildProjectAssetCategoryManagementModel({
       projectId: project.id,
       projectAssetCategoryService,
       assetBrowserPreferenceService,
@@ -154,7 +160,7 @@ function renderCategoryManagementFragment(req, res, project, {
       preferenceError,
       enabledControl,
     });
-    categoryManagementReturnUrl = buildAssetsRedirectUrl(
+    categoryManagementReturnUrl = await buildAssetsRedirectUrl(
       workflowQueryService,
       project.id,
       readCategoryAssetsContext(req, project.id),
@@ -174,7 +180,7 @@ function renderCategoryManagementFragment(req, res, project, {
   }, callback);
 }
 
-function sendEnhancedCategoryManagementResponse(req, res, next, project, {
+async function sendEnhancedCategoryManagementResponse(req, res, next, project, {
   status = 200,
   message,
   notice = null,
@@ -190,7 +196,7 @@ function sendEnhancedCategoryManagementResponse(req, res, next, project, {
   focus,
   native,
 } = {}) {
-  return renderCategoryManagementFragment(req, res, project, {
+  return await renderCategoryManagementFragment(req, res, project, {
     notice,
     addValues,
     addErrors,
@@ -225,8 +231,8 @@ function nativeOutcomeText(err) {
   return (PROJECT_ASSET_CATEGORY_NOTICES[err.notice] ?? PROJECT_ASSET_CATEGORY_NOTICES.category_outcome_unknown).text;
 }
 
-router.post('/:projectId/asset-categories/default', async (req, res, next) => {
-  const project = loadCategoryProject(req, next);
+router.post('/:projectId/asset-categories/default', asyncRoute(async (req, res, next) => {
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
 
   const submittedValue = typeof req.body?.defaultCategory === 'string' ? req.body.defaultCategory : '';
@@ -247,21 +253,7 @@ router.post('/:projectId/asset-categories/default', async (req, res, next) => {
 
   try {
     if (nativeCategoryManagement) await nativeCategoryManagement.setProjectPreference(project.id, submittedValue);
-    else assetBrowserPreferenceService.setProjectPreference(project.id, submittedValue);
-    if (enhanced) {
-      const preference = buildProjectAssetBrowserPreferenceModel({
-        projectId: project.id,
-        preferenceService: assetBrowserPreferenceService,
-        categories: projectAssetCategoryService.list(project.id),
-      });
-      return res.json({
-        status: 'success',
-        message: PROJECT_ASSET_CATEGORY_NOTICES.project_default_saved.text,
-        values: { defaultCategory: preference.storedValue },
-        fallbackExplanation: preference.fallbackExplanation,
-      });
-    }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'project_default_saved'));
+    else await assetBrowserPreferenceService.setProjectPreference(project.id, submittedValue);
   } catch (err) {
     if (err instanceof AssetCategoryValidationError) {
       if (enhanced) {
@@ -287,12 +279,29 @@ router.post('/:projectId/asset-categories/default', async (req, res, next) => {
     if (enhanced) {
       return res.status(500).json({
         status: 'error',
-        message: 'Could not save the project asset browser default. The previous setting was kept.',
+        message: describeChangeFailure(
+          err, 'Could not save the project asset browser default. The previous setting was kept.',
+        ).message,
       });
     }
     return next(err);
   }
-});
+  // Saved: a read that fails from here on is no failure to save.
+  if (enhanced) {
+    const preference = await buildProjectAssetBrowserPreferenceModel({
+      projectId: project.id,
+      preferenceService: assetBrowserPreferenceService,
+      categories: await projectAssetCategoryService.list(project.id),
+    });
+    return res.json({
+      status: 'success',
+      message: PROJECT_ASSET_CATEGORY_NOTICES.project_default_saved.text,
+      values: { defaultCategory: preference.storedValue },
+      fallbackExplanation: preference.fallbackExplanation,
+    });
+  }
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'project_default_saved'));
+}));
 
 
 
@@ -346,7 +355,7 @@ function disabledCategoryCreationPresentation(req) {
 // The dialog body a keyed JSON answer carries (see above), rendered after the
 // delivery committed or was refused. A rendering failure only loses the body:
 // the typed answer is always sent.
-function withDisabledCategoryManagementBody(req, res, projectId, body, send) {
+async function withDisabledCategoryManagementBody(req, res, projectId, body, send) {
   const kind = body?.creation?.disposition;
   let options = null;
   if (kind === 'committed' && body.created) {
@@ -358,12 +367,12 @@ function withDisabledCategoryManagementBody(req, res, projectId, body, send) {
   }
   let project = null;
   try {
-    project = options ? projectService.findById(projectId) : null;
+    project = options ? await projectService.find(projectId) : null;
   } catch {
     project = null;
   }
   if (!project) return send(body);
-  return renderCategoryManagementFragment(req, res, project, options, (renderError, html) => (
+  return await renderCategoryManagementFragment(req, res, project, options, (renderError, html) => (
     send(renderError || typeof html !== 'string' ? body : { ...body, html })
   ));
 }
@@ -371,10 +380,10 @@ function withDisabledCategoryManagementBody(req, res, projectId, body, send) {
 function deliverDisabledCategoryCreation(req, res, next, projectId) {
   if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
   const sendJson = res.json.bind(res);
-  res.json = (body) => {
+  res.json = async (body) => {
     res.json = sendJson;
     try {
-      withDisabledCategoryManagementBody(req, res, projectId, body, sendJson);
+      await withDisabledCategoryManagementBody(req, res, projectId, body, sendJson);
     } catch {
       if (!res.headersSent) sendJson(body);
     }
@@ -431,13 +440,13 @@ function refuseUnkeyedDisabledCategory(req, res, project, enhanced) {
 // Without one, only an enabled category (the Enabled value, omitted meaning
 // enabled) runs the existing code below; its directory work is outside the
 // creation transaction.
-router.post('/:projectId/asset-categories', async (req, res, next) => {
+router.post('/:projectId/asset-categories', asyncRoute(async (req, res, next) => {
   if (extractCreationTicket(req).present) {
     const projectId = parseId(req.params.projectId);
     if (projectId === null) return next(createNotFound());
     return deliverDisabledCategoryCreation(req, res, next, projectId);
   }
-  const project = loadCategoryProject(req, next);
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
   const enhanced = isEnhancedAssetRequest(req);
 
@@ -463,18 +472,17 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
         enabled: addValues.enabled,
       })?.id;
     if (enhanced) {
-      return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+      return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_added.text,
         categoryId: addedCategoryId,
         focus: 'add-displayName',
       });
     }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_added'));
   } catch (err) {
     if (err instanceof ProjectNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 409,
           message: PROJECT_ASSET_CATEGORY_NOTICES.category_archived.text,
           notice: resolveProjectAssetCategoryNotice('category_archived'),
@@ -487,7 +495,7 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
     }
     if (err instanceof AssetCategoryValidationError) {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 422,
           message: 'Could not add the category. Fix the fields below and try again.',
           addValues,
@@ -501,7 +509,7 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
     }
     if (err instanceof ProjectAssetCategoryError && err.code === 'DIRECTORY_IN_USE') {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 409,
           message: PROJECT_ASSET_CATEGORY_NOTICES.category_directory_in_use.text,
           notice: resolveProjectAssetCategoryNotice('category_directory_in_use'),
@@ -518,7 +526,7 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
     if (err instanceof ProjectAssetCategoryError && err.code === 'SLUG_CONFLICT') {
       const addErrors = { directorySlug: 'A category with this directory slug already exists in this project.' };
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 422,
           message: 'Could not add the category. Fix the fields below and try again.',
           addValues,
@@ -537,7 +545,7 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
     if (err instanceof StorageError || (err instanceof ProjectAssetCategoryError && err.code === 'DESTINATION_OCCUPIED')) {
       const addErrors = { directorySlug: 'That directory slug conflicts with an existing item in the project folder.' };
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 422,
           message: 'Could not add the category. Fix the fields below and try again.',
           addValues,
@@ -555,7 +563,7 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
     }
     if (err instanceof NativeCategoryOutcomeError) {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: err.status,
           message: nativeOutcomeText(err),
           notice: nativeOutcomeNotice(err),
@@ -572,7 +580,7 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
       });
     }
     if (enhanced) {
-      return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+      return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
         status: 500,
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_mutation_failed.text,
         notice: resolveProjectAssetCategoryNotice('category_mutation_failed'),
@@ -586,12 +594,13 @@ router.post('/:projectId/asset-categories', async (req, res, next) => {
       notice: resolveProjectAssetCategoryNotice('category_mutation_failed'),
     });
   }
-});
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_added'));
+}));
 
 // Registered before the '/:categoryId/...' routes below so the literal
 // "reorder" segment is never captured as a dynamic category ID.
-router.post('/:projectId/asset-categories/reorder', async (req, res, next) => {
-  const project = loadCategoryProject(req, next);
+router.post('/:projectId/asset-categories/reorder', asyncRoute(async (req, res, next) => {
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
   // A refusal only: in the native composition the worker decides the
   // archived state again in its own transaction.
@@ -608,9 +617,8 @@ router.post('/:projectId/asset-categories/reorder', async (req, res, next) => {
     // missing and stale identifiers) against the membership it reads.
     if (nativeCategoryManagement) await nativeCategoryManagement.reorder(project.id, orderedIds);
     else projectAssetCategoryService.reorder(project.id, orderedIds);
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
   } catch (err) {
-    if (err instanceof NativeCategoryOutcomeError) return res.redirect(buildCategoryAssetsRedirect(req, project.id, err.notice));
+    if (err instanceof NativeCategoryOutcomeError) return res.redirect(await buildCategoryAssetsRedirect(req, project.id, err.notice));
     if (err instanceof ProjectNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
       return renderCategoryAssetsPage(req, res, next, project, {
@@ -624,9 +632,10 @@ router.post('/:projectId/asset-categories/reorder', async (req, res, next) => {
         notice: resolveProjectAssetCategoryNotice('category_reorder_invalid'),
       });
     }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reorder_failed'));
+    return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_reorder_failed'));
   }
-});
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
+}));
 
 // ID-06.3 — keyed category Release creation (releases.category-release.create,
 // release-creation-operations.js). Tickets are required: no rendered or
@@ -650,8 +659,8 @@ function categoryReleaseRefusal(req, res, next, project, disposition) {
   return undefined;
 }
 
-router.post('/:projectId/asset-categories/:categoryId/create-release', (req, res, next) => {
-  const project = loadCategoryProject(req, next);
+router.post('/:projectId/asset-categories/:categoryId/create-release', asyncRoute(async (req, res, next) => {
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
   if (categoryId === null) return next(createNotFound());
@@ -665,7 +674,7 @@ router.post('/:projectId/asset-categories/:categoryId/create-release', (req, res
   if (!extractCreationTicket(req).present) {
     let owned;
     try {
-      owned = projectAssetCategoryService.list(project.id).some((category) => category.id === categoryId);
+      owned = (await projectAssetCategoryService.list(project.id)).some((category) => category.id === categoryId);
     } catch (err) {
       if (err instanceof ProjectNotFoundError) return next(createNotFound());
       return next(err);
@@ -682,7 +691,7 @@ router.post('/:projectId/asset-categories/:categoryId/create-release', (req, res
   if (!creationOperationOrchestrator) {
     return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: json ? null : {} });
   }
-  return runCreationDelivery({
+  return runNativeCreationDelivery({
     orchestrator: creationOperationOrchestrator,
     req,
     res,
@@ -699,13 +708,12 @@ router.post('/:projectId/asset-categories/:categoryId/create-release', (req, res
       const release = disposition.result.result;
       releaseService.recordReleaseCreatedActivity(release, { assetCount: release.assetCount });
     },
-    // Not reached: the adapter requires a key, so an unkeyed request is 428.
-    legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
+    deliverNatively: (delivered, request) => catalogueChanges.create(delivered, request),
   });
-});
+}));
 
-router.post('/:projectId/asset-categories/:categoryId/name', async (req, res, next) => {
-  const project = loadCategoryProject(req, next);
+router.post('/:projectId/asset-categories/:categoryId/name', asyncRoute(async (req, res, next) => {
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
   if (categoryId === null) return next(createNotFound());
@@ -719,18 +727,17 @@ router.post('/:projectId/asset-categories/:categoryId/name', async (req, res, ne
     if (nativeCategoryManagement) await nativeCategoryManagement.rename(project.id, categoryId, req.body?.displayName);
     else projectAssetCategoryService.editDisplayName(project.id, categoryId, { displayName: req.body?.displayName });
     if (enhanced) {
-      return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+      return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_name_updated.text,
         categoryId,
         focus: `name-${categoryId}`,
       });
     }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_name_updated'));
   } catch (err) {
     if (err instanceof ProjectNotFoundError || err instanceof AssetCategoryNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 409,
           message: PROJECT_ASSET_CATEGORY_NOTICES.category_archived.text,
           notice: resolveProjectAssetCategoryNotice('category_archived'),
@@ -745,7 +752,7 @@ router.post('/:projectId/asset-categories/:categoryId/name', async (req, res, ne
     if (err instanceof AssetCategoryValidationError) {
       const nameEdit = { categoryId, values: nameValues, errors: err.errors };
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 422,
           message: 'Could not update the display name. Fix the field below and try again.',
           nameEdit,
@@ -762,7 +769,7 @@ router.post('/:projectId/asset-categories/:categoryId/name', async (req, res, ne
     }
     if (err instanceof NativeCategoryOutcomeError) {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: err.status,
           message: nativeOutcomeText(err),
           notice: nativeOutcomeNotice(err),
@@ -773,7 +780,7 @@ router.post('/:projectId/asset-categories/:categoryId/name', async (req, res, ne
       return renderCategoryAssetsPage(req, res, next, project, { status: err.status, notice: nativeOutcomeNotice(err) });
     }
     if (enhanced) {
-      return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+      return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
         status: 500,
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_mutation_failed.text,
         notice: resolveProjectAssetCategoryNotice('category_mutation_failed'),
@@ -785,7 +792,8 @@ router.post('/:projectId/asset-categories/:categoryId/name', async (req, res, ne
       notice: resolveProjectAssetCategoryNotice('category_mutation_failed'),
     });
   }
-});
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_name_updated'));
+}));
 
 async function handleSetCategoryEnabled(req, res, next, enabled, { project, categoryId }) {
   try {
@@ -794,10 +802,8 @@ async function handleSetCategoryEnabled(req, res, next, enabled, { project, cate
     // disablement is database-only and keeps the directory and its contents.
     if (nativeCategoryManagement) await nativeCategoryManagement.setEnabled(project.id, categoryId, enabled);
     else projectAssetCategoryService.setEnabled(project.id, categoryId, enabled);
-    const notice = enabled ? 'category_enabled' : 'category_disabled';
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, notice));
   } catch (err) {
-    if (err instanceof NativeCategoryOutcomeError) return res.redirect(buildCategoryAssetsRedirect(req, project.id, err.notice));
+    if (err instanceof NativeCategoryOutcomeError) return res.redirect(await buildCategoryAssetsRedirect(req, project.id, err.notice));
     if (err instanceof ProjectNotFoundError || err instanceof AssetCategoryNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
       return renderCategoryAssetsPage(req, res, next, project, {
@@ -806,14 +812,16 @@ async function handleSetCategoryEnabled(req, res, next, enabled, { project, cate
       });
     }
     if (err instanceof ProjectAssetCategoryError && err.code === 'DIRECTORY_IN_USE') {
-      return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_directory_in_use'));
+      return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_directory_in_use'));
     }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_enable_failed'));
+    return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_enable_failed'));
   }
+  const notice = enabled ? 'category_enabled' : 'category_disabled';
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, notice));
 }
 
-router.post('/:projectId/asset-categories/:categoryId/enabled', (req, res, next) => {
-  const project = loadCategoryProject(req, next);
+router.post('/:projectId/asset-categories/:categoryId/enabled', asyncRoute(async (req, res, next) => {
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
   if (categoryId === null) return next(createNotFound());
@@ -836,7 +844,7 @@ router.post('/:projectId/asset-categories/:categoryId/enabled', (req, res, next)
   }
 
   return handleSetCategoryEnabled(req, res, next, enabled, { project, categoryId });
-});
+}));
 
 // Native: the worker moves the category one place against the order its own
 // transaction reads, so an intervening change is never overwritten by a
@@ -844,7 +852,6 @@ router.post('/:projectId/asset-categories/:categoryId/enabled', (req, res, next)
 async function moveNatively(req, res, next, project, categoryId, direction) {
   try {
     await nativeCategoryManagement.move(project.id, categoryId, direction);
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
   } catch (err) {
     if (err instanceof ProjectNotFoundError || err instanceof AssetCategoryNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
@@ -853,13 +860,14 @@ async function moveNatively(req, res, next, project, categoryId, direction) {
         notice: resolveProjectAssetCategoryNotice('category_archived'),
       });
     }
-    if (err instanceof NativeCategoryOutcomeError) return res.redirect(buildCategoryAssetsRedirect(req, project.id, err.notice));
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reorder_failed'));
+    if (err instanceof NativeCategoryOutcomeError) return res.redirect(await buildCategoryAssetsRedirect(req, project.id, err.notice));
+    return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_reorder_failed'));
   }
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
 }
 
-function handleMoveCategory(req, res, next, direction) {
-  const project = loadCategoryProject(req, next);
+async function handleMoveCategory(req, res, next, direction) {
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
   if (categoryId === null) return next(createNotFound());
@@ -867,7 +875,7 @@ function handleMoveCategory(req, res, next, direction) {
 
   let categories;
   try {
-    categories = projectAssetCategoryService.list(project.id);
+    categories = projectAssetCategoryService.listForReorder(project.id);
   } catch (err) {
     if (err instanceof ProjectNotFoundError) return next(createNotFound());
     return next(err);
@@ -878,7 +886,6 @@ function handleMoveCategory(req, res, next, direction) {
 
   try {
     projectAssetCategoryService.reorder(project.id, orderedIds);
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
   } catch (err) {
     if (err instanceof ProjectArchivedError) {
       return renderCategoryAssetsPage(req, res, next, project, {
@@ -886,19 +893,20 @@ function handleMoveCategory(req, res, next, direction) {
         notice: resolveProjectAssetCategoryNotice('category_archived'),
       });
     }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_reorder_failed'));
+    return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_reorder_failed'));
   }
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_reordered'));
 }
 
-router.post('/:projectId/asset-categories/:categoryId/move-up', (req, res, next) => (
-  handleMoveCategory(req, res, next, 'up')
-));
-router.post('/:projectId/asset-categories/:categoryId/move-down', (req, res, next) => (
-  handleMoveCategory(req, res, next, 'down')
-));
+router.post('/:projectId/asset-categories/:categoryId/move-up', asyncRoute(async (req, res, next) => (
+  await handleMoveCategory(req, res, next, 'up')
+)));
+router.post('/:projectId/asset-categories/:categoryId/move-down', asyncRoute(async (req, res, next) => (
+  await handleMoveCategory(req, res, next, 'down')
+)));
 
-router.post('/:projectId/asset-categories/:categoryId/delete', async (req, res, next) => {
-  const project = loadCategoryProject(req, next);
+router.post('/:projectId/asset-categories/:categoryId/delete', asyncRoute(async (req, res, next) => {
+  const project = await loadCategoryProject(req, next);
   if (!project) return;
   const categoryId = parseId(req.params.categoryId);
   if (categoryId === null) return next(createNotFound());
@@ -908,17 +916,16 @@ router.post('/:projectId/asset-categories/:categoryId/delete', async (req, res, 
     // Asynchronous where the native composition deletes the directory.
     await projectAssetCategoryService.delete(project.id, categoryId);
     if (enhanced) {
-      return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+      return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_deleted.text,
         categoryId,
       });
     }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_deleted'));
   } catch (err) {
     if (err instanceof ProjectNotFoundError || err instanceof AssetCategoryNotFoundError) return next(createNotFound());
     if (err instanceof ProjectArchivedError) {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 409,
           message: PROJECT_ASSET_CATEGORY_NOTICES.category_archived.text,
           notice: resolveProjectAssetCategoryNotice('category_archived'),
@@ -932,37 +939,38 @@ router.post('/:projectId/asset-categories/:categoryId/delete', async (req, res, 
     }
     if (err instanceof ProjectAssetCategoryError && (err.code === 'HAS_ASSETS' || err.code === 'NOT_EMPTY')) {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 409,
           message: PROJECT_ASSET_CATEGORY_NOTICES.category_delete_disable_instead.text,
           notice: resolveProjectAssetCategoryNotice('category_delete_disable_instead'),
           categoryId,
         });
       }
-      return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_delete_disable_instead'));
+      return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_delete_disable_instead'));
     }
     if (err instanceof ProjectAssetCategoryError && err.code === 'IN_USE') {
       if (enhanced) {
-        return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+        return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
           status: 409,
           message: PROJECT_ASSET_CATEGORY_NOTICES.category_delete_in_use.text,
           notice: resolveProjectAssetCategoryNotice('category_delete_in_use'),
           categoryId,
         });
       }
-      return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_delete_in_use'));
+      return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_delete_in_use'));
     }
     if (enhanced) {
-      return sendEnhancedCategoryManagementResponse(req, res, next, project, {
+      return await sendEnhancedCategoryManagementResponse(req, res, next, project, {
         status: 500,
         message: PROJECT_ASSET_CATEGORY_NOTICES.category_delete_failed.text,
         notice: resolveProjectAssetCategoryNotice('category_delete_failed'),
         categoryId,
       });
     }
-    return res.redirect(buildCategoryAssetsRedirect(req, project.id, 'category_delete_failed'));
+    return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_delete_failed'));
   }
-});
+  return res.redirect(await buildCategoryAssetsRedirect(req, project.id, 'category_deleted'));
+}));
 
 /**
  * Parse the batch reorder form contract: one `orderedCategoryIds` field whose

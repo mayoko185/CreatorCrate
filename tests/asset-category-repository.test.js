@@ -7,6 +7,7 @@ import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { openTestDatabase } from './helpers/database.js';
+import { categoryDefaultsOf } from './helpers/saved-settings.js';
 
 describe('asset category repository', () => {
   let tmpDir;
@@ -51,145 +52,6 @@ describe('asset category repository', () => {
       expect(defaults.map((d) => d.display_order)).toEqual([0, 1, 2, 3, 4]);
     });
 
-    it('adds a default', () => {
-      const added = repository.addDefault({
-        displayName: 'Raw',
-        directorySlug: 'raw',
-        displayOrder: 5,
-        enabled: true,
-      });
-      expect(added.display_name).toBe('Raw');
-      expect(added.directory_slug).toBe('raw');
-      expect(added.enabled).toBe(1);
-      expect(repository.listDefaults()).toHaveLength(6);
-    });
-
-    it('edits display name and directory slug', () => {
-      const [first] = repository.listDefaults();
-      const updated = repository.updateDefaultNameSlug(first.id, {
-        displayName: 'Renamed Final',
-        directorySlug: 'renamed-final',
-      });
-      expect(updated.display_name).toBe('Renamed Final');
-      expect(updated.directory_slug).toBe('renamed-final');
-    });
-
-    it('sets enabled state', () => {
-      const [first] = repository.listDefaults();
-      const disabled = repository.setDefaultEnabled(first.id, false);
-      expect(disabled.enabled).toBe(0);
-      const enabled = repository.setDefaultEnabled(first.id, true);
-      expect(enabled.enabled).toBe(1);
-    });
-
-    it('deletes a default', () => {
-      const [first] = repository.listDefaults();
-      const result = repository.deleteDefault(first.id);
-      expect(result).toBe(true);
-      expect(repository.listDefaults()).toHaveLength(4);
-    });
-
-    it('reorders defaults to contiguous zero-based positions', () => {
-      const defaults = repository.listDefaults();
-      const reversedIds = defaults.map((d) => d.id).reverse();
-
-      const reordered = repository.reorderDefaults(reversedIds);
-
-      expect(reordered.map((d) => d.id)).toEqual(reversedIds);
-      expect(reordered.map((d) => d.display_order)).toEqual([0, 1, 2, 3, 4]);
-    });
-
-    it('reorders an arbitrary permutation without colliding with a unique order constraint', () => {
-      const defaults = repository.listDefaults();
-      const orderedIds = [defaults[2].id, defaults[0].id, defaults[4].id, defaults[1].id, defaults[3].id];
-      db.exec(`
-        CREATE UNIQUE INDEX asset_category_defaults_order_unique
-        ON asset_category_defaults(display_order)
-      `);
-
-      const reordered = repository.reorderDefaults(orderedIds);
-
-      expect(reordered.map((d) => d.id)).toEqual(orderedIds);
-      expect(reordered.map((d) => d.display_order)).toEqual([0, 1, 2, 3, 4]);
-    });
-
-    it('rejects reorder with missing IDs', () => {
-      const defaults = repository.listDefaults();
-      const incomplete = defaults.slice(1).map((d) => d.id);
-      expect(() => repository.reorderDefaults(incomplete)).toThrow();
-    });
-
-    it('rejects reorder with duplicate IDs', () => {
-      const defaults = repository.listDefaults();
-      const ids = defaults.map((d) => d.id);
-      const duplicated = [...ids.slice(1), ids[0], ids[0]];
-      expect(() => repository.reorderDefaults(duplicated)).toThrow();
-    });
-
-    it('rejects reorder with an invalid/unknown ID', () => {
-      const defaults = repository.listDefaults();
-      const ids = defaults.map((d) => d.id);
-      const withUnknown = [...ids.slice(1), 999999];
-      expect(() => repository.reorderDefaults(withUnknown)).toThrow();
-    });
-
-    it('rejects non-positive and unsafe IDs without changing the current order', () => {
-      const defaults = repository.listDefaults();
-      const ids = defaults.map((d) => d.id);
-      const before = repository.listDefaults();
-
-      expect(() => repository.reorderDefaults([0, ...ids.slice(1)])).toThrow();
-      expect(() => repository.reorderDefaults([-1, ...ids.slice(1)])).toThrow();
-      expect(() => repository.reorderDefaults([Number.MAX_SAFE_INTEGER + 1, ...ids.slice(1)])).toThrow();
-
-      expect(repository.listDefaults()).toEqual(before);
-    });
-
-    it('accepts the empty exact set when no global defaults exist', () => {
-      for (const category of repository.listDefaults()) {
-        expect(repository.deleteDefault(category.id)).toBe(true);
-      }
-
-      expect(repository.reorderDefaults([])).toEqual([]);
-    });
-
-    it('rolls back the entire reorder when the final update fails', () => {
-      const before = repository.listDefaults();
-      db.exec(`
-        CREATE TRIGGER fail_global_category_reorder
-        BEFORE UPDATE OF display_order ON asset_category_defaults
-        WHEN OLD.display_order >= 6 AND NEW.display_order = 0
-        BEGIN
-          SELECT RAISE(ABORT, 'forced global reorder failure');
-        END
-      `);
-
-      expect(() => repository.reorderDefaults(before.map((category) => category.id).reverse()))
-        .toThrow(/forced global reorder failure/);
-      expect(repository.listDefaults()).toEqual(before);
-    });
-
-    it('preserves global metadata, the stored default preference, and existing project categories', () => {
-      const project = createProject();
-      repository.copyEnabledDefaultsForProject(project.id);
-      const projectCategoriesBefore = repository.listProjectCategories(project.id);
-      const defaultsBefore = repository.listDefaults();
-      const metadataBefore = defaultsBefore
-        .map(({ id, display_name, directory_slug, enabled }) => ({ id, display_name, directory_slug, enabled }))
-        .sort((a, b) => a.id - b.id);
-      db.prepare('UPDATE app_meta SET value = ? WHERE key = ?')
-        .run('wip', 'asset_browser.default_category');
-
-      repository.reorderDefaults(defaultsBefore.map((category) => category.id).reverse());
-
-      const defaultsAfter = repository.listDefaults();
-      expect(defaultsAfter
-        .map(({ id, display_name, directory_slug, enabled }) => ({ id, display_name, directory_slug, enabled }))
-        .sort((a, b) => a.id - b.id)).toEqual(metadataBefore);
-      expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').pluck()
-        .get('asset_browser.default_category')).toBe('wip');
-      expect(repository.listProjectCategories(project.id)).toEqual(projectCategoriesBefore);
-    });
   });
 
   describe('project categories', () => {
@@ -212,7 +74,7 @@ describe('asset category repository', () => {
       const defaults = repository.listDefaults();
       // Disable the middle default ('krz').
       const krz = defaults.find((d) => d.directory_slug === 'krz');
-      repository.setDefaultEnabled(krz.id, false);
+      categoryDefaultsOf(db).setDefaultEnabled(krz.id, false);
 
       const copied = repository.copyEnabledDefaultsForProject(project.id);
 
@@ -227,7 +89,7 @@ describe('asset category repository', () => {
     it('copying with no enabled defaults inserts nothing and returns empty', () => {
       const project = createProject();
       for (const def of repository.listDefaults()) {
-        repository.setDefaultEnabled(def.id, false);
+        categoryDefaultsOf(db).setDefaultEnabled(def.id, false);
       }
 
       const copied = repository.copyEnabledDefaultsForProject(project.id);
@@ -243,16 +105,16 @@ describe('asset category repository', () => {
 
       const defaults = repository.listDefaults();
       // Edit
-      repository.updateDefaultNameSlug(defaults[0].id, {
+      categoryDefaultsOf(db).editDefault(defaults[0].id, {
         displayName: 'Changed Name',
         directorySlug: 'changed-slug',
       });
       // Disable
-      repository.setDefaultEnabled(defaults[1].id, false);
+      categoryDefaultsOf(db).setDefaultEnabled(defaults[1].id, false);
       // Reorder
-      repository.reorderDefaults(defaults.map((d) => d.id).reverse());
+      categoryDefaultsOf(db).reorderDefaults(defaults.map((d) => d.id).reverse());
       // Delete
-      repository.deleteDefault(defaults[2].id);
+      categoryDefaultsOf(db).deleteDefault(defaults[2].id);
 
       const afterSnapshot = repository.listProjectCategories(project.id);
       expect(afterSnapshot).toEqual(beforeSnapshot);

@@ -15,11 +15,13 @@ import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
+import { requireRecovery } from './helpers/processing-recovery-evidence.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
 
 const url = (id, action = '') => `/projects/${id}/assets/processing/recovery${action ? `/${action}` : ''}`;
 const OP = 'ab'.repeat(16);
@@ -174,7 +176,7 @@ describe('Recovery Details HTTP API', () => {
       expect(built[0].db).toBe(db);
       let release;
       const holding = coordinator.runAsync(projectA.id, () => new Promise((resolve) => { release = resolve; }));
-      expect(instance.locals.projectService.archive(projectA.id)).toBeTruthy();
+      expect(archiveProjectRecord(db, projectA.id)).toBeTruthy();
       release();
       await holding;
     });
@@ -202,8 +204,8 @@ describe('Recovery Details HTTP API', () => {
       expect(processing.getJob).toHaveBeenCalledWith('native-job');
       let release;
       const holding = coordinator.runAsync(projectA.id, () => new Promise((resolve) => { release = resolve; }));
-      expect(() => instance.locals.projectService.archive(projectA.id))
-        .toThrow(expect.objectContaining({ code: 'PROJECT_OPERATION_IN_PROGRESS' }));
+      const { projectService } = instance.locals;
+      await expect(projectService.archive(projectA.id)).rejects.toThrow(expect.objectContaining({ code: 'PROJECT_OPERATION_IN_PROGRESS' }));
       release();
       await holding;
     });
@@ -372,12 +374,12 @@ describe('Recovery Details HTTP API', () => {
       expect(await unadopted(instance)).toEqual({
         records: 2, files: 3, restrictsProcessing: false, processingActive: false, handingOver: false,
       });
-      gate.markRecoveryRequired(projectA.id);
+      requireRecovery(db, projectA.id);
       const before = legacyRows();
       expect(await unadopted(instance)).toMatchObject({ records: 3, files: 3, restrictsProcessing: true });
       expect(await unadopted(instance, projectB)).toBeNull();
       // A gate alone is a record too.
-      gate.markRecoveryRequired(projectB.id);
+      requireRecovery(db, projectB.id);
       expect(await unadopted(instance, projectB)).toMatchObject({ records: 1, files: 0, restrictsProcessing: true });
       expect(legacyRows()).toMatchObject({ groups: before.groups, evidence: before.evidence });
     });
@@ -385,7 +387,7 @@ describe('Recovery Details HTTP API', () => {
     it('offers no action on them: neither a scan nor any recovery request removes them or opens the gate', async () => {
       const { instance } = nativeApp(empty);
       addEvidence(projectA, 1, 'replace');
-      gate.markRecoveryRequired(projectA.id);
+      requireRecovery(db, projectA.id);
       const before = legacyRows();
       for (const target of ['scan', 'scan/manual']) {
         const scanned = await request(instance).post(`/projects/${projectA.id}/${target}`).set('Accept', 'application/json').send({}).expect(200);

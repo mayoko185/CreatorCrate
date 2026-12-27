@@ -7,8 +7,9 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createProcessingRecoveryGateRepository } from '../../src/data/processing-recovery-gate-repository.js';
+import { requireRecovery } from '../helpers/processing-recovery-evidence.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord } from '../helpers/catalogue-records.js';
 
 const DATABASE = 'ef'.repeat(16);
 const RESTRICTED = '11'.repeat(16);
@@ -116,7 +117,7 @@ function leaveUnadopted(fixture) {
     projectId: fixture.project.id, mutationGroupId: group.groupId, artifactRole: 'stage-output', retentionReason: 'residue',
     artifactPath: '.creatorcrate-convert-staging/0123456789abcdef.0.output', lifecycle: 'dispensable',
   });
-  createProcessingRecoveryGateRepository(fixture.db).markRecoveryRequired(fixture.project.id);
+  requireRecovery(fixture.db, fixture.project.id);
 }
 
 test('earlier records recovery has not taken over are reported, with no action on them', async ({ page }) => {
@@ -217,7 +218,7 @@ test('Recovery Details fits a 360px viewport', async ({ page }) => {
 test('an archived project keeps read-only Recovery Details', async ({ page }) => {
   const fixture = await createFixture(page, { restricted: true, entries: [entry(RESTRICTED, { conditions: ['acceptance_required'], actions: ['check_again'] })] });
   try {
-    fixture.app.locals.projectService.archive(fixture.project.id);
+    archiveProjectRecord(fixture.db, fixture.project.id);
     await openAssets(page, fixture);
     await expect(variant(page, 'gated')).toContainText('This archived project is read-only.');
     await variant(page, 'gated').getByRole('button', { name: 'Recovery Details' }).click();

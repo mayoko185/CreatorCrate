@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
@@ -94,14 +94,16 @@ async function withStandalone(page, run, { javaScriptEnabled = true, browser = n
       context = await browser.newContext({ javaScriptEnabled: false });
       page = await context.newPage();
     }
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Alpha Project', status: 'tbd' });
     const other = projectService.create({ title: 'Beta Project', status: 'tbd' });
     const assetId = db.prepare("INSERT INTO assets (project_id, relative_path, filename, extension, mime_type, size_bytes, is_present, last_seen_at) VALUES (?, 'alpha-1.png', 'alpha-1.png', 'png', 'image/png', 1, 1, datetime('now')) RETURNING id").get(project.id).id;
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    noteService.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
-    noteService.createNote({ bookId: book.id, title: 'Existing Direct Page' });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
+    noteRecords.createNote({ bookId: book.id, title: 'Existing Direct Page' });
     const origin = `http://127.0.0.1:${server.address().port}`;
 
     const errors = [];
@@ -137,7 +139,7 @@ async function withStandalone(page, run, { javaScriptEnabled = true, browser = n
         return { arrived, release };
       },
       heldPosts: () => heldPosts,
-      app, db, origin, page, project, other, assetId, book, chapter, noteService, requests, assets, errors, createDialog, editDialog, panel,
+      app, db, origin, page, project, other, assetId, book, chapter, noteRecords, requests, assets, errors, createDialog, editDialog, panel,
       action: (name) => panel().getByRole('button', { name, exact: true }),
       link: (name) => panel().getByRole('link', { name, exact: true }),
       feedback: page.locator('[data-dialog-feedback]'),
@@ -309,7 +311,7 @@ test('B: standalone Edit Page — untouched legacy endings kept; title, Connecti
   await page.setViewportSize({ width: 1280, height: 900 });
   await withStandalone(page, async (t) => {
     const stored = 'Legacy\r\nmixed\rendings\n\r\n\tkept  \r\n';
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Legacy Page', content: stored });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Legacy Page', content: stored });
     const open = async () => {
       await page.goto(`${t.origin}/notes/${note.id}/edit`);
       await expect(t.editDialog).toBeVisible();
@@ -491,7 +493,7 @@ test('E: a changed draft beside a committed original — Review changes saves it
 test('WP04A-F2 I–N: standalone Review changes — no navigation until the explicit Save, then the original Page’s URL; failures keep B', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await withStandalone(page, async (t) => {
-    const otherBook = t.app.locals.bookService.createBook({ title: 'Elsewhere' });
+    const otherBook = shelfOf(t.app).createBook({ title: 'Elsewhere' });
     await page.goto(t.origin + t.newPath('Chapter'));
     await settled(t, 'Chapter');
     const navigations = [];
@@ -612,7 +614,7 @@ test('WP04A-F2 A4-F3: without script — unchanged bodies keep their bytes; lead
     ];
     const results = [];
     for (const c of cases) {
-      const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Native', content: c.stored, projectIds: [t.project.id] });
+      const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Native', content: c.stored, projectIds: [t.project.id] });
       await p.goto(`${t.origin}/notes/${note.id}/edit`);
       const textarea = p.locator('#note-edit-dialog textarea[name="content"]');
       // The parsed textarea holds the whole stored body (line endings as LF).
@@ -636,7 +638,7 @@ test('WP04A-F2 A4-F3: without script — unchanged bodies keep their bytes; lead
 test('WP04A-F2 B/C: standalone Edit Save reaches the canonical Page URL; a direct Move reaches the destination Book', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await withStandalone(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Direct', content: 'body\n' });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Direct', content: 'body\n' });
     await page.goto(`${t.origin}/notes/${note.id}/edit`);
     await expect(t.editDialog.locator('.cm-content')).toBeVisible();
     await t.editDialog.locator('[name="title"]').fill('Direct saved');
@@ -800,14 +802,14 @@ test('F: without script — a lost answer is found on Submissions; a bound origi
     await expect(p.locator(`a[href="/notes/${t.notes('Lost Redirect')[0].id}"]`).first()).toBeVisible();
 
     // A bound (accepted) original: its execution rolled back.
-    t.db.exec("CREATE TEMP TRIGGER wp04a4_browser_fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    t.db.exec("CREATE TRIGGER wp04a4_browser_fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'injected'); END");
     await p.goto(t.origin + t.newPath('Book'));
     await nativePrepare(p);
     await p.locator('#note-create-title').fill('Bound Original');
     await p.locator('#content').fill('Bound body');
     await p.getByRole('button', { name: 'Create', exact: true }).click();
     await expect(p.locator('#note-create-dialog')).toContainText('Create again to retry the same submission.');
-    t.db.exec('DROP TRIGGER temp.wp04a4_browser_fail');
+    t.db.exec('DROP TRIGGER wp04a4_browser_fail');
     // A new form is fenced; Submissions resumes the original for verification.
     await p.goto(t.origin + t.newPath('Book'));
     await nativePrepare(p);
@@ -976,11 +978,11 @@ async function staleReplay(t, browser, { title, content, prepareOnly = false, fa
   expect(html).toContain('data-native-creation-ticket="fresh"');
   const [row] = t.ops(t.scope('Book'));
   if (!prepareOnly) {
-    if (fail) t.db.exec("CREATE TEMP TRIGGER wp04af1_fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'rollback'); END");
+    if (fail) t.db.exec("CREATE TRIGGER wp04af1_fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'rollback'); END");
     await p.getByRole('button', { name: 'Create', exact: true }).click();
     if (fail) {
       await expect(p.locator('input[name="_creationOperation"]')).toHaveAttribute('data-native-creation-ticket', 'retained');
-      t.db.exec('DROP TRIGGER temp.wp04af1_fail');
+      t.db.exec('DROP TRIGGER wp04af1_fail');
     } else {
       await p.waitForURL(/\/notes\/\d+$/);
     }
@@ -1218,7 +1220,7 @@ for (const [width, height] of [[1280, 900], [390, 800], [320, 640], [1024, 420]]
   test(`R: both standalone forms at ${width}×${height} — editing, toolbar, help, Find and Go to line stay usable without sideways scroll`, async ({ page }) => {
     await page.setViewportSize({ width, height });
     await withStandalone(page, async (t) => {
-      const note = t.noteService.createNote({ bookId: t.book.id, title: 'Responsive Page', content: '# One\n\n| a | b |\n| - | - |\n| 1 | 2 |\n' });
+      const note = t.noteRecords.createNote({ bookId: t.book.id, title: 'Responsive Page', content: '# One\n\n| a | b |\n| - | - |\n| 1 | 2 |\n' });
       for (const [label, url, dialog, dialogId] of [
         ['new', t.newPath('Book'), t.createDialog, 'note-create-dialog'],
         ['edit', `/notes/${note.id}/edit`, t.editDialog, 'note-edit-dialog'],

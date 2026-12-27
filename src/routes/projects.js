@@ -1,5 +1,6 @@
 import express from 'express';
 import {
+  ProjectAlreadyArchivedError,
   ProjectDeletionError,
   ProjectNotFoundError,
   ProjectValidationError,
@@ -15,19 +16,27 @@ import {
   buildProjectOptionPresentation,
   presentProjectOptions,
 } from '../services/project-option-presenter.js';
-import { buildNewProjectFormModel, buildProjectEditDialogFormModel, createFormValues } from './project-create-form.js';
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
+import { refusesAuthority } from '../native/request-authority.js';
+import { readRequestPageDefaults } from '../services/page-defaults-service.js';
+import {
+  buildNewProjectFormModel, buildProjectEditDialogFormModel, createFormValues, readProjectFormSources,
+} from './project-create-form.js';
 import { isProjectArchived } from '../services/project-state.js';
 import { isSafeRedirectTarget } from '../middleware/auth.js';
 import { renderDashboardPage } from './dashboard-render.js';
 import { buildProjectRelatedNotesModel } from './project-related-notes.js';
 import {
   buildPageDefaultsDialogModel,
+  committedOf,
+  describeChangeFailure,
   handlePageDefaultsPost,
 } from './page-defaults.js';
 import {
   PAGE_DEFAULT_DEFINITIONS,
   PageDefaultsGenerationConflictError,
 } from '../services/page-defaults-service.js';
+import { asyncRoute } from './async-route.js';
 
 const SORT_OPTIONS = ['updated', 'created', 'title'];
 const VIEW_OPTIONS = ['grid', 'list'];
@@ -111,12 +120,12 @@ function buildProjectEditDialogUrl(projectId, returnLocation) {
   return `/projects/${projectId}?${query}`;
 }
 
-export function createProjectsRouter({ appName, db, projectService, workflowQueryService }) {
+export function createProjectsRouter({ appName, projectService, workflowQueryService }) {
   const router = express.Router();
 
-  router.get('/', (req, res, next) => {
+  router.get('/', asyncRoute(async (req, res, next) => {
     try {
-      renderProjectsPage(req, res, {
+      await renderProjectsPage(req, res, {
         appName,
         projectService,
         workflowQueryService,
@@ -124,37 +133,29 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // WP10b read-only authority: the current saved-state metadata, for
   // reopening Filters & Defaults or reconciling an uncertain Save / Reset
   // defaults outcome. It never writes. A non-JSON request (a typed URL) opens
   // Projects with the dialog instead.
-  router.get('/defaults', (req, res, next) => {
+  router.get('/defaults', asyncRoute(async (req, res) => {
     if (!isEnhancedProjectsNsfwRequest(req)) {
       res.redirect('/projects?defaults=1');
       return;
     }
-    try {
-      const pageDefaultsService = getPageDefaultsService(req);
-      res.set('Cache-Control', 'no-store');
-      res.json({
-        status: 'success',
-        authority: buildProjectsDefaultsAuthority(
-          pageDefaultsService,
-          buildProjectsDefaultOptionCatalogues(pageDefaultsService, getProjectTagFilterOptions(workflowQueryService)),
-        ),
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
+    const optionCatalogues = await readProjectsDefaultOptionCatalogues(req, workflowQueryService);
+    res.set('Cache-Control', 'no-store');
+    res.json({
+      status: 'success',
+      authority: buildProjectsDefaultsAuthority(getPageDefaultsService(req), optionCatalogues),
+    });
+  }));
 
-  // A stale or missing generation: nothing was written (the fence threw
-  // inside the write transaction, which rolled back). JSON clients get a
+  // A stale or missing generation: nothing was written. JSON clients get a
   // correlated 409 with the current authority when it can be read; a native
   // post re-renders Projects with the conflict, never a success redirect.
-  function respondProjectsDefaultsConflict(req, res, { kind, mutation, err, enhanced, optionCatalogues }) {
+  async function respondProjectsDefaultsConflict(req, res, { kind, mutation, err, enhanced, optionCatalogues }) {
     if (enhanced) {
       let authority = null;
       try {
@@ -173,7 +174,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
       });
       return;
     }
-    renderProjectsPage(req, res, {
+    await renderProjectsPage(req, res, {
       appName,
       projectService,
       workflowQueryService,
@@ -185,43 +186,25 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
     });
   }
 
-  router.post('/defaults', (req, res, next) => {
+  router.post('/defaults', asyncRoute(async (req, res, next) => {
     const pageDefaultsService = getPageDefaultsService(req);
-    const optionCatalogues = buildProjectsDefaultOptionCatalogues(
-      pageDefaultsService,
-      getProjectTagFilterOptions(workflowQueryService),
-    );
+    const optionCatalogues = await readProjectsDefaultOptionCatalogues(req, workflowQueryService);
     const mutation = readProjectsDefaultsMutationRequest(req);
-    handlePageDefaultsPost(req, res, next, {
-      db,
+    await handlePageDefaultsPost(req, res, next, {
       pageDefaultsService,
       page: PROJECTS_PAGE_DEFAULTS,
       successMessage: NOTICES.projects_defaults_saved.text,
       saveErrorMessage: 'Projects defaults could not be saved. No changes were made.',
-      validateSubmission: () => ({ generation: null }),
-      // The generation fence runs inside the same transaction as the seven
-      // writes; a stale generation throws before anything is written, and any
-      // later failure rolls the generation back with the writes.
-      saveValidatedValues: ({ validatedValues, submission }) => {
-        submission.generation = pageDefaultsService.advanceMutationGeneration(
-          PROJECTS_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        for (const option of PROJECTS_DEFAULT_FIELDS) {
-          const optionCatalogue = optionCatalogues?.[option];
-          if (optionCatalogue !== undefined) {
-            pageDefaultsService.saveDefault(PROJECTS_PAGE_DEFAULTS, option, validatedValues[option], optionCatalogue);
-          } else {
-            pageDefaultsService.saveDefault(PROJECTS_PAGE_DEFAULTS, option, validatedValues[option]);
-          }
-        }
-      },
-      enhancedOperationPayload: ({ outcome, submission }) => projectsDefaultsOperationAcknowledgement('save', mutation, {
+      save: ({ submittedValues }) => pageDefaultsService.savePageDefaults(
+        PROJECTS_PAGE_DEFAULTS, submittedValues, { expectedGeneration: mutation.expectedGeneration },
+      ),
+      enhancedOperationPayload: ({ outcome, saved }) => projectsDefaultsOperationAcknowledgement('save', mutation, {
         result: outcome,
-        generation: outcome === 'committed' ? submission?.generation ?? null : null,
+        generation: saved?.generation ?? null,
       }),
-      handleSaveError: ({ err, enhanced }) => {
+      handleSaveError: async ({ err, enhanced }) => {
         if (!(err instanceof PageDefaultsGenerationConflictError)) return false;
-        respondProjectsDefaultsConflict(req, res, { kind: 'save', mutation, err, enhanced, optionCatalogues });
+        await respondProjectsDefaultsConflict(req, res, { kind: 'save', mutation, err, enhanced, optionCatalogues });
         return true;
       },
       // The JSON acknowledgement carries the post-commit authority so the
@@ -229,8 +212,8 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
       enhancedSuccessPayload: () => ({
         authority: buildProjectsDefaultsAuthority(getPageDefaultsService(req), optionCatalogues),
       }),
-      onValidationError: ({ submittedValues, errors }) => {
-        renderProjectsPage(req, res, {
+      onValidationError: async ({ submittedValues, errors }) => {
+        await renderProjectsPage(req, res, {
           appName,
           projectService,
           workflowQueryService,
@@ -243,12 +226,11 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
           notice: null,
         });
       },
-      optionCatalogues,
-      onSuccess: ({ validatedValues }) => {
-        res.redirect(buildProjectsDefaultsSuccessUrl(validatedValues, readProjectsReturnQuery(req)));
+      onSuccess: ({ savedValues }) => {
+        res.redirect(buildProjectsDefaultsSuccessUrl(savedValues, readProjectsReturnQuery(req)));
       },
     });
-  });
+  }));
 
   // WP10b Reset defaults: deletes only the allowlisted Projects keys (the
   // list comes from PAGE_DEFAULT_DEFINITIONS, never the request). Every other
@@ -256,46 +238,40 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
   // The refresh destination keeps the temporary context (repeated Projects,
   // Search) and lets every default-backed control resolve to its application
   // fallback, page 1.
-  router.post('/defaults/reset', (req, res, next) => {
+  router.post('/defaults/reset', asyncRoute(async (req, res, next) => {
     const enhanced = isEnhancedProjectsNsfwRequest(req);
     const pageDefaultsService = getPageDefaultsService(req);
     const refreshUrl = buildProjectsTemporaryContextUrl(readProjectsReturnQuery(req));
     const mutation = readProjectsDefaultsMutationRequest(req);
-    const optionCatalogues = () => buildProjectsDefaultOptionCatalogues(
-      pageDefaultsService,
-      getProjectTagFilterOptions(workflowQueryService),
-    );
+    const optionCatalogues = () => readProjectsDefaultOptionCatalogues(req, workflowQueryService);
 
     let reset;
     let generation = null;
     try {
-      // Fence and deletion in one transaction. A no-op Reset (no saved keys)
-      // still advances the generation, so an older request prepared before
-      // it is rejected as stale.
-      reset = db.transaction(() => {
-        generation = pageDefaultsService.advanceMutationGeneration(
-          PROJECTS_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        return pageDefaultsService.resetGlobalPageDefaults(PROJECTS_PAGE_DEFAULTS);
-      })();
+      // A no-op Reset (no saved keys) still advances the generation, so an
+      // older request prepared before it is rejected as stale.
+      ({ reset, generation } = await pageDefaultsService.resetGlobalPageDefaults(PROJECTS_PAGE_DEFAULTS, {
+        expectedGeneration: mutation.expectedGeneration,
+      }));
     } catch (err) {
       if (err instanceof PageDefaultsGenerationConflictError) {
         let catalogues = {};
         try {
-          catalogues = optionCatalogues();
+          catalogues = await optionCatalogues();
         } catch {
           catalogues = {};
         }
-        respondProjectsDefaultsConflict(req, res, {
+        await respondProjectsDefaultsConflict(req, res, {
           kind: 'resetDefaults', mutation, err, enhanced, optionCatalogues: catalogues,
         });
         return;
       }
       if (enhanced) {
+        const { result, message } = describeChangeFailure(err, 'Projects defaults could not be reset. No changes were made.');
         res.status(500).json({
-          ...projectsDefaultsOperationAcknowledgement('resetDefaults', mutation, { result: 'failed' }),
+          ...projectsDefaultsOperationAcknowledgement('resetDefaults', mutation, { result }),
           status: 'error',
-          message: 'Projects defaults could not be reset. No changes were made.',
+          message,
         });
         return;
       }
@@ -315,7 +291,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         message: PROJECTS_DEFAULTS_RESET_MESSAGE,
         reset,
         refreshUrl,
-        authority: buildProjectsDefaultsAuthority(pageDefaultsService, optionCatalogues()),
+        authority: buildProjectsDefaultsAuthority(pageDefaultsService, await optionCatalogues()),
       });
     } catch {
       // The deletion committed; only the follow-up read failed. Say so rather
@@ -329,9 +305,9 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         refreshUrl,
       });
     }
-  });
+  }));
 
-  router.post('/nsfw-filter', (req, res, next) => {
+  router.post('/nsfw-filter', asyncRoute(async (req, res, next) => {
     const enhanced = isEnhancedProjectsNsfwRequest(req);
     let enabled;
 
@@ -349,7 +325,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         return;
       }
 
-      renderProjectsPage(req, res, {
+      await renderProjectsPage(req, res, {
         appName,
         projectService,
         workflowQueryService,
@@ -361,12 +337,12 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
     }
 
     try {
-      getNsfwFilterSettingsService(req).setEnabled(enabled);
+      await getNsfwFilterSettingsService(req).setEnabled(enabled);
     } catch (err) {
       if (enhanced) {
         res.status(500).json({
           status: 'error',
-          message: 'NSFW filter could not be updated. The previous setting was kept.',
+          message: describeChangeFailure(err, 'NSFW filter could not be updated. The previous setting was kept.').message,
         });
         return;
       }
@@ -383,35 +359,31 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
     }
 
     res.redirect(readProjectsNsfwReturnUrl(req));
-  });
+  }));
 
-  router.get('/new', (req, res, next) => {
-    try {
-      res.render('projects/form.njk', {
-        appName,
-        project: null,
-        ...buildNewProjectFormModel({
-          tagService: getTagService(req),
-          pageDefaultsService: getPageDefaultsService(req),
-          query: req.query || {},
-        }),
-        action: 'Create',
-        submitUrl: '/projects',
-      });
-    } catch (err) {
-      next(err);
-    }
-  });
+  router.get('/new', asyncRoute(async (req, res) => {
+    res.render('projects/form.njk', {
+      appName,
+      project: null,
+      ...buildNewProjectFormModel({ ...await readProjectFormSources(req), query: req.query || {} }),
+      action: 'Create',
+      submitUrl: '/projects',
+    });
+  }));
 
-  router.post('/', (req, res, next) => {
+  router.post('/', asyncRoute(async (req, res, next) => {
     const parsedTags = parseProjectFormTagIds(req.body?.tagIds);
 
     try {
       if (!parsedTags.valid) {
         throw new ProjectValidationError({ tagIds: parsedTags.error });
       }
-      validateSubmittedTagsExist(req, parsedTags);
+      // Read before the project exists: once it does, nothing that can fail
+      // is left between it and its answer.
+      const sources = await readProjectFormSources(req);
+      validateSubmittedTagsExist(sources.tags, parsedTags);
       const input = parseProjectInput(req.body);
+      const resetValues = buildProjectCreateResetValues(sources);
       const project = projectService.create(input, { tagIds: parsedTags.tagIds });
       if (isEnhancedProjectCreateRequest(req)) {
         // The New Project dialog stays on its host page; the next open starts
@@ -420,7 +392,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
           status: 'success',
           message: `Project “${project.title}” created.`,
           project: { id: project.id, title: project.title, url: `/projects/${project.id}` },
-          values: buildProjectCreateResetValues(req),
+          values: resetValues,
         });
         return;
       }
@@ -438,7 +410,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         return;
       }
       if (err instanceof ProjectValidationError) {
-        renderProjectCreateError(req, res, next, {
+        await renderProjectCreateError(req, res, next, {
           appName,
           projectService,
           workflowQueryService,
@@ -449,7 +421,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         return;
       }
       // Filesystem or other error: render form with safe message + preserved values
-      renderProjectCreateError(req, res, next, {
+      await renderProjectCreateError(req, res, next, {
         appName,
         projectService,
         workflowQueryService,
@@ -458,15 +430,15 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         parsedTags,
       });
     }
-  });
+  }));
 
-  router.get('/:id', (req, res, next) => {
+  router.get('/:id', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
     }
 
-    if (!renderProjectDetailPage(req, res, {
+    if (!await renderProjectDetailPage(req, res, {
       appName,
       workflowQueryService,
       id,
@@ -475,9 +447,9 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
     })) {
       return next(createNotFound());
     }
-  });
+  }));
 
-  router.get('/:id/edit', (req, res, next) => {
+  router.get('/:id/edit', asyncRoute(async (req, res, next) => {
     // The Edit Project dialog asks with Accept: application/json for the
     // authoritative edit model; other requests keep the deep-link redirect.
     const json = isEnhancedProjectEditRequest(req);
@@ -490,7 +462,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
       return json ? sendProjectNotFoundJson(res) : next(createNotFound());
     }
 
-    const project = projectService.findById(id);
+    const project = await projectService.find(id);
     if (!project) {
       return json ? sendProjectNotFoundJson(res) : next(createNotFound());
     }
@@ -505,14 +477,17 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
     }
 
     if (json) {
-      return res.json({ status: 'success', ...buildProjectEditModel(req, project) });
+      const [tags, assigned] = await Promise.all([
+        getTagService(req).listTags(), getProjectTagService(req).listProjectTags(project.id),
+      ]);
+      return res.json({ status: 'success', ...buildProjectEditModel(project, tags, assigned.map((tag) => tag.id)) });
     }
 
     const returnLocation = readProjectEditReturnLocation(req.query.returnTo, project.id);
     return res.redirect(buildProjectEditDialogUrl(project.id, returnLocation));
-  });
+  }));
 
-  router.post('/:id', (req, res, next) => {
+  router.post('/:id', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
@@ -526,7 +501,10 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
       if (!parsedTags.valid) {
         throw new ProjectValidationError({ tagIds: parsedTags.error });
       }
-      validateSubmittedTagsExist(req, parsedTags);
+      // Read before the project changes: once it has, nothing that can fail
+      // is left between it and its answer.
+      const tags = await getTagService(req).listTags();
+      validateSubmittedTagsExist(tags, parsedTags);
       const input = parseProjectInput(req.body);
       const project = projectService.update(id, input, { tagIds: parsedTags.tagIds });
       if (!project) {
@@ -538,7 +516,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         return res.json({
           status: 'success',
           message: 'Project updated.',
-          ...buildProjectEditModel(req, project),
+          ...buildProjectEditModel(project, tags, parsedTags.tagIds),
         });
       }
       res.redirect(projectEditReturnTo || `/projects/${project.id}`);
@@ -550,7 +528,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         return next(createNotFound());
       }
       if (err instanceof ProjectValidationError) {
-        if (!renderProjectDetailPage(req, res, {
+        if (!await renderProjectDetailPage(req, res, {
           appName,
           workflowQueryService,
           id,
@@ -560,9 +538,6 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
           projectEditForm: {
             values: createFormValues(req.body),
             errors: err.errors,
-            statuses: getProjectFormStatusOptions(req),
-            projectTypes: getProjectFormTypeOptions(req),
-            tags: loadAvailableTags(req),
             selectedTagIds: buildSubmittedSelectedTagIds(parsedTags),
           },
         })) {
@@ -575,8 +550,8 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
       // the error's own status; anything else is an internal failure. Either
       // way, render the detail dialog with a safe message and preserved values.
       const ownershipRefused = err instanceof ProjectOwnershipError;
-      const existing = projectService.findById(id);
-      if (!existing || !renderProjectDetailPage(req, res, {
+      const existing = await projectService.find(id);
+      if (!existing || !await renderProjectDetailPage(req, res, {
         appName,
         workflowQueryService,
         id,
@@ -586,18 +561,15 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
         projectEditForm: {
           values: createFormValues(req.body),
           errors: { general: ownershipRefused ? err.message : 'Project update failed. Please try again.' },
-          statuses: getProjectFormStatusOptions(req),
-          projectTypes: getProjectFormTypeOptions(req),
-          tags: loadAvailableTags(req),
           selectedTagIds: buildSubmittedSelectedTagIds(parsedTags),
         },
       })) {
         return next(createNotFound());
       }
     }
-  });
+  }));
 
-  router.post('/:id/archive', (req, res, next) => {
+  router.post('/:id/archive', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     // The Edit Project dialog archives in place (Accept: application/json);
     // any other request keeps the native redirect and error pages below.
@@ -609,18 +581,12 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
     }
 
     try {
-      const project = projectService.archive(id);
-      if (!project) {
-        return next(createNotFound());
-      }
-      res.redirect('/projects');
+      await projectService.archive(id);
     } catch (err) {
-      if (err instanceof ProjectNotFoundError) {
-        return next(createNotFound());
-      }
-      next(err);
+      return next(err instanceof ProjectNotFoundError ? createNotFound() : err);
     }
-  });
+    return res.redirect('/projects');
+  }));
 
   router.post('/:id/delete', (req, res, next) => {
     const id = parseId(req.params.id);
@@ -647,7 +613,7 @@ export function createProjectsRouter({ appName, db, projectService, workflowQuer
   return router;
 }
 
-function renderProjectDetailPage(req, res, {
+async function renderProjectDetailPage(req, res, {
   appName,
   workflowQueryService,
   id,
@@ -656,24 +622,28 @@ function renderProjectDetailPage(req, res, {
   projectEditReturnTo = '',
   projectEditForm: submittedProjectEditForm = null,
 } = {}) {
-  const workspace = workflowQueryService.getProjectWorkspace(id);
+  const workspace = await workflowQueryService.getProjectWorkspace(id);
   if (!workspace) return false;
 
-  const assignedProjectTags = getProjectTagService(req).listProjectTags(id);
+  const [assignedProjectTags, { tags, pageDefaultsService }] = await Promise.all([
+    getProjectTagService(req).listProjectTags(id), readProjectFormSources(req),
+  ]);
   const nsfwFilterEnabled = getNsfwFilterSettingsService(req).isEnabled();
-  const optionPresentation = getProjectOptionPresentation(req);
+  const optionPresentation = getProjectOptionPresentation(pageDefaultsService);
   const projectTags = assignedProjectTags
     .map((tag) => ({ displayName: tag.display_name }));
   const projectArchived = isProjectArchived(workspace.project);
   const projectEditForm = projectArchived
     ? null
-    : submittedProjectEditForm || {
-      values: projectToFormValues(workspace.project),
-      errors: {},
-      statuses: getProjectFormStatusOptions(req),
-      projectTypes: getProjectFormTypeOptions(req),
-      tags: loadAvailableTags(req),
-      selectedTagIds: assignedProjectTags.map((tag) => String(tag.id)),
+    : {
+      statuses: getProjectFormStatusOptions(pageDefaultsService),
+      projectTypes: getProjectFormTypeOptions(pageDefaultsService),
+      tags: tags.map(toTagView),
+      ...(submittedProjectEditForm || {
+        values: projectToFormValues(workspace.project),
+        errors: {},
+        selectedTagIds: assignedProjectTags.map((tag) => String(tag.id)),
+      }),
     };
   if (submittedProjectEditForm && projectEditForm) {
     projectEditForm.resetValues = {
@@ -690,7 +660,7 @@ function renderProjectDetailPage(req, res, {
   res.status(status).render('projects/detail.njk', {
     appName,
     project,
-    relatedNotes: buildProjectRelatedNotes(req, workflowQueryService, id, {
+    relatedNotes: await buildProjectRelatedNotes(req, workflowQueryService, id, {
       projectNsfw: project.nsfwBlur,
       nsfwFilterEnabled,
     }),
@@ -784,7 +754,7 @@ function readProjectCreateDialogContext(body) {
   }
 }
 
-function renderProjectCreateError(req, res, next, {
+async function renderProjectCreateError(req, res, next, {
   appName,
   projectService,
   workflowQueryService,
@@ -795,8 +765,7 @@ function renderProjectCreateError(req, res, next, {
   const createDialogContext = readProjectCreateDialogContext(req.body);
   const projectCreateForm = {
     ...buildNewProjectFormModel({
-      tagService: getTagService(req),
-      pageDefaultsService: getPageDefaultsService(req),
+      ...await readProjectFormSources(req),
       values: req.body,
       errors,
       selectedTagIds: buildSubmittedSelectedTagIds(parsedTags),
@@ -806,7 +775,7 @@ function renderProjectCreateError(req, res, next, {
 
   switch (createDialogContext?.host) {
     case '/':
-      renderDashboardPage(req, res, next, {
+      await renderDashboardPage(req, res, next, {
         appName,
         workflowQueryService,
         projectService,
@@ -816,7 +785,7 @@ function renderProjectCreateError(req, res, next, {
       });
       return;
     case '/projects':
-      renderProjectsPage(req, res, {
+      await renderProjectsPage(req, res, {
         appName,
         projectService,
         workflowQueryService,
@@ -839,7 +808,7 @@ function renderProjectCreateError(req, res, next, {
   }
 }
 
-function renderProjectsPage(req, res, {
+async function renderProjectsPage(req, res, {
   appName,
   projectService,
   workflowQueryService,
@@ -853,8 +822,8 @@ function renderProjectsPage(req, res, {
   allowSavedDefaultsRedirect = req.query.defaults !== '1',
   listQuery = req.query,
 } = {}) {
-  const pageDefaultsService = getPageDefaultsService(req);
-  const availableTagOptions = getProjectTagFilterOptions(workflowQueryService);
+  const { tags, pageDefaultsService } = await readProjectFormSources(req);
+  const availableTagOptions = tags.map((tag) => ({ value: String(tag.id), displayName: tag.display_name }));
   const projectsDefaultOptionCatalogues = buildProjectsDefaultOptionCatalogues(
     pageDefaultsService,
     availableTagOptions,
@@ -874,8 +843,7 @@ function renderProjectsPage(req, res, {
     parsedQuery.projectTypes,
   );
   const projectListOptions = { ...parsedQuery };
-  const { total } = projectService.list({ ...projectListOptions, limit: 0 });
-  const { total: totalProjects } = projectService.list({ includeArchived: true, limit: 0 });
+  const { total, totalProjects } = await projectService.list({ ...projectListOptions, limit: 0 });
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const currentPage = Math.min(parsedQuery.page, pageCount);
   if (allowSavedDefaultsRedirect && shouldRedirectToSavedDefaults(listQuery, parsedQuery, pageDefaultsService)) {
@@ -884,23 +852,23 @@ function renderProjectsPage(req, res, {
 
   const offset = (currentPage - 1) * PAGE_SIZE;
   const nsfwFilterEnabled = getNsfwFilterSettingsService(req).isEnabled();
-  const { rows } = workflowQueryService.getProjectList({
+  const { rows } = await workflowQueryService.getProjectList({
     ...projectListOptions,
     offset,
     limit: PAGE_SIZE,
     knownTotal: total,
     includeGridInformation: true,
   });
-  const optionPresentation = getProjectOptionPresentation(req);
+  const optionPresentation = getProjectOptionPresentation(pageDefaultsService);
   const pageUrl = buildPageUrl(req, parsedQuery, currentPage, pageDefaultsService, listQuery);
   const filtersActive = Boolean(
     parsedQuery.search || parsedQuery.statuses.length > 0 || parsedQuery.projectTypes.length > 0
       || parsedQuery.tagIds.length > 0 || parsedQuery.projectIds.length > 0,
   );
-  const projectOptions = workflowQueryService.getProjectsPageFilterOptions();
+  const projectOptions = await workflowQueryService.getProjectsPageFilterOptions();
   // Legacy single-select state: only a single selected active Project.
   const selectedProject = projectOptions.find((project) => project.id === parsedQuery.projectId) || null;
-  const projectFilter = buildProjectFilterModel(projectService, projectOptions, parsedQuery.projectIds);
+  const projectFilter = await buildProjectFilterModel(projectService, projectOptions, parsedQuery.projectIds);
   const gridStyle = pageDefaultsService.resolve('projects', 'gridStyle');
   // WP10b: the authority JSON of this rendered page (saved-key presence,
   // generation, effective current values of the seven saveable settings).
@@ -983,14 +951,8 @@ function renderProjectsPage(req, res, {
     }),
     projectsDefaultsDialogOpen: Boolean(projectsDefaultsDialogOpen),
     projectCreateDialogOpen: Boolean(projectCreateDialogOpen),
-    projectCreateForm: projectCreateForm || buildNewProjectFormModel({
-      tagService: getTagService(req),
-      pageDefaultsService,
-    }),
-    projectEditForm: buildProjectEditDialogFormModel({
-      tagService: getTagService(req),
-      pageDefaultsService,
-    }),
+    projectCreateForm: projectCreateForm || buildNewProjectFormModel({ tags, pageDefaultsService }),
+    projectEditForm: buildProjectEditDialogFormModel({ tags, pageDefaultsService }),
   });
 }
 
@@ -1000,11 +962,8 @@ function isEnhancedProjectCreateRequest(req) {
 
 // Every user-editable New Project control, so a dialog reopened after a
 // successful create starts blank with the saved New Project defaults.
-function buildProjectCreateResetValues(req) {
-  const { values } = buildNewProjectFormModel({
-    tagService: getTagService(req),
-    pageDefaultsService: getPageDefaultsService(req),
-  });
+function buildProjectCreateResetValues(sources) {
+  const { values } = buildNewProjectFormModel(sources);
   return {
     title: '',
     description: '',
@@ -1024,9 +983,10 @@ function isEnhancedProjectEditRequest(req) {
  * Authoritative state for populating an Edit Project dialog on any host.
  * values holds every editable field (tags included), since a save sends the
  * whole form; tagOptions lists every tag, so a tag assigned elsewhere after
- * the host rendered stays selectable and is never dropped by a save.
+ * the host rendered stays selectable and is never dropped by a save. `tags` is
+ * the tag catalogue, `assignedTagIds` the project's.
  */
-function buildProjectEditModel(req, project) {
+function buildProjectEditModel(project, tags, assignedTagIds) {
   const values = projectToFormValues(project);
   return {
     project: { id: project.id, title: project.title, url: `/projects/${project.id}` },
@@ -1037,9 +997,9 @@ function buildProjectEditModel(req, project) {
       patreonUrl: values.patreonUrl,
       status: values.status ?? '',
       projectType: values.projectType ?? '',
-      'tagIds[]': loadAssignedTagIds(req, project.id),
+      'tagIds[]': tags.filter((tag) => assignedTagIds.includes(tag.id)).map((tag) => String(tag.id)),
     },
-    tagOptions: loadAvailableTags(req).map((tag) => ({ value: String(tag.id), label: tag.displayName })),
+    tagOptions: tags.map((tag) => ({ value: String(tag.id), label: tag.display_name })),
     actions: {
       update: `/projects/${project.id}`,
       archive: `/projects/${project.id}/archive`,
@@ -1076,14 +1036,13 @@ function presentArchivedProject(project) {
  * - 409 PROJECT_ALREADY_ARCHIVED, outcome 'refused': it was archived before
  *   this request (the service refuses a second archive); nothing changed.
  * - 404 PROJECT_NOT_FOUND, outcome 'refused': no such project.
- * - 500 PROJECT_ARCHIVE_FAILED, outcome 'failed': the service failed and the
- *   record, read again in the same synchronous request, is still active, so
- *   nothing was archived.
- * - 500 PROJECT_ARCHIVE_UNKNOWN, outcome 'unknown': the service failed and
- *   the record could not be shown to be unchanged.
+ * - 500 PROJECT_ARCHIVE_FAILED, outcome 'failed': CreatorCrate Core
+ *   established that nothing was archived.
+ * - 500 PROJECT_ARCHIVE_UNKNOWN, outcome 'unknown': whether it was archived
+ *   could not be established. No later read of the record is taken for it.
  * Messages never carry backend detail.
  */
-function handleProjectArchiveJson(res, projectService, id) {
+async function handleProjectArchiveJson(res, projectService, id) {
   res.set('Cache-Control', 'no-store');
   const refuse = (status, code, message, extra = {}) => sendProjectEditJsonError(res, status, code, message, {
     outcome: 'refused', ...extra,
@@ -1092,45 +1051,43 @@ function handleProjectArchiveJson(res, projectService, id) {
 
   let existing;
   try {
-    existing = projectService.findById(id);
+    existing = await projectService.find(id);
   } catch {
     // Nothing has been attempted yet.
     return sendProjectEditJsonError(res, 500, 'PROJECT_ARCHIVE_FAILED', 'Project archive failed. Please try again.', { outcome: 'failed' });
   }
   if (!existing) return refuse(404, 'PROJECT_NOT_FOUND', 'Project not found.');
-  if (isProjectArchived(existing)) {
-    return refuse(409, 'PROJECT_ALREADY_ARCHIVED', 'This project was already archived. Nothing was changed.', {
-      projectId: existing.id,
-      project: presentArchivedProject(existing),
+  const alreadyArchived = (project) => refuse(409, 'PROJECT_ALREADY_ARCHIVED',
+    'This project was already archived. Nothing was changed.', {
+      projectId: project.id,
+      project: presentArchivedProject(project),
     });
-  }
+  if (isProjectArchived(existing)) return alreadyArchived(existing);
 
+  let archived;
   try {
-    const archived = projectService.archive(id);
-    if (!archived || !isProjectArchived(archived)) throw new Error('Archive returned no archived record.');
-    return res.json({
-      status: 'success',
-      outcome: 'archived',
-      message: `Project “${archived.title}” archived.`,
-      projectId: archived.id,
-      project: presentArchivedProject(archived),
-      urls: { project: `/projects/${archived.id}`, projects: '/projects' },
-      refreshRequired: true,
-    });
+    archived = { ...existing, ...await projectService.archive(id) };
   } catch (err) {
     if (err instanceof ProjectNotFoundError) return refuse(404, 'PROJECT_NOT_FOUND', 'Project not found.');
-    // The service and its database are synchronous, so no other request ran
-    // between its failure and this read: a still-active record proves that
-    // nothing was archived. Anything else is not proof either way.
-    let current = null;
-    try { current = projectService.findById(id); } catch { current = null; }
-    if (current && !isProjectArchived(current)) {
+    if (err instanceof ProjectAlreadyArchivedError) return alreadyArchived({ ...existing, status: 'archived' });
+    const nothingArchived = err instanceof CatalogueChangeError ? err.disposition === 'not_performed'
+      : refusesAuthority(err) || err?.code === 'PROJECT_OPERATION_IN_PROGRESS';
+    if (nothingArchived) {
       return sendProjectEditJsonError(res, 500, 'PROJECT_ARCHIVE_FAILED',
-        'Project archive failed. Nothing was archived. Please try again.', { outcome: 'failed', projectId: current.id });
+        'Project archive failed. Nothing was archived. Please try again.', { outcome: 'failed', projectId: id });
     }
     return sendProjectEditJsonError(res, 500, 'PROJECT_ARCHIVE_UNKNOWN',
       'Could not confirm whether the project was archived.', { outcome: 'unknown', projectId: id });
   }
+  return res.json({
+    status: 'success',
+    outcome: 'archived',
+    message: `Project “${archived.title}” archived.`,
+    projectId: archived.id,
+    project: presentArchivedProject(archived),
+    urls: { project: `/projects/${archived.id}`, projects: '/projects' },
+    refreshRequired: true,
+  });
 }
 
 // WP11A-2: the enhanced Project Delete (Edit Project dialog). The service,
@@ -1334,7 +1291,7 @@ function projectsDefaultsOperationAcknowledgement(kind, mutation, { result, gene
       id: mutation.operationId,
       kind,
       result,
-      committed: result === 'committed',
+      committed: committedOf(result),
       expectedGeneration: mutation.expectedGeneration,
       generation,
     },
@@ -1422,11 +1379,12 @@ function withNsfwBlur(project, tags, filterEnabled) {
   };
 }
 
-function getProjectTagFilterOptions(workflowQueryService) {
-  if (!workflowQueryService || typeof workflowQueryService.getProjectTagFilterOptions !== 'function') {
-    throw new Error('Projects list requires workflowQueryService.getProjectTagFilterOptions.');
-  }
-  return workflowQueryService.getProjectTagFilterOptions();
+// The choices of the Projects defaults, as they are now.
+async function readProjectsDefaultOptionCatalogues(req, workflowQueryService) {
+  const [pageDefaultsService, tagOptions] = await Promise.all([
+    readRequestPageDefaults(req), workflowQueryService.getProjectTagFilterOptions(),
+  ]);
+  return buildProjectsDefaultOptionCatalogues(pageDefaultsService, tagOptions);
 }
 
 function buildProjectsDefaultOptionCatalogues(pageDefaultsService, tagOptions) {
@@ -1470,13 +1428,14 @@ function buildProjectsDefaultsSuccessUrl(validatedValues, returnQuery = {}) {
 // archived Project keeps its title (archived Projects are viewable on this
 // page); an unknown or deleted ID stays a checked, ID-labelled unavailable
 // choice. Selection never depends on the current 25-row page.
-function buildProjectFilterModel(projectService, projectOptions, selectedProjectIds) {
+async function buildProjectFilterModel(projectService, projectOptions, selectedProjectIds) {
   const selectedValues = selectedProjectIds.map(String);
   const activeValues = new Set(projectOptions.map((project) => String(project.id)));
-  const missingOptions = selectedProjectIds
-    .filter((id) => !activeValues.has(String(id)))
+  const missingIds = selectedProjectIds.filter((id) => !activeValues.has(String(id)));
+  const found = await projectService.named(missingIds);
+  const missingOptions = missingIds
     .map((id) => {
-      const project = projectService.findById(id);
+      const project = found.get(id);
       if (project) {
         const archived = isProjectArchived(project);
         return {
@@ -1535,21 +1494,20 @@ function buildProjectTypeFilterOptions(catalogue, selectedProjectTypes) {
     }));
 }
 
-function getProjectFormStatusOptions(req) {
-  return getPageDefaultsService(req).getOptionCatalogue('new_project', 'status');
+// Over the option catalogues read for the request (`readRequestPageDefaults`).
+function getProjectFormStatusOptions(pageDefaultsService) {
+  return pageDefaultsService.getOptionCatalogue('new_project', 'status');
 }
 
-function getProjectFormTypeOptions(req) {
-  return getPageDefaultsService(req).getOptionCatalogue('projects', 'projectType')
+function getProjectFormTypeOptions(pageDefaultsService) {
+  return pageDefaultsService.getOptionCatalogue('projects', 'projectType')
     .filter(({ value }) => value !== 'all');
 }
 
-function getProjectOptionPresentation(req) {
-  const pageDefaultsService = getPageDefaultsService(req);
+function getProjectOptionPresentation(pageDefaultsService) {
   return buildProjectOptionPresentation({
-    status: pageDefaultsService.getOptionCatalogue('new_project', 'status'),
-    projectType: pageDefaultsService.getOptionCatalogue('projects', 'projectType')
-      .filter(({ value }) => value !== 'all'),
+    status: getProjectFormStatusOptions(pageDefaultsService),
+    projectType: getProjectFormTypeOptions(pageDefaultsService),
   });
 }
 
@@ -1574,22 +1532,6 @@ function toTagView(tag) {
     id: tag.id,
     displayName: tag.display_name,
   };
-}
-
-function loadAvailableTags(req) {
-  return getTagService(req).listTags().map(toTagView);
-}
-
-function loadAssignedTagIds(req, projectId) {
-  return getProjectTagService(req)
-    .listProjectTags(projectId)
-    .map((tag) => String(tag.id));
-}
-
-function buildTagFormModel(req, projectId) {
-  const tags = loadAvailableTags(req);
-  const selectedTagIds = projectId === undefined ? [] : loadAssignedTagIds(req, projectId);
-  return { tags, selectedTagIds };
 }
 
 function normalizeTagIdField(raw) {
@@ -1661,12 +1603,12 @@ function buildSubmittedSelectedTagIds(parsedTags) {
   return parsedTags.valid ? parsedTags.submittedTagIds : parsedTags.submittedTagIds;
 }
 
-function validateSubmittedTagsExist(req, parsedTags) {
+function validateSubmittedTagsExist(tags, parsedTags) {
   if (!parsedTags.valid || parsedTags.tagIds.length === 0) {
     return;
   }
 
-  const availableTagIds = new Set(getTagService(req).listTags().map((tag) => tag.id));
+  const availableTagIds = new Set(tags.map((tag) => tag.id));
   if (!parsedTags.tagIds.every((tagId) => availableTagIds.has(tagId))) {
     throw new ProjectValidationError({
       tagIds: 'One or more selected tags no longer exists. Refresh and try again.',

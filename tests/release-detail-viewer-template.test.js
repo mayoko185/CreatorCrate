@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseRecords } from './helpers/release-records.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -75,8 +75,7 @@ describe('Release Detail unified viewer triggers', () => {
       .all(project.id).map((asset) => [asset.filename, String(asset.id)]));
     // Saved order puts the second image first.
     const order = ['06-b.png', '01-a.png', '03-clip.mp4', '04-comic.cbz', '05-notes.txt', '07-gone.png'];
-    const release = createReleaseService({ db }).createReleaseWithSelectedAssets(project.id, { title: 'Detail Release' },
-      order.map((name) => Number(ids[name])));
+    const release = releaseRecords(db).create(project.id, { title: 'Detail Release', assetIds: order.map((name) => Number(ids[name])) });
     fs.rmSync(path.join(dir, '07-gone.png'));
     app.locals.assetScanner.scanProjectAssets(project.id);
     return { projectId: String(project.id), releaseId: release.id, ids, order };
@@ -223,8 +222,7 @@ describe('Release Detail Read comic triggers (C2c)', () => {
     const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
       .all(project.id).map((asset) => [asset.filename, String(asset.id)]));
     const order = ['01-seven.cb7', '02-a.png', '03-zip.cbz', '04-rar.cbr', '05-gone.cbz'];
-    const release = createReleaseService({ db }).createReleaseWithSelectedAssets(project.id, { title: 'Comic Release' },
-      order.map((name) => Number(ids[name])));
+    const release = releaseRecords(db).create(project.id, { title: 'Comic Release', assetIds: order.map((name) => Number(ids[name])) });
     fs.rmSync(path.join(dir, '05-gone.cbz'));
     app.locals.assetScanner.scanProjectAssets(project.id);
     return { projectId: String(project.id), releaseId: release.id, ids, order };

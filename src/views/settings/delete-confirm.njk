@@ -1,4 +1,5 @@
 {% extends "layout.njk" %}
+{% import "settings/backup-verification.njk" as backupVerification %}
 
 {% set page_title = "Settings — Delete Backup" %}
 {% block body_class %}settings-page{% endblock %}
@@ -16,14 +17,9 @@
           <dd>{{ backup.createdAt | formatIsoTimestamp(clockFormat) }}</dd>
           <dt>Size</dt>
           <dd>{{ (backup.sizeBytes / 1024) | round(1) }} KB</dd>
-          <dt>Validation</dt>
-          <dd>
-            {% if backup.valid %}
-              <span class="status-badge status-badge--success">Valid</span>
-            {% else %}
-              <span class="status-badge status-badge--error">Invalid</span>
-            {% endif %}
-          </dd>
+          <dt>Verification</dt>
+          <dd>{{ backupVerification.state(backup.verification, clockFormat) }}</dd>
+          {{ backupVerification.failureReasons(backup.verification) }}
         </dl>
       </div>
 

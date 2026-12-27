@@ -3,6 +3,7 @@ import {
   NINE, TEMPORARY, choose, closeDialog, createLibraryFixture, dialog, openDialog, openDropdown, pageAuthority, query,
   renderedAssetIds, settled, totalText, watch,
 } from './asset-library-filters-defaults-fixture.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // WP9b K–T: explicit Save, Reset filters, Reset defaults and the WP9a
 // generation/acknowledgement protocol through the combined dialog, against
@@ -27,14 +28,14 @@ async function seed() {
     { name: 'c09.png', width: 96, height: 24 }, 'c10.png', 'c11.png',
   ]);
   const images = await fixture.project('Persist Images', 'images', ['i01.png', 'i02.png', 'i03.png', 'i04.jpg']);
-  const tags = fixture.state.app.locals.tagService;
+  const tags = catalogueRecords(fixture.state.db);
   tagIds = {};
   for (const name of ['Keep', 'Other']) {
-    tagIds[name] = tags.listTags?.().find((tag) => tag.display_name === name || tag.displayName === name)?.id
+    tagIds[name] = tags.list().find((tag) => tag.display_name === name)?.id
       ?? tags.createTag({ name }).id;
   }
   for (const id of [...comic.assetIds, ...images.assetIds]) {
-    fixture.state.app.locals.assetTagService.replaceAssetTags(id, [tagIds.Keep]);
+    tags.replaceAssetTags(id, [tagIds.Keep]);
   }
   return { comic, images };
 }

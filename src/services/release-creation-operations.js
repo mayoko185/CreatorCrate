@@ -1,98 +1,69 @@
 /**
- * ID-06.1 / ID-06.2 — production Release creation adapters for the shared
- * idempotent creation foundation (creation-operation-orchestrator.js,
- * ID-01..ID-03).
+ * Production Release creation adapters for the shared idempotent creation
+ * foundation (creation-operation-orchestrator.js).
  *
- *   releases.release.create   POST /releases, standard flow — the New Release
+ *   releases.release.create   POST /releases, standard flow: the New Release
  *                             dialogs of the Dashboard and Releases pages and
- *                             the standalone New Release form (/releases/new,
- *                             reached from Project Detail).
+ *                             the standalone New Release form (/releases/new).
  *                             Scope: `releases`. Those forms choose the
  *                             Project inside the form, so the Project is part
  *                             of the submitted intent, never of the scope.
  *
  *   releases.selected-assets-release.create
- *                             POST /releases, `releaseCreateFlow=selected-assets`
- *                             (ID-06.2) — the Project Assets New Release
- *                             dialog and the Releases handoff dialog the
- *                             307 preparation (POST /projects/:id/assets/
- *                             create-release → POST /releases?new=assets)
- *                             opens. Scope: `project:<id>`. The intent is the
- *                             standard one plus the ordered attachment
- *                             payload (see canonicalSelectedAssetIds).
+ *                             POST /releases, `releaseCreateFlow=selected-assets`:
+ *                             the Project Assets New Release dialog and the
+ *                             Releases handoff dialog the 307 preparation
+ *                             (POST /projects/:id/assets/create-release → POST
+ *                             /releases?new=assets) opens. Scope:
+ *                             `project:<id>`. The intent is the standard one
+ *                             plus the ordered attachment payload (see
+ *                             canonicalSelectedAssetIds).
  *
  *   releases.category-release.create
  *                             POST /projects/:projectId/asset-categories/
- *                             :categoryId/create-release (ID-06.3) — a
- *                             Release from the category's present assets.
- *                             Scope: `project:<projectId>:category:<categoryId>`
- *                             (both ids come from the route path). Key
- *                             enforcement `required`: the route has no
- *                             rendered or scripted caller, so no supported
- *                             unkeyed consumer exists.
+ *                             :categoryId/create-release: a Release from the
+ *                             category's present assets. Scope:
+ *                             `project:<projectId>:category:<categoryId>`
+ *                             (both ids come from the route path).
  *
  * The standard type refuses a keyed request of selected-asset shape before
- * admission; category-based creation (ID-06.3) is neither type. All three
- * types are `keyEnforcement: 'required'`: an unkeyed POST /releases is
- * answered 428 CREATION_KEY_REQUIRED and creates or admits nothing. The
- * selected-asset 307 preparation (POST /releases?new=assets) is not a
- * creation and needs no key.
+ * admission. All three types require a key: an unkeyed request is answered
+ * 428 CREATION_KEY_REQUIRED and creates or admits nothing. The selected-asset
+ * 307 preparation is not a creation and needs no key.
  *
- * Canonical intent (fingerprint, ID-01 typed encoding): the Project id, the
+ * Canonical intent (fingerprint, typed encoding): the Project id, the
  * exact title, Description and Notes strings, the effective schedule, the
  * Release link and the platform selection, each exactly as the domain will
  * create it. Documented equivalences (the domain treats them identically):
  * omitted title / Description / Notes = '' (the domain reads a missing value
- * as empty); an empty or omitted date, time or link = none (`|| null`);
- * "No set release date" selected = no date and no time, whatever stale
- * date/time fields were sent (the route has always ignored them then); an
- * omitted platform selection (`selectedPlatformsPresent` absent: platforms
- * are not touched) is NOT the same as an explicitly empty one (present, none
- * selected) — both are fingerprinted distinctly. Platforms keep their
- * submitted order and duplicates (the domain refuses duplicates), so no two
- * submissions with different outcomes share an identity. Transport (CSRF,
- * ticket), `returnTo`, the retained-schedule draft fields, `publishedDate`
- * (always none on creation) and `expectedPatreonUrl` (update-only) are
- * excluded.
+ * as empty); an empty or omitted date, time or link = none; "No set release
+ * date" selected = no date and no time, whatever stale date/time fields were
+ * sent; an omitted platform selection (`selectedPlatformsPresent` absent:
+ * platforms are not touched) is NOT the same as an explicitly empty one
+ * (present, none selected), and both are fingerprinted distinctly. Platforms
+ * keep their submitted order and duplicates (the domain refuses duplicates),
+ * so no two submissions with different outcomes share an identity. Transport
+ * (CSRF, ticket), `returnTo`, the retained-schedule draft fields,
+ * `publishedDate` (always none on creation) and `expectedPatreonUrl`
+ * (update-only) are excluded.
  *
- * Execution: `create` builds the existing Release service and repositories
- * over the transaction-scoped write handle of that one call (never the
- * app-graph `releaseService`), so the Release row, its platform selection and
- * its stable result identity (release_creation_operations) commit in the
- * orchestrator's completion transaction together with the committed receipt.
- * Current eligibility (Project exists, Project not archived, every field
- * valid) is re-checked there; a refusal becomes a definitive rejected receipt
- * with nothing written. Activity logging stays at the route's delivery
+ * The Release is created by CreatorCrate Core (`completion` and `ledger`
+ * 'native'): its admission and completion transactions write the Release,
+ * its attachments in their order, its platforms, its stable result identity
+ * and the receipt, and it alone reads that ledger afterwards. Whether the
+ * Project, its category and its assets are still eligible and every field is
+ * accepted are its decisions; a refusal is a definitive rejected receipt with
+ * nothing else written. Activity logging stays at the route's delivery
  * boundary (first confirmed commit only).
- *
- * Trust boundary (ARCHITECTURE.md, "Transaction-scoped adapter access"): no
- * hook in this module captures or reaches an unrestricted connection,
- * repository or service.
  */
-import { createAppMetaRepository } from '../data/app-meta-repository.js';
-import { createProjectRepository } from '../data/project-repository.js';
-import {
-  createReleaseCreationIdentityRecorder,
-  createReleaseCreationResultReader,
-} from '../data/release-creation-identity.js';
-import {
-  CreationInputError,
-  CreationRefusal,
-  defineCreationAdapter,
-} from './creation-operation-orchestrator.js';
-import { AssetCategoryNotFoundError } from './asset-category-service.js';
-import { isProjectArchived } from './project-state.js';
-import { AssetNotFoundError, createReleaseService, ReleaseValidationError } from './release-service.js';
-import { createSocialPrepSettingsService } from './social-prep-settings-service.js';
+import { formatLocalDate, formatLocalTime } from '../util/date.js';
+import { CreationInputError, defineCreationAdapter } from './creation-operation-orchestrator.js';
 
 export const RELEASE_CREATE_OPERATION = 'releases.release.create';
 /** The one scope of standard Release creation (the Project is in the intent). */
 export const RELEASE_CREATE_SCOPE = 'releases';
-/** Result reference kind: `{ kind: 'release', id: releases.id, key: operation id }`. */
-export const RELEASE_RESULT_KIND = 'release';
-
 /**
- * ID-06.2 — Release creation from selected Project Assets (POST /releases,
+ * Release creation from selected Project Assets (POST /releases,
  * `releaseCreateFlow=selected-assets`). Scope `project:<id>`: the selection
  * belongs to one Project's assets page, so the Project is the target, and the
  * submitted Project must be that one.
@@ -115,7 +86,7 @@ function parseSelectedAssetsScope(raw) {
 }
 
 /**
- * ID-06.3 — Release creation from one Project asset category. The route names
+ * Release creation from one Project asset category. The route names
  * the Project and the category, so both are the target: scope
  * `project:<projectId>:category:<categoryId>`.
  */
@@ -163,11 +134,8 @@ export const RELEASE_CREATION_REFUSALS = Object.freeze({
 
 // The messages the existing route and service show for these refusals.
 const PROJECT_REQUIRED_MESSAGE = 'Project is required.';
-const PROJECT_NOT_FOUND_MESSAGE = 'Project not found.';
-const PROJECT_ARCHIVED_MESSAGE = 'Cannot create release for archived project.';
 const INVALID_FLOW_MESSAGE = 'Invalid release creation flow.';
 const INVALID_PLATFORMS_MESSAGE = 'Invalid platform selection.';
-const FIX_FIELDS_MESSAGE = 'Fix the highlighted fields and try again.';
 const NO_SET_RELEASE_DATE_VALUE = '1';
 const SELECTED_ASSETS_FLOW = 'selected-assets';
 // The messages the existing selected-asset route and service show.
@@ -248,14 +216,7 @@ function canonicalReleaseFields(fields) {
   const selectedPlatforms = canonicalPlatforms(fields);
   return {
     intent: {
-      projectId,
-      title,
-      description,
-      notes,
-      plannedDate: schedule.plannedDate,
-      plannedTime: schedule.plannedTime,
-      patreonUrl,
-      selectedPlatforms,
+      projectId, title, description, notes, ...schedule, patreonUrl, platforms: selectedPlatforms,
     },
     fingerprintFields: [
       ['projectId', projectId],
@@ -281,8 +242,8 @@ function canonicalizeRelease(input) {
   return canonicalReleaseFields(fields);
 }
 
-// ID-06.2 — the ordered attachment payload. The submitted ids exactly as the
-// domain reads them (validateAndNormalizeSelectedAssetIds): each a canonical
+// The ordered attachment payload. The submitted ids exactly as the
+// domain reads them: each a canonical
 // positive integer, kept in first-occurrence order, a repeated id dropped
 // where it repeats (the domain attaches it once, at its first position). A
 // different order is a different Release (attachment order is the Release's
@@ -325,19 +286,20 @@ function canonicalizeSelectedAssetsRelease(input, { scope }) {
   };
 }
 
-// ID-06.3 — the category route submits no domain fields: its whole intent is
+// The category route submits no domain fields: its whole intent is
 // the target the path names. The existing route has always ignored the body,
 // so any submitted field is ignored here too and never fingerprinted. Title
-// (the category display name), schedule (now, browser-local) and the
-// attachment set (the category's present assets in browser order) are
-// derived at execution and stored in the committed graph; a replay returns
-// that graph, never a recomputation.
+// (the category display name) and the attachment set (the category's present
+// assets in browser order) are derived at execution; the schedule is this
+// delivery's local time, which is this process's to tell and never decides
+// identity. A replay returns the committed Release, never a recomputation.
 function canonicalizeCategoryRelease(input, { scope }) {
   domainFields(input);
   const target = parseCategoryScope(scope);
   if (target === null) throw new CreationInputError('The creation target is invalid.');
+  const now = new Date();
   return {
-    intent: { projectId: target.projectId, categoryId: target.categoryId },
+    intent: { delivery: { plannedDate: formatLocalDate(now), plannedTime: formatLocalTime(now) } },
     fingerprintFields: [
       ['projectId', target.projectId],
       ['categoryId', target.categoryId],
@@ -345,280 +307,90 @@ function canonicalizeCategoryRelease(input, { scope }) {
   };
 }
 
-// ─── Execution over the transaction-scoped handle ──────────────────────────
+// A Release as its creation answers with it.
+const presented = ({ entity }) => ({
+  id: entity.id, projectId: entity.project_id, title: entity.title, url: `/releases/${entity.id}`,
+});
+
+// With its attachments: the Manage Release Assets location its flow opens and
+// how many it has now (on the first delivery, exactly those it was created with).
+const presentedWithAssets = ({ entity }) => ({
+  ...presented({ entity }), manageAssetsUrl: `/releases/${entity.id}/assets`, assetCount: entity.asset_count,
+});
+
+const describedBy = (refusals) => (code) => (refusals[code] ? { message: refusals[code] } : null);
 
 /**
- * The existing Release service, constructed over one scoped handle for one
- * execution, with the configured platforms read through the same handle. No
- * logger (activity is recorded at the delivery boundary after the first
- * confirmed commit) and no notification hook (creation schedules nothing).
+ * The production Release creation adapters (standard, selected-asset, then
+ * category). `reads` are the catalogue's (catalogue-client.js), for what a
+ * scope is named after. Core issues a ticket only while its Project, and its
+ * category, exist; status, recovery and listing stay available for the
+ * owner's history after that.
  */
-function scopedReleaseService(db) {
-  const appMetaRepository = createAppMetaRepository(db);
-  return createReleaseService({
-    db,
-    socialPrepSettingsService: createSocialPrepSettingsService({ appMetaRepository }),
-  });
-}
-
-function refusalFor(error) {
-  if (error instanceof ReleaseValidationError) {
-    const fields = error.errors && typeof error.errors === 'object' ? { ...error.errors } : {};
-    return new CreationRefusal('RELEASE_INVALID', { fields, message: fields.general || FIX_FIELDS_MESSAGE });
-  }
-  // Anything else is not a definitive refusal: the whole transaction rolls
-  // back and the accepted operation stays retryable.
-  return error;
-}
-
-function createRelease({ db, intent, operationId }) {
-  // Eligibility is decided now, inside the completion transaction: the
-  // Project may have been archived or deleted since the form was opened.
-  const project = createProjectRepository(db).findById(intent.projectId);
-  if (!project) {
-    throw new CreationRefusal('PROJECT_NOT_FOUND', { fields: { projectId: PROJECT_NOT_FOUND_MESSAGE }, message: FIX_FIELDS_MESSAGE });
-  }
-  if (isProjectArchived(project)) {
-    throw new CreationRefusal('PROJECT_ARCHIVED', { fields: { projectId: PROJECT_ARCHIVED_MESSAGE }, message: FIX_FIELDS_MESSAGE });
-  }
-  let release;
-  try {
-    release = scopedReleaseService(db).createRelease(project.id, {
-      title: intent.title,
-      description: intent.description,
-      notes: intent.notes,
-      plannedDate: intent.plannedDate,
-      plannedTime: intent.plannedTime,
-      publishedDate: null,
-      patreonUrl: intent.patreonUrl,
-      ...(intent.selectedPlatforms === null ? {} : { selectedPlatforms: [...intent.selectedPlatforms] }),
-    });
-  } catch (error) {
-    throw refusalFor(error);
-  }
-  createReleaseCreationIdentityRecorder(db).record(release.id, operationId);
-  return { resultRefs: [{ kind: RELEASE_RESULT_KIND, id: release.id, key: operationId }] };
-}
-
-// ID-06.2: the existing selected-asset creation (createReleaseWithSelectedAssets)
-// over the same scoped handle: the asset checks (each asset exists, belongs
-// to the Project and is present) run here, inside the completion transaction,
-// and the Release, its ordered attachment rows, its platform selection and
-// its identity row commit together with the receipt, or not at all.
-function selectedAssetsRefusalFor(error) {
-  if (error instanceof AssetNotFoundError) {
-    return new CreationRefusal('ASSET_SELECTION_INVALID', { fields: { assets: error.message }, message: error.message });
-  }
-  if (error instanceof ReleaseValidationError) {
-    const fields = error.errors && typeof error.errors === 'object' ? { ...error.errors } : {};
-    const selection = fields.assetIds || fields.assets;
-    if (selection) return new CreationRefusal('ASSET_SELECTION_INVALID', { fields, message: fields.general || selection });
-  }
-  return refusalFor(error);
-}
-
-function createSelectedAssetsRelease({ db, intent, operationId }) {
-  const project = createProjectRepository(db).findById(intent.projectId);
-  if (!project) {
-    throw new CreationRefusal('PROJECT_NOT_FOUND', { fields: { projectId: PROJECT_NOT_FOUND_MESSAGE }, message: FIX_FIELDS_MESSAGE });
-  }
-  if (isProjectArchived(project)) {
-    throw new CreationRefusal('PROJECT_ARCHIVED', { fields: { projectId: PROJECT_ARCHIVED_MESSAGE }, message: FIX_FIELDS_MESSAGE });
-  }
-  let release;
-  try {
-    release = scopedReleaseService(db).createReleaseWithSelectedAssets(project.id, {
-      title: intent.title,
-      description: intent.description,
-      notes: intent.notes,
-      plannedDate: intent.plannedDate,
-      plannedTime: intent.plannedTime,
-      publishedDate: null,
-      patreonUrl: intent.patreonUrl,
-      ...(intent.selectedPlatforms === null ? {} : { selectedPlatforms: [...intent.selectedPlatforms] }),
-    }, [...intent.assetIds]);
-  } catch (error) {
-    throw selectedAssetsRefusalFor(error);
-  }
-  createReleaseCreationIdentityRecorder(db).record(release.id, operationId);
-  return { resultRefs: [{ kind: RELEASE_RESULT_KIND, id: release.id, key: operationId }] };
-}
-
-// ID-06.3: the existing category creation (createReleaseFromCategory) over the
-// same scoped handle: the category lookup, the present-only, browser-ordered
-// membership read, the Release row and its attachment rows run inside the
-// completion transaction and commit with the identity row and the receipt,
-// or not at all. The archived check the existing route made before the
-// service is decided here, at execution.
-function createCategoryRelease({ db, intent, operationId }) {
-  const project = createProjectRepository(db).findById(intent.projectId);
-  if (!project) throw new CreationRefusal('PROJECT_NOT_FOUND', { message: PROJECT_NOT_FOUND_MESSAGE });
-  if (isProjectArchived(project)) throw new CreationRefusal('PROJECT_ARCHIVED', { message: PROJECT_ARCHIVED_MESSAGE });
-  let release;
-  try {
-    release = scopedReleaseService(db).createReleaseFromCategory(project.id, intent.categoryId);
-  } catch (error) {
-    if (error instanceof AssetCategoryNotFoundError) {
-      throw new CreationRefusal('CATEGORY_NOT_FOUND', { message: 'Asset category not found.' });
-    }
-    throw refusalFor(error);
-  }
-  createReleaseCreationIdentityRecorder(db).record(release.id, operationId);
-  return { resultRefs: [{ kind: RELEASE_RESULT_KIND, id: release.id, key: operationId }] };
-}
-
-// ─── Read hooks (read-only scoped handles) ─────────────────────────────────
-
-// A committed receipt resolves to its Release only while
-// release_creation_operations pairs the referenced id with the receipt's own
-// operation id. Releases have no per-resource visibility beyond the
-// authenticated (or visitor) owner the ledger already enforces, so an
-// existing result is viewable — also after it or its Project was archived.
-function resolveReleaseResult({ db, resultRefs: refs }) {
-  const ref = Array.isArray(refs) ? refs.find((candidate) => candidate?.kind === RELEASE_RESULT_KIND) : null;
-  if (!ref || !Number.isSafeInteger(ref.id) || typeof ref.key !== 'string') return { state: 'unauthorized' };
-  const release = createReleaseCreationResultReader(db).findCreatedRelease(ref.id, ref.key);
-  if (!release) return { state: 'deleted' };
-  return {
-    state: 'available',
-    result: {
-      id: release.id,
-      projectId: release.project_id,
-      title: release.title,
-      url: `/releases/${release.id}`,
-    },
-  };
-}
-
-// ID-06.2: the same identity rule, with the Manage Release Assets location
-// the selected-asset flow opens and the Release's current attachment count
-// (on the first delivery, exactly the attachments the operation created).
-function resolveSelectedAssetsReleaseResult({ db, resultRefs: refs }) {
-  const ref = Array.isArray(refs) ? refs.find((candidate) => candidate?.kind === RELEASE_RESULT_KIND) : null;
-  if (!ref || !Number.isSafeInteger(ref.id) || typeof ref.key !== 'string') return { state: 'unauthorized' };
-  const reader = createReleaseCreationResultReader(db);
-  const release = reader.findCreatedRelease(ref.id, ref.key);
-  if (!release) return { state: 'deleted' };
-  return {
-    state: 'available',
-    result: {
-      id: release.id,
-      projectId: release.project_id,
-      title: release.title,
-      url: `/releases/${release.id}`,
-      manageAssetsUrl: `/releases/${release.id}/assets`,
-      assetCount: reader.countReleaseAssets(release.id),
-    },
-  };
-}
-
-/** The production Release creation adapters (standard, then selected-asset). */
-export function createReleaseCreationAdapters() {
-  const release = defineCreationAdapter({
-    operationType: RELEASE_CREATE_OPERATION,
-    label: 'New Release',
+export function createReleaseCreationAdapters({ reads }) {
+  const shared = {
     execution: 'database',
-    // Every maintained caller sends a key; an unkeyed POST /releases is
-    // answered 428 before any domain work.
+    completion: 'native',
+    ledger: 'native',
     keyEnforcement: 'required',
-    refusalCodes: Object.keys(RELEASE_CREATION_REFUSALS),
-    parseScope(raw) {
-      return raw === RELEASE_CREATE_SCOPE ? RELEASE_CREATE_SCOPE : null;
-    },
-    // The Project is chosen inside the form and checked at execution.
-    authorizeScope({ scope }) {
-      return scope === RELEASE_CREATE_SCOPE;
-    },
-    canonicalize: canonicalizeRelease,
-    create: createRelease,
-    resolveResult: resolveReleaseResult,
-    resultLocation(result) {
-      return typeof result?.url === 'string' ? result.url : null;
-    },
-    describeRefusal(code) {
-      return RELEASE_CREATION_REFUSALS[code] ? { message: RELEASE_CREATION_REFUSALS[code] } : null;
-    },
-    describeScope() {
-      return 'Releases';
-    },
-  });
-  const selectedAssets = defineCreationAdapter({
-    operationType: RELEASE_SELECTED_ASSETS_CREATE_OPERATION,
-    label: 'New Release from selected assets',
-    execution: 'database',
-    keyEnforcement: 'required',
-    refusalCodes: Object.keys(RELEASE_SELECTED_ASSETS_CREATION_REFUSALS),
-    parseScope(raw) {
-      const projectId = parseSelectedAssetsScope(raw);
-      return projectId === null ? null : releaseSelectedAssetsCreationScope(projectId);
-    },
-    // Issuance requires the Project to exist now; eligibility (archived,
-    // asset availability) is decided at execution. Status, recovery and
-    // listing stay available for the owner's history after it is gone.
-    authorizeScope({ db, scope, purpose }) {
-      const projectId = parseSelectedAssetsScope(scope);
-      if (projectId === null) return false;
-      if (purpose !== 'issue') return true;
-      return Boolean(db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId));
-    },
-    canonicalize: canonicalizeSelectedAssetsRelease,
-    create: createSelectedAssetsRelease,
-    resolveResult: resolveSelectedAssetsReleaseResult,
+  };
+  const withAssets = {
+    ...shared,
+    presentNativeResult: presentedWithAssets,
     // Where the existing native submission redirects: Manage Release Assets.
-    resultLocation(result) {
-      return typeof result?.manageAssetsUrl === 'string' ? result.manageAssetsUrl : null;
-    },
-    describeRefusal(code) {
-      return RELEASE_SELECTED_ASSETS_CREATION_REFUSALS[code] ? { message: RELEASE_SELECTED_ASSETS_CREATION_REFUSALS[code] } : null;
-    },
-    describeScope({ db, scope }) {
-      const projectId = parseSelectedAssetsScope(scope);
-      if (projectId === null) return null;
-      const project = db.prepare('SELECT title FROM projects WHERE id = ?').get(projectId);
-      return project ? `Releases of Project “${project.title}”` : null;
-    },
-  });
-  const category = defineCreationAdapter({
-    operationType: RELEASE_CATEGORY_CREATE_OPERATION,
-    label: 'New Release from asset category',
-    execution: 'database',
-    // ID-06.3: no rendered or scripted caller of the route exists (category
-    // management does not offer it), so every submission must carry a key;
-    // an unkeyed one is answered 428 after the route's existing validation.
-    keyEnforcement: 'required',
-    refusalCodes: Object.keys(RELEASE_CATEGORY_CREATION_REFUSALS),
-    parseScope(raw) {
-      const target = parseCategoryScope(raw);
-      return target === null ? null : releaseCategoryCreationScope(target.projectId, target.categoryId);
-    },
-    // Issuance requires the category to exist in that Project now;
-    // eligibility (archived, category still present) is decided at
-    // execution. Status, recovery and listing stay available afterwards.
-    authorizeScope({ db, scope, purpose }) {
-      const target = parseCategoryScope(scope);
-      if (target === null) return false;
-      if (purpose !== 'issue') return true;
-      return Boolean(db.prepare('SELECT 1 FROM project_asset_categories WHERE id = ? AND project_id = ?')
-        .get(target.categoryId, target.projectId));
-    },
-    canonicalize: canonicalizeCategoryRelease,
-    create: createCategoryRelease,
-    // Same identity rule and Manage Release Assets location as ID-06.2.
-    resolveResult: resolveSelectedAssetsReleaseResult,
-    resultLocation(result) {
-      return typeof result?.manageAssetsUrl === 'string' ? result.manageAssetsUrl : null;
-    },
-    describeRefusal(code) {
-      return RELEASE_CATEGORY_CREATION_REFUSALS[code] ? { message: RELEASE_CATEGORY_CREATION_REFUSALS[code] } : null;
-    },
-    describeScope({ db, scope }) {
-      const target = parseCategoryScope(scope);
-      if (target === null) return null;
-      const row = db.prepare(`SELECT c.display_name AS category, p.title AS project
-        FROM project_asset_categories c JOIN projects p ON p.id = c.project_id
-        WHERE c.id = ? AND c.project_id = ?`).get(target.categoryId, target.projectId);
-      return row ? `Releases from category “${row.category}” of Project “${row.project}”` : null;
-    },
-  });
-  return [release, selectedAssets, category];
+    resultLocation: ({ manageAssetsUrl }) => manageAssetsUrl,
+  };
+  return [
+    defineCreationAdapter({
+      ...shared,
+      operationType: RELEASE_CREATE_OPERATION,
+      label: 'New Release',
+      refusalCodes: Object.keys(RELEASE_CREATION_REFUSALS),
+      parseScope: (raw) => (raw === RELEASE_CREATE_SCOPE ? RELEASE_CREATE_SCOPE : null),
+      // The Project is chosen inside the form and checked at execution.
+      authorizeScope: ({ scope }) => scope === RELEASE_CREATE_SCOPE,
+      canonicalize: canonicalizeRelease,
+      presentNativeResult: presented,
+      resultLocation: ({ url }) => url,
+      describeRefusal: describedBy(RELEASE_CREATION_REFUSALS),
+      describeScope: () => 'Releases',
+    }),
+    defineCreationAdapter({
+      ...withAssets,
+      operationType: RELEASE_SELECTED_ASSETS_CREATE_OPERATION,
+      label: 'New Release from selected assets',
+      refusalCodes: Object.keys(RELEASE_SELECTED_ASSETS_CREATION_REFUSALS),
+      parseScope(raw) {
+        const projectId = parseSelectedAssetsScope(raw);
+        return projectId === null ? null : releaseSelectedAssetsCreationScope(projectId);
+      },
+      authorizeScope: ({ scope }) => parseSelectedAssetsScope(scope) !== null,
+      canonicalize: canonicalizeSelectedAssetsRelease,
+      describeRefusal: describedBy(RELEASE_SELECTED_ASSETS_CREATION_REFUSALS),
+      async describeScope({ scope }) {
+        const project = await reads.projects.find(parseSelectedAssetsScope(scope));
+        return project ? `Releases of Project “${project.title}”` : null;
+      },
+    }),
+    defineCreationAdapter({
+      ...withAssets,
+      operationType: RELEASE_CATEGORY_CREATE_OPERATION,
+      label: 'New Release from asset category',
+      refusalCodes: Object.keys(RELEASE_CATEGORY_CREATION_REFUSALS),
+      parseScope(raw) {
+        const target = parseCategoryScope(raw);
+        return target === null ? null : releaseCategoryCreationScope(target.projectId, target.categoryId);
+      },
+      authorizeScope: ({ scope }) => parseCategoryScope(scope) !== null,
+      canonicalize: canonicalizeCategoryRelease,
+      describeRefusal: describedBy(RELEASE_CATEGORY_CREATION_REFUSALS),
+      async describeScope({ scope }) {
+        const target = parseCategoryScope(scope);
+        if (target === null) return null;
+        const context = await reads.assets.context(target.projectId);
+        const category = context?.categories.find(({ id }) => id === target.categoryId);
+        return category ? `Releases from category “${category.display_name}” of Project “${context.project.title}”` : null;
+      },
+    }),
+  ];
 }

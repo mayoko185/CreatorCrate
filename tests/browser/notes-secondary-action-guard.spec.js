@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
@@ -99,9 +99,9 @@ async function holdPost(page, pathname) {
 
 async function openEditPage(t, page) {
   const { app, origin } = t;
-  const book = app.locals.bookService.createBook({ title: 'Host Book' });
-  const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Host Chapter' });
-  const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Original Title', content: 'Original body' });
+  const book = shelfOf(app).createBook({ title: 'Host Book' });
+  const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Host Chapter' });
+  const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Original Title', content: 'Original body' });
   const hostPath = `/notes/${note.id}`;
   await t.visit(origin + hostPath);
   const dialog = page.locator('#note-edit-dialog');
@@ -124,7 +124,7 @@ async function openEditPage(t, page) {
     move: dialog.locator('button[form="note-move-form"]'),
     remove: dialog.locator('button[form="note-delete-form"]'),
     status: dialog.locator('[data-dialog-status]'),
-    saved: () => app.locals.noteService.getNote(note.id),
+    saved: () => pagesOf(app).getNote(note.id),
   };
 }
 
@@ -216,8 +216,8 @@ test('Edit Page: Delete Page offers no confirmation during a save, and one alrea
 
 test('Edit Chapter: Delete Chapter waits out a pending save, then works', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const book = t.app.locals.bookService.createBook({ title: 'Host Book' });
-    const chapter = t.app.locals.chapterService.createChapter({ bookId: book.id, title: 'Before' });
+    const book = shelfOf(t.app).createBook({ title: 'Host Book' });
+    const chapter = shelfOf(t.app).createChapter({ bookId: book.id, title: 'Before' });
     const hostPath = `/notes/chapters/${chapter.id}`;
     await t.visit(t.origin + hostPath);
     const dialog = page.locator('#chapter-edit-dialog');
@@ -239,7 +239,7 @@ test('Edit Chapter: Delete Chapter waits out a pending save, then works', async 
 
     held.release();
     await expect(dialog).toBeHidden();
-    expect(t.app.locals.chapterService.getChapter(chapter.id).title).toBe('After');
+    expect(shelfOf(t.app).getChapter(chapter.id).title).toBe('After');
     await t.kept(hostPath);
 
     await page.locator('.page-heading [data-dialog-open="chapter-edit-dialog"]').click();
@@ -266,7 +266,7 @@ const bookHosts = {
 for (const [name, openHost] of Object.entries(bookHosts)) {
   test(`Edit Book on ${name}: Delete Book cannot cancel an autosave`, async ({ page }) => {
     await withNotes(page, async (t) => {
-      const book = t.app.locals.bookService.createBook({ title: 'Before' });
+      const book = shelfOf(t.app).createBook({ title: 'Before' });
       const bookPath = `/notes/books/${book.id}`;
       const hostPath = await openHost(page, t, book);
       const dialog = page.locator('#book-edit-dialog');
@@ -291,14 +291,14 @@ for (const [name, openHost] of Object.entries(bookHosts)) {
       held.release();
       await expect(dialog.locator('form[data-book-edit-autosave]')).toHaveAttribute('data-book-edit-save-state', 'saved');
       await expect(dialog.locator('form[data-book-edit-autosave]')).not.toHaveAttribute('aria-busy', 'true');
-      expect(t.app.locals.bookService.getBook(book.id).title).toBe('After');
+      expect(shelfOf(t.app).getBook(book.id).title).toBe('After');
       expect(t.posts).toEqual([bookPath]);
       await t.kept(hostPath);
 
       await remove.click();
       await t.confirmation.locator('[data-app-dialog-confirmation-confirm]').click();
       await expect.poll(() => t.posts).toEqual([bookPath, `${bookPath}/delete`]);
-      await expect.poll(() => { try { return t.app.locals.bookService.getBook(book.id); } catch { return null; } }).toBeNull();
+      await expect.poll(() => { try { return shelfOf(t.app).getBook(book.id); } catch { return null; } }).toBeNull();
     });
   });
 }
@@ -354,7 +354,7 @@ test('recovery: a lost Page answer is not retried and releases the lock', async 
 
 test('recovery: a Book reconciliation holds the lock until its authority is restored', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const book = t.app.locals.bookService.createBook({ title: 'Before' });
+    const book = shelfOf(t.app).createBook({ title: 'Before' });
     const bookPath = `/notes/books/${book.id}`;
     await t.visit(t.origin + bookPath);
     const dialog = page.locator('#book-edit-dialog');

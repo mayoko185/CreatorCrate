@@ -7,13 +7,16 @@ import request from 'supertest';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createWatermarkRepository } from '../src/data/watermark-repository.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createApp } from './helpers/app.js';
 import { createProcessingRouter } from '../src/routes/processing.js';
 import { runInitialWatermarkScan } from '../src/server.js';
 import { createWatermarkService } from '../src/services/watermark-service.js';
-import { createWatermarkDefaultService, DEFAULT_WATERMARK_META_KEY } from '../src/services/watermark-default-service.js';
+import { createWatermarkDefaultService } from '../src/services/watermark-default-service.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingConfigurationOf } from './helpers/processing-configuration.js';
+import { duringCompetingWrite } from './helpers/write-lock.js';
+
+const DEFAULT_WATERMARK_META_KEY = 'processing.watermark.default_id';
 
 async function png({ width = 20, height = 10, red = 255 } = {}) {
   return sharp({
@@ -56,7 +59,7 @@ describe('global filesystem-backed Watermark source', () => {
     fs.mkdirSync(projectsRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createWatermarkRepository(db);
-    service = createWatermarkService({ repository, projectsRoot });
+    service = createWatermarkService({ repository, projectsRoot, ...processingConfigurationOf(db) });
   });
 
   afterEach(() => {
@@ -96,6 +99,16 @@ describe('global filesystem-backed Watermark source', () => {
     expect(app.locals.projectWatermarkProvisioner).toBeUndefined();
     expect(app.locals.projectWatermarkProvisioning).toBeUndefined();
     expect(app.locals.projectService.listScanEligibleProjects()).toEqual([]);
+  });
+
+  it('records scanned sources once another process that writes the database is done', async () => {
+    const source = {
+      displayName: 'Mark', storageKey: 'watermarks/mark.png', sha256: 'a'.repeat(64), width: 20, height: 10, relativePath: 'mark.png',
+    };
+    const scan = () => repository.reconcileSources([source], '2026-01-01T00:00:00.000Z');
+    expect(await duringCompetingWrite(db.name, scan)).toMatchObject({ value: { added: 1, total: 1 }, waited: true });
+    expect(db.prepare('SELECT source_relative_path AS file, source_present AS present FROM watermarks').all())
+      .toEqual([{ file: 'mark.png', present: 1 }]);
   });
 
   it('runs and clearly reports the initial startup scan', async () => {
@@ -202,7 +215,7 @@ describe('global filesystem-backed Watermark source', () => {
       failed: 1,
       errors: [{ relativePath: 'broken.png', code: 'INVALID_WATERMARK_PNG' }],
     });
-    expect(service.listWatermarks().map((watermark) => watermark.relativePath)).toEqual(['good-a.png', 'good-b.png']);
+    expect((await service.listWatermarks()).map((watermark) => watermark.relativePath)).toEqual(['good-a.png', 'good-b.png']);
   });
 
   it('marks a malformed indexed source unavailable, then restores its existing identity after a valid rescan', async () => {
@@ -210,7 +223,7 @@ describe('global filesystem-backed Watermark source', () => {
     const sourcePath = path.join(watermarkRoot, 'recoverable.png');
     fs.writeFileSync(sourcePath, await png({ width: 13, height: 8 }));
     await service.scanWatermarks();
-    const id = service.listWatermarks()[0].id;
+    const id = (await service.listWatermarks())[0].id;
 
     fs.writeFileSync(sourcePath, 'not a PNG');
     await expect(service.scanWatermarks()).resolves.toEqual({
@@ -235,7 +248,7 @@ describe('global filesystem-backed Watermark source', () => {
     const racedPath = path.join(watermarkRoot, 'raced.png');
     fs.writeFileSync(racedPath, await png({ width: 12, height: 6 }));
     await service.scanWatermarks();
-    const racedId = service.listWatermarks()[0].id;
+    const racedId = (await service.listWatermarks())[0].id;
     fs.writeFileSync(path.join(watermarkRoot, 'fresh.png'), await png({ width: 14, height: 7 }));
 
     const originalReadFileSync = fs.readFileSync;
@@ -258,7 +271,7 @@ describe('global filesystem-backed Watermark source', () => {
     }
 
     expect(repository.findById(racedId)).toMatchObject({ source_present: 1 });
-    expect(service.listWatermarks().map((watermark) => watermark.relativePath)).toEqual(['fresh.png', 'raced.png']);
+    expect((await service.listWatermarks()).map((watermark) => watermark.relativePath)).toEqual(['fresh.png', 'raced.png']);
     expect(service.resolveForProcessing(racedId).watermark).toMatchObject({ id: racedId });
   });
 
@@ -277,7 +290,7 @@ describe('global filesystem-backed Watermark source', () => {
     await expect(service.scanWatermarks()).resolves.toEqual({
       added: 2, updated: 0, restored: 0, removed: 0, total: 2, failed: 0,
     });
-    const first = service.listWatermarks();
+    const first = await service.listWatermarks();
     expect(first).toEqual([
       { id: expect.any(Number), filename: 'Alpha.png', relativePath: 'Alpha.png', width: 20, height: 10 },
       { id: expect.any(Number), filename: 'zeta.PNG', relativePath: 'nested/zeta.PNG', width: 11, height: 7 },
@@ -285,7 +298,7 @@ describe('global filesystem-backed Watermark source', () => {
     const alphaId = first[0].id;
     const nestedId = first[1].id;
     const projectId = Number(db.prepare(
-      "INSERT INTO projects (title, slug, status) VALUES ('Global Watermark Project', 'global-watermark-project', 'tbd')"
+      "INSERT INTO projects (title, slug, status, project_type) VALUES ('Global Watermark Project', 'global-watermark-project', 'tbd', 'images')"
     ).run().lastInsertRowid);
     const generatedAssetId = Number(db.prepare(
       "INSERT INTO assets (project_id, relative_path, filename, generated_watermark_id) VALUES (?, 'Final/generated.png', 'generated.png', ?)"
@@ -294,19 +307,19 @@ describe('global filesystem-backed Watermark source', () => {
     await expect(service.scanWatermarks()).resolves.toEqual({
       added: 0, updated: 0, restored: 0, removed: 0, total: 2, failed: 0,
     });
-    expect(service.listWatermarks().map(({ id }) => id)).toEqual([alphaId, nestedId]);
+    expect((await service.listWatermarks()).map(({ id }) => id)).toEqual([alphaId, nestedId]);
 
     fs.writeFileSync(alphaPath, await png({ width: 31, height: 17, red: 30 }));
     await expect(service.scanWatermarks()).resolves.toEqual({
       added: 0, updated: 1, restored: 0, removed: 0, total: 2, failed: 0,
     });
-    expect(service.getWatermark(alphaId)).toMatchObject({ id: alphaId, width: 31, height: 17 });
+    expect(await service.getWatermark(alphaId)).toMatchObject({ id: alphaId, width: 31, height: 17 });
 
     fs.rmSync(nestedPath);
     await expect(service.scanWatermarks()).resolves.toEqual({
       added: 0, updated: 0, restored: 0, removed: 1, total: 1, failed: 0,
     });
-    expect(service.listWatermarks().map(({ id }) => id)).toEqual([alphaId]);
+    expect((await service.listWatermarks()).map(({ id }) => id)).toEqual([alphaId]);
     expect(repository.findById(nestedId)).toMatchObject({ source_present: 0, source_relative_path: 'nested/zeta.PNG' });
     expect(db.prepare('SELECT generated_watermark_id FROM assets WHERE id = ?').get(generatedAssetId))
       .toEqual({ generated_watermark_id: nestedId });
@@ -315,12 +328,12 @@ describe('global filesystem-backed Watermark source', () => {
     await expect(service.scanWatermarks()).resolves.toEqual({
       added: 0, updated: 0, restored: 1, removed: 0, total: 2, failed: 0,
     });
-    expect(service.getWatermark(nestedId)).toMatchObject({ id: nestedId, relativePath: 'nested/zeta.PNG' });
+    expect(await service.getWatermark(nestedId)).toMatchObject({ id: nestedId, relativePath: 'nested/zeta.PNG' });
 
     fs.renameSync(alphaPath, path.join(watermarkRoot, 'renamed.png'));
     const renamed = await service.scanWatermarks();
     expect(renamed).toEqual({ added: 1, updated: 0, restored: 0, removed: 1, total: 2, failed: 0 });
-    const renamedCandidate = service.listWatermarks().find(({ relativePath }) => relativePath === 'renamed.png');
+    const renamedCandidate = (await service.listWatermarks()).find(({ relativePath }) => relativePath === 'renamed.png');
     expect(renamedCandidate.id).not.toBe(alphaId);
     expect(repository.findById(alphaId)).toMatchObject({ source_present: 0, source_relative_path: 'Alpha.png' });
   });
@@ -330,7 +343,7 @@ describe('global filesystem-backed Watermark source', () => {
     const sourcePath = path.join(watermarkRoot, 'trusted.png');
     fs.writeFileSync(sourcePath, await png());
     await service.scanWatermarks();
-    const id = service.listWatermarks()[0].id;
+    const id = (await service.listWatermarks())[0].id;
 
     fs.writeFileSync(sourcePath, await png({ width: 99, height: 4 }));
     expect(() => service.resolveForProcessing(id)).toThrowError(expect.objectContaining({
@@ -347,7 +360,7 @@ describe('global filesystem-backed Watermark source', () => {
     const sourcePath = path.join(watermarkRoot, 'brand', 'logo.png');
     fs.writeFileSync(sourcePath, await png());
     await service.scanWatermarks();
-    const id = service.listWatermarks()[0].id;
+    const id = (await service.listWatermarks())[0].id;
     const digest = repository.findById(id).sha256;
 
     // The worker reads the file as it is now; the digest stays Scan's.
@@ -383,7 +396,7 @@ describe('global filesystem-backed Watermark source', () => {
     const bytes = await png({ width: 9, height: 6 });
     fs.writeFileSync(path.join(watermarkRoot, 'http.png'), bytes);
     const watermarkDefaultService = createWatermarkDefaultService({
-      appMetaRepository: createAppMetaRepository(db),
+      ...processingConfigurationOf(db),
       watermarkService: service,
     });
     const router = createProcessingRouter({
@@ -437,7 +450,7 @@ describe('global filesystem-backed Watermark source', () => {
     fs.writeFileSync(sourcePath, await png({ width: 12, height: 4 }));
     const router = createProcessingRouter({
       watermarkService: service,
-      watermarkDefaultService: createWatermarkDefaultService({ appMetaRepository: createAppMetaRepository(db), watermarkService: service }),
+      watermarkDefaultService: createWatermarkDefaultService({ ...processingConfigurationOf(db), watermarkService: service }),
       watermarkScaleMapService: { getScaleMap: () => ({ definition: {} }), replaceScaleMap: (definition) => ({ definition }) },
       processingPresetService: { listPresets: () => [] },
     });
@@ -445,7 +458,7 @@ describe('global filesystem-backed Watermark source', () => {
     app.use(express.json());
     app.use(router);
     await request(app).post('/processing/watermarks/scan').expect(200);
-    const { id } = service.listWatermarks()[0];
+    const { id } = (await service.listWatermarks())[0];
     await request(app).post('/processing/watermarks/default').send({ watermarkId: id }).expect(200);
     const original = await request(app).get(`/processing/watermarks/${id}/image`).expect(200);
     const digest = repository.findById(id).sha256;

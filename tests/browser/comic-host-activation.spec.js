@@ -9,7 +9,7 @@ import { build } from 'vite';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { createProjectRepository } from '../../src/data/project-repository.js';
 import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';

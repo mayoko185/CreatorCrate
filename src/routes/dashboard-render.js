@@ -1,6 +1,6 @@
 import { NSFW_TAG_NAME } from '../services/nsfw-filter-settings-service.js';
 import { isProjectArchived } from '../services/project-state.js';
-import { buildNewProjectFormModel, buildProjectEditDialogFormModel } from './project-create-form.js';
+import { buildNewProjectFormModel, buildProjectEditDialogFormModel, readProjectFormSources } from './project-create-form.js';
 import {
   buildCreateReleaseFormModel,
   getReleasePlatformChoices,
@@ -221,11 +221,9 @@ export function parseRetainedReleaseIds(value) {
   return [...new Set(ids)];
 }
 
-export function renderDashboardPage(req, res, next, {
+export async function renderDashboardPage(req, res, next, {
   appName,
   workflowQueryService,
-  pageDefaultsService,
-  tagService,
   projectService,
   status = 200,
   projectCreateDialogOpen = false,
@@ -235,21 +233,18 @@ export function renderDashboardPage(req, res, next, {
   retainedReleaseIds = [],
 } = {}) {
   try {
-    const effectivePageDefaultsService = pageDefaultsService || req.app?.locals?.pageDefaultsService;
-    if (!effectivePageDefaultsService) {
-      throw new Error('Dashboard requires a pageDefaultsService.');
-    }
     if (!projectService) {
       throw new Error('Dashboard requires a projectService.');
     }
     const dashboard = retainedReleaseIds.length
-      ? workflowQueryService.getDashboardData({ retainedReleaseIds })
-      : workflowQueryService.getDashboardData();
+      ? await workflowQueryService.getDashboardData({ retainedReleaseIds })
+      : await workflowQueryService.getDashboardData();
     const { today } = dashboard;
     const nsfwFilterEnabled = getNsfwFilterSettingsService(req).isEnabled();
+    const formSources = await readProjectFormSources(req);
     const optionPresentation = buildProjectOptionPresentation({
-      status: effectivePageDefaultsService.getOptionCatalogue('new_project', 'status'),
-      projectType: effectivePageDefaultsService.getOptionCatalogue('projects', 'projectType')
+      status: formSources.pageDefaultsService.getOptionCatalogue('new_project', 'status'),
+      projectType: formSources.pageDefaultsService.getOptionCatalogue('projects', 'projectType')
         .filter(({ value }) => value !== 'all'),
     });
     const statusOptions = [...optionPresentation.statusByValue.values()]
@@ -303,22 +298,14 @@ export function renderDashboardPage(req, res, next, {
     const projectTable = dashboard.projectTable;
     const projectRows = projectTable.rows.map(presentProject);
 
-    const dashboardProjectCreateForm = projectCreateForm || buildNewProjectFormModel({
-      tagService: tagService || req.app?.locals?.tagService,
-      pageDefaultsService: effectivePageDefaultsService,
-    });
-
     res.status(status).render('index.njk', {
       appName,
       nsfwFilterEnabled,
       projectCreateDialogOpen: Boolean(projectCreateDialogOpen),
-      projectCreateForm: dashboardProjectCreateForm,
-      projectEditForm: buildProjectEditDialogFormModel({
-        tags: dashboardProjectCreateForm.tags,
-        pageDefaultsService: effectivePageDefaultsService,
-      }),
+      projectCreateForm: projectCreateForm || buildNewProjectFormModel(formSources),
+      projectEditForm: buildProjectEditDialogFormModel(formSources),
       releaseCreateDialogOpen: Boolean(releaseCreateDialogOpen),
-      releaseCreateForm: releaseCreateForm || buildCreateReleaseFormModel({ appName, projectService }),
+      releaseCreateForm: releaseCreateForm || await buildCreateReleaseFormModel({ appName, projectService }),
       releaseSignatureConfiguration: getReleaseSignatureConfiguration(req),
       platformChoices: getReleasePlatformChoices(req),
       dashboard: {

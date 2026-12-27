@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -68,10 +68,10 @@ test('New Chapter creates in place on Book Detail and keeps the rest of the page
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Host Book' });
-    const opened = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Open Chapter' });
-    app.locals.noteService.createNote({ chapterId: opened.id, title: 'Nested Page' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page', content: 'Preview body' });
+    const book = shelfOf(app).createBook({ title: 'Host Book' });
+    const opened = shelfOf(app).createChapter({ bookId: book.id, title: 'Open Chapter' });
+    pagesOf(app).createNote({ chapterId: opened.id, title: 'Nested Page' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page', content: 'Preview body' });
     await page.goto(`${origin}/notes/books/${book.id}`);
     const log = track(page, `/notes/books/${book.id}/chapters`, `/notes/books/${book.id}`);
     await markDocument(page);
@@ -94,8 +94,8 @@ test('New Chapter creates in place on Book Detail and keeps the rest of the page
     await expect(feedback).toContainText('Chapter “Fresh Chapter” created.');
     await expect(dialog).toBeHidden();
     await expect.poll(() => sidebarChapterTitles(page)).toEqual(['Open Chapter', 'Fresh Chapter']);
-    const created = app.locals.chapterService.listChapters(book.id).find(({ title }) => title === 'Fresh Chapter');
-    expect(app.locals.chapterService.listChapters(book.id)).toHaveLength(2);
+    const created = shelfOf(app).listChapters(book.id).find(({ title }) => title === 'Fresh Chapter');
+    expect(shelfOf(app).listChapters(book.id)).toHaveLength(2);
     expect(log.posts).toHaveLength(1);
     await expect(feedback.locator('[data-chapter-view]')).toHaveAttribute('href', `/notes/chapters/${created.id}`);
     await expect(newChapterTrigger(page)).toBeFocused();
@@ -120,7 +120,7 @@ test('New Chapter creates in place on Book Detail and keeps the rest of the page
 
 test('the Book order trigger appears once a new Chapter makes order changeable, and it works', async ({ page }) => {
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Trigger Book' });
+    const book = shelfOf(app).createBook({ title: 'Trigger Book' });
     await page.goto(`${origin}/notes/books/${book.id}`);
     const order = page.locator('[data-book-detail-toolbar] [data-dialog-open="book-order-dialog"]');
     await expect(order).toHaveCount(0);
@@ -141,7 +141,7 @@ test('the Book order trigger appears once a new Chapter makes order changeable, 
     await handles.first().focus();
     await page.keyboard.press('ArrowDown');
     expect((await saved).status()).toBe(200);
-    await expect.poll(() => app.locals.bookService.listBookContents(book.id).map(({ chapter }) => chapter.title))
+    await expect.poll(() => shelfOf(app).listBookContents(book.id).map(({ chapter }) => chapter.title))
       .toEqual(['Two', 'One']);
   });
 });
@@ -150,11 +150,11 @@ test('Edit Chapter saves in place and updates everything that names the Chapter'
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Edit Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Before' });
-    const other = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Other' });
-    app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page A' });
-    app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page B' });
+    const book = shelfOf(app).createBook({ title: 'Edit Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Before' });
+    const other = shelfOf(app).createChapter({ bookId: book.id, title: 'Other' });
+    pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page A' });
+    pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page B' });
     const hostPath = `/notes/chapters/${chapter.id}`;
     await page.goto(origin + hostPath);
     const log = track(page, hostPath, hostPath);
@@ -184,8 +184,8 @@ test('Edit Chapter saves in place and updates everything that names the Chapter'
     expect(log.posts).toHaveLength(1);
     expect(log.navigations).toEqual([]);
     expect(await documentKept(page)).toBe(true);
-    expect(app.locals.chapterService.getChapter(chapter.id)).toMatchObject({ title: 'After', book_id: book.id });
-    expect(app.locals.chapterService.listChapters(book.id).map(({ id }) => id)).toEqual([chapter.id, other.id]);
+    expect(shelfOf(app).getChapter(chapter.id)).toMatchObject({ title: 'After', book_id: book.id });
+    expect(shelfOf(app).listChapters(book.id).map(({ id }) => id)).toEqual([chapter.id, other.id]);
 
     // Reopening shows the saved title; an abandoned draft does not stick.
     await editChapterTrigger(page).click();
@@ -203,11 +203,11 @@ test('Edit Chapter saves in place and updates everything that names the Chapter'
 
 for (const config of [
   { name: 'New Chapter', dialogId: 'chapter-create-dialog', submit: 'Create', trigger: newChapterTrigger,
-    start: (app) => ({ host: `/notes/books/${app.locals.bookService.createBook({ title: 'V Book' }).id}` }) },
+    start: (app) => ({ host: `/notes/books/${shelfOf(app).createBook({ title: 'V Book' }).id}` }) },
   { name: 'Edit Chapter', dialogId: 'chapter-edit-dialog', submit: 'Save', trigger: editChapterTrigger,
     start: (app) => {
-      const book = app.locals.bookService.createBook({ title: 'V Book' });
-      return { host: `/notes/chapters/${app.locals.chapterService.createChapter({ bookId: book.id, title: 'V Chapter' }).id}` };
+      const book = shelfOf(app).createBook({ title: 'V Book' });
+      return { host: `/notes/chapters/${shelfOf(app).createChapter({ bookId: book.id, title: 'V Chapter' }).id}` };
     } },
 ]) {
   test(`${config.name} keeps validation and every dismissal local`, async ({ page }) => {
@@ -287,7 +287,7 @@ for (const config of [
 
 test('a failed refresh after a confirmed create keeps the result and retries with GET only', async ({ page }) => {
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Retry Book' });
+    const book = shelfOf(app).createBook({ title: 'Retry Book' });
     const hostPath = `/notes/books/${book.id}`;
     await page.goto(origin + hostPath);
     const log = track(page, `${hostPath}/chapters`, hostPath);
@@ -304,7 +304,7 @@ test('a failed refresh after a confirmed create keeps the result and retries wit
     await expect(retry).toBeVisible();
     await expect(feedback).toContainText('Chapter “Retry Chapter” created.');
     await expect(feedback).toContainText('could not refresh');
-    const [created] = app.locals.chapterService.listChapters(book.id);
+    const [created] = shelfOf(app).listChapters(book.id);
     await expect(feedback.locator('[data-chapter-view]')).toHaveAttribute('href', `/notes/chapters/${created.id}`);
     await expect(page.locator('.notes-page-detail-sidebar .notes-book-nav-chapter-title')).toHaveCount(0);
 
@@ -316,15 +316,15 @@ test('a failed refresh after a confirmed create keeps the result and retries wit
     await expect(newChapterTrigger(page)).toBeFocused();
     expect(log.posts).toHaveLength(1);
     expect(log.gets).toHaveLength(2);
-    expect(app.locals.chapterService.listChapters(book.id)).toHaveLength(1);
+    expect(shelfOf(app).listChapters(book.id)).toHaveLength(1);
     expect(log.navigations).toEqual([]);
   });
 });
 
 test('a failed refresh after a confirmed edit still shows the saved title', async ({ page }) => {
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Retry Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Old' });
+    const book = shelfOf(app).createBook({ title: 'Retry Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Old' });
     const hostPath = `/notes/chapters/${chapter.id}`;
     await page.goto(origin + hostPath);
     const log = track(page, hostPath, hostPath);
@@ -373,9 +373,9 @@ test('refusals and uncertain outcomes stay in the dialog and report only what is
     const submit = (dialog) => dialog.getByRole('button', { name: 'Create', exact: true }).click();
 
     // What the server refused is reported as such, and the dialog stays usable.
-    const gone = app.locals.bookService.createBook({ title: 'Failure Book' });
+    const gone = shelfOf(app).createBook({ title: 'Failure Book' });
     const refused = await open(gone);
-    app.locals.bookService.deleteBook(gone.id);
+    shelfOf(app).deleteBook(gone.id);
     await submit(refused.dialog);
     const summary = refused.dialog.locator('[data-dialog-error]');
     await expect(summary).toContainText('This Book is no longer available.');
@@ -396,7 +396,7 @@ test('refusals and uncertain outcomes stay in the dialog and report only what is
       (route) => route.fulfill({ status: 500, contentType: 'text/html', body: '<html>SQLITE secret</html>' }),
       (route) => route.fulfill({ status: 200, contentType: 'application/json', body: '{"status":' }),
     ]) {
-      const book = app.locals.bookService.createBook({ title: 'Unknown Book' });
+      const book = shelfOf(app).createBook({ title: 'Unknown Book' });
       const { dialog, log, postPath } = await open(book);
       await page.route((url) => url.pathname === postPath, handler);
       await submit(dialog);
@@ -415,8 +415,8 @@ test('refusals and uncertain outcomes stay in the dialog and report only what is
 
 test('a deleted Chapter is reported in place and a stale refresh cannot overwrite a newer save', async ({ page }) => {
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Stale Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First' });
+    const book = shelfOf(app).createBook({ title: 'Stale Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'First' });
     const hostPath = `/notes/chapters/${chapter.id}`;
     await page.goto(origin + hostPath);
     const dialog = page.locator('#chapter-edit-dialog');
@@ -448,7 +448,7 @@ test('a deleted Chapter is reported in place and a stale refresh cannot overwrit
     await expect(page.locator('.notes-chapter-detail-sidebar .notes-book-nav-chapter-title')).toHaveText(['Third']);
     await page.unrouteAll();
 
-    app.locals.chapterService.deleteChapter(chapter.id);
+    shelfOf(app).deleteChapter(chapter.id);
     await editChapterTrigger(page).click();
     await expect(dialog.locator('[name="title"]')).toHaveValue('Third');
     await dialog.locator('[name="title"]').fill('Gone');
@@ -461,8 +461,8 @@ test('a deleted Chapter is reported in place and a stale refresh cannot overwrit
 
 test('direct URLs stay native and redirect as before', async ({ page }) => {
   await withNotesApp(async (origin, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Direct Chapter' });
+    const book = shelfOf(app).createBook({ title: 'Direct Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Direct Chapter' });
 
     await page.goto(`${origin}/notes/books/${book.id}/chapters/new`);
     const create = page.locator('#chapter-create-dialog');

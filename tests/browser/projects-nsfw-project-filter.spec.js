@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // WP10a F1: the enhanced Projects NSFW toggle refreshes the list it shows.
 // The legacy Filter form holds a single Project, so the refresh must come
@@ -218,8 +219,8 @@ test.describe('Projects NSFW toggle keeps the multi-Project restriction', () => 
       await waitForEnhancement(page);
       await expectListing(page, [matchA, matchB]);
     }, {
-      extra: ({ app }) => {
-        const tag = app.locals.tagService.createTag({ name: 'F1 Needle Tag' });
+      extra: ({ app, db }) => {
+        const tag = catalogueRecords(db).createTag({ name: 'F1 Needle Tag' });
         const make = (title, status, projectType, tagIds) => app.locals.projectService
           .create({ title, status, projectType }, { tagIds }).id;
         const matchA = make('Needle A', 'planned', 'comic', [tag.id]);

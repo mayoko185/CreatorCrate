@@ -6,8 +6,8 @@ import sharp from 'sharp';
 import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 const DIALOG = '#asset-video-preview-dialog';
 
@@ -97,7 +97,7 @@ async function openFixture(page) {
     const portrait = byName('portrait.webm');
     const image = byName('still.png');
     expect(landscape.mime_type).toBe('video/webm');
-    const release = createReleaseService({ db }).createReleaseWithSelectedAssets(
+    const release = releaseRecords(db).create(
       project.id,
       { title: 'Video Preview Browser Release' },
       [landscape.id, portrait.id],

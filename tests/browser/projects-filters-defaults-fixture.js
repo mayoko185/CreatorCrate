@@ -7,6 +7,8 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 /*
  * WP10b — shared isolated fixture for the Projects Filters & Defaults
@@ -51,14 +53,14 @@ export function createProjectsFixture(label) {
   let tagCount = 0;
   function tag(name) {
     tagCount += 1;
-    const created = state.app.locals.tagService.createTag({ name: `${name} ${tagCount}` });
+    const created = catalogueRecords(state.db).createTag({ name: `${name} ${tagCount}` });
     return { id: created.id, name: `${name} ${tagCount}` };
   }
 
   function project(title, { status = 'planned', projectType = 'images', tags = [], archived = false } = {}) {
     count += 1;
     const created = state.app.locals.projectService.create({ title: `${title} ${count}`, status, projectType });
-    if (tags.length > 0) state.app.locals.projectTagService.replaceProjectTags(created.id, tags.map((entry) => entry.id));
+    if (tags.length > 0) catalogueRecords(state.db).replaceProjectTags(created.id, tags.map((entry) => entry.id));
     if (archived) {
       state.db.prepare("UPDATE projects SET archived_at = CURRENT_TIMESTAMP, status = 'archived' WHERE id = ?")
         .run(created.id);
@@ -70,7 +72,7 @@ export function createProjectsFixture(label) {
   function isolate() {
     state.db.prepare("UPDATE projects SET archived_at = CURRENT_TIMESTAMP, status = 'archived' WHERE archived_at IS NULL").run();
     state.db.prepare('DELETE FROM project_tags').run();
-    state.app.locals.nsfwFilterSettingsService.setEnabled(false);
+    catalogueRecords(state.db).setNsfwFilter(false);
     clearProjectsDefaults();
   }
 
@@ -98,7 +100,7 @@ export function createProjectsFixture(label) {
   }
 
   function generation() {
-    return state.app.locals.pageDefaultsService.getMutationGeneration('projects');
+    return pageDefaultsOf(state.db).getMutationGeneration('projects');
   }
 
   return {

@@ -14,11 +14,16 @@
  *
  * A non-null `authConfig` selects the enabled mode, with the test operator.
  * Explicit `nativeAuthority`, `nativeConnection` and `nativeAuthEnabled`
- * options are passed on unchanged.
+ * options are passed on unchanged. With `notifications` the application's own
+ * notification work is served by a real Core as well, and with `observations`
+ * what it logs and its health page.
  */
 import crypto from 'node:crypto';
 import { createApp as createProductionApp } from '../../src/app.js';
 import { createApplicationContext as createProductionContext } from '../../src/app-context.js';
+import { applicationLogsOf } from './application-logs.js';
+import { bookRecords } from './book-records.js';
+import { noteRecords } from './note-records.js';
 import { installationAuthentication, TEST_PASSWORD, TEST_USERNAME } from './native-authentication-double.js';
 
 export { ASSET_MODES, resolveAssetMode } from '../../src/app.js';
@@ -31,14 +36,26 @@ const VISITOR = 'test-browser-visitor';
 // its authority, so a graph rebuilt from the same options keeps doing so.
 const browsing = new WeakMap();
 const transitionsOf = new WeakMap();
+const databases = new WeakMap();
 
-function compose({ authentication, ...opts }, database) {
+/** The Books and Chapters stored in the database of `app` (book-records.js). */
+export const shelfOf = (app) => bookRecords(databases.get(app));
+/** The records of its log (application-logs.js). */
+export const logsOf = (app) => applicationLogsOf(databases.get(app));
+/** The Pages stored there (note-records.js). */
+export const pagesOf = (app) => noteRecords(databases.get(app));
+
+function compose({
+  authentication, notifications, observations, ...opts
+}, database) {
   if (opts.nativeAuthority) return opts;
   const installation = authentication ?? installationAuthentication(crypto.randomUUID());
   installation.establish({ enabled: Boolean(opts.authConfig) });
   const composed = {
     authSettings: opts.authConfig ?? AUTH_SETTINGS,
-    ...installation.composition({ database, now: opts.creationOperationNow, connection: opts.nativeConnection }),
+    ...installation.composition({
+      database, now: opts.creationOperationNow, connection: opts.nativeConnection, notifications, observations,
+    }),
     ...opts,
   };
   if (!authentication && !opts.authConfig) browsing.set(composed.nativeAuthority, installation);
@@ -69,7 +86,9 @@ function asBrowser(app, installation) {
 
 export function createApp(base, options = {}) {
   const opts = compose(options, () => base.db);
-  return asBrowser(createProductionApp(base, opts), browsing.get(opts.nativeAuthority));
+  const app = asBrowser(createProductionApp(base, opts), browsing.get(opts.nativeAuthority));
+  databases.set(app, base.db);
+  return app;
 }
 
 export function createApplicationContext({ appOpts = {}, ...base }, initialDb, appFactory = createApp) {

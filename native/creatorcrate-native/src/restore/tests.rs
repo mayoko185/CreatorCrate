@@ -759,6 +759,76 @@ fn invalid_and_unsupported_selections_are_refused_before_staging() {
     fx.finish();
 }
 
+/// What the session observed of a Backup never decides about its Restore: a
+/// corrupted Backup is refused by the preparation's own complete validation
+/// whether nothing, a stale success or even a forged success is recorded for
+/// it, and one nobody verified is restored.
+#[test]
+fn a_restore_validates_for_itself_whatever_was_observed() {
+    let fx = Fixture::new();
+    let managed = fx.composition.backups().unwrap();
+    managed.attach_observations(fx.engine.resources()).unwrap();
+    let listed = |name: &str| {
+        let request = json!({ "filename": name });
+        let read = crate::backup::read(Arc::clone(managed), "backup_inspect", request.as_object().unwrap()).unwrap();
+        let id = fx.reads.submit_backup(crate::backup::READ_FAILED, read).unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match fx.reads.query(id).unwrap() {
+                crate::reads::View::Pending => assert!(Instant::now() < deadline),
+                crate::reads::View::Completed(value) => {
+                    fx.reads.release(id).unwrap();
+                    return value["verification"]["status"].as_str().unwrap().to_owned();
+                }
+                crate::reads::View::Failed(code, message) => panic!("{code} {message}"),
+            }
+        }
+    };
+    let refused = |name: &str| {
+        let prepared = prepare(&fx, name);
+        assert_eq!(prepared["outcome"], "invalid", "{prepared}");
+        assert!(!prepared["errors"].as_array().unwrap().is_empty(), "{prepared}");
+        assert!(fx.restore_directories().is_empty());
+    };
+    let verify = |name: &str| run(&fx, json!({ "operation": "verify", "filename": name }));
+    let corrupt = |path: &Path| {
+        let mut bytes = fs::read(path).unwrap();
+        let from = bytes.len() / 4;
+        bytes[from..3 * from].fill(0xFF);
+        fs::write(path, bytes).unwrap();
+    };
+
+    // Nothing recorded.
+    let bad = fx.derived("creatorcrate-2026-01-01T000000Z.sqlite", |_| {});
+    let path = fx.backups().join(&bad);
+    let good = fs::read(&path).unwrap();
+    corrupt(&path);
+    assert_eq!(listed(&bad), "unverified");
+    refused(&bad);
+    // Verified, then corrupted.
+    fs::write(&path, good).unwrap();
+    assert_eq!(verify(&bad)["outcome"], "verified");
+    corrupt(&path);
+    refused(&bad);
+    // Recorded as verified although its content is corrupt.
+    managed.record_verified(&bad);
+    assert_eq!(listed(&bad), "verified");
+    refused(&bad);
+    assert_eq!(verify(&bad)["outcome"], "failed");
+    refused(&bad);
+
+    // Nobody verified this one; installing it forgets everything.
+    let backup = fx.backup();
+    assert_eq!(listed(&backup), "unverified");
+    let token = prepare(&fx, &backup)["token"].as_str().unwrap().to_owned();
+    assert_eq!(listed(&bad), "failed", "a preparation changes no observation");
+    assert_eq!(install(&fx, &token)["outcome"], "installed");
+    managed.record_verified(&backup);
+    assert_eq!(settle(&fx, &token)["outcome"], "settled");
+    assert_eq!((listed(&bad), listed(&backup)), ("unverified".to_owned(), "unverified".to_owned()));
+    fx.finish();
+}
+
 /// Preparation is private: the live installation keeps serving and taking
 /// Backups while a preparation is held; one preparation at a time;
 /// installation and settlement require its token.

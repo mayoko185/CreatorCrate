@@ -1,12 +1,8 @@
 import crypto from 'node:crypto';
-import {
-  computeDestinationIdentity,
-  MATERIALIZATION_CANDIDATE_LIMIT,
-  TIME_CRITICAL_CANDIDATE_LIMIT,
-} from './release-notification-service.js';
-import { RELEASE_NOTIFICATION_CHANNELS } from './release-notification-settings-service.js';
-import { recentResultFromOutcome } from './release-notification-recent-result-service.js';
+import { effectiveTimeZone } from '../util/date.js';
+import { RELEASE_NOTIFICATION_CHANNELS } from './release-notification-channels.js';
 import { createReleaseNotificationLane, ReleaseNotificationLanePausedError } from './release-notification-lane.js';
+import { computeDestinationIdentity } from './release-notification-transports/destination.js';
 import { createSmtpSender, normalizeSmtpConfig, SMTP_DEFAULT_PORTS } from './release-notification-transports/smtp.js';
 import { createNtfySender } from './release-notification-transports/ntfy.js';
 import { createGotifySender } from './release-notification-transports/gotify.js';
@@ -14,22 +10,10 @@ import { createWebhookSender } from './release-notification-transports/webhook.j
 import { createTestNotificationPayload } from './release-notification-transports/shared.js';
 
 /**
- * Claims per channel per scheduler cycle (one claim wave). A channel is only
- * claimed for when its lane is idle, so this also bounds each lane's backlog.
- * Five sends at the transports' worst-case timeouts stay well inside WP1's
- * 5-minute lease. It also bounds the candidate page a wave is claimed from;
- * a full page that claimed or cleared rows may have more due work behind it,
- * so the runtime asks the scheduler for a prompt continuation (after that
- * lane drains) instead of leaving the work until the next minute.
- */
-export const CLAIM_LIMIT_PER_CHANNEL = 5;
-
-/**
- * Time-critical pages one cycle may run while each full page reports that
- * unhandled priority work remains. With the WP1 page size this bounds one
- * cycle to TIME_CRITICAL_PAGES_PER_CYCLE x TIME_CRITICAL_CANDIDATE_LIMIT
- * priority materializations; backlog beyond it is reported so the scheduler
- * runs a short-delay continuation instead of waiting a full minute.
+ * Pages of notices that will not wait one cycle may make while each reports
+ * that more remain. It bounds one cycle's work; a backlog beyond it is reported
+ * so the scheduler runs a short-delay continuation instead of waiting a full
+ * minute.
  */
 export const TIME_CRITICAL_PAGES_PER_CYCLE = 5;
 
@@ -40,26 +24,9 @@ const DEFAULT_SENDER_FACTORIES = Object.freeze({
   webhook: createWebhookSender,
 });
 
-/** Returned to Settings when a test cannot be admitted (shutdown or restore underway). */
-const PAUSED_TEST_RESULT = Object.freeze({ outcome: 'transient_failure', failureCode: 'unexpected_error' });
 const UNEXPECTED_SEND_RESULT = Object.freeze({ outcome: 'transient_failure', failureCode: 'unexpected_error' });
-
-/**
- * Release link for a release id from the configured external base URL, or a
- * builder that always yields null. Request headers are never consulted.
- */
-export function createReleaseUrlBuilder(baseUrl) {
-  if (typeof baseUrl !== 'string' || baseUrl === '') return () => null;
-  const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-  return (releaseId) => (Number.isSafeInteger(releaseId) && releaseId > 0
-    ? new URL(`releases/${releaseId}`, base).href
-    : null);
-}
-
-/** The process-local timezone WP1 schedules releases in. */
-export function effectiveTimeZone() {
-  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
-}
+/** Returned to Settings when a test cannot be admitted (shutdown or restore underway). */
+const PAUSED_TEST_RESULT = Object.freeze({ ...UNEXPECTED_SEND_RESULT, sent: false });
 
 function safeOrigin(value) {
   if (typeof value !== 'string') return null;
@@ -87,31 +54,35 @@ function normalizeOutcome(result) {
 
 /**
  * Process-wide release-notification runtime: turns deployment transport
- * configuration into WP2 senders, sanitized Settings status, and WP1
- * destination identities; owns the four fixed per-channel lanes; runs
- * scheduled delivery cycles and Send Test through those lanes; and takes part
- * in shutdown and live-restore pauses.
+ * configuration into senders, sanitized Settings status, and destination
+ * identities; owns the four fixed per-channel lanes; runs scheduled delivery
+ * cycles and Send Test through those lanes; and takes part in shutdown and
+ * live-restore pauses.
  *
- * Database-bound collaborators (the WP1 core and the recent-result service)
- * are never cached: `getServices()` resolves them from the currently active
- * application graph at the start of each unit of work, and restore drains
- * every started unit before that graph is replaced.
+ * It decides nothing about notifications. What is due, claimed, stale or to be
+ * tried again is CreatorCrate Core's, asked through `client`
+ * (src/native/notification-client.js); this process only sends. Nothing is held
+ * in Core while it does.
+ *
+ * Every cycle and claim belongs to the database generation Core told it, and
+ * Core refuses it in another. A pause closes admission and waits for everything
+ * already begun, sends and requests to Core alike, so a Restore never replaces
+ * the database under any of it.
+ *
+ * @param {object} deps
+ * @param {object} [deps.transportConfig]
+ * @param {object|null} [deps.client] - without one, only the channels' status
+ *   and tests are served
  */
 export function createReleaseNotificationRuntime({
   transportConfig = {},
-  getServices,
+  client = null,
   applicationLogger = null,
   now = () => new Date(),
   generateId = crypto.randomUUID,
   senderFactories = DEFAULT_SENDER_FACTORIES,
-  claimLimitPerChannel = CLAIM_LIMIT_PER_CHANNEL,
-  materializationLimit = MATERIALIZATION_CANDIDATE_LIMIT,
-  timeCriticalLimit = TIME_CRITICAL_CANDIDATE_LIMIT,
   timeCriticalPagesPerCycle = TIME_CRITICAL_PAGES_PER_CYCLE,
 } = {}) {
-  if (typeof getServices !== 'function') {
-    throw new Error('createReleaseNotificationRuntime requires a getServices dependency.');
-  }
   if (!Number.isSafeInteger(timeCriticalPagesPerCycle) || timeCriticalPagesPerCycle < 1) {
     throw new Error('Release notification time-critical page budget must be a positive safe integer.');
   }
@@ -121,6 +92,7 @@ export function createReleaseNotificationRuntime({
     gotify: transportConfig?.gotify ?? {},
     webhook: transportConfig?.webhook ?? {},
   };
+  const baseUrl = transportConfig?.baseUrl ?? null;
   const lanes = Object.fromEntries(RELEASE_NOTIFICATION_CHANNELS.map((channel) => [
     channel, createReleaseNotificationLane(),
   ]));
@@ -136,21 +108,48 @@ export function createReleaseNotificationRuntime({
   let emailSenderRecipient;
   let pauseCount = 0;
   let stopped = false;
-  // Process-local continuation of the bounded materialization sweep: the last
-  // release id inspected, or 0 to start (again) from the first release. It is
-  // only a position, so a restart or restore that resets or outdates it merely
-  // restarts or shortens one sweep. It advances only after its batch was
-  // fully processed, so a failed cycle retries the same batch. Short-lived
-  // phases never wait for it: each cycle first runs the time-critical pass.
-  let materializationCursor = 0;
+  // Continuation of the bounded sweep: the last release looked at, or 0 to
+  // start (again) from the first, in the database `generation`. It is only a
+  // position, so losing it merely restarts a sweep. It advances only after its
+  // page was fully processed. Short-lived phases never wait for it.
+  let sweep = { generation: null, after: 0 };
+  let undeliverable = 0;
+  // Everything begun that is not a lane's: cycles and tests.
+  const activities = new Set();
+  // Whether what is unsent for a destination that has changed was cancelled
+  // since the start, or since the last pause, which may have ended with another
+  // database.
+  let reconciled = false;
+
+  function track(activity) {
+    const running = activity();
+    activities.add(running);
+    const ended = () => { activities.delete(running); };
+    running.then(ended, ended);
+    return running;
+  }
+
+  const isIdle = () => activities.size === 0 && Object.values(lanes).every((lane) => lane.isIdle());
+
+  // An activity may give a lane work, and a lane's task may be what a cycle
+  // waits for, so both are awaited until neither has any.
+  async function waitForIdle() {
+    while (!isIdle()) {
+      // eslint-disable-next-line no-await-in-loop
+      await Promise.all([
+        ...Object.values(lanes).map((lane) => lane.waitForIdle()),
+        ...[...activities].map((activity) => activity.catch(() => {})),
+      ]);
+    }
+  }
 
   function smtpConfigFor(recipient) {
     return { ...config.smtp, to: recipient ?? null };
   }
 
-  function senderFor(channel, settings) {
+  function senderFor(channel, emailRecipient) {
     if (channel !== 'email') return fixedSenders[channel];
-    const recipient = settings?.emailRecipient ?? null;
+    const recipient = emailRecipient ?? null;
     if (!emailSender || emailSenderRecipient !== recipient) {
       emailSender = senderFactories.email(smtpConfigFor(recipient));
       emailSenderRecipient = recipient;
@@ -158,20 +157,20 @@ export function createReleaseNotificationRuntime({
     return emailSender;
   }
 
-  function readiness(channel, settings) {
+  function readiness(channel, emailRecipient) {
     try {
-      return senderFor(channel, settings).getReadiness();
+      return senderFor(channel, emailRecipient).getReadiness();
     } catch {
       return { ready: false, reason: 'not_configured', authConfigured: false };
     }
   }
 
-  function destinationInput(channel, settings) {
+  function destinationInput(channel, emailRecipient) {
     switch (channel) {
       case 'email': {
-        // WP2's normalization supplies the effective port (465/587 defaults),
-        // exactly what the sender itself will connect to.
-        const normalized = normalizeSmtpConfig(smtpConfigFor(settings?.emailRecipient));
+        // The transport's own normalization supplies the effective port
+        // (465/587 defaults), exactly what the sender will connect to.
+        const normalized = normalizeSmtpConfig(smtpConfigFor(emailRecipient));
         return normalized.reason ? null : {
           host: normalized.host, port: normalized.port, from: normalized.from, to: normalized.to,
         };
@@ -184,15 +183,15 @@ export function createReleaseNotificationRuntime({
   }
 
   /**
-   * channel -> opaque WP1 identity for every channel whose configuration is
-   * ready now. Unready channels are absent, which WP1 treats as a temporary
-   * pause of an established destination rather than a change.
+   * channel -> opaque identity for every channel whose configuration is ready
+   * now. Unready channels are absent, which Core treats as a temporary pause of
+   * an established destination rather than a change.
    */
-  function resolveDestinations(settings) {
+  function resolveDestinations(emailRecipient) {
     const destinations = {};
     for (const channel of RELEASE_NOTIFICATION_CHANNELS) {
-      if (!readiness(channel, settings).ready) continue;
-      const input = destinationInput(channel, settings);
+      if (!readiness(channel, emailRecipient).ready) continue;
+      const input = destinationInput(channel, emailRecipient);
       if (!input) continue;
       try {
         destinations[channel] = computeDestinationIdentity(channel, input);
@@ -249,116 +248,97 @@ export function createReleaseNotificationRuntime({
     }
   }
 
-  function readServices() {
-    const services = getServices();
-    const core = services?.releaseNotificationService;
-    if (!core || typeof core.getSettings !== 'function') return null;
-    return { core, recentResults: services.recentResultService ?? null };
+  // Told once for each number of them, not every minute.
+  function tellUndeliverable(count) {
+    if (count === undeliverable) return;
+    undeliverable = count;
+    if (count === 0) return;
+    log('warn', 'release_notifications.undeliverable', 'Release notifications are too large to be delivered and stay unsent.', { count });
   }
 
-  function recordRecentResult(recentResults, channel, entry) {
+  /** What Core is asked with: the configuration now, and which destinations are ready under it. */
+  async function readContext() {
+    const configuration = await client.configuration(effectiveTimeZone());
+    const { emailRecipient } = configuration;
+    return { ...configuration, baseUrl, destinations: resolveDestinations(emailRecipient) };
+  }
+
+  // Never after a send was authorized: nothing was sent for this claim, so it
+  // is given back instead of spending an attempt. Core leaves a newer claim of
+  // the delivery untouched, and its lease bounds recovery if this fails.
+  async function relinquish(generation, channel, claim) {
     try {
-      recentResults?.recordResult(channel, entry);
-    } catch {
-      log('warn', 'release_notifications.recent_result.failed', 'Recording a release notification result failed.', { channel });
+      await client.relinquish(generation, claim);
+    } catch (error) {
+      log('warn', 'release_notifications.relinquish.failed', 'Returning an unsent release notification claim failed.', {
+        channel, errorName: error?.name ?? 'Error',
+      });
     }
+    return 'relinquished';
   }
 
   /**
-   * One claimed delivery on its channel lane: final WP1 revalidation, then
-   * the WP2 send, then WP1 completion and the channel's recent result. There
-   * is no path to the sender that skips a successful revalidateClaim.
-   * Resolves to 'relinquished' when the claim was given back unsent because
-   * its established destination was unavailable or its lease had expired.
+   * One claimed delivery on its channel lane: Core's last check, then the send,
+   * then its completion and the channel's recent result, all for the database
+   * generation the claim was made in. There is no path to the sender that skips
+   * a successful check. Resolves to 'relinquished' when the claim was given
+   * back unsent.
    */
-  async function deliverClaim(claim) {
-    const services = readServices();
-    if (!services) return;
-    const { core, recentResults } = services;
-    const settings = core.getSettings();
-    const destinations = resolveDestinations(settings);
-    const check = core.revalidateClaim({ deliveryId: claim.deliveryId, claimToken: claim.claimToken, destinations });
-    if (!check.valid) {
-      // Nothing was sent: either the established destination is only
-      // temporarily unready, or the lease expired before final authorization.
-      // Give the claim back instead of spending an attempt, so the retry
-      // budget counts only real sends. The relinquish is token guarded, so a
-      // newer claim taken after expiry is left untouched. (A lease that
-      // expires after this point, with the send under way, stays a real
-      // attempt; so does an abandoned claim recovered by the claim path.)
-      if (check.code === 'destination_unavailable' || check.code === 'claim_expired') {
-        core.relinquishClaim({ deliveryId: claim.deliveryId, claimToken: claim.claimToken });
-        return 'relinquished';
+  async function deliverClaim(channel, claim, claimedIn) {
+    const { generation } = claimedIn;
+    let sender;
+    let payload;
+    try {
+      if (!isAdmitting()) return await relinquish(generation, channel, claim);
+      // Only the email destination depends on a stored preference, which may
+      // have changed since the claim.
+      const context = channel === 'email' ? await readContext() : claimedIn;
+      sender = senderFor(channel, context.emailRecipient);
+      if (!claim.inline) {
+        payload = await client.payload(generation, claim);
+        if (payload === null) return undefined;
       }
-      return;
+      const check = await client.check(generation, claim, context);
+      if (!check.valid) {
+        // Either the established destination is only temporarily unready, or
+        // the lease expired before the send was authorized.
+        const unsent = check.code === 'destination_unavailable' || check.code === 'claim_expired';
+        return unsent ? await relinquish(generation, channel, claim) : undefined;
+      }
+      payload ??= check.payload;
+    } catch (error) {
+      await relinquish(generation, channel, claim);
+      throw error;
     }
 
     let result;
     try {
-      result = normalizeOutcome(await senderFor(claim.channel, settings).send(claim.payload, { deliveryId: claim.deliveryId }));
+      result = normalizeOutcome(await sender.send(payload, { deliveryId: claim.delivery }));
     } catch {
       result = { ...UNEXPECTED_SEND_RESULT };
     }
-    const completion = core.completeDelivery({
-      deliveryId: claim.deliveryId,
-      claimToken: claim.claimToken,
-      outcome: result.outcome,
-      failureCode: result.failureCode ?? null,
-      retryAfterMs: result.retryAfterMs ?? null,
-    });
-    // The retry instant shown in Settings is WP1's persisted next attempt,
+    const completion = await client.complete(generation, claim, result);
+    // The retry instant shown in Settings is Core's persisted next attempt,
     // never the transport's raw Retry-After hint.
-    const delivery = completion?.applied ? completion.delivery : null;
-    recordRecentResult(recentResults, claim.channel, recentResultFromOutcome(result, {
-      kind: 'release',
-      at: now().toISOString(),
-      nextRetryAt: delivery?.state === 'pending' ? delivery.next_attempt_at : null,
-    }));
-  }
-
-  /**
-   * Establish the current destination identities with WP1 so stale unsent
-   * work for a changed destination is cancelled before delivery begins.
-   * Unready channels are omitted, preserving WP1's pause semantics.
-   */
-  function reconcile() {
     try {
-      const services = readServices();
-      if (!services) return null;
-      return services.core.reconcileDestinations({ destinations: resolveDestinations(services.core.getSettings()) });
+      await client.recordResult(generation, channel, result, completion.next_attempt_at);
     } catch (error) {
-      log('error', 'release_notifications.reconcile.failed', 'Release notification destination reconciliation failed.', {
-        errorName: error?.name ?? 'Error',
-      });
-      return null;
-    }
-  }
-
-  /**
-   * Runs synchronously when a paused lane drops a claim before it started, so
-   * the claim is returned to the same database graph it was taken from before
-   * the pause's drain completes.
-   */
-  function relinquishDropped(claim) {
-    try {
-      readServices()?.core.relinquishClaim({ deliveryId: claim.deliveryId, claimToken: claim.claimToken });
-    } catch (error) {
-      // The lease still bounds recovery if the claim cannot be returned now.
-      log('warn', 'release_notifications.relinquish.failed', 'Returning an unsent release notification claim failed.', {
-        channel: claim.channel, errorName: error?.name ?? 'Error',
+      log('warn', 'release_notifications.recent_result.failed', 'Recording a release notification result failed.', {
+        channel, errorName: error?.name ?? 'Error',
       });
     }
+    return undefined;
   }
 
-  function enqueueClaim(claim, wave) {
+  function enqueueClaim(channel, claim, context, wave) {
     const task = async () => {
-      if (await deliverClaim(claim) === 'relinquished') wave.relinquished += 1;
+      if (await deliverClaim(channel, claim, context) === 'relinquished') wave.relinquished += 1;
     };
-    lanes[claim.channel].run(task, { onDrop: () => relinquishDropped(claim) }).catch((error) => {
+    lanes[channel].run(task, { onDrop: () => relinquish(context.generation, channel, claim) }).catch((error) => {
       // Dropped unstarted work was already relinquished by its onDrop hook.
       if (error instanceof ReleaseNotificationLanePausedError) return;
       log('error', 'release_notifications.delivery.failed', 'A release notification delivery failed unexpectedly.', {
-        channel: claim.channel, errorName: error?.name ?? 'Error',
+        channel, errorName: error?.name ?? 'Error',
       });
     });
   }
@@ -383,83 +363,142 @@ export function createReleaseNotificationRuntime({
     });
   }
 
-  return {
-    lanes,
+  const PAUSED = Object.freeze({ skipped: true, reason: 'paused' });
 
+  async function cycle({ continuation, requestContinuation }) {
+    const context = await readContext();
+    const { generation, destinations } = context;
+    if (!reconciled) {
+      if (!isAdmitting()) return PAUSED;
+      // Before anything else is made or claimed, also while notifications are
+      // off; one that failed is asked for again by the next cycle.
+      await client.reconcile(generation, destinations);
+      reconciled = true;
+    }
+    if (!context.enabled) return { skipped: true, reason: 'disabled' };
+    let materialized = 0;
+    let left = 0;
+    let priorityBacklog = false;
+    for (let page = 0; page < timeCriticalPagesPerCycle; page += 1) {
+      if (!isAdmitting()) return PAUSED;
+      // eslint-disable-next-line no-await-in-loop
+      const pass = await client.materializeUrgent(generation, context);
+      materialized += pass.created;
+      left = Math.max(left, pass.undeliverable);
+      priorityBacklog = pass.more;
+      if (!priorityBacklog) break;
+    }
+    if (!continuation) {
+      if (!isAdmitting()) return PAUSED;
+      if (sweep.generation !== generation) sweep = { generation, after: 0 };
+      const page = await client.materializePage(generation, context, sweep.after);
+      sweep = { generation, after: page.next };
+      materialized += page.created;
+      left = Math.max(left, page.undeliverable);
+    }
+    let claimed = 0;
+    for (const channel of Object.keys(destinations)) {
+      if (!lanes[channel].isIdle()) continue;
+      if (!isAdmitting()) return PAUSED;
+      // eslint-disable-next-line no-await-in-loop
+      const page = await client.claim(generation, context, channel);
+      const wave = { size: page.claims.length, relinquished: 0, cleared: page.cleared };
+      // A pause that came meanwhile has each of them given back.
+      for (const claim of page.claims) enqueueClaim(channel, claim, context, wave);
+      claimed += page.claims.length;
+      left = Math.max(left, page.undeliverable);
+      // A full candidate page only signals that more may remain, and only
+      // one that claimed or cleared rows can expose different rows next.
+      if (!page.more || (wave.size === 0 && wave.cleared === 0) || typeof requestContinuation !== 'function') continue;
+      if (wave.size > 0) {
+        continueAfterFullWave(channel, wave, requestContinuation);
+      } else {
+        // Only stale rows were cleared: no lane work to wait for, and the
+        // scheduler defers this request until the cycle settles.
+        requestContinuation();
+      }
+    }
+    tellUndeliverable(left);
+    return { skipped: false, materialized, claimed, priorityBacklog };
+  }
+
+  /**
+   * What the Settings pages are given: nothing of it reads, claims or settles
+   * a notification.
+   */
+  const settings = Object.freeze({
     getEffectiveTimeZone: effectiveTimeZone,
 
     /** Sanitized per-channel status; configuration only, no network I/O. */
     getChannelStatus({ emailRecipient = null } = {}) {
-      const settings = { emailRecipient };
       return Object.fromEntries(RELEASE_NOTIFICATION_CHANNELS.map((channel) => [channel, {
-        readiness: readiness(channel, settings),
+        readiness: readiness(channel, emailRecipient),
         summary: summaryFor(channel),
       }]));
     },
 
-    resolveDestinations,
-
-    isAdmitting,
-
     /**
-     * Send a fresh, unpersisted test notification through the channel's
-     * normal lane. No WP1 occurrence or delivery is created; the Settings
-     * route records the returned sanitized outcome itself.
+     * Send a fresh, unpersisted test notification through the channel's normal
+     * lane. No occurrence or delivery is made, and no claim or retry is
+     * touched. Resolves with the sanitized outcome, once `record` was given it:
+     * a pause waits for that too. A test refused by a pause is not recorded and
+     * says so (`sent: false`).
      */
-    async sendTest(channel) {
+    async sendTest(channel, { emailRecipient = null, record = null } = {}) {
       if (!RELEASE_NOTIFICATION_CHANNELS.includes(channel)) {
         throw new TypeError('Unknown release notification channel.');
       }
       if (!isAdmitting()) return { ...PAUSED_TEST_RESULT };
-      const services = readServices();
-      if (!services) return { ...PAUSED_TEST_RESULT };
-      const sender = senderFor(channel, services.core.getSettings());
-      if (!sender.getReadiness().ready) return { outcome: 'permanent_failure', failureCode: 'invalid_configuration' };
-      const deliveryId = generateId();
-      const payload = createTestNotificationPayload({ eventId: generateId(), createdAt: now().toISOString() });
-      try {
-        const result = await lanes[channel].run(() => sender.send(payload, { deliveryId }));
-        const normalized = normalizeOutcome(result);
-        return normalized.outcome === 'accepted'
-          ? { outcome: 'accepted' }
-          : { outcome: normalized.outcome, failureCode: normalized.failureCode };
-      } catch (error) {
-        if (error instanceof ReleaseNotificationLanePausedError) return { ...PAUSED_TEST_RESULT };
-        return { ...UNEXPECTED_SEND_RESULT };
-      }
+      return track(async () => {
+        const sender = senderFor(channel, emailRecipient);
+        let result;
+        if (!sender.getReadiness().ready) {
+          result = { outcome: 'permanent_failure', failureCode: 'invalid_configuration' };
+        } else {
+          const deliveryId = generateId();
+          const payload = createTestNotificationPayload({ eventId: generateId(), createdAt: now().toISOString() });
+          try {
+            const { outcome, failureCode } = normalizeOutcome(await lanes[channel].run(() => sender.send(payload, { deliveryId })));
+            result = outcome === 'accepted' ? { outcome } : { outcome, failureCode };
+          } catch (error) {
+            if (error instanceof ReleaseNotificationLanePausedError) return { ...PAUSED_TEST_RESULT };
+            result = { ...UNEXPECTED_SEND_RESULT };
+          }
+        }
+        try {
+          await record?.(result);
+        } catch (error) {
+          log('warn', 'release_notifications.recent_result.failed', 'Recording a release notification result failed.', {
+            channel, errorName: error?.name ?? 'Error',
+          });
+        }
+        return result;
+      });
     },
+  });
 
-    reconcile,
+  return {
+    lanes,
+    settings,
+    resolveDestinations,
+    isAdmitting,
 
-    /** Prompt stale-work cancellation after a release/project mutation. Never throws. */
-    invalidateStale(releaseNotificationService, releaseId = null) {
-      try {
-        const destinations = resolveDestinations(releaseNotificationService.getSettings());
-        return releaseNotificationService.invalidateStaleDeliveries({ destinations, releaseId });
-      } catch (error) {
-        log('warn', 'release_notifications.invalidate.failed', 'Release notification stale-work invalidation failed.', {
-          errorName: error?.name ?? 'Error',
-        });
-        return null;
-      }
-    },
+    /** Nothing begun is still under way: no cycle, send, test or request to Core. */
+    isIdle,
+    waitForIdle,
 
     /**
-     * One scheduled cycle, synchronous up to lane admission: materialize due
-     * occurrences for the bounded time-critical pass (releases whose current
-     * phase can be superseded soon), repeating it while a full page reports
-     * more unhandled priority work, up to timeCriticalPagesPerCycle pages;
-     * then the next bounded background batch of releases (continuing the
-     * sweep from the previous cycle) for every ready or established
-     * destination; then claim a bounded batch only for channels whose lane is
-     * idle, and queue each claim on its own channel lane. Sends run after
-     * this returns.
+     * One scheduled cycle: destinations that changed, if this is the first
+     * since a start or a pause; notices that will not wait, page by page up to
+     * timeCriticalPagesPerCycle; then the next page of the sweep of every
+     * release; then one page of claims for each channel whose lane is idle,
+     * each claim queued on its channel's lane. Sends run after this resolves.
+     * After a pause began it asks Core for nothing more.
      *
      * `priorityBacklog` reports that the page budget ran out with priority
      * work remaining. A `continuation` cycle (the scheduler's prompt
      * follow-up to such a backlog, or to a drained full claim wave) skips the
-     * background batch, which is never time-critical, so the sweep keeps its
-     * once-per-cycle pace.
+     * sweep, which is never time-critical, so it keeps its once-per-cycle pace.
      *
      * `requestContinuation` (supplied by the scheduler) is called once per
      * full candidate page that claimed or cleared rows: after that channel's
@@ -467,69 +506,32 @@ export function createReleaseNotificationRuntime({
      * stale rows. An underfull page, or a full one that made no progress,
      * requests nothing.
      */
-    runCycle({ continuation = false, requestContinuation = null } = {}) {
-      if (!isAdmitting()) return { skipped: true, reason: 'paused' };
-      const services = readServices();
-      if (!services) return { skipped: true, reason: 'unavailable' };
-      const { core } = services;
-      const settings = core.getSettings();
-      if (!settings.enabled) return { skipped: true, reason: 'disabled' };
-      const destinations = resolveDestinations(settings);
-      let materialized = 0;
-      let priorityBacklog = false;
-      for (let page = 0; page < timeCriticalPagesPerCycle; page += 1) {
-        const pass = core.materializeTimeCriticalOccurrences({ destinations, limit: timeCriticalLimit });
-        materialized += pass.results.length;
-        priorityBacklog = pass.hasMore === true;
-        if (!priorityBacklog) break;
-      }
-      if (!continuation) {
-        const batch = core.materializeDueOccurrenceBatch({
-          destinations, afterReleaseId: materializationCursor, limit: materializationLimit,
-        });
-        materializationCursor = batch.nextAfterReleaseId;
-        materialized += batch.results.length;
-      }
-      let claimed = 0;
-      for (const [channel, identity] of Object.entries(destinations)) {
-        if (!lanes[channel].isIdle()) continue;
-        const page = core.claimDueDeliveryPage({ destinations: { [channel]: identity }, limit: claimLimitPerChannel });
-        const { claims } = page;
-        const wave = { size: claims.length, relinquished: 0, cleared: page.cleared };
-        for (const claim of claims) enqueueClaim(claim, wave);
-        claimed += claims.length;
-        // A full candidate page only signals that more may remain, and only
-        // one that claimed or cleared rows can expose different rows next.
-        if (!page.hasMore || !page.madeProgress || typeof requestContinuation !== 'function') continue;
-        if (claims.length > 0) {
-          continueAfterFullWave(channel, wave, requestContinuation);
-        } else {
-          // Only stale rows were cleared: no lane work to wait for, and the
-          // scheduler defers this request until the cycle settles.
-          requestContinuation();
-        }
-      }
-      return { skipped: false, materialized, claimed, priorityBacklog };
+    async runCycle({ continuation = false, requestContinuation = null } = {}) {
+      if (!isAdmitting()) return PAUSED;
+      if (client === null) return { skipped: true, reason: 'unavailable' };
+      return track(() => cycle({ continuation, requestContinuation }));
     },
 
     /**
      * Close admission for scheduled cycles, Send Test, and lane work; drop
-     * unstarted lane tasks. The returned handle waits for started work and
-     * reopens admission (after reconciling against the then-current graph).
+     * unstarted lane tasks. The returned handle waits for everything begun,
+     * the return of dropped claims and every request to Core included, and
+     * reopens admission. The next cycle begins with the database Core then
+     * serves, and starts nothing before that.
      */
     pauseForMaintenance() {
       pauseCount += 1;
       for (const lane of Object.values(lanes)) lane.pause();
       let released = false;
       return {
-        waitForIdle: () => Promise.all(Object.values(lanes).map((lane) => lane.waitForIdle())).then(() => undefined),
+        waitForIdle,
         release: () => {
           if (released) return;
           released = true;
           pauseCount -= 1;
           if (!isAdmitting()) return;
+          reconciled = false;
           for (const lane of Object.values(lanes)) lane.resume();
-          reconcile();
         },
       };
     },
@@ -538,10 +540,6 @@ export function createReleaseNotificationRuntime({
     stop() {
       stopped = true;
       for (const lane of Object.values(lanes)) lane.pause();
-    },
-
-    waitForIdle() {
-      return Promise.all(Object.values(lanes).map((lane) => lane.waitForIdle())).then(() => undefined);
     },
   };
 }

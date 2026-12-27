@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
 import { createBookRepository } from '../src/data/book-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
@@ -70,34 +70,6 @@ describe('book primary-image repository', () => {
     expect(repository.findByBookId(missingBook.id)).toBeUndefined();
   });
 
-  it('finds matching relationships for several books and returns an empty array for no IDs', () => {
-    const firstBook = createBook('First batch book');
-    const secondBook = createBook('Second batch book');
-    const firstAsset = createAsset('first.png');
-    const secondAsset = createAsset('second.png');
-    repository.setPrimaryImage(firstBook.id, firstAsset.id);
-    repository.setPrimaryImage(secondBook.id, secondAsset.id);
-
-    expect(repository.findByBookIds([secondBook.id, firstBook.id, secondBook.id])).toEqual([
-      { book_id: firstBook.id, asset_id: firstAsset.id, managed_asset_id: null, source: { kind: 'project_asset', id: firstAsset.id } },
-      { book_id: secondBook.id, asset_id: secondAsset.id, managed_asset_id: null, source: { kind: 'project_asset', id: secondAsset.id } },
-    ]);
-    expect(repository.findByBookIds([])).toEqual([]);
-  });
-
-  it('finds every book relationship for a shared asset', () => {
-    const firstBook = createBook('First shared image book');
-    const secondBook = createBook('Second shared image book');
-    const asset = createAsset('shared.png');
-    repository.setPrimaryImage(firstBook.id, asset.id);
-    repository.setPrimaryImage(secondBook.id, asset.id);
-
-    expect(repository.findByAssetId(asset.id)).toEqual([
-      { book_id: firstBook.id, asset_id: asset.id, managed_asset_id: null, source: { kind: 'project_asset', id: asset.id } },
-      { book_id: secondBook.id, asset_id: asset.id, managed_asset_id: null, source: { kind: 'project_asset', id: asset.id } },
-    ]);
-  });
-
   it('inserts a relationship and replaces its asset without adding another row', () => {
     const book = createBook('Replace relationship');
     const firstAsset = createAsset('first.png');
@@ -120,20 +92,4 @@ describe('book primary-image repository', () => {
     });
   });
 
-  it('clears only a matching selection and preserves a newer selection for a stale asset', () => {
-    const book = createBook('Guarded clear');
-    const firstAsset = createAsset('first.png');
-    const secondAsset = createAsset('second.png');
-    repository.setPrimaryImage(book.id, firstAsset.id);
-
-    expect(repository.clearPrimaryImageIfMatches(book.id, firstAsset.id)).toBe(true);
-    expect(repository.findByBookId(book.id)).toBeUndefined();
-
-    repository.setPrimaryImage(book.id, secondAsset.id);
-    expect(repository.clearPrimaryImageIfMatches(book.id, firstAsset.id)).toBe(false);
-    expect(repository.findByBookId(book.id)).toEqual({
-      book_id: book.id,
-      asset_id: secondAsset.id, managed_asset_id: null, source: { kind: 'project_asset', id: secondAsset.id },
-    });
-  });
 });

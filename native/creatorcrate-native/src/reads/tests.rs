@@ -1,10 +1,12 @@
 use std::sync::mpsc;
 
+pub(super) mod paged;
+
 use serde_json::json;
 
 use super::*;
 use crate::filesystem::workspace::tests::Scratch;
-use crate::jobs::resources::Capacities;
+use crate::jobs::resources::{BACKUP_CACHE_BYTES, Capacities, READS_BYTES};
 use crate::persistence::tests::{GENERATION, database};
 use crate::persistence::Failure;
 
@@ -33,8 +35,10 @@ impl Fixture {
         Reads::start(&self.db, GENERATION, Arc::clone(&self.ledger)).unwrap()
     }
 
+    /// What the service's reads hold, beside its fixed table.
     fn in_use(&self) -> Need {
-        self.ledger.in_use(Resource::Reads)
+        let held = self.ledger.in_use(Resource::Reads);
+        Need::new(held.count, held.bytes.saturating_sub(SNAPSHOT_TABLE_BYTES))
     }
 }
 

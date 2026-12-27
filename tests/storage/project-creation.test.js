@@ -12,7 +12,7 @@ import {
   createProjectService,
   ProjectValidationError,
 } from '../../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from '../helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from '../helpers/project-option-catalogue.js';
 import {
   formatProjectDirName,
   resolveProjectDir,
@@ -62,9 +62,9 @@ describe('project creation integration', () => {
     db = openTestDatabase(dbPath);
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
     assetBrowserPreferenceRepository = createAssetBrowserPreferenceRepository(db);
-    const projectOptionCatalogueService = createTestProjectOptionCatalogueService(db);
+    const projectOptionCatalogueService = createTestProjectOptionCatalogueReader(db);
     const pageDefaultsService = createPageDefaultsService({
-      appMetaRepository: createAppMetaRepository(db),
+      settings: createAppMetaRepository(db),
       projectOptionCatalogueService,
     });
     service = createProjectService(db, projectsRoot, {

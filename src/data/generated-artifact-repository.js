@@ -24,19 +24,10 @@ export function createGeneratedArtifactRepository(db) {
     FROM generated_artifacts
     WHERE project_id = ? AND relative_path = ?
   `);
-  const listByProject = db.prepare(`
-    SELECT ${ARTIFACT_COLUMNS.join(', ')}
-    FROM generated_artifacts
-    WHERE project_id = ?
-    ORDER BY relative_path COLLATE NOCASE ASC, id ASC
-  `);
 
   return {
     findByProjectIdAndPath(projectId, relativePath) {
       return findByProjectAndPath.get(projectId, relativePath);
-    },
-    listByProjectId(projectId) {
-      return listByProject.all(projectId);
     },
   };
 }

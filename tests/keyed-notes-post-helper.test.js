@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
 import { issueNotesPageTicket, keyedNotesPost, NotesPageIssuanceRefused } from './helpers/keyed-notes-post.js';
@@ -32,7 +32,7 @@ describe('WP04A-F4 — keyedNotesPost surfaces issuance refusals', () => {
     const authentication = installationAuthentication(appDataRoot);
     app = createApp({ db, projectsRoot }, { appDataRoot, authentication });
     agent = request.agent(app);
-    book = app.locals.bookService.createBook({ title: 'Helper' }).id;
+    book = shelfOf(app).createBook({ title: 'Helper' }).id;
     const render = await agent.get('/notes/new').query({ bookId: book }).expect(200);
     csrf = render.text.match(/name="_csrf" value="([^"]+)"/)[1];
   });
@@ -234,7 +234,7 @@ describe('WP04A-F4 — keyedNotesPost surfaces issuance refusals', () => {
     expect(invalid.status).toBe(422);
     const [rendered] = issuedIds();
     // Another parent's own ticket, supplied explicitly.
-    const other = app.locals.bookService.createBook({ title: 'Other' }).id;
+    const other = shelfOf(app).createBook({ title: 'Other' }).id;
     const otherTicket = await issueNotesPageTicket(agent, csrf, `book:${other}`);
     const elsewhere = await keyedNotesPost(agent).type('form').set('Accept', 'application/json')
       .send({ _csrf: csrf, _creationOperation: otherTicket, bookId: other, title: 'Elsewhere' });

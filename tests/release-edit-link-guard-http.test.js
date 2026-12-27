@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseServiceOf } from './helpers/release-core.js';
+import { releaseRecords } from './helpers/release-records.js';
 import { closeDatabase } from '../src/db.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -23,6 +24,7 @@ describe('Edit Release Release-link guard HTTP', () => {
   let agent;
   let csrfToken;
   let releaseService;
+  let releases;
   let activity;
   let projectId;
   let releaseId;
@@ -40,18 +42,14 @@ describe('Edit Release Release-link guard HTTP', () => {
       VALUES (?, 'Loaded title', 'Loaded description', 'Loaded notes', '2031-07-10', '09:30', NULL, ?)`)
       .run(projectId, LOADED_LINK).lastInsertRowid);
     activity = [];
-    releaseService = createReleaseService({
-      db,
-      applicationLogger: { info: (entry) => activity.push(entry.event) },
-      socialPrepSettingsService: { getPlatforms: () => ['x', 'bluesky'] },
-    });
+    releases = releaseRecords(db);
+    releases.savePreparation({ platforms: ['x', 'bluesky'] });
+    releases.choosePlatforms(releaseId, ['x']);
+    releaseService = releaseServiceOf(db, { applicationLogger: { info: (entry) => activity.push(entry.event) } });
     const authentication = installationAuthentication(appDataRoot);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
       { releaseService, appDataRoot, authentication });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
-    releaseService.updateRelease(releaseId, { selectedPlatforms: ['x'] });
-    activity.length = 0;
   });
 
   afterEach(() => {
@@ -66,8 +64,7 @@ describe('Edit Release Release-link guard HTTP', () => {
     WHERE release_id = ? AND is_selected = 1 ORDER BY platform`).all(releaseId).map((entry) => entry.platform);
   const setStoredLink = (link) => db.prepare('UPDATE releases SET patreon_url = ? WHERE id = ?').run(link, releaseId);
   // What the Posting Helper's capability-protected PATCH does.
-  const helperSavesLink = (releaseLink, expectedReleaseLink = LOADED_LINK) => releaseService
-    .updateReleaseLink(releaseId, { releaseLink, expectedReleaseLink });
+  const helperSavesLink = (releaseLink) => releases.update(releaseId, { patreon_url: releaseLink });
 
   // The complete Edit Release form, as the dialog submits it.
   function form(overrides = {}) {
@@ -125,7 +122,6 @@ describe('Edit Release Release-link guard HTTP', () => {
       const loaded = await agent.get(`/releases/${releaseId}/edit`).set('Accept', 'application/json').expect(200);
       expect(loaded.body.values.patreonUrl).toBe(LOADED_LINK);
       helperSavesLink(HELPER_LINK);
-      activity.length = 0;
       const before = row();
 
       const res = await postEdit(form({ expectedPatreonUrl: loaded.body.values.patreonUrl })).expect(409);
@@ -141,8 +137,8 @@ describe('Edit Release Release-link guard HTTP', () => {
 
     // Another writer lands after the service's read but before its write.
     function interleaveHelperSaveBeforeWrite() {
-      const original = releaseService.repository.update;
-      return vi.spyOn(releaseService.repository, 'update').mockImplementationOnce((...args) => {
+      const original = releaseService.updateRelease;
+      return vi.spyOn(releaseService, 'updateRelease').mockImplementationOnce((...args) => {
         helperSavesLink(HELPER_LINK);
         return original(...args);
       });
@@ -152,12 +148,13 @@ describe('Edit Release Release-link guard HTTP', () => {
       ['with a platform selection', {}],
       ['without a platform selection', { selectedPlatformsPresent: undefined, selectedPlatforms: undefined }],
     ]) {
-      it(`keeps a link saved between the comparison and the write (${label})`, async () => {
+      it(`keeps a link saved while the edit was on its way (${label})`, async () => {
         const before = row();
         const write = interleaveHelperSaveBeforeWrite();
         const res = await postEdit(form(overrides)).expect(409);
-        expect(write).toHaveBeenCalledWith(releaseId, expect.objectContaining({ title: 'Edited title' }),
-          { expectedPatreonUrl: LOADED_LINK });
+        expect(write).toHaveBeenCalledWith(releaseId, expect.objectContaining({
+          title: 'Edited title', expectedPatreonUrl: LOADED_LINK,
+        }));
         expect(res.body).toMatchObject({ code: 'RELEASE_LINK_CONFLICT', currentReleaseLink: HELPER_LINK });
         // Only the helper's own write is stored: no field of the stale form.
         const after = row();
@@ -167,7 +164,7 @@ describe('Edit Release Release-link guard HTTP', () => {
           published_date: before.published_date, patreon_url: HELPER_LINK,
         });
         expect(selectedPlatforms()).toEqual(['x']);
-        expect(activity).toEqual(['release.updated']);
+        expect(activity).toEqual([]);
       });
     }
 

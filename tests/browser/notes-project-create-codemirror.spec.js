@@ -4,10 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
 
@@ -71,12 +71,14 @@ async function withProject(page, run) {
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Host Project', status: 'tbd' });
     const other = projectService.create({ title: 'Other Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    const alpha = noteService.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const alpha = noteRecords.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
     const assets = createAssetRepository(db);
     const art = assets.upsert(project.id, 'art/cover.png', {
       filename: 'cover.png', extension: 'png', mimeType: 'image/png', sizeBytes: 4096, modifiedAt: '2026-08-06 12:00:00',
@@ -128,7 +130,7 @@ async function withProject(page, run) {
       return new Function('cm', 'value', source)(cm, value);
     }, { view: VIEW, source: fn, value: arg });
     const t = {
-      app, db, origin, project, other, book, chapter, alpha, art, noteService, requests, navigations, editorChunks, consoleErrors, failedResponses,
+      app, db, origin, project, other, book, chapter, alpha, art, noteRecords, requests, navigations, editorChunks, consoleErrors, failedResponses,
       // Console errors other than the fixture Asset's thumbnail (it has no file
       // on disk, so its thumbnail answers 404) and the given extra patterns.
       unexpectedConsole: (extra = null) => {
@@ -477,7 +479,7 @@ test('E: missing title, missing location and a server refusal keep the draft, lo
     await t.shot('e-missing-location.png', t.dialog);
 
     // A server refusal: the chosen Chapter is deleted after it was chosen.
-    const doomed = t.app.locals.chapterService.createChapter({ bookId: t.book.id, title: 'Doomed Chapter' });
+    const doomed = shelfOf(t.app).createChapter({ bookId: t.book.id, title: 'Doomed Chapter' });
     await t.dialog.locator('#note-form').evaluate((node, id) => {
       const select = node.querySelector('#note-location-target');
       const option = document.createElement('option');

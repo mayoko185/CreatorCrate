@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 async function withDashboardApp(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-dashboard-filters-'));
@@ -17,7 +18,7 @@ async function withDashboardApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const catalogue = app.locals.projectOptionCatalogueService;
+    const catalogue = catalogueRecords(db);
     catalogue.addOption('status', { name: 'Editorial Review', color: '#123456' });
     const statuses = catalogue.getStatusCatalogue().map(({ value }) => value).filter((value) => value !== 'archived');
     const [firstStatus, secondStatus] = statuses;

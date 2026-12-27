@@ -5,9 +5,8 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 async function withRelease(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-detail-refresh-'));
@@ -19,21 +18,20 @@ async function withRelease(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const { socialPrepSettingsService } = app.locals;
-    const releaseService = createReleaseService({ db, socialPrepSettingsService, projectService: app.locals.projectService });
+    const records = releaseRecords(db);
     const project = app.locals.projectService.create({ title: 'Detail refresh project' });
-    socialPrepSettingsService.setPlatforms(['x', 'bluesky', 'patreon']);
-    const release = createReleaseRepository(db).create({ projectId: project.id, title: 'Alpha release', description: '', notes: '' });
-    releaseService.updateRelease(release.id, {
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky', 'patreon'] });
+    const release = releaseRecords(db).create({ projectId: project.id, title: 'Alpha release', description: '', notes: '' });
+    records.save(release.id, {
       title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
       plannedDate: '2031-07-10', plannedTime: '09:30', publishedDate: null,
       patreonUrl: 'https://example.com/alpha', selectedPlatforms: ['x', 'patreon'],
     });
     // Patreon stays selected on the release but is no longer configured.
-    socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    await run({ origin: `http://127.0.0.1:${server.address().port}`, release, releaseService, app, db });
+    await run({ origin: `http://127.0.0.1:${server.address().port}`, release, records, app, db });
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
     closeDatabase(db);
@@ -97,7 +95,7 @@ async function setPlatforms(form, wanted) {
 
 test('Release Detail refreshes in place after Edit Release saves', async ({ page }) => {
   test.setTimeout(120_000);
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, records }) => {
     const { errors, navigations, posts, refreshes } = watchPage(page, release.id);
     const detailUrl = `${origin}/releases/${release.id}?view=list#release-social-preparation`;
     await page.setViewportSize({ width: 1280, height: 700 });
@@ -212,7 +210,7 @@ test('Release Detail refreshes in place after Edit Release saves', async ({ page
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
 
-    expect(releaseService.findRelease(release.id)).toMatchObject({ title: 'Renamed release', published_date: null });
+    expect(records.findById(release.id)).toMatchObject({ title: 'Renamed release', published_date: null });
     expect(posts).toHaveLength(4);
     expect(refreshes).toHaveLength(3);
     expect(await page.locator('dialog#release-edit-dialog').count()).toBe(1);
@@ -228,7 +226,7 @@ test('Release Detail refreshes in place after Edit Release saves', async ({ page
 
 test('A failed Release Detail refresh reports the saved release and retries with a GET only', async ({ page }) => {
   test.setTimeout(90_000);
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, records }) => {
     const { errors, navigations, posts, refreshes } = watchPage(page, release.id);
     await page.goto(`${origin}/releases/${release.id}`);
     navigations.length = 0;
@@ -253,7 +251,7 @@ test('A failed Release Detail refresh reports the saved release and retries with
     await expect(feedback).toContainText('Release saved, but Release Detail could not refresh. The information shown may be out of date.');
     await expect(feedback).toHaveClass(/notice--error/);
     await expect(feedback).toHaveAttribute('role', 'status');
-    expect(releaseService.findRelease(release.id).title).toBe('Saved anyway');
+    expect(records.findById(release.id).title).toBe('Saved anyway');
     await expect(page.locator('.app-section-title')).toHaveText('Releases — Alpha release');
 
     // The confirmed baseline survives the failed refresh.
@@ -487,9 +485,9 @@ test('Review & Publish open during a refresh is kept, marked stale and reconcile
 
 test('A companion request in flight during a refresh reconciles Social Posts once it settles', async ({ page }) => {
   test.setTimeout(120_000);
-  await withRelease(async ({ origin, release, releaseService, app }) => {
-    app.locals.socialPrepSettingsService.setEnabled(true);
-    releaseService.updateRelease(release.id, {
+  await withRelease(async ({ origin, release, records, app }) => {
+    releaseRecords(db).savePreparation({ enabled: true });
+    records.save(release.id, {
       title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
       plannedDate: '2031-07-10', plannedTime: '09:30', publishedDate: '2031-07-11',
       patreonUrl: 'https://example.com/alpha', selectedPlatforms: ['x'],
@@ -548,9 +546,9 @@ test('A companion request in flight during a refresh reconciles Social Posts onc
 
 // A published release offering the companion, whose activation POST is held
 // until the test settles it with a valid, successful activation response.
-async function holdSuccessfulActivation(page, { origin, release, releaseService, app }) {
-  app.locals.socialPrepSettingsService.setEnabled(true);
-  releaseService.updateRelease(release.id, {
+async function holdSuccessfulActivation(page, { origin, release, records, app }) {
+  releaseRecords(db).savePreparation({ enabled: true });
+  records.save(release.id, {
     title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
     plannedDate: '2031-07-10', plannedTime: '09:30', publishedDate: '2031-07-11',
     patreonUrl: 'https://example.com/alpha', selectedPlatforms: ['x'],
@@ -788,8 +786,8 @@ async function returnToPage(page) {
 }
 
 // What the Posting Helper does through its capability-protected PATCH.
-function helperSavesLink({ releaseService, release }, releaseLink, expectedReleaseLink = 'https://example.com/alpha') {
-  return releaseService.updateReleaseLink(release.id, { releaseLink, expectedReleaseLink });
+function helperSavesLink({ records, release }, releaseLink) {
+  return records.save(release.id, { patreonUrl: releaseLink });
 }
 
 async function launchCompanion(page, context) {
@@ -876,9 +874,9 @@ test('Returning from a launched Posting Helper refreshes Release Detail once per
 test('A failed companion launch arms no return refresh', async ({ page }) => {
   test.setTimeout(120_000);
   await withRelease(async (context) => {
-    const { origin, release, app, releaseService } = context;
-    app.locals.socialPrepSettingsService.setEnabled(true);
-    releaseService.updateRelease(release.id, {
+    const { origin, release, app, records } = context;
+    releaseRecords(db).savePreparation({ enabled: true });
+    records.save(release.id, {
       title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
       plannedDate: '2031-07-10', plannedTime: '09:30', publishedDate: '2031-07-11',
       patreonUrl: 'https://example.com/alpha', selectedPlatforms: ['x'],
@@ -903,7 +901,7 @@ test('A failed companion launch arms no return refresh', async ({ page }) => {
 test('An open Edit Release draft survives a return refresh and cannot save over a helper-saved link', async ({ page }) => {
   test.setTimeout(120_000);
   await withRelease(async (context) => {
-    const { origin, release, releaseService } = context;
+    const { origin, release, records } = context;
     await launchCompanion(page, context);
     const { errors, navigations, posts, refreshes } = watchPage(page, release.id);
     await page.goto(`${origin}/releases/${release.id}`);
@@ -945,7 +943,7 @@ test('An open Edit Release draft survives a return refresh and cannot save over 
     await form.locator('[name="title"]').press('Enter');
     await page.waitForTimeout(300);
     expect(posts).toHaveLength(0);
-    expect(releaseService.findRelease(release.id).patreon_url).toBe('https://example.com/helper');
+    expect(records.findById(release.id).patreon_url).toBe('https://example.com/helper');
 
     // Explicit resolution adopts the saved link and keeps the rest of the draft.
     await resolve.click();
@@ -958,7 +956,7 @@ test('An open Edit Release draft survives a return refresh and cannot save over 
     await expect(dialog).toBeHidden();
     await expect(page.locator('[data-dialog-feedback]')).toContainText('Release updated.');
     expect(posts).toHaveLength(1);
-    const saved = releaseService.findRelease(release.id);
+    const saved = records.findById(release.id);
     expect(saved.patreon_url).toBe('https://example.com/helper');
     expect(saved.title).toBe('Draft title');
     expect(saved.notes).toBe('Draft notes');
@@ -981,7 +979,7 @@ test('An open Edit Release draft survives a return refresh and cannot save over 
 test('A save made while a return refresh is in flight waits for it, and continues only when the link is unchanged', async ({ page }) => {
   test.setTimeout(120_000);
   await withRelease(async (context) => {
-    const { origin, release, releaseService } = context;
+    const { origin, release, records } = context;
     await launchCompanion(page, context);
     const { errors, posts } = watchPage(page, release.id);
     await page.goto(`${origin}/releases/${release.id}`);
@@ -1013,7 +1011,7 @@ test('A save made while a return refresh is in flight waits for it, and continue
     await expect(status).toContainText('Not saved. The saved Release link changed');
     await page.waitForTimeout(300);
     expect(posts).toHaveLength(0);
-    expect(releaseService.findRelease(release.id).patreon_url).toBe('https://example.com/helper');
+    expect(records.findById(release.id).patreon_url).toBe('https://example.com/helper');
 
     // Resolved, then another return with no change: the held save goes through.
     await conflict.locator('[data-release-edit-link-conflict-resolve]').click();
@@ -1027,7 +1025,7 @@ test('A save made while a return refresh is in flight waits for it, and continue
     held.answer(1);
     await expect(dialog).toBeHidden();
     expect(posts).toHaveLength(1);
-    const saved = releaseService.findRelease(release.id);
+    const saved = records.findById(release.id);
     expect(saved.patreon_url).toBe('https://example.com/helper');
     expect(saved.title).toBe('Raced title');
     expect(errors).toEqual([]);
@@ -1119,7 +1117,7 @@ test('A failed or signed-out return refresh keeps the draft, reports it and retr
 test('A save sent after the helper changed the link is refused by the server and keeps the whole draft', async ({ page }) => {
   test.setTimeout(120_000);
   await withRelease(async (context) => {
-    const { origin, release, releaseService } = context;
+    const { origin, release, records } = context;
     const { errors, navigations, posts } = watchPage(page, release.id);
     await page.goto(`${origin}/releases/${release.id}`);
     navigations.length = 0;
@@ -1158,7 +1156,7 @@ test('A save sent after the helper changed the link is refused by the server and
     await expect(form.locator('[name="notes"]')).toHaveValue('Draft notes');
     await expect(link).toHaveValue('https://example.com/typed');
     await expect(expected).toHaveValue('https://example.com/alpha');
-    let stored = releaseService.findRelease(release.id);
+    let stored = records.findById(release.id);
     expect(stored.patreon_url).toBe('https://example.com/helper');
     expect(stored.title).toBe('Alpha release');
     expect(stored.notes).toBe('Alpha notes');
@@ -1179,7 +1177,7 @@ test('A save sent after the helper changed the link is refused by the server and
     await expect(dialog).toBeHidden();
     expect(posts).toHaveLength(2);
     expect(sentToken(posts[1])).toBe('https://example.com/helper');
-    stored = releaseService.findRelease(release.id);
+    stored = records.findById(release.id);
     expect(stored.patreon_url).toBe('https://example.com/helper');
     expect(stored.title).toBe('Draft title');
     expect(stored.notes).toBe('Draft notes');

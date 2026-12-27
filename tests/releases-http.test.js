@@ -9,19 +9,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
-import { extractCsrfToken, getDisabledModeCsrf } from './helpers/auth.js';
+import { getDisabledModeCsrf } from './helpers/auth.js';
+import { isCoreStatement, observeCatalogueReads } from './helpers/catalogue-core.js';
 import Database from 'better-sqlite3';
 import { closeDatabase, registerSqlFunctions } from '../src/db.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
-import { createReleaseRepository } from '../src/data/release-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseServiceOf } from './helpers/release-core.js';
 import { formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { getLocalTodayIso } from '../src/util/date.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { buildCreateReleaseFormModel } from '../src/routes/release-create-form.js';
 import { createDatabaseFile, openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
+import { releaseRecords, signatureRecords } from './helpers/release-records.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -257,9 +262,9 @@ function getReleaseAssets(db, releaseId) {
 /** Set the owning project's workflow status for a release fixture. */
 function setProjectStatusForReleaseTest(db, releaseLocation, projectStatus) {
   const releaseId = Number(releaseLocation.replace('/releases/', ''));
-  const release = createReleaseRepository(db).findById(releaseId);
+  const release = releaseRecords(db).findById(releaseId);
   db.prepare('UPDATE projects SET status = ? WHERE id = ?').run(projectStatus, release.project_id);
-  return createReleaseRepository(db).findById(releaseId);
+  return releaseRecords(db).findById(releaseId);
 }
 
 /**
@@ -363,7 +368,7 @@ describe('release HTTP workflow', () => {
     fs.mkdirSync(appDataRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
     db = openTestDatabase(dbPath);
-    releaseRepository = createReleaseRepository(db);
+    releaseRepository = releaseRecords(db);
     recordLookupCounter = installRecordLookupCounter(db);
     const authentication = installationAuthentication(appDataRoot);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
@@ -434,7 +439,7 @@ describe('release HTTP workflow', () => {
 
     it('renders ordered escaped entries and the saved default on New and Edit', async () => {
       const projectId = await createTestProject('Signature Manager Edit');
-      const service = app.locals.releaseSignatureSettingsService;
+      const service = signatureRecords(db);
       const first = service.add({ name: 'First "<&>', body: 'line one\n</textarea><script>&' }).entries[0];
       const second = service.add({ name: 'Second', body: 'line two' }).entries[1];
       service.reorder([second.id, first.id]);
@@ -641,7 +646,7 @@ describe('release HTTP workflow', () => {
       });
 
       for (const preference of ['12h', '24h']) {
-        app.locals.clockFormatSettingsService.setClockFormat(preference);
+        savedSettingsOf(db).setClockFormat(preference);
         for (const path of [`/releases/new?projectId=${projectId}`, '/releases', `/releases/${release.id}`]) {
           const html = (await agent.get(path).expect(200)).text;
           expect(html).toMatch(new RegExp(`<div class="field scheduling-field [^"]*" data-dialog-field="plannedTime" data-time-picker-field data-clock-format="${preference}">`));
@@ -921,7 +926,7 @@ describe('release HTTP workflow', () => {
     releaseRepository.create(input('Untimed List Release', null));
 
     for (const [preference, visible] of [['12h', '1:05 PM'], ['24h', '13:05']]) {
-      app.locals.clockFormatSettingsService.setClockFormat(preference);
+      savedSettingsOf(db).setClockFormat(preference);
       const html = (await agent.get('/releases').expect(200)).text;
       expect(visibleText(extractTableCells(extractReleaseListRow(html, 'Timed List Release'))[4]))
         .toBe(`2025-06-15 ${visible}`);
@@ -945,7 +950,7 @@ describe('release HTTP workflow', () => {
       ['12h', '1:05:09 PM', '2:06:10 PM', '3:07:11 PM'],
       ['24h', '13:05:09', '14:06:10', '15:07:11'],
     ]) {
-      app.locals.clockFormatSettingsService.setClockFormat(preference);
+      savedSettingsOf(db).setClockFormat(preference);
       const html = (await agent.get(`/releases/${release.id}`).expect(200)).text;
       const details = html.match(/<dl class="detail-list release-detail-list">[\s\S]*?<\/dl>/)?.[0] || '';
       expect(details).toContain(`<dd>2025-06-15 ${created}</dd>`);
@@ -1217,19 +1222,19 @@ describe('release HTTP workflow', () => {
     }
 
     function selectedPlatforms(releaseId) {
-      return app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)
+      return socialPrepRecords(db).listPlatformsByReleaseId(releaseId)
         .filter((row) => row.is_selected === 1).map((row) => row.platform);
     }
 
     it('loads the authoritative editable model, keeping saved unconfigured platforms, without applying the default signature', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-      const signatures = app.locals.releaseSignatureSettingsService;
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
+      const signatures = signatureRecords(db);
       signatures.setDefault(signatures.add({ name: 'Default', body: 'Default signature body' }).entries[0].id);
       const { projectId, releaseId } = await createEditableRelease({
         plannedDate: '2031-05-06', plannedTime: '09:30', patreonUrl: 'https://example.com/r',
         selectedPlatformsPresent: '1', selectedPlatforms: 'x',
       });
-      app.locals.socialPrepSettingsService.setPlatforms(['bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['bluesky'] });
 
       const res = await getEditModel(releaseId).expect(200).expect('Content-Type', /json/);
       expect(res.headers.vary).toMatch(/Accept/);
@@ -1313,7 +1318,7 @@ describe('release HTTP workflow', () => {
     });
 
     it('saves through the existing update path and returns the authoritative saved model without navigating', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
       const { releaseId } = await createEditableRelease();
 
       const res = await postEdit(releaseId, {
@@ -1348,7 +1353,7 @@ describe('release HTTP workflow', () => {
     });
 
     it('returns structured field errors with the submitted draft and leaves the release unchanged', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
       const { releaseId } = await createEditableRelease({ selectedPlatformsPresent: '1', selectedPlatforms: 'x' });
 
       const invalid = await postEdit(releaseId, {
@@ -1375,9 +1380,9 @@ describe('release HTTP workflow', () => {
     });
 
     it('rejects deselecting a platform under active preparation atomically and echoes the draft selection', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
       const { releaseId } = await createEditableRelease({ selectedPlatformsPresent: '1', selectedPlatforms: ['x', 'bluesky'] });
-      const platformRepository = app.locals.socialPrepRepository;
+      const platformRepository = socialPrepRecords(db);
       platformRepository.insertSession({ id: 'json-active-edit', releaseId, kind: 'initial', expiresAt: new Date('2030-01-01') });
       platformRepository.reassignPlatformsToSession('json-active-edit', ['x']);
 
@@ -1394,9 +1399,9 @@ describe('release HTTP workflow', () => {
     });
 
     it('preserves a saved unconfigured platform on save and when the platform group is omitted', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['x']);
+      releaseRecords(db).savePreparation({ platforms: ['x'] });
       const { releaseId } = await createEditableRelease({ selectedPlatformsPresent: '1', selectedPlatforms: 'x' });
-      app.locals.socialPrepSettingsService.setPlatforms(['bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['bluesky'] });
 
       const kept = await postEdit(releaseId, { title: 'Kept', selectedPlatformsPresent: '1', selectedPlatforms: 'x' }).expect(200);
       expect(kept.body.values.selectedPlatforms).toEqual(['x']);
@@ -1494,7 +1499,7 @@ describe('release HTTP workflow', () => {
     }
 
     it('creates exactly one release as JSON with a View Release URL and fresh defaults', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
       const projectId = await createTestProject('Dialog JSON Project');
       const res = await postReleaseJson({
         projectId: String(projectId), title: 'Dialog Created', description: 'Body', notes: 'Notes',
@@ -1516,7 +1521,7 @@ describe('release HTTP workflow', () => {
         release: { id: rows[0].id, projectId, title: 'Dialog Created', url: `/releases/${rows[0].id}` },
         values: { projectId: '', title: '', notes: '', selectedPlatforms: [], patreonUrl: '' },
       });
-      expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(rows[0].id)
+      expect(socialPrepRecords(db).listPlatformsByReleaseId(rows[0].id)
         .filter((row) => row.is_selected === 1).map((row) => row.platform).sort()).toEqual(['bluesky', 'x']);
     });
 
@@ -1589,13 +1594,13 @@ describe('release HTTP workflow', () => {
     });
 
     it('keeps a saved unconfigured platform available only in its Edit dialog', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
       const projectId = await createTestProject('Legacy Platform Project');
       const created = await keyedReleasesPost(agent)
         .send({ _csrf: csrfToken, projectId, title: 'Legacy Release', selectedPlatformsPresent: '1', selectedPlatforms: 'x' })
         .set('Content-Type', 'application/x-www-form-urlencoded').expect(303);
       const releaseId = Number(created.headers.location.split('/').at(-1));
-      app.locals.socialPrepSettingsService.setPlatforms(['bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['bluesky'] });
 
       const edit = await agent.get(`/releases/${releaseId}?edit=1`).expect(200);
       const editForm = edit.text.match(/<form id="release-edit-form"[\s\S]*?<\/form>/)?.[0] || '';
@@ -1611,7 +1616,7 @@ describe('release HTTP workflow', () => {
 
       const edited = await saveEdit({ title: 'Edited Legacy Release', selectedPlatformsPresent: '1', selectedPlatforms: 'x' }).expect(200);
       expect(edited.body.platformOptions).toContainEqual(expect.objectContaining({ value: 'x', configured: false }));
-      const platformRepository = app.locals.socialPrepRepository;
+      const platformRepository = socialPrepRecords(db);
       expect(platformRepository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x').is_selected).toBe(1);
 
       platformRepository.insertSession({
@@ -1636,7 +1641,7 @@ describe('release HTTP workflow', () => {
     });
 
     it('renders configured Platforms, creates with the submitted choices and preserves them across edit errors', async () => {
-      app.locals.socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['patreon', 'x', 'bluesky'] });
       const projectId = await createTestProject('Platform Form Project');
       const newPage = await agent.get('/releases').expect(200);
       const newForm = newPage.text.match(/<form id="release-create-form"[\s\S]*?<\/form>/)?.[0] || '';
@@ -1662,14 +1667,14 @@ describe('release HTTP workflow', () => {
       expect(releaseRepository.findById(releaseId).title).toBe('Selected Release');
 
       await saveEdit({ title: 'Changed', selectedPlatformsPresent: '1', selectedPlatforms: 'bluesky' }).expect(200);
-      let rows = app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId);
+      let rows = socialPrepRecords(db).listPlatformsByReleaseId(releaseId);
       expect(rows.filter((row) => row.is_selected).map((row) => row.platform)).toEqual(['bluesky']);
       const historical = await agent.get(`/releases/${releaseId}?edit=1`).expect(200);
       const historicalForm = historical.text.match(/<form id="release-edit-form"[\s\S]*?<\/form>/)?.[0] || '';
       expect(historicalForm).toMatch(/name="selectedPlatforms"[^>]*value="bluesky"[^>]*checked/);
       expect(historicalForm).not.toMatch(/name="selectedPlatforms"[^>]*value="patreon"[^>]*checked/);
 
-      const platformRepository = app.locals.socialPrepRepository;
+      const platformRepository = socialPrepRecords(db);
       platformRepository.insertSession({
         id: 'active-platform-edit', releaseId, kind: 'initial', expiresAt: new Date('2030-01-01'),
       });
@@ -1681,16 +1686,16 @@ describe('release HTTP workflow', () => {
       platformRepository.expireSession('active-platform-edit');
 
       await saveEdit({ title: 'Cleared', selectedPlatformsPresent: '1' }).expect(200);
-      rows = app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId);
+      rows = socialPrepRecords(db).listPlatformsByReleaseId(releaseId);
       expect(rows.filter((row) => row.is_selected)).toEqual([]);
       await saveEdit({ title: 'Omitted platform fields' }).expect(200);
-      expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)).toEqual(rows);
+      expect(socialPrepRecords(db).listPlatformsByReleaseId(releaseId)).toEqual(rows);
 
       const noSelection = await keyedReleasesPost(agent)
         .send({ _csrf: csrfToken, projectId, title: 'No platforms', selectedPlatformsPresent: '1' })
         .set('Content-Type', 'application/x-www-form-urlencoded').expect(303);
       const noSelectionId = Number(noSelection.headers.location.split('/').at(-1));
-      expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(noSelectionId)).toEqual([]);
+      expect(socialPrepRecords(db).listPlatformsByReleaseId(noSelectionId)).toEqual([]);
     });
     it('keeps creation unpublished even when ordinary requests submit a published date', async () => {
       const projectId = await createTestProject('Unpublished Ordinary Release');
@@ -1750,8 +1755,8 @@ describe('release HTTP workflow', () => {
       const projectId = await createTestProject('Assets Handoff Project');
       const first = insertAssetDirect(db, projectId, 'handoff-first.png');
       const second = insertAssetDirect(db, projectId, 'handoff-second.png');
-      app.locals.pageDefaultsService.saveDefault('releases', 'sort', 'title');
-      app.locals.pageDefaultsService.saveDefault('releases', 'order', 'desc');
+      pageDefaultsOf(db).saveDefault('releases', 'sort', 'title');
+      pageDefaultsOf(db).saveDefault('releases', 'order', 'desc');
 
       const res = await agent
         .post(`/releases?new=assets&projectId=${projectId}`)
@@ -1774,7 +1779,7 @@ describe('release HTTP workflow', () => {
       expect(dialog).not.toContain('name="publishedDate"');
       expect(selectedIds).toEqual([second.id, first.id]);
       expect(dialog).toContain('action="/releases"');
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+      expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
     });
 
     it.each([
@@ -1830,7 +1835,7 @@ describe('release HTTP workflow', () => {
         expect(dialog).not.toMatch(/name="selectedAssetIds"/);
         expect(dialog).toContain('Return to Project Assets and select valid assets before creating a release.');
         expect(dialog).toMatch(/data-dialog-submit disabled/);
-        expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+        expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
       }
     });
 
@@ -1857,7 +1862,7 @@ describe('release HTTP workflow', () => {
         .expect(422);
 
       expect(resubmitted.body.errors.assetIds).toBe('At least one asset must be selected.');
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+      expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
     });
 
     it('returns controlled validation for a nested malformed direct handoff selection', async () => {
@@ -1873,7 +1878,7 @@ describe('release HTTP workflow', () => {
       expect(res.text).toContain('Invalid asset selection format.');
       expect(res.text).toContain('name="releaseCreateFlow" value="selected-assets"');
       expect(res.text).not.toMatch(/name="selectedAssetIds"/);
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+      expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
     });
 
     it('rejects missing or altered selected-assets flow markers instead of falling through to ordinary creation', async () => {
@@ -1896,7 +1901,7 @@ describe('release HTTP workflow', () => {
           .expect(400);
 
         expect(res.body).toMatchObject({ code: 'CREATION_INPUT_INVALID', errors: { general: 'Invalid release creation flow.' } });
-        expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+        expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
       }
     });
 
@@ -1915,7 +1920,7 @@ describe('release HTTP workflow', () => {
         .expect(422);
 
       expect(res.text).toContain('Cannot create release for archived project.');
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+      expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
     });
 
     it('keeps the complete create contract in the dialog and standalone fallback with valid host-page IDs', async () => {
@@ -1997,7 +2002,7 @@ describe('release HTTP workflow', () => {
         .expect(303);
 
       expect(created.headers.location).toMatch(/^\/releases\/\d+\/assets$/);
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toHaveLength(1);
+      expect(releaseRepository.findByProjectId(projectId)).toHaveLength(1);
     });
 
   });
@@ -2005,7 +2010,7 @@ describe('release HTTP workflow', () => {
   // WP12: every Save / Reset defaults request carries the durable `releases`
   // defaults generation it was prepared from (missing/stale = 409).
   function withReleasesDefaultsGeneration(body) {
-    return { ...body, defaultsGeneration: String(app.locals.pageDefaultsService.getMutationGeneration('releases')) };
+    return { ...body, defaultsGeneration: String(pageDefaultsOf(db).getMutationGeneration('releases')) };
   }
 
   function storedReleasesDefault(option) {
@@ -2132,8 +2137,8 @@ describe('release HTTP workflow', () => {
     });
 
     it('opens defaults=1 as the combined dialog without saved-default canonicalization', async () => {
-      app.locals.pageDefaultsService.saveDefault('releases', 'sort', 'title');
-      app.locals.pageDefaultsService.saveDefault('releases', 'order', 'desc');
+      pageDefaultsOf(db).saveDefault('releases', 'sort', 'title');
+      pageDefaultsOf(db).saveDefault('releases', 'order', 'desc');
 
       const res = await agent.get('/releases?defaults=1').expect(200);
 
@@ -2150,7 +2155,7 @@ describe('release HTTP workflow', () => {
     });
 
     it('serves the read-only defaults authority as JSON and redirects a typed URL to the dialog', async () => {
-      app.locals.pageDefaultsService.saveDefault('releases', 'order', 'asc');
+      pageDefaultsOf(db).saveDefault('releases', 'order', 'asc');
       const json = await agent.get('/releases/defaults').set('Accept', 'application/json').expect(200);
       expect(json.headers['cache-control']).toBe('no-store');
       expect(json.body).toMatchObject({
@@ -2171,7 +2176,7 @@ describe('release HTTP workflow', () => {
     });
 
     it('saves only Sort and Order through the fenced JSON transport with a correlated acknowledgement', async () => {
-      app.locals.pageDefaultsService.saveDefault('projects', 'sort', 'title');
+      pageDefaultsOf(db).saveDefault('projects', 'sort', 'title');
       const response = await agent
         .post('/releases/defaults')
         .set('Accept', 'application/json')
@@ -2208,10 +2213,10 @@ describe('release HTTP workflow', () => {
       const releasesKeys = db.prepare("SELECT key FROM app_meta WHERE key LIKE 'page_defaults.releases.%'").all()
         .map(({ key }) => key).sort();
       expect(releasesKeys).toEqual([PAGE_DEFAULT_DEFINITIONS.releases.order.key, PAGE_DEFAULT_DEFINITIONS.releases.sort.key].sort());
-      expect(app.locals.pageDefaultsService.getMutationGeneration('releases')).toBe(1);
+      expect(pageDefaultsOf(db).getMutationGeneration('releases')).toBe(1);
       // Another page's saved defaults and generation are untouched.
-      expect(app.locals.pageDefaultsService.resolve('projects', 'sort')).toBe('title');
-      expect(app.locals.pageDefaultsService.getMutationGeneration('projects')).toBe(0);
+      expect(pageDefaultsOf(db).resolve('projects', 'sort')).toBe('title');
+      expect(pageDefaultsOf(db).getMutationGeneration('projects')).toBe(0);
 
       const bare = await agent.get('/releases').expect(302);
       expect(bare.headers.location).toBe('/releases?sort=title&order=desc');
@@ -2317,7 +2322,7 @@ describe('release HTTP workflow', () => {
       });
       expect(storedReleasesDefault('sort')).toBe('planned');
       expect(storedReleasesDefault('order')).toBe('asc');
-      expect(app.locals.pageDefaultsService.getMutationGeneration('releases')).toBe(1);
+      expect(pageDefaultsOf(db).getMutationGeneration('releases')).toBe(1);
     });
 
     it('keeps a normal invalid defaults POST on the page with the combined dialog open and the field error', async () => {
@@ -2346,10 +2351,10 @@ describe('release HTTP workflow', () => {
     });
 
     it('Reset defaults deletes only the Releases keys and keeps the temporary context in its refresh', async () => {
-      app.locals.pageDefaultsService.saveDefault('releases', 'sort', 'title');
-      app.locals.pageDefaultsService.saveDefault('releases', 'order', 'desc');
-      app.locals.pageDefaultsService.saveDefault('projects', 'sort', 'title');
-      app.locals.pageDefaultsService.saveDefault('assetViewer', 'sort', 'size');
+      pageDefaultsOf(db).saveDefault('releases', 'sort', 'title');
+      pageDefaultsOf(db).saveDefault('releases', 'order', 'desc');
+      pageDefaultsOf(db).saveDefault('projects', 'sort', 'title');
+      pageDefaultsOf(db).saveDefault('assetViewer', 'sort', 'size');
       const projectsSortKey = PAGE_DEFAULT_DEFINITIONS.projects.sort.key;
 
       const reset = await agent
@@ -2373,7 +2378,7 @@ describe('release HTTP workflow', () => {
       expect(storedReleasesDefault('sort')).toBeUndefined();
       expect(storedReleasesDefault('order')).toBeUndefined();
       expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(projectsSortKey)?.value).toBe('title');
-      expect(app.locals.pageDefaultsService.resolve('assetViewer', 'sort')).toBe('size');
+      expect(pageDefaultsOf(db).resolve('assetViewer', 'sort')).toBe('size');
 
       // A no-op Reset (nothing saved) still advances the generation; a stale
       // request is rejected without deleting anything.
@@ -2381,7 +2386,7 @@ describe('release HTTP workflow', () => {
         .send(withReleasesDefaultsGeneration({ _csrf: csrfToken, defaultsOperation: 'op-reset-2' }))
         .expect(200);
       expect(noop.body).toMatchObject({ reset: { changed: false }, refreshUrl: '/releases', operation: { generation: 2 } });
-      app.locals.pageDefaultsService.saveDefault('releases', 'sort', 'updated');
+      pageDefaultsOf(db).saveDefault('releases', 'sort', 'updated');
       const stale = await agent.post('/releases/defaults/reset').set('Accept', 'application/json').type('form')
         .send({ _csrf: csrfToken, defaultsGeneration: '1', defaultsOperation: 'op-reset-stale' })
         .expect(409);
@@ -2523,7 +2528,7 @@ describe('release HTTP workflow', () => {
       expect(filterDialog(reset.text)).not.toContain('name="asset"');
       expect(filterDialog(reset.text)).not.toContain('data-releases-asset-scope');
 
-      app.locals.pageDefaultsService.saveDefault('releases', 'sort', 'title');
+      pageDefaultsOf(db).saveDefault('releases', 'sort', 'title');
       const redirected = await agent.get(`/releases?asset=${assetId}&includeArchived=1`).expect(302);
       expect(new URL(redirected.headers.location, 'http://x').searchParams.get('asset')).toBe(String(assetId));
     });
@@ -2705,7 +2710,7 @@ describe('release HTTP workflow', () => {
       expect(checkedValues(twoField, 'type').sort()).toEqual(['animation', 'comic']);
       expect(twoField).toContain('aria-label="Project Types filter: 2 types selected"');
       // Options are the catalogue's stable values with their display labels.
-      const catalogue = app.locals.projectOptionCatalogueService.getProjectTypeCatalogue();
+      const catalogue = catalogueRecords(db).getProjectTypeCatalogue();
       expect([...twoField.matchAll(/name="type" type="checkbox" value="([^"]+)"/g)].map(([, value]) => value))
         .toEqual(catalogue.map(({ value }) => value));
 
@@ -2726,7 +2731,7 @@ describe('release HTTP workflow', () => {
       const scheduled = await agent.get(`/releases?${base}&schedule=overdue`).expect(200);
       expect(releaseTitles(scheduled.text)).toEqual(['CA One']);
 
-      const archivedRelease = releaseRepository.findPage({ search: 'CA Two', today: '2025-01-01' })[0];
+      const archivedRelease = releaseRepository.titled('CA Two');
       releaseRepository.archive(archivedRelease.id);
       const active = await agent.get(`/releases?${base}`).expect(200);
       expect(releaseTitles(active.text)).toEqual(['CA One']);
@@ -2788,7 +2793,7 @@ describe('release HTTP workflow', () => {
     });
 
     it('preserves repeated selections through a saved-default redirect', async () => {
-      app.locals.pageDefaultsService.saveDefault('releases', 'sort', 'title');
+      pageDefaultsOf(db).saveDefault('releases', 'sort', 'title');
       const redirected = await agent.get(`/releases?project=${comicA}&project=${comicB}&type=comic`).expect(302);
       const params = searchParamsOf(redirected.headers.location);
       expect(params.getAll('project')).toEqual([String(Math.min(comicA, comicB)), String(Math.max(comicA, comicB))]);
@@ -2798,9 +2803,9 @@ describe('release HTTP workflow', () => {
 
     it('keeps exact-asset scope restrictive with repeated Projects and Types', async () => {
       const assetId = insertAssetDirect(db, comicA, 'wp11-scope.png').id;
-      const member = releaseRepository.findPage({ search: 'CA One', today: '2025-01-01' })[0];
+      const member = releaseRepository.titled('CA One');
       releaseRepository.addReleaseAsset(member.id, assetId, 'primary', 0);
-      const foreign = releaseRepository.findPage({ search: 'CB One', today: '2025-01-01' })[0];
+      const foreign = releaseRepository.titled('CB One');
       db.prepare('INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, ?, ?)')
         .run(foreign.id, assetId, 'attachment', 0);
 
@@ -2830,7 +2835,7 @@ describe('release HTTP workflow', () => {
     it('carries repeated selections through an asset-scoped defaults save and its Reset defaults refresh', async () => {
       const assetId = insertAssetDirect(db, comicA, 'wp11-defaults.png').id;
       for (const title of ['CA One', 'CA Two']) {
-        const release = releaseRepository.findPage({ search: title, today: '2025-01-01' })[0];
+        const release = releaseRepository.titled(title);
         releaseRepository.addReleaseAsset(release.id, assetId, 'primary', 0);
       }
       const [low, high] = [comicA, comicB].sort((a, b) => a - b);
@@ -2966,7 +2971,7 @@ describe('release HTTP workflow', () => {
       const invalidCsrf = new URLSearchParams(form);
       invalidCsrf.set('_csrf', 'invalid');
       await agent.post(action).type('form').send(invalidCsrf.toString()).expect(403);
-      expect(app.locals.pageDefaultsService.getMutationGeneration('releases')).toBe(0);
+      expect(pageDefaultsOf(db).getMutationGeneration('releases')).toBe(0);
       expect(storedReleasesDefault('sort')).toBeUndefined();
       expect(storedReleasesDefault('order')).toBeUndefined();
 
@@ -2990,7 +2995,7 @@ describe('release HTTP workflow', () => {
           { key: PAGE_DEFAULT_DEFINITIONS.releases.order.key, value: 'desc' },
           { key: PAGE_DEFAULT_DEFINITIONS.releases.sort.key, value: 'title' },
         ]);
-      expect(app.locals.pageDefaultsService.getMutationGeneration('releases')).toBe(1);
+      expect(pageDefaultsOf(db).getMutationGeneration('releases')).toBe(1);
     });
 
     it('uses the Releases GET normalization for unsupported native defaults context', async () => {
@@ -3009,7 +3014,7 @@ describe('release HTTP workflow', () => {
     it('normalizes repeated Project/Type selections in the legacy asset-scoped defaults redirect', async () => {
       const assetId = insertAssetDirect(db, comicA, 'c1b-defaults.png').id;
       for (const title of ['CA One', 'CA Two', 'IM One', 'AN One']) {
-        const release = releaseRepository.findPage({ search: title, today: '2025-01-01' })[0];
+        const release = releaseRepository.titled(title);
         db.prepare('INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, ?, ?)')
           .run(release.id, assetId, 'attachment', 0);
       }
@@ -3202,7 +3207,7 @@ describe('release HTTP workflow', () => {
         { asset_id: second.id, role: 'attachment', sort_order: 0 },
         { asset_id: first.id, role: 'attachment', sort_order: 1 },
       ]);
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toHaveLength(1);
+      expect(releaseRepository.findByProjectId(projectId)).toHaveLength(1);
     });
 
     describe('in-place JSON creation from Project Assets', () => {
@@ -3294,7 +3299,7 @@ describe('release HTTP workflow', () => {
         .expect(400);
 
       expect(res.body.errors.assetIds).toBe('Invalid asset selection format.');
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+      expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
     });
   });
 
@@ -3384,7 +3389,7 @@ describe('release HTTP workflow', () => {
       ]).set('Accept', 'application/json').expect(422);
 
       expect(res.body.errors.plannedDate).toBe('Planned date must be a valid date (YYYY-MM-DD).');
-      expect(releaseRepository.findByProjectId(projectId, { includeArchived: true })).toEqual([]);
+      expect(releaseRepository.findByProjectId(projectId)).toEqual([]);
     });
 
     function retainedDraftInputs(html) {
@@ -3474,8 +3479,8 @@ describe('release HTTP workflow', () => {
       expect(fresh.values.plannedTime).toMatch(/^\d{2}:\d{2}$/);
     });
 
-    it('exposes the checkbox state on the create form model for fresh and rerendered forms', () => {
-      const projectService = { list: () => ({ rows: [] }), findById: () => null };
+    it('exposes the checkbox state on the create form model for fresh and rerendered forms', async () => {
+      const projectService = { list: async () => ({ rows: [] }), find: async () => null };
       const build = (values, isFreshCreate) => buildCreateReleaseFormModel({
         appName: 'CreatorCrate',
         projectService,
@@ -3483,17 +3488,17 @@ describe('release HTTP workflow', () => {
         isFreshCreate,
       });
 
-      const fresh = build({}, true);
+      const fresh = await build({}, true);
       expect(fresh.noSetReleaseDate).toBe(false);
       expect(fresh.values.noSetReleaseDate).toBe(false);
       expect(fresh.values.plannedDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
       expect(fresh.values.plannedTime).toMatch(/^\d{2}:\d{2}$/);
       expect(fresh.scheduleDefaulted).toBe(true);
-      expect(build({ plannedDate: '2026-11-20' }, true).scheduleDefaulted).toBe(false);
-      expect(build({ plannedDate: '' }, true)).toMatchObject({ scheduleDefaulted: false, values: { plannedDate: '' } });
-      expect(build({ noSetReleaseDate: '1' }, true).scheduleDefaulted).toBe(false);
+      expect((await build({ plannedDate: '2026-11-20' }, true)).scheduleDefaulted).toBe(false);
+      expect((await build({ plannedDate: '' }, true))).toMatchObject({ scheduleDefaulted: false, values: { plannedDate: '' } });
+      expect((await build({ noSetReleaseDate: '1' }, true)).scheduleDefaulted).toBe(false);
 
-      const checked = build({ noSetReleaseDate: '1', plannedDate: '2026-12-01', plannedTime: '09:45' }, false);
+      const checked = await build({ noSetReleaseDate: '1', plannedDate: '2026-12-01', plannedTime: '09:45' }, false);
       expect(checked.noSetReleaseDate).toBe(true);
       expect(checked.values).toMatchObject({ noSetReleaseDate: true, plannedDate: '', plannedTime: '' });
       expect(checked.scheduleDefaulted).toBe(false);
@@ -3501,11 +3506,11 @@ describe('release HTTP workflow', () => {
       expect(checked.resetValues.noSetReleaseDate).toBe(false);
       expect(checked.resetValues.retainedSchedule).toBeNull();
 
-      const retained = build({ noSetReleaseDate: '1', retainedPlannedDate: '2027-02-14', retainedPlannedTime: '' }, false);
+      const retained = await build({ noSetReleaseDate: '1', retainedPlannedDate: '2027-02-14', retainedPlannedTime: '' }, false);
       expect(retained.values.retainedSchedule).toEqual({ plannedDate: '2027-02-14', plannedTime: '' });
       expect(retained.values).not.toHaveProperty('retainedPlannedDate');
       expect(retained.values).not.toHaveProperty('retainedPlannedTime');
-      expect(build({ noSetReleaseDate: '1', retainedPlannedDate: '2027-02-14', retainedPlannedTime: '' }, true)
+      expect((await build({ noSetReleaseDate: '1', retainedPlannedDate: '2027-02-14', retainedPlannedTime: '' }, true))
         .values.retainedSchedule).toBeNull();
       expect(checked.resetValues.plannedDate).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     });
@@ -3768,7 +3773,7 @@ describe('release HTTP workflow', () => {
       // row's information card shows, never the stored ISO string.
       const date = new Date('2026-08-01T13:05:42.000Z');
       for (const preference of ['12h', '24h']) {
-        app.locals.clockFormatSettingsService.setClockFormat(preference);
+        savedSettingsOf(db).setClockFormat(preference);
         const expected = `${formatLocalDate(date)} ${formatLocalTime(date, preference)}`;
         const detail = await agent.get(`${releaseLocation}?view=list&publish=1`).expect(200);
         const assets = await agent.get(`${releaseLocation}/assets?view=list`).expect(200);
@@ -4398,14 +4403,14 @@ describe('release HTTP workflow', () => {
     const { releaseLocation } = await setupPublishableRelease(agent, projectsRoot, db, csrfToken);
     const releaseId = Number(releaseLocation.replace('/releases/', ''));
     const before = releaseRepository.findById(releaseId);
-    const baseReleaseService = createReleaseService({ db });
+    const baseReleaseService = releaseServiceOf(db);
     let updateCalls = 0;
     const stubbedApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
       {
         releaseService: {
           ...baseReleaseService,
-          updateRelease() {
+          async updateRelease() {
             updateCalls += 1;
             throw new Error('simulated update failure');
           },
@@ -8020,7 +8025,7 @@ describe('release HTTP workflow', () => {
           .get(releaseLocation + '/assets')
         .expect(200);
 
-        expect(recordLookupCounter.counts).toEqual({ release: 1, project: 1 });
+        expect(recordLookupCounter.counts).toEqual({ release: 0, project: 0 });
         expect(res.text).toContain('— Assets');
         expect(res.text).not.toContain('Back to Project');
         const heading = res.text.match(/<header class="page-heading">[\s\S]*?<\/header>/)?.[0] || '';
@@ -8054,19 +8059,19 @@ describe('release HTTP workflow', () => {
         expect(res.text).toContain('id="release-assets-form"');
       });
 
-      it('GET /releases/:id/assets preserves View All and selected membership with one record lookup each', async () => {
+      it('GET /releases/:id/assets preserves View All and selected membership without a record lookup of its own', async () => {
         const { releaseLocation, assetId } = await setupPublishableRelease(agent, projectsRoot, db, csrfToken);
 
         recordLookupCounter.reset();
         const res = await agent.get(`${releaseLocation}/assets?page=99&pageSize=all`).expect(200);
 
-        expect(recordLookupCounter.counts).toEqual({ release: 1, project: 1 });
+        expect(recordLookupCounter.counts).toEqual({ release: 0, project: 0 });
         expect(res.text).toContain('pageSize=all');
         expect(res.text).toMatch(new RegExp(`<input type="checkbox" form="release-assets-form"[^>]*value="${assetId}"[^>]*checked`));
       });
 
       it.each(['published', 'archived release', 'archived parent'])(
-        'GET /releases/:id/assets loads release and project once for a %s page',
+        'GET /releases/:id/assets takes release and project from its one read for a %s page',
         async (state) => {
           const { releaseLocation, projectId } = await setupPublishableRelease(agent, projectsRoot, db, csrfToken);
 
@@ -8093,17 +8098,17 @@ describe('release HTTP workflow', () => {
           recordLookupCounter.reset();
           const res = await agent.get(`${releaseLocation}/assets`).expect(200);
 
-          expect(recordLookupCounter.counts).toEqual({ release: 1, project: 1 });
+          expect(recordLookupCounter.counts).toEqual({ release: 0, project: 0 });
           expect(res.text).toContain('read-only');
           expect(res.text).not.toContain('Save asset selection');
         },
       );
 
-      it('GET /releases/:id/assets keeps missing-release handling at one lookup', async () => {
+      it('GET /releases/:id/assets keeps missing-release handling without a record lookup', async () => {
         recordLookupCounter.reset();
         const res = await agent.get('/releases/99999/assets').expect(404);
 
-        expect(recordLookupCounter.counts).toEqual({ release: 1, project: 0 });
+        expect(recordLookupCounter.counts).toEqual({ release: 0, project: 0 });
         expect(res.text).toContain('Not found');
         expect(res.text).not.toContain('Release 99999 not found');
       });
@@ -8119,7 +8124,7 @@ describe('release HTTP workflow', () => {
         recordLookupCounter.reset();
         const res = await agent.get(`${releaseLocation}/assets`).expect(404);
 
-        expect(recordLookupCounter.counts).toEqual({ release: 1, project: 0 });
+        expect(recordLookupCounter.counts).toEqual({ release: 0, project: 0 });
         expect(res.text).toContain('Not found');
         expect(res.text).not.toContain(`Release ${releaseId} not found`);
       });
@@ -9371,7 +9376,7 @@ describe('release HTTP workflow', () => {
       const rows = getReleaseAssets(db, fixture.releaseId);
       expect(rows.slice(1).map((row) => [row.asset_id, row.role])).toEqual([[mp4.id, 'primary'], [webm.id, 'attachment']]);
       // The release "primary" role never becomes the project primary image.
-      expect(app.locals.projectPrimaryImageService.getPrimaryImage(Number(fixture.projectId))).toBeFalsy();
+      expect(await primaryImagesOf(db).getPrimaryImage(Number(fixture.projectId))).toBeFalsy();
 
       const videoMedia = (card) => {
         const link = card.match(/<a class="asset-(?:list-)?card-media-link asset-video-link"[^>]*>[\s\S]*?<\/a>/)?.[0] || '';
@@ -10851,7 +10856,7 @@ describe('release HTTP workflow', () => {
       const beforeJunction = getReleaseAssets(db, releaseId);
 
       // Create a stubbed releaseService that throws a plain Error on addCandidateAsset
-      const realService = createReleaseService({ db });
+      const realService = releaseServiceOf(db);
       const stubbedService = Object.create(realService, {
         addCandidateAsset: {
           value() { throw new Error('Unexpected internal failure'); },
@@ -12530,8 +12535,6 @@ describe('release HTTP workflow', () => {
       };
     }
 
-    const isEditablePageSql = (entry) => entry.sql.includes('is_saved_member') || entry.sql.includes('AS candidate_total');
-    const isSavedCollectionSql = (entry) => entry.sql.startsWith('SELECT ra.release_id, ra.asset_id, ra.role, ra.sort_order, ra.created_at, a.project_id');
     const isMembershipWrite = (entry) => entry.method === 'run' && /\b(INSERT|UPDATE|DELETE)\b[\s\S]*\b(release_assets|releases|assets)\b/i.test(entry.sql);
 
     // 10,000 assets (alternating PNG/TXT), 400 saved members spread across the
@@ -12549,7 +12552,7 @@ describe('release HTTP workflow', () => {
         });
       }
       const assets = createAssetRepository(db).upsertMany(projectId, rows);
-      const release = createReleaseService({ db }).createRelease(projectId, {
+      const release = releaseRecords(db).create(projectId, {
         title: 'B-F1 Read-only', description: '', notes: '', plannedDate: null, patreonUrl: null,
       });
       const saved = Array.from({ length: 400 }, (_, index) => assets[index * 25]).reverse();
@@ -12576,20 +12579,31 @@ describe('release HTTP workflow', () => {
       return [...section.matchAll(/<article[^>]*data-asset-id="(\d+)"/g)].map((match) => Number(match[1]));
     }
 
+    // The records the page model's one Core read delivered, by kind
+    // (persistence/browsing.rs): page assets, saved members, described assets.
+    async function observedAssetManagement(send) {
+      const { result, reads } = await observeCatalogueReads(send);
+      const managed = reads.filter((read) => read.type === 'catalogue_release');
+      expect(managed).toHaveLength(1);
+      const { 6: assets = 0, 18: members = 0, 20: described = 0 } = managed[0].kinds;
+      return { result, delivered: { assets, members, described } };
+    }
+
     async function measuredGet(url) {
       const membershipBefore = getReleaseAssets(db, Number(url.split('/')[2]));
       const { log, restore } = instrumentSqlExecution();
       let res;
+      let delivered;
       try {
-        res = await agent.get(url).expect(200);
+        ({ result: res, delivered } = await observedAssetManagement(() => agent.get(url).expect(200)));
       } finally {
         restore();
       }
       expect(getReleaseAssets(db, Number(url.split('/')[2]))).toEqual(membershipBefore);
-      return { res, log };
+      return { res, log, delivered };
     }
 
-    function expectReadOnlyResponse(res, log, fixture, notice, view) {
+    function expectReadOnlyResponse(res, log, delivered, fixture, notice, view) {
       const savedIds = fixture.saved.map((asset) => asset.id);
       const section = liveRegion(res.text);
 
@@ -12622,14 +12636,10 @@ describe('release HTTP workflow', () => {
       expect(section).not.toContain('release-asset-select-');
       expect(section).not.toContain('release-asset-role-form');
 
-      // SQL evidence: zero editable page/count reads; the only full asset
-      // metadata rows are the saved collection, from one statement.
-      expect(log.filter(isEditablePageSql).map((entry) => entry.sql)).toEqual([]);
-      const metadataStatements = log.filter((entry) => entry.metadataRows > 0);
-      expect(metadataStatements).toHaveLength(1);
-      expect(isSavedCollectionSql(metadataStatements[0])).toBe(true);
-      expect(metadataStatements[0].metadataRows).toBe(400);
-      expect(Math.max(...log.map((entry) => entry.rows))).toBeLessThanOrEqual(400);
+      // Zero editable rows read; the only asset metadata is the saved
+      // collection's, and nothing of it is read here.
+      expect(delivered).toEqual({ assets: 0, members: 400, described: 0 });
+      expect(log.filter((entry) => entry.metadataRows > 0)).toEqual([]);
       expect(log.filter(isMembershipWrite)).toEqual([]);
     }
 
@@ -12638,8 +12648,8 @@ describe('release HTTP workflow', () => {
       READ_ONLY_HTTP_STATES[0][1](fixture);
       for (const view of ['grid', 'list']) {
         const viewQuery = view === 'list' ? '&view=list' : '';
-        const { res, log } = await measuredGet(`/releases/${fixture.releaseId}/assets?selection=all&pageSize=all${viewQuery}`);
-        expectReadOnlyResponse(res, log, fixture, READ_ONLY_HTTP_STATES[0][2], view);
+        const { res, log, delivered } = await measuredGet(`/releases/${fixture.releaseId}/assets?selection=all&pageSize=all${viewQuery}`);
+        expectReadOnlyResponse(res, log, delivered, fixture, READ_ONLY_HTTP_STATES[0][2], view);
       }
     });
 
@@ -12659,8 +12669,8 @@ describe('release HTTP workflow', () => {
         ['pageSize=all&search=doc&extension=txt', 'grid'],
       ];
       for (const [query, view] of queries) {
-        const { res, log } = await measuredGet(`/releases/${fixture.releaseId}/assets?${query}`);
-        expectReadOnlyResponse(res, log, fixture, READ_ONLY_HTTP_STATES[0][2], view);
+        const { res, log, delivered } = await measuredGet(`/releases/${fixture.releaseId}/assets?${query}`);
+        expectReadOnlyResponse(res, log, delivered, fixture, READ_ONLY_HTTP_STATES[0][2], view);
         // The view switch keeps the normalized size, never a stale page.
         const section = liveRegion(res.text);
         const expectedSize = /pageSize=(10|200|all)\b/.exec(query)?.[1];
@@ -12675,20 +12685,15 @@ describe('release HTTP workflow', () => {
       const fixture = await buildLargeReadOnlyFixture();
       makeReadOnly(fixture);
       for (const [query, view] of [['selection=all&pageSize=all', 'grid'], ['pageSize=25&view=list', 'list'], ['pageSize=200&selection=all', 'grid']]) {
-        const { res, log } = await measuredGet(`/releases/${fixture.releaseId}/assets?${query}`);
-        expectReadOnlyResponse(res, log, fixture, notice, view);
+        const { res, log, delivered } = await measuredGet(`/releases/${fixture.releaseId}/assets?${query}`);
+        expectReadOnlyResponse(res, log, delivered, fixture, notice, view);
       }
     });
 
     it('editable control: the same 10,000-asset project still fetches exactly 25 full metadata rows at size 25', async () => {
       const fixture = await buildLargeReadOnlyFixture();
-      const { res, log } = await measuredGet(`/releases/${fixture.releaseId}/assets?selection=all&pageSize=25&page=2`);
-      const pageRows = log.filter((entry) => entry.sql.includes('is_saved_member') && entry.sql.includes('LIMIT ? OFFSET ?'));
-      expect(pageRows).toHaveLength(1);
-      expect(pageRows[0].metadataRows).toBe(25);
-      expect(log.filter((entry) => entry.sql.includes('AS candidate_total'))).toHaveLength(1);
-      expect(log.reduce((sum, entry) => sum + entry.metadataRows, 0)).toBe(25);
-      expect(log.filter((entry) => isSavedCollectionSql(entry))).toEqual([]);
+      const { res, delivered } = await measuredGet(`/releases/${fixture.releaseId}/assets?selection=all&pageSize=25&page=2`);
+      expect(delivered).toEqual({ assets: 25, members: 400, described: 0 });
       expect(renderedCardIds(liveRegion(res.text))).toHaveLength(25);
       expect(res.text).toContain('Save asset selection');
       expect(res.text).toContain('Page 2 of 400');
@@ -12700,19 +12705,20 @@ describe('release HTTP workflow', () => {
       const membershipBefore = getReleaseAssets(db, fixture.releaseId);
       const { log, restore } = instrumentSqlExecution();
       let res;
+      let delivered;
       try {
-        res = await agent
+        ({ result: res, delivered } = await observedAssetManagement(() => agent
           .post(`/releases/${fixture.releaseId}/assets?selection=all&pageSize=all`)
           .send('_csrf=' + encodeURIComponent(csrfToken))
           .send(`selectedAssetIds=${fixture.assets[2].id}`)
           .set('Content-Type', 'application/x-www-form-urlencoded')
-          .expect(422);
+          .expect(422)));
       } finally {
         restore();
       }
       expect(getReleaseAssets(db, fixture.releaseId)).toEqual(membershipBefore);
       expect(renderedCardIds(liveRegion(res.text))).toEqual(fixture.saved.map((asset) => asset.id));
-      expect(log.filter(isEditablePageSql)).toEqual([]);
+      expect(delivered.assets).toBe(0);
       expect(log.filter(isMembershipWrite)).toEqual([]);
     });
 
@@ -12740,7 +12746,7 @@ describe('release HTTP workflow', () => {
           projectId, displayName: 'Scale', directorySlug: 'scale', displayOrder: 0, enabled: true,
         });
         db.prepare("UPDATE assets SET category_id = ? WHERE project_id = ? AND extension = 'png'").run(category.id, projectId);
-        const release = createReleaseService({ db }).createRelease(projectId, {
+        const release = releaseRecords(db).create(projectId, {
           title: 'B-F4 Read-only', description: '', notes: '', plannedDate: null, patreonUrl: null,
         });
         const picked = Array.from({ length: 60 }, (_, index) => assets[index * 33]);
@@ -12766,24 +12772,26 @@ describe('release HTTP workflow', () => {
         const membershipBefore = getReleaseAssets(db, fixture.releaseId);
         const { log, restore } = instrumentSqlExecution();
         let res;
+        let reads;
         try {
-          res = await agent
+          ({ result: res, reads } = await observeCatalogueReads(() => agent
             .post(`/releases/${fixture.releaseId}/assets${query ? `?${query}` : ''}`)
             .set('Content-Type', 'application/x-www-form-urlencoded')
             .send(body)
-            .expect(status);
+            .expect(status)));
         } finally {
           restore();
         }
         expect(getReleaseAssets(db, fixture.releaseId)).toEqual(membershipBefore);
         expect(log.filter(isMembershipWrite)).toEqual([]);
         expect(db.inTransaction).toBe(false);
-        return { res, log };
+        const { 6: assets = 0, 18: members = 0, 20: described = 0 } = reads.find((read) => read.type === 'catalogue_release')?.kinds ?? {};
+        return { res, log, delivered: { assets, members, described } };
       }
 
       const withCsrf = (body) => `_csrf=${encodeURIComponent(csrfToken)}&${body}`;
 
-      function expectPersistedReadOnlyError(res, log, fixture, { notice, error, view }) {
+      function expectPersistedReadOnlyError(res, log, delivered, fixture, { notice, error, view }) {
         const savedIds = fixture.saved.map((asset) => asset.id);
         const section = liveRegion(res.text);
 
@@ -12836,12 +12844,8 @@ describe('release HTTP workflow', () => {
 
         // SQL: no editable page/count, no submitted-ID hydration, and the only
         // full metadata rows are the saved collection from one statement.
-        expect(log.filter(isEditablePageSql).map((entry) => entry.sql)).toEqual([]);
-        expect(log.filter((entry) => entry.sql.includes('a.project_id = ? AND a.id IN ('))).toEqual([]);
-        const metadataStatements = log.filter((entry) => entry.metadataRows > 0);
-        expect(metadataStatements).toHaveLength(1);
-        expect(isSavedCollectionSql(metadataStatements[0])).toBe(true);
-        expect(metadataStatements[0].metadataRows).toBe(savedIds.length);
+        expect(delivered).toEqual({ assets: 0, members: savedIds.length, described: 0 });
+        expect(log.filter((entry) => entry.metadataRows > 0)).toEqual([]);
         expect(Math.max(...log.map((entry) => entry.rows))).toBeLessThanOrEqual(savedIds.length);
       }
 
@@ -12863,8 +12867,8 @@ describe('release HTTP workflow', () => {
           ['pageSize=15&view=list', 'list'],
         ];
         for (const [query, view] of cases) {
-          const { res, log } = await measuredPost(fixture, query, body);
-          expectPersistedReadOnlyError(res, log, fixture, { notice, error: 'Invalid asset selection.', view });
+          const { res, log, delivered } = await measuredPost(fixture, query, body);
+          expectPersistedReadOnlyError(res, log, delivered, fixture, { notice, error: 'Invalid asset selection.', view });
           // URL context survives on the view switch (GET route, normalized size, no page).
           const section = liveRegion(res.text);
           const switchHref = section.match(/href="(\/releases\/\d+\/assets\?[^"]*view=(?:list|grid)[^"]*)"/)?.[1] ?? '';
@@ -12899,8 +12903,8 @@ describe('release HTTP workflow', () => {
           [`selectedAssetIds=${id}&roles[0]=bogus&sortOrder[0]=0`, notice],
         ];
         for (const [body, error] of cases) {
-          const { res, log } = await measuredPost(fixture, 'pageSize=25', withCsrf(body));
-          expectPersistedReadOnlyError(res, log, fixture, { notice, error, view: 'grid' });
+          const { res, log, delivered } = await measuredPost(fixture, 'pageSize=25', withCsrf(body));
+          expectPersistedReadOnlyError(res, log, delivered, fixture, { notice, error, view: 'grid' });
           expect(res.text).not.toContain('<b>1</b>');
         }
       });
@@ -12909,7 +12913,7 @@ describe('release HTTP workflow', () => {
         const fixture = await buildMalformedSaveFixture();
         READ_ONLY_HTTP_STATES[0][1](fixture);
         for (const body of ['selectedAssetIds=abc', '_csrf=forged&selectedAssetIds=abc']) {
-          const { res, log } = await measuredPost(fixture, 'pageSize=25', body, 403);
+          const { res, log, delivered } = await measuredPost(fixture, 'pageSize=25', body, 403);
           expect(res.text).not.toContain('data-release-assets-live-region');
           expect(log.filter((entry) => entry.metadataRows > 0)).toEqual([]);
         }
@@ -13007,7 +13011,7 @@ describe('release HTTP workflow', () => {
       const byName = Object.fromEntries(assets.map((asset) => [asset.filename, asset.id]));
       const foreignProjectId = await createTestProject('B-F2 Foreign');
       const foreign = insertAssetDirect(db, foreignProjectId, 'foreign-secret-<i>meta</i>.png');
-      const release = createReleaseService({ db }).createRelease(projectId, {
+      const release = releaseRecords(db).create(projectId, {
         title: 'B-F2 Recovery', description: '', notes: '', plannedDate: null, patreonUrl: null,
       });
       const ids = {
@@ -14989,8 +14993,12 @@ describe('release HTTP workflow', () => {
 // recovery render), and a prepare wrapper records rows returned per statement.
 describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
   const BATCH = 500;
+  // What the web process executes for a Save itself, at every size: Core
+  // checks the submitted assets, replaces the membership in one change, and
+  // stores the event of it.
+  const SAVED = 2;
+  const REFUSED = 4;
   const VALIDATION = /^SELECT id, project_id, is_present FROM assets WHERE id IN \(/;
-  const RECOVERY = /\bWHERE a\.project_id = (?:\?|[\d.]+) AND a\.id IN \(/;
   const PER_ID_ASSET_READ = /^SELECT\b(?=.*\bFROM assets(?: a)?\b)(?=.*\bWHERE (?:a\.)?id = (?:\?|[\d.]+)(?:\s|$))/;
   const MEMBERSHIP_WRITE = /^(?:INSERT|UPDATE|DELETE)\b.*\brelease_assets\b/;
   const ASSET_READ = /^SELECT\b.*\bFROM assets\b/;
@@ -15021,7 +15029,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     rowLog = [];
     createDatabaseFile(path.join(tmpDir, 'test.db'));
     db = new Database(path.join(tmpDir, 'test.db'), {
-      verbose: (sql) => { if (tracing) trace.push(normalize(sql)); },
+      verbose: (sql) => { if (tracing && !isCoreStatement(sql)) trace.push(normalize(sql)); },
     });
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
@@ -15035,7 +15043,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           if (prop === 'all' || prop === 'get') {
             return (...params) => {
               const result = target[prop](...params);
-              if (tracing) rowLog.push({ sql: text, rows: prop === 'all' ? result.length : (result ? 1 : 0) });
+              if (tracing && !isCoreStatement(text)) rowLog.push({ sql: text, rows: prop === 'all' ? result.length : (result ? 1 : 0) });
               return result;
             };
           }
@@ -15056,7 +15064,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     ids = createAssetRepository(db).upsertMany(projectId, rows).map((asset) => asset.id);
     const foreignProjectId = insertProjectDirect(db, { title: 'B-F3 Foreign' });
     foreignId = insertAssetDirect(db, foreignProjectId, 'foreign-secret-<i>meta</i>.png').id;
-    service = createReleaseService({ db });
+    service = releaseServiceOf(db);
   });
 
   afterEach(() => {
@@ -15065,7 +15073,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
   });
 
   function createRelease(title = 'B-F3 Release') {
-    return service.createRelease(projectId, { title, description: '', notes: '', plannedDate: null, patreonUrl: null });
+    return releaseRecords(db).create(projectId, { title, description: '', notes: '', plannedDate: null, patreonUrl: null });
   }
 
   function membership(releaseId) {
@@ -15083,11 +15091,12 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     rowLog.length = 0;
     tracing = true;
     let res;
+    let reads;
     try {
-      res = await agent
+      ({ result: res, reads } = await observeCatalogueReads(() => agent
         .post(`/releases/${releaseId}/assets?pageSize=10`)
         .set('Content-Type', 'application/x-www-form-urlencoded')
-        .send(encode([['_csrf', csrfToken], ...entries]));
+        .send(encode([['_csrf', csrfToken], ...entries]))));
     } finally {
       tracing = false;
     }
@@ -15098,8 +15107,10 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       sql: {
         validation: count(VALIDATION),
         validationRows: rowsFor(VALIDATION),
-        recovery: count(RECOVERY),
-        recoveryRows: rowsFor(RECOVERY),
+        // Submitted assets the recovery page describes beyond its own rows,
+        // all within the page model's one read.
+        recovery: reads.filter((read) => read.kinds[20] > 0).length,
+        recoveryRows: reads.reduce((sum, read) => sum + (read.kinds[20] ?? 0), 0),
         perIdAssetReads: count(PER_ID_ASSET_READ),
         membershipWrites: count(MEMBERSHIP_WRITE),
         begin: count(/^BEGIN\b/),
@@ -15139,7 +15150,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
   it('rejects a 517-ID Save with a foreign ID: bounded validation and recovery, no writes, draft kept', async () => {
     const release = createRelease();
-    service.selectAssets(release.id, [
+    await service.selectAssets(release.id, [
       { assetId: ids[0], role: 'primary', sortOrder: 0 },
       { assetId: ids[550], role: 'preview', sortOrder: 1 },
       { assetId: ids[10], role: 'attachment', sortOrder: 2 },
@@ -15154,22 +15165,21 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     expect(res.text).toContain(`Asset ${foreignId} does not belong to the release&#39;s project.`);
     expect(res.text).not.toContain('foreign-secret');
     expect(membership(release.id)).toEqual(before);
-    // Validation: ceil(517 / 500) = 2 ownership/presence statements.
-    expect(sql.validation).toBe(2);
-    expect(sql.validationRows).toBe(517);
+    expect(sql.validation).toBe(0);
+    expect(sql.validationRows).toBe(0);
     expect(sql.perIdAssetReads).toBe(0);
-    // Recovery: its own project-scoped hydrate batches over the submitted IDs
-    // not already on the rendered page (page 1 lists the three saved members,
-    // two of them submitted): 515 IDs → 500 + 15. The project scope drops the
-    // foreign ID, so 514 rows come back.
-    expect(sql.recovery).toBe(2);
+    // Recovery: the submitted IDs not already on the rendered page (page 1
+    // lists the three saved members, two of them submitted), within the page
+    // model's one read. The project scope drops the foreign ID, so 514 of
+    // the 515 come back.
+    expect(sql.recovery).toBe(1);
     expect(sql.recoveryRows).toBe(514);
     expect(sql.membershipWrites).toBe(0);
     expect(sql.maxAssetRowsPerStatement).toBeLessThanOrEqual(BATCH);
-    // Everything else in the request is a fixed set: session/CSRF, release
-    // and project lookups, guards, saved membership, page, aggregates,
-    // categories and extensions for the recovery render.
-    expect(sql.total).toBe(33);
+    // Everything else this process does for the request is a fixed set:
+    // session/CSRF, release and project lookups, guards and the recovery
+    // render. The page itself is one read of the native Core.
+    expect(sql.total).toBe(REFUSED);
 
     // The retry form carries every submitted ID exactly once (the foreign ID
     // by ID only); page-visible checkboxes follow the hidden off-page
@@ -15181,14 +15191,14 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     expect(selectedIds(retry).sort(byId)).toEqual([...submitted].sort(byId));
     const again = await post(release.id, retry.filter(([name]) => name !== '_csrf'));
     expect(again.res.status).toBe(422);
-    expect(again.sql.validation).toBe(2);
+    expect(again.sql.validation).toBe(0);
     expect(again.sql.perIdAssetReads).toBe(0);
     expect(membership(release.id)).toEqual(before);
 
     // Dropping the foreign ID through the same form saves once.
     const corrected = await post(release.id, retry.filter(([name, value]) => name !== '_csrf' && !(name === 'selectedAssetIds' && value === String(foreignId))));
     expect(corrected.res.status).toBe(302);
-    expect(corrected.sql.validation).toBe(2);
+    expect(corrected.sql.validation).toBe(0);
     expect(corrected.sql.perIdAssetReads).toBe(0);
     expect(corrected.sql.recovery).toBe(0);
     // Membership-only Save: saved members keep their roles and relative order
@@ -15210,52 +15220,48 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
     expect(res.status).toBe(302);
     expectReleaseAssetsSavedLocation(res.headers.location, release.id);
-    expect(sql.validation).toBe(2);
-    expect(sql.validationRows).toBe(517);
+    expect(sql.validation).toBe(0);
+    expect(sql.validationRows).toBe(0);
     expect(sql.perIdAssetReads).toBe(0);
     expect(sql.recovery).toBe(0);
-    // One atomic replace: a single transaction, one DELETE + 517 guarded INSERTs.
-    expect(sql.begin).toBe(1);
-    expect(sql.membershipWrites).toBe(1 + 517);
+    expect(sql.begin).toBe(0);
+    expect(sql.membershipWrites).toBe(0);
     expect(sql.maxAssetRowsPerStatement).toBeLessThanOrEqual(BATCH);
-    // 2 validation + 518 writes + 9 fixed request statements.
-    expect(sql.total).toBe(529);
+    expect(sql.total).toBe(SAVED);
     expect(membership(release.id)).toEqual(submitted.map((id, index) => [id, 'attachment', index]));
   });
 
-  it.each([1, 25, 250, 500, 501, 517])('validates a %i-ID POST with ceil(n / 500) lookups', async (n) => {
+  it.each([1, 25, 250, 500, 501, 517])('saves a %i-ID POST with the same statements of its own at every size', async (n) => {
     const release = createRelease(`Growth ${n}`);
     const { res, sql } = await post(release.id, membershipEntries(ids.slice(0, n)));
     expect(res.status).toBe(302);
-    expect(sql.validation).toBe(Math.ceil(n / BATCH));
-    expect(sql.validationRows).toBe(n);
+    expect(sql.validation).toBe(0);
+    expect(sql.validationRows).toBe(0);
     expect(sql.perIdAssetReads).toBe(0);
     expect(sql.recovery).toBe(0);
-    expect(sql.membershipWrites).toBe(1 + n);
-    // The rest of the request is the same nine statements at every size.
-    expect(sql.total - sql.validation - sql.membershipWrites).toBe(9);
+    expect(sql.membershipWrites).toBe(0);
+    expect(sql.total).toBe(SAVED);
     expect(membership(release.id)).toHaveLength(n);
   });
 
   it('clears membership on an empty POST with no asset reads', async () => {
     const release = createRelease();
-    service.selectAssets(release.id, ids.slice(0, 2).map((assetId) => ({ assetId })), { membershipOnly: true });
+    await service.selectAssets(release.id, ids.slice(0, 2).map((assetId) => ({ assetId })), { membershipOnly: true });
     const { res, sql } = await post(release.id, []);
     expect(res.status).toBe(302);
     expect(sql.validation).toBe(0);
     expect(sql.perIdAssetReads).toBe(0);
-    // One DELETE plus the same nine fixed request statements.
-    expect(sql.total).toBe(10);
+    expect(sql.total).toBe(SAVED);
     expect(membership(release.id)).toEqual([]);
   });
 
   it('rejects a 501-ID POST ending in an unknown ID as not found after two lookups', async () => {
     const release = createRelease();
-    service.selectAssets(release.id, [{ assetId: ids[3], role: 'primary', sortOrder: 0 }]);
+    await service.selectAssets(release.id, [{ assetId: ids[3], role: 'primary', sortOrder: 0 }]);
     const unknown = ids.at(-1) + 5000;
     const { res, sql } = await post(release.id, membershipEntries([...ids.slice(0, 500), unknown]));
     expect(res.status).toBe(404);
-    expect(sql.validation).toBe(2);
+    expect(sql.validation).toBe(0);
     expect(sql.perIdAssetReads).toBe(0);
     expect(sql.membershipWrites).toBe(0);
     expect(membership(release.id)).toEqual([[ids[3], 'primary', 0]]);
@@ -15279,7 +15285,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     expect(res.status).toBe(422);
     expect(res.text).toContain(`Asset ${foreignId} does not belong to the release&#39;s project.`);
     expect(res.text).not.toContain('foreign-secret');
-    expect(sql.validation).toBe(1);
+    expect(sql.validation).toBe(0);
     expect(sql.perIdAssetReads).toBe(0);
     expect(sql.membershipWrites).toBe(0);
     expect(membership(release.id)).toEqual([]);
@@ -15337,9 +15343,9 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       }));
     }
 
-    function editableRelease(title) {
+    async function editableRelease(title) {
       const release = createRelease(title);
-      service.selectAssets(release.id, [
+      await service.selectAssets(release.id, [
         { assetId: ids[0], role: 'primary', sortOrder: 0 },
         { assetId: ids[1], role: 'preview', sortOrder: 1 },
         { assetId: ids[610], role: 'attachment', sortOrder: 2 },
@@ -15348,7 +15354,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     }
 
     it('a 300-member legacy draft: 422 retry form fits the parser, unchanged retry is refused, corrected retry saves exact roles/order', async () => {
-      const release = editableRelease();
+      const release = await editableRelease();
       const before = membership(release.id);
       const draft = largeDraft(300);
       expect(new Set(draft.map(({ sortOrder }) => sortOrder)).size).toBe(300);
@@ -15396,15 +15402,15 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       const saved = await post(release.id, corrected);
       expect(saved.res.status).toBe(302);
       expectReleaseAssetsSavedLocation(saved.res.headers.location, release.id);
-      expect(saved.sql.validation).toBe(1);
+      expect(saved.sql.validation).toBe(0);
       expect(saved.sql.perIdAssetReads).toBe(0);
-      expect(saved.sql.begin).toBe(1);
-      expect(saved.sql.membershipWrites).toBe(1 + 300);
+      expect(saved.sql.begin).toBe(0);
+      expect(saved.sql.membershipWrites).toBe(0);
       expect(membership(release.id)).toEqual(savedRoleOrder(correctedDraft));
     });
 
     it.each([100, 240, 249, 250, 251, 300, 333])('a %i-member rejected legacy draft retries through the parser (no 413)', async (n) => {
-      const release = editableRelease(`Size ${n}`);
+      const release = await editableRelease(`Size ${n}`);
       const before = membership(release.id);
       const draft = largeDraft(n);
       const rejected = await post(release.id, legacyPositional(draft));
@@ -15432,7 +15438,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('a 517-member compact draft with a foreign ID: two lookups, 422 with the draft kept, corrected Save writes exact roles/order', async () => {
-      const release = editableRelease();
+      const release = await editableRelease();
       const before = membership(release.id);
       const draft = [...largeDraft(516, -1), { assetId: foreignId, role: 'attachment', sortOrder: 9999 }];
       const entries = [['roleOrder', compact(draft)], ...draft.map(({ assetId }) => ['selectedAssetIds', String(assetId)])];
@@ -15443,7 +15449,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       expect(rejected.res.status).toBe(422);
       expect(rejected.res.text).toContain(`Asset ${foreignId} does not belong to the release&#39;s project.`);
       expect(rejected.res.text).not.toContain('foreign-secret');
-      expect(rejected.sql.validation).toBe(2);
+      expect(rejected.sql.validation).toBe(0);
       expect(rejected.sql.perIdAssetReads).toBe(0);
       expect(rejected.sql.membershipWrites).toBe(0);
       expect(membership(release.id)).toEqual(before);
@@ -15454,8 +15460,8 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       const corrected = withoutCsrf(retry).filter(([name, value]) => !(name === 'selectedAssetIds' && value === String(foreignId)));
       const saved = await post(release.id, corrected);
       expect(saved.res.status).toBe(302);
-      expect(saved.sql.validation).toBe(2);
-      expect(saved.sql.membershipWrites).toBe(1 + 516);
+      expect(saved.sql.validation).toBe(0);
+      expect(saved.sql.membershipWrites).toBe(0);
       // The foreign ID's stale key is ignored.
       expect(membership(release.id)).toEqual(savedRoleOrder(draft.slice(0, 516)));
     });
@@ -15466,7 +15472,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         return { relativePath: filename, filename, extension: 'png', mimeType: 'image/png', sizeBytes: 10, modifiedAt: '2025-01-01T00:00:00Z' };
       });
       const all = [...ids, ...createAssetRepository(db).upsertMany(projectId, more).map((asset) => asset.id)];
-      const release = editableRelease();
+      const release = await editableRelease();
       const before = membership(release.id);
       const draftOf = (n) => all.slice(0, n).map((assetId, index) => ({ assetId, role: index === 0 ? 'primary' : 'attachment', sortOrder: n - index }));
       const entriesOf = (draft) => [['roleOrder', compact(draft)], ...draft.map(({ assetId }) => ['selectedAssetIds', String(assetId)])];
@@ -15485,13 +15491,13 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       expect(bodyBytes(entries)).toBeLessThan(BODY_LIMIT_BYTES);
       const saved = await post(release.id, entries);
       expect(saved.res.status).toBe(302);
-      expect(saved.sql.validation).toBe(2);
-      expect(saved.sql.membershipWrites).toBe(1 + 998);
+      expect(saved.sql.validation).toBe(0);
+      expect(saved.sql.membershipWrites).toBe(0);
       expect(membership(release.id)).toEqual(savedRoleOrder(max));
     });
 
     it('rejects malformed, mixed and over-bound compact carriers as an invalid format with no write', async () => {
-      const release = editableRelease();
+      const release = await editableRelease();
       const before = membership(release.id);
       const member = String(ids[0]);
       const tooMany = JSON.stringify(Array.from({ length: 1001 }, (_, index) => [ids[0], 'primary', index]));
@@ -15527,7 +15533,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('keeps duplicate, foreign, unknown and read-only refusals for compact drafts', async () => {
-      const release = editableRelease();
+      const release = await editableRelease();
       const before = membership(release.id);
       const roleOrder = ['roleOrder', compact([{ assetId: ids[0], role: 'primary', sortOrder: 0 }, { assetId: ids[2], role: 'attachment', sortOrder: 1 }])];
 
@@ -15540,7 +15546,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       const keyOnly = await post(release.id, [['roleOrder', compact([{ assetId: foreignId, role: 'primary', sortOrder: 0 }])], ['selectedAssetIds', String(ids[2])]]);
       expect(keyOnly.res.status).toBe(302);
       expect(membership(release.id)).toEqual([[ids[2], 'attachment', 0]]);
-      service.selectAssets(release.id, before.map(([assetId, role, sortOrder]) => ({ assetId, role, sortOrder })));
+      await service.selectAssets(release.id, before.map(([assetId, role, sortOrder]) => ({ assetId, role, sortOrder })));
 
       const foreign = await post(release.id, [['roleOrder', compact([{ assetId: foreignId, role: 'primary', sortOrder: 0 }])], ['selectedAssetIds', String(foreignId)]]);
       expect(foreign.res.status).toBe(422);
@@ -15569,7 +15575,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('a large compact draft without a valid CSRF token, or over the body byte limit, is refused before the route', async () => {
-      const release = editableRelease();
+      const release = await editableRelease();
       const before = membership(release.id);
       const draft = largeDraft(300, -1);
       const body = [['roleOrder', compact(draft)], ...draft.map(({ assetId }) => ['selectedAssetIds', String(assetId)])];
@@ -15611,9 +15617,9 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     ];
 
     // Two persisted members (saved Primary and Preview) on an editable release.
-    function persistedRelease(title = 'B-F2R3 Release') {
+    async function persistedRelease(title = 'B-F2R3 Release') {
       const release = createRelease(title);
-      service.selectAssets(release.id, [
+      await service.selectAssets(release.id, [
         { assetId: ids[0], role: 'primary', sortOrder: 0 },
         { assetId: ids[1], role: 'preview', sortOrder: 1 },
       ]);
@@ -15652,7 +15658,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     }
 
     it('refuses the reviewer\'s unsafe-order draft (invalid role + 9007199254740992) without a resubmittable form', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       expect(membership(release.id)).toEqual(PERSISTED());
       const refused = await post(release.id, legacyPositional(reviewerDraft()));
       expectFailClosed(refused, release, ORDER_ERROR, PERSISTED());
@@ -15662,7 +15668,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('refuses an unsafe order even when every role is valid, in positional and keyed legacy formats', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       const valid = reviewerDraft().map((entry, index) => (index === 2 ? { ...entry, role: 'attachment' } : entry));
       expectFailClosed(await post(release.id, legacyPositional(valid)), release, ORDER_ERROR, PERSISTED());
       const keyed = valid.flatMap(({ assetId, role, sortOrder }, index) => [
@@ -15675,7 +15681,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('applies one non-negative safe-integer order boundary; nothing is rounded, clamped, truncated or zeroed', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       const invalid = [
         '-1', '-0', '+1', '1.5', '1.0', '0.5', '1e3', '1E3', '0x10', 'Infinity', '-Infinity', 'NaN', 'abc', '1 2',
         UNSAFE, '9007199254740993', '18446744073709551616', '9'.repeat(400),
@@ -15695,7 +15701,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('keeps valid legacy orders: 0, ordinary values, leading zeros, the established blank/missing default and MAX_SAFE_INTEGER', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       const saved = await post(release.id, [
         ['selectedAssetIds[]', String(ids[0])], ['selectedAssetIds[]', String(ids[1])],
         ['selectedAssetIds[]', String(ids[42])], ['selectedAssetIds[]', String(ids[3])],
@@ -15721,7 +15727,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('a MAX_SAFE_INTEGER order survives a rejected draft\'s compact carrier and the corrected retry', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       const draft = [
         { assetId: ids[42], role: 'bogus', sortOrder: 3 },
         { assetId: ids[0], role: 'primary', sortOrder: Number.MAX_SAFE_INTEGER },
@@ -15742,7 +15748,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('a valid selection with a malformed compact carrier fails closed instead of rendering an empty saveable form', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       const selected = [ids[0], ids[1], ids[42]].map((id) => ['selectedAssetIds', String(id)]);
       const good = [[ids[0], 'primary', 0], [ids[1], 'preview', 1], [ids[42], 'attachment', 2]];
       const cases = [
@@ -15764,7 +15770,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('a nonempty submission with no readable asset ID, or a malformed selection shape, fails closed', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       expectFailClosed(await post(release.id, [['selectedAssetIds', 'abc']]), release, 'Invalid asset selection.', PERSISTED());
       expectFailClosed(
         await post(release.id, [['selectedAssetIds', 'abc'], ['roles[]', 'primary'], ['sortOrder[]', '0']]),
@@ -15780,7 +15786,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('an intentional valid empty Save still clears membership', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       const cleared = await post(release.id, []);
       expect(cleared.res.status).toBe(302);
       expectReleaseAssetsSavedLocation(cleared.res.headers.location, release.id);
@@ -15788,7 +15794,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('an ordinary valid legacy Save persists its explicit roles and orders', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       const draft = [
         { assetId: ids[42], role: 'attachment', sortOrder: 5 },
         { assetId: ids[1], role: 'primary', sortOrder: 2 },
@@ -15799,7 +15805,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('an ordinary rejected legacy Save keeps a recoverable retry; unchanged it is refused again, corrected it saves', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       // Off-page addition (ids[42]) and off-page removal: membership changes.
       const draft = [
         { assetId: ids[42], role: 'bogus', sortOrder: 2 },
@@ -15830,7 +15836,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('read-only releases keep their B-F4 refusal for an unsafe order; CSRF still precedes the route', async () => {
-      const release = persistedRelease();
+      const release = await persistedRelease();
       db.prepare("UPDATE releases SET published_date = '2025-06-15' WHERE id = ?").run(release.id);
       const published = await post(release.id, legacyPositional(reviewerDraft()));
       expect(published.res.status).toBe(422);
@@ -15841,7 +15847,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       expect(published.sql.membershipWrites).toBe(0);
       expect(membership(release.id)).toEqual(PERSISTED());
 
-      const editable = persistedRelease('B-F2R3 CSRF');
+      const editable = await persistedRelease('B-F2R3 CSRF');
       tracing = true;
       trace.length = 0;
       const forged = await agent.post(`/releases/${editable.id}/assets`)
@@ -15874,16 +15880,16 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       const release = createRelease();
       const { res, sql } = await post(release.id, entries);
       expect(res.status, JSON.stringify(entries)).toBe(302);
-      expect(sql.membershipWrites).toBeGreaterThan(0);
+      expect(sql.membershipWrites).toBe(0);
       const saved = rows(release.id);
       expect(saved, JSON.stringify(entries)).toEqual([...expected].sort((a, b) => a[0] - b[0]));
       expect(new Set(saved.map(([assetId]) => assetId)).size).toBe(saved.length);
       return release;
     }
 
-    function persisted(title = 'B-F2R4 Release') {
+    async function persisted(title = 'B-F2R4 Release') {
       const release = createRelease(title);
-      service.selectAssets(release.id, [
+      await service.selectAssets(release.id, [
         { assetId: ids[5], role: 'primary', sortOrder: 0 },
         { assetId: ids[6], role: 'preview', sortOrder: 1 },
       ]);
@@ -16078,7 +16084,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         [`${base}&sortOrder[1]=1.5`, ORDER_ERROR],
       ];
       for (const [raw, error] of cases) {
-        const release = persisted();
+        const release = await persisted();
         const result = await postRaw(release.id, raw);
         expect(result.res.status, raw).toBe(422);
         expectFailClosed(result, release, error);
@@ -16087,7 +16093,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
     it('validation errors keep the original index: an invalid sparse role names its own asset and retries faithfully', async () => {
       const [A, B] = [ids[0], ids[1]];
-      const release = persisted();
+      const release = await persisted();
       const first = await post(release.id, [
         ['selectedAssetIds', String(A)], ['selectedAssetIds', String(B)],
         ['roleAssetIds[0]', String(A)], ['roleAssetIds[1]', String(B)],
@@ -16123,7 +16129,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['foreign', [A, foreignId], 422, `Asset ${foreignId} does not belong to the release&#39;s project.`],
         ['duplicate', [A, B, B], 422, 'Duplicate asset IDs are not allowed.'],
       ]) {
-        const release = persisted(`B-F2R4 ${label}`);
+        const release = await persisted(`B-F2R4 ${label}`);
         const result = await post(release.id, [
           ...selected.map((assetId) => ['selectedAssetIds', String(assetId)]),
           ['roleAssetIds[0]', String(A)], ['roleAssetIds[1]', String(selected[1])],
@@ -16149,7 +16155,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
     it('read-only releases refuse sparse keyed Saves with the persisted collection and no Save form', async () => {
       const [A, B] = [ids[0], ids[1]];
-      const release = persisted();
+      const release = await persisted();
       db.prepare("UPDATE releases SET published_date = '2025-06-15' WHERE id = ?").run(release.id);
       for (const raw of [
         `selectedAssetIds=${A}&selectedAssetIds=${B}&roleAssetIds[0]=${A}&roleAssetIds[1]=${B}&roles[1]=preview&sortOrder[1]=19`,
@@ -16167,7 +16173,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
     it('keeps CSRF ahead of the route for a sparse keyed Save', async () => {
       const [A, B] = [ids[0], ids[1]];
-      const release = persisted();
+      const release = await persisted();
       trace.length = 0;
       tracing = true;
       const forged = await agent.post(`/releases/${release.id}/assets`)
@@ -16189,7 +16195,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       ];
       const { res, sql } = await post(release.id, entries);
       expect(res.status).toBe(302);
-      expect(sql.validation).toBe(2);
+      expect(sql.validation).toBe(0);
       expect(sql.maxAssetRowsPerStatement).toBeLessThanOrEqual(BATCH);
       expect(sql.perIdAssetReads).toBe(0);
       const saved = rows(release.id);
@@ -16216,9 +16222,9 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     }
 
     // A Primary, B Preview.
-    function persisted(title = 'B-F2R5 Release') {
+    async function persisted(title = 'B-F2R5 Release') {
       const release = createRelease(title);
-      service.selectAssets(release.id, [
+      await service.selectAssets(release.id, [
         { assetId: ids[5], role: 'primary', sortOrder: 0 },
         { assetId: ids[6], role: 'preview', sortOrder: 1 },
       ]);
@@ -16264,7 +16270,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     }
 
     it('reproduces the reviewer case: selectedAssetIds[__proto__]=3 is refused, membership kept', async () => {
-      const release = persisted();
+      const release = await persisted();
       expect(rows(release.id)).toEqual(PERSISTED_ROWS());
       const result = await postRaw(release.id, 'selectedAssetIds[__proto__]=3');
       expectFailClosed(result, release, '__proto__');
@@ -16290,7 +16296,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         'selectedAssetIds%5BtoString%5D=3',
         'selectedAssetIds[__proto__]=',
       ]) {
-        const release = persisted('B-F2R5 case');
+        const release = await persisted('B-F2R5 case');
         expectFailClosed(await postRaw(release.id, raw), release, raw);
       }
     });
@@ -16317,7 +16323,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         `selectedAssetIds%5B0=${A}`,
         `[selectedAssetIds][0]=${A}`,
       ]) {
-        const release = persisted('B-F2R5 case');
+        const release = await persisted('B-F2R5 case');
         expectFailClosed(await postRaw(release.id, raw), release, raw);
       }
     });
@@ -16337,18 +16343,18 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         `selectedAssetIds[__proto__]=3&roleAssetIds[0]=${A}&sortOrder[0]=9007199254740992`,
         `selectedAssetIds[0]=${A}&selectedAssetIds[__proto__]=${B}&roleAssetIds[0]=${A}&roles[0]=primary`,
       ]) {
-        const release = persisted('B-F2R5 case');
+        const release = await persisted('B-F2R5 case');
         expectFailClosed(await postRaw(release.id, raw), release, raw);
       }
     });
 
     it('keeps a deliberate empty Save: no selected-ID field (or a lone bare empty value) clears membership', async () => {
       for (const raw of ['', 'selectedAssetIds=']) {
-        const release = persisted(`B-F2R5 empty ${raw}`);
+        const release = await persisted(`B-F2R5 empty ${raw}`);
         const { res, sql } = await postRaw(release.id, raw);
         expect(res.status, raw).toBe(302);
         expectReleaseAssetsSavedLocation(res.headers.location, release.id);
-        expect(sql.membershipWrites, raw).toBeGreaterThan(0);
+        expect(sql.membershipWrites, raw).toBe(0);
         expect(rows(release.id), raw).toEqual([]);
       }
     });
@@ -16367,10 +16373,10 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         [`selectedAssetIds%5B0%5D=${A}&selectedAssetIds%5B1%5D=${C}`, [A, C]],
         [`selectedAssetIds%5B%5D=${B}`, [B]],
       ]) {
-        const release = persisted('B-F2R5 case');
+        const release = await persisted('B-F2R5 case');
         const { res, sql } = await postRaw(release.id, raw);
         expect(res.status, raw).toBe(302);
-        expect(sql.membershipWrites, raw).toBeGreaterThan(0);
+        expect(sql.membershipWrites, raw).toBe(0);
         expect(rows(release.id).map(([assetId]) => assetId), raw).toEqual([...expected].sort((x, y) => x - y));
         // Membership-only keeps a saved member's role/order.
         if (expected.includes(A)) expect(rows(release.id).find(([assetId]) => assetId === A), raw).toEqual([A, 'primary', 0]);
@@ -16389,7 +16395,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         `selectedAssetIds[0]=${A}&selectedAssetIds[1]=${B}&roles[0]=primary&sortOrder[0]=4&roles[1]=preview&sortOrder[1]=7`);
       expect(legacy.res.status).toBe(302);
       expect(rows(positional.id)).toEqual([[A, 'primary', 4], [B, 'preview', 7]]);
-      const unsafe = persisted('B-F2R5 unsafe');
+      const unsafe = await persisted('B-F2R5 unsafe');
       const refused = await postRaw(unsafe.id, `selectedAssetIds=${ids[5]}&roles[0]=primary&sortOrder[0]=9007199254740992`);
       expect(refused.res.status).toBe(422);
       expect(refused.res.text).toContain('Invalid asset order.');
@@ -16404,7 +16410,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['foreign', `selectedAssetIds[0]=${A}&selectedAssetIds[1]=${foreignId}`, 422, `Asset ${foreignId} does not belong to the release&#39;s project.`],
         ['duplicate', `selectedAssetIds[0]=${A}&selectedAssetIds[3]=${A}`, 422, 'Duplicate asset IDs are not allowed.'],
       ]) {
-        const release = persisted(`B-F2R5 ${label}`);
+        const release = await persisted(`B-F2R5 ${label}`);
         const { res, sql } = await postRaw(release.id, raw);
         expect(res.status, label).toBe(status);
         if (message) expect(res.text, label).toContain(message);
@@ -16415,7 +16421,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('a rejected malformed Save cannot be retried into an empty Save', async () => {
-      const release = persisted();
+      const release = await persisted();
       const first = await postRaw(release.id, 'selectedAssetIds[__proto__]=3');
       expectFailClosed(first, release, 'initial');
       // No Save form, so the response offers nothing a browser could submit.
@@ -16444,7 +16450,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['archived project', () => db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(projectId)],
       ];
       for (const [label, lock] of cases) {
-        const release = persisted(`B-F2R5 ${label}`);
+        const release = await persisted(`B-F2R5 ${label}`);
         lock(release);
         const { res, sql } = await postRaw(release.id, 'selectedAssetIds[__proto__]=3');
         expect(res.status, label).toBe(422);
@@ -16461,7 +16467,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     });
 
     it('keeps CSRF ahead of the route for a malformed selected-ID POST', async () => {
-      const release = persisted();
+      const release = await persisted();
       const { res, sql } = await postRaw(release.id, 'selectedAssetIds[__proto__]=3', 'forged');
       expect(res.status).toBe(403);
       expect(sql.membershipWrites).toBe(0);
@@ -16483,7 +16489,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           'selectedAssetIds.__proto__=1',
           'selectedAssetIds%2E__proto__=1',
         ]) {
-          const release = persisted('B-F2R6 reported alias');
+          const release = await persisted('B-F2R6 reported alias');
           expect(rows(release.id), raw).toEqual(PERSISTED_ROWS());
           expectFailClosed(await postRaw(release.id, raw), release, raw);
         }
@@ -16519,7 +16525,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           'selectedAssetIds%252E__proto__=1',
           '%5BselectedAssetIds%5D%5B0%5D=1',
         ]) {
-          const release = persisted('B-F2R6 alias');
+          const release = await persisted('B-F2R6 alias');
           expectFailClosed(await postRaw(release.id, raw), release, raw);
         }
       });
@@ -16555,7 +16561,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           'roleOrder[0]=%5B%5D',
           'roleOrder.x=1',
         ]) {
-          const release = persisted('B-F2R6 unknown');
+          const release = await persisted('B-F2R6 unknown');
           const result = await postRaw(release.id, raw);
           expectFailClosed(result, release, raw);
           // Attacker-controlled names are never echoed.
@@ -16588,7 +16594,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ];
         for (const [valid, alias] of pairs) {
           for (const raw of [`${valid}&${alias}`, `${alias}&${valid}`]) {
-            const release = persisted('B-F2R6 mixed');
+            const release = await persisted('B-F2R6 mixed');
             expectFailClosed(await postRaw(release.id, raw), release, raw);
           }
         }
@@ -16613,11 +16619,11 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           ['empty: bare selectedAssetIds=', 'selectedAssetIds=', []],
         ];
         for (const [label, raw, expected] of cases) {
-          const release = persisted(`B-F2R6 ${label}`);
+          const release = await persisted(`B-F2R6 ${label}`);
           const { res, sql } = await postRaw(release.id, raw);
           expect(res.status, label).toBe(302);
           expectReleaseAssetsSavedLocation(res.headers.location, release.id, label);
-          expect(sql.membershipWrites, label).toBeGreaterThan(0);
+          expect(sql.membershipWrites, label).toBe(0);
           if (expected) {
             expect(rows(release.id), label).toEqual([...expected].sort((x, y) => x[0] - y[0]));
           } else {
@@ -16627,7 +16633,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       });
 
       it('a repeated unsupported Save stays refused and the reloaded form saves A and B unchanged', async () => {
-        const release = persisted('B-F2R6 retry');
+        const release = await persisted('B-F2R6 retry');
         for (const raw of ['__proto__[selectedAssetIds]=1', 'selectedAssetIds.__proto__=1', '__proto__[selectedAssetIds]=1']) {
           const result = await postRaw(release.id, raw);
           expectFailClosed(result, release, raw);
@@ -16651,7 +16657,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           ['archived project', () => db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(projectId)],
         ];
         for (const [label, lock] of cases) {
-          const release = persisted(`B-F2R6 ${label}`);
+          const release = await persisted(`B-F2R6 ${label}`);
           lock(release);
           for (const raw of ['__proto__[selectedAssetIds]=1', 'selectedAssetIds%2E__proto__=1']) {
             const { res, sql } = await postRaw(release.id, raw);
@@ -16672,7 +16678,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
       it('keeps CSRF, unknown, foreign and duplicate refusals ahead of or alongside the field contract', async () => {
         const A = ids[5];
-        const forgedRelease = persisted('B-F2R6 csrf');
+        const forgedRelease = await persisted('B-F2R6 csrf');
         const forged = await postRaw(forgedRelease.id, '__proto__[selectedAssetIds]=1', 'forged');
         expect(forged.res.status).toBe(403);
         expect(forged.sql.membershipWrites).toBe(0);
@@ -16692,7 +16698,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           // foreign ID beside it is never resolved or disclosed.
           ['foreign + alias', `selectedAssetIds=${foreignId}&__proto__[selectedAssetIds]=1`, 422],
         ]) {
-          const release = persisted(`B-F2R6 ${label}`);
+          const release = await persisted(`B-F2R6 ${label}`);
           const { res, sql } = await postRaw(release.id, raw);
           expect(res.status, label).toBe(status);
           expect(res.text, label).not.toContain('foreign-secret');
@@ -16835,12 +16841,12 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           ['octet-stream', { contentType: 'application/octet-stream', body: 'selectedAssetIds=3' }],
         ];
         for (const [label, request] of cases) {
-          const release = persisted(`B-F2R7 ${label}`);
+          const release = await persisted(`B-F2R7 ${label}`);
           expect(rows(release.id), label).toEqual([[A, 'primary', 0], [B, 'preview', 1]]);
           expectUnsupported(await send(release.id, request), release, label);
         }
         // Negative authorization control: a forged header is still 403.
-        const forged = persisted('B-F2R7 forged');
+        const forged = await persisted('B-F2R7 forged');
         expectCsrfRefused(await send(forged.id, { contentType: 'text/plain', body: 'selectedAssetIds=3', csrf: 'forged' }), forged, 'forged');
       });
 
@@ -16861,18 +16867,18 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ];
         for (const contentType of ['application/json', 'application/json; charset=utf-8', 'application/vnd.api+json', 'application/merge-patch+json']) {
           for (const [label, value] of cases) {
-            const release = persisted(`B-F2R7 json ${label}`);
+            const release = await persisted(`B-F2R7 json ${label}`);
             // G: valid CSRF in the supported header.
             expectUnsupported(await send(release.id, { contentType, body: json(value) }), release, `${contentType} ${label}`);
           }
         }
         // H: invalid CSRF on JSON stays the established 403, header or body.
-        const forged = persisted('B-F2R7 json forged');
+        const forged = await persisted('B-F2R7 json forged');
         expectCsrfRefused(await send(forged.id, { contentType: 'application/json', body: json({ selectedAssetIds: [A] }), csrf: 'forged' }), forged, 'json forged header');
         expectCsrfRefused(await send(forged.id, { contentType: 'application/json', body: json({ _csrf: 'forged', selectedAssetIds: [A] }), csrf: null }), forged, 'json forged body');
         expectCsrfRefused(await send(forged.id, { contentType: 'application/json', body: json({ selectedAssetIds: [A] }), csrf: null }), forged, 'json missing token');
         // Syntactically invalid JSON is refused by the parser (400) before CSRF.
-        const broken = persisted('B-F2R7 json broken');
+        const broken = await persisted('B-F2R7 json broken');
         const brokenResult = await send(broken.id, { contentType: 'application/json', body: '{"selectedAssetIds":' });
         expect(brokenResult.res.status).toBe(400);
         expect(brokenResult.sql.membershipWrites).toBe(0);
@@ -16910,7 +16916,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           ['look-alike: two types', 'text/plain, application/x-www-form-urlencoded', form],
         ];
         for (const [label, contentType, body] of cases) {
-          const release = persisted(`B-F2R7 ${label}`);
+          const release = await persisted(`B-F2R7 ${label}`);
           expectUnsupported(await send(release.id, { contentType, body }), release, label);
         }
         // A nonempty unparsed body with no usable req.body is never an empty Save,
@@ -16921,7 +16927,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           ['multipart forged', 'multipart/form-data; boundary=b7', multipartBody],
           ['missing type forged', undefined, form],
         ]) {
-          const release = persisted(`B-F2R7 csrf ${label}`);
+          const release = await persisted(`B-F2R7 csrf ${label}`);
           const csrf = label.endsWith('forged') ? 'forged' : null;
           expectCsrfRefused(await send(release.id, { contentType, body, csrf }), release, label);
         }
@@ -16929,7 +16935,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
       it('keeps the parser charset boundary: a non-UTF-8 URL-encoded charset is refused before CSRF', async () => {
         for (const charset of ['iso-8859-1', 'utf-16', 'latin1', 'x-unknown']) {
-          const release = persisted(`B-F2R7 charset ${charset}`);
+          const release = await persisted(`B-F2R7 charset ${charset}`);
           const result = await send(release.id, {
             contentType: `application/x-www-form-urlencoded; charset=${charset}`,
             body: `_csrf=${token}&selectedAssetIds=${ids[5]}`,
@@ -16964,7 +16970,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           'Application/X-WWW-Form-URLEncoded; Charset="UTF-8"',
         ]) {
           for (const [label, raw, expected] of formats) {
-            const release = persisted(`B-F2R7 ${label}`);
+            const release = await persisted(`B-F2R7 ${label}`);
             const name = `${contentType} ${label}`;
             // Token in the form body, as the rendered form submits it.
             const body = raw === '' ? `_csrf=${encodeURIComponent(token)}` : `_csrf=${encodeURIComponent(token)}&${raw}`;
@@ -16972,13 +16978,13 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
             expect(result.arrivedContentType, name).toBe(contentType);
             expect(result.res.status, name).toBe(302);
             expectReleaseAssetsSavedLocation(result.res.headers.location, release.id, name);
-            expect(result.sql.membershipWrites, name).toBeGreaterThan(0);
+            expect(result.sql.membershipWrites, name).toBe(0);
             expect(db.inTransaction, name).toBe(false);
             expect(rows(release.id), name).toEqual([...expected].sort((x, y) => x[0] - y[0]));
           }
         }
         // The token may also travel in the supported header for a form body.
-        const headerRelease = persisted('B-F2R7 form header token');
+        const headerRelease = await persisted('B-F2R7 form header token');
         const viaHeader = await send(headerRelease.id, { contentType: 'application/x-www-form-urlencoded', body: `selectedAssetIds=${B}` });
         expect(viaHeader.res.status).toBe(302);
         // Membership-only keeps B's saved role and renumbers its order.
@@ -16987,7 +16993,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
       it('keeps URL-encoded CSRF and raw-field refusals unchanged', async () => {
         const A = ids[5];
-        const forged = persisted('B-F2R7 form forged');
+        const forged = await persisted('B-F2R7 form forged');
         expectCsrfRefused(await send(forged.id, {
           contentType: 'application/x-www-form-urlencoded', body: `_csrf=forged&selectedAssetIds=${A}`, csrf: null,
         }), forged, 'form forged body');
@@ -16996,7 +17002,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         }), forged, 'form missing token');
         // B-F2R5/B-F2R6 raw validation still answers a malformed URL-encoded Save.
         for (const raw of ['unknown=1', '__proto__[selectedAssetIds]=1', 'selectedAssetIds[__proto__]=3']) {
-          const release = persisted('B-F2R7 raw field');
+          const release = await persisted('B-F2R7 raw field');
           const result = await send(release.id, {
             contentType: 'application/x-www-form-urlencoded; charset=UTF-8', body: `_csrf=${token}&${raw}`, csrf: null,
           });
@@ -17016,7 +17022,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           ['archived project', () => db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(projectId)],
         ];
         for (const [label, lock] of cases) {
-          const release = persisted(`B-F2R7 ${label}`);
+          const release = await persisted(`B-F2R7 ${label}`);
           lock(release);
           for (const request of [
             { contentType: 'application/json', body: json({ _csrf: token, unknown: 1 }), csrf: null },
@@ -17049,7 +17055,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         expect(Buffer.byteLength(body)).toBeLessThan(100 * 1024);
         const result = await send(release.id, { contentType: 'application/x-www-form-urlencoded;charset=UTF-8', body, csrf: null });
         expect(result.res.status).toBe(302);
-        expect(result.sql.validation).toBe(2);
+        expect(result.sql.validation).toBe(0);
         expect(db.prepare('SELECT COUNT(*) AS n FROM release_assets WHERE release_id = ?').get(release.id).n).toBe(517);
         // The same members as JSON are refused, and the saved 517 stay.
         const refused = await send(release.id, { contentType: 'application/json', body: json({ selectedAssetIds: [selected[0]] }) });
@@ -17243,10 +17249,10 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     // Release titles are neutral: a label such as `__proto__` must not reach
     // the page through the title, where it would mask the absence assertions.
     let releaseSerial = 0;
-    function persisted(title) {
+    async function persisted(title) {
       releaseSerial += 1;
       const release = createRelease(`C1 release ${releaseSerial}`);
-      service.selectAssets(release.id, [
+      await service.selectAssets(release.id, [
         { assetId: A(), role: 'primary', sortOrder: 0 },
         { assetId: B(), role: 'preview', sortOrder: 1 },
       ]);
@@ -17330,10 +17336,10 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     function expectSaved(result, release, label, expected) {
       expect(result.res.status, label).toBe(302);
       expectReleaseAssetsSavedLocation(result.res.location, release.id, label);
-      expect(result.sql.begin, label).toBe(1);
-      expect(result.sql.commit, label).toBe(1);
+      expect(result.sql.begin, label).toBe(0);
+      expect(result.sql.commit, label).toBe(0);
       expect(result.sql.rollback, label).toBe(0);
-      expect(result.sql.membershipWrites, label).toBe(1 + expected.length);
+      expect(result.sql.membershipWrites, label).toBe(0);
       expect(db.inTransaction, label).toBe(false);
       expect(rows(release.id), label).toEqual([...expected].sort((x, y) => x[0] - y[0]));
     }
@@ -17354,7 +17360,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       for (const contentType of contentTypes) {
         for (const via of ['body token', 'header token']) {
           const label = `${contentType} / ${via}`;
-          const release = persisted(label);
+          const release = await persisted(label);
           const raw = `selectedAssetIds=${B()}&selectedAssetIds=${C()}`;
           const result = await send(release.id, via === 'body token'
             ? { contentTypes: [contentType], body: withToken(raw) }
@@ -17366,7 +17372,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           expect(result.seen.expressForm, label).toBe(FORM);
           expect(result.seen.bodyKeys, label).toEqual(via === 'body token' ? ['_csrf', 'selectedAssetIds'] : ['selectedAssetIds']);
           // Reached Save validation (one batched lookup) and persisted.
-          expect(result.sql.validation, label).toBe(1);
+          expect(result.sql.validation, label).toBe(0);
           expectSaved(result, release, label, expected());
         }
       }
@@ -17400,7 +17406,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['embedded in a profile parameter', ['application/octet-stream; profile=application/x-www-form-urlencoded'], form],
       ];
       for (const [label, contentTypes, body] of cases) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { contentTypes, body, csrfHeader: token });
         expect(result.seen.contentType, label).toBe(contentTypes.length ? contentTypes[0] : undefined);
         expect(result.seen.expressForm, label).not.toBe(FORM);
@@ -17413,7 +17419,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['Accept header only, no Content-Type', [], [['Accept-Post', FORM], ['X-Original-Content-Type', FORM]]],
         ['Content-Disposition parameter', ['application/octet-stream'], [['Content-Disposition', `form-data; type=${FORM}`]]],
       ]) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { contentTypes, body: form, csrfHeader: token, extraHeaders });
         expectUnsupported(result, release, label);
       }
@@ -17421,7 +17427,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       // CSRF and before the route.
       for (const charset of ['iso-8859-1', 'utf-16', 'x-unknown']) {
         const label = `charset ${charset}`;
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { contentTypes: [`${FORM}; charset=${charset}`], body: withToken(form) });
         expectUntouched(result, release, label);
         expect(result.res.status, label).toBe(415);
@@ -17451,7 +17457,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['G header token + empty', { body: json({ selectedAssetIds: [] }), csrfHeader: token }],
       ];
       for (const [label, request] of cases) {
-        const release = persisted(`json ${label}`);
+        const release = await persisted(`json ${label}`);
         const result = await send(release.id, { contentTypes: ['application/json'], ...request });
         expect(result.seen.expressJson, label).toBe('application/json');
         expect(result.seen.bodyKeys.length, label).toBeGreaterThan(0);
@@ -17466,7 +17472,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['H missing token', { body: json({ selectedAssetIds: [] }) }],
         ['H forged body + valid header', { body: json({ _csrf: 'forged', selectedAssetIds: [] }), csrfHeader: token }],
       ]) {
-        const release = persisted(`json ${label}`);
+        const release = await persisted(`json ${label}`);
         expectCsrfRefused(await send(release.id, { contentTypes: ['application/json'], ...request }), release, label);
       }
     }, C1_TIMEOUT_MS);
@@ -17509,7 +17515,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       for (const [name, fragment] of malformed) {
         for (const [where, place] of placements) {
           const label = `${name} / ${where}`;
-          const release = persisted(label);
+          const release = await persisted(label);
           const result = await send(release.id, { body: withToken(place(fragment())) });
           expect(result.seen.expressForm, label).toBe(FORM);
           expectFailClosed(result, release, label);
@@ -17521,7 +17527,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     // ── §8 intentional empty Saves ────────────────────────────────────────
     it('C1 keeps intentional empty Saves: no selected-ID field, a bare empty value, and the rendered form with nothing checked', async () => {
       for (const [label, raw] of [['A no selectedAssetIds', ''], ['B selectedAssetIds=', 'selectedAssetIds=']]) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { body: withToken(raw) });
         expect(result.sql.validation, label).toBe(0);
         expectSaved(result, release, label, []);
@@ -17530,7 +17536,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       // C: the actual rendered form. Both saved members are page-visible
       // checked checkboxes (no hidden off-page carriers), so unchecking them
       // leaves exactly the form's _csrf — the browser's empty submission.
-      const release = persisted('C rendered form unchecked');
+      const release = await persisted('C rendered form unchecked');
       const page = await getPage(release.id);
       expect(page.status).toBe(200);
       expect(page.text).toMatch(/<form id="release-assets-form" method="post" action="\/releases\/\d+\/assets\?pageSize=10" class="inline-form"/);
@@ -17545,11 +17551,11 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
       // Not an empty Save: unsupported or malformed bodies with the same
       // (empty) apparent membership are refused and leave A/B in place.
-      const json = persisted('empty JSON');
+      const json = await persisted('empty JSON');
       expectUnsupported(await send(json.id, { contentTypes: ['application/json'], body: '{}', csrfHeader: token }), json, 'empty JSON');
-      const text = persisted('empty text/plain');
+      const text = await persisted('empty text/plain');
       expectUnsupported(await send(text.id, { contentTypes: ['text/plain'], body: '', csrfHeader: token }), text, 'empty text/plain');
-      const malformed = persisted('malformed empty-looking');
+      const malformed = await persisted('malformed empty-looking');
       expectFailClosed(await send(malformed.id, { body: withToken('selectedAssetIds[__proto__]=') }), malformed, 'malformed empty-looking');
     }, C1_TIMEOUT_MS);
 
@@ -17559,7 +17565,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
     // never reads a body that has none, so no Save draft exists); a framed
     // zero-byte body is a parsed empty form, i.e. an intentional clear.
     it('C1 characterizes Save request framing: unframed, zero-length, empty chunked, chunked and unparseable bodies', async () => {
-      const unframed = persisted('no Content-Length, no Transfer-Encoding');
+      const unframed = await persisted('no Content-Length, no Transfer-Encoding');
       const none = await send(unframed.id, { body: '', framing: 'none', csrfHeader: token });
       const noneHead = none.requestBytes.toString('latin1');
       expect(noneHead).not.toMatch(/^(content-length|transfer-encoding):/im);
@@ -17569,14 +17575,14 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       expect(none.seen.contentType).toBe(FORM);
       expectUnsupported(none, unframed, 'unframed');
 
-      const zero = persisted('Content-Length: 0');
+      const zero = await persisted('Content-Length: 0');
       const zeroResult = await send(zero.id, { body: '', framing: 'length', csrfHeader: token });
       expect(zeroResult.requestBytes.toString('latin1')).toMatch(/\r\nContent-Length: 0\r\n\r\n$/);
       expect(zeroResult.seen.contentLength).toBe('0');
       expect(zeroResult.seen.expressForm).toBe(FORM);
       expectSaved(zeroResult, zero, 'Content-Length: 0', []);
 
-      const emptyChunked = persisted('empty chunked');
+      const emptyChunked = await persisted('empty chunked');
       const emptyChunkedResult = await send(emptyChunked.id, { framing: 'chunked', chunks: [], csrfHeader: token });
       expect(emptyChunkedResult.requestBytes.toString('latin1')).toMatch(/\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n$/);
       expect(emptyChunkedResult.seen.transferEncoding).toBe('chunked');
@@ -17584,7 +17590,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       expectSaved(emptyChunkedResult, emptyChunked, 'empty chunked', []);
 
       // Nonempty chunked form, split mid-token and mid-field, body CSRF token.
-      const chunked = persisted('nonempty chunked');
+      const chunked = await persisted('nonempty chunked');
       const body = withToken(`selectedAssetIds=${C()}&selectedAssetIds=${A()}`);
       const cut = [7, 40, body.length - 3];
       const chunks = [body.slice(0, cut[0]), body.slice(cut[0], cut[1]), body.slice(cut[1], cut[2]), body.slice(cut[2])];
@@ -17602,7 +17608,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['invalid UTF-8 bytes in value', Buffer.concat([Buffer.from(withToken('selectedAssetIds=')), Buffer.from([0xff, 0xfe])])],
         ['NUL in value', Buffer.from(withToken('selectedAssetIds=%00'))],
       ]) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { body: rawBody });
         expect(result.seen.expressForm, label).toBe(FORM);
         expect(result.res.status, label).toBe(422);
@@ -17632,7 +17638,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['case-variant names, unsupported first', [['CONTENT-TYPE', 'application/octet-stream'], ['content-type', FORM]], form, 415],
       ];
       for (const [label, headerLines, body, status] of cases) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, {
           contentTypes: [], body: body(), extraHeaders: headerLines, csrfHeader: status === 415 ? token : null,
         });
@@ -17674,9 +17680,9 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           () => [[B(), 'primary', 4], [A(), 'attachment', 2]]],
       ];
       for (const [label, raw, expected] of formats) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { body: withToken(raw()) });
-        expect(result.sql.validation, label).toBe(1);
+        expect(result.sql.validation, label).toBe(0);
         expectSaved(result, release, label, expected());
       }
     }, C1_TIMEOUT_MS);
@@ -17700,7 +17706,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
           () => [[A(), 'attachment', 0], [B(), 'attachment', 19]]],
       ];
       for (const [label, raw, expected] of cases) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { body: withToken(raw()) });
         expectSaved(result, release, label, expected());
         // The role/order submitted for B never lands on A.
@@ -17717,7 +17723,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
     // ── §12 unsafe-order recovery ─────────────────────────────────────────
     it('C1 refuses an invalid role + unsafe order fail-closed, and keeps an ordinary invalid role recoverable through the next real submission', async () => {
-      const unsafe = persisted('unsafe order');
+      const unsafe = await persisted('unsafe order');
       const refused = await send(unsafe.id, {
         body: withToken(`selectedAssetIds=${A()}&selectedAssetIds=${B()}&roles=bogus&roles=preview&sortOrder=${UNSAFE}&sortOrder=1`),
       });
@@ -17728,7 +17734,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       expect(refused.res.text).toContain('img-0006.png');
 
       // Ordinary invalid role, valid orders: A bogus/0, C preview/1 (C is new).
-      const release = persisted('ordinary invalid role');
+      const release = await persisted('ordinary invalid role');
       const first = await send(release.id, {
         body: withToken(`selectedAssetIds=${A()}&selectedAssetIds=${C()}&roles=bogus&roles=preview&sortOrder=0&sortOrder=1`),
       });
@@ -17782,7 +17788,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['non-numeric keyed ID', () => `selectedAssetIds=${A()}&roleAssetIds[0]=x${A()}&roles[0]=primary`],
       ];
       for (const [label, raw] of cases) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { body: withToken(raw()) });
         const error = label === 'unreadable selected ID + valid carrier' ? 'Invalid asset selection.' : FORMAT_ERROR;
         expectFailClosed(result, release, label, error);
@@ -17790,7 +17796,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
 
       // A recoverable rejected draft escapes the submitted role everywhere.
       const role = '<script>alert("x")</script>';
-      const release = persisted('escaped role');
+      const release = await persisted('escaped role');
       const result = await send(release.id, {
         body: withToken(`selectedAssetIds=${A()}&roleOrder=${enc([[A(), role, 0]])}`),
       });
@@ -17820,7 +17826,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['valid header token', () => ({ body: raw(), csrfHeader: token })],
       ];
       for (const [label, request] of valid) {
-        const release = persisted(label);
+        const release = await persisted(label);
         expectSaved(await send(release.id, request()), release, label, [[C(), 'attachment', 0]]);
       }
       const refusedCsrf = [
@@ -17833,10 +17839,10 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['JSON body + forged token', () => ({ contentTypes: ['application/json'], body: JSON.stringify({ _csrf: 'forged', selectedAssetIds: [] }) })],
       ];
       for (const [label, request] of refusedCsrf) {
-        const release = persisted(label);
+        const release = await persisted(label);
         expectCsrfRefused(await send(release.id, request()), release, label);
       }
-      const unsupported = persisted('unsupported body + valid token');
+      const unsupported = await persisted('unsupported body + valid token');
       expectUnsupported(await send(unsupported.id, { contentTypes: ['text/plain'], body: raw(), csrfHeader: token }), unsupported, 'unsupported + valid');
 
       // Asset authorization: unknown 404, foreign/duplicate 422, never a write.
@@ -17845,7 +17851,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         ['foreign asset', () => `selectedAssetIds=${A()}&selectedAssetIds=${foreignId}`, 422, `Asset ${foreignId} does not belong to the release&#39;s project.`],
         ['duplicate asset', () => `selectedAssetIds=${A()}&selectedAssetIds=${A()}`, 422, 'Duplicate asset IDs are not allowed.'],
       ]) {
-        const release = persisted(label);
+        const release = await persisted(label);
         const result = await send(release.id, { body: withToken(body()) });
         expect(result.res.status, label).toBe(status);
         if (message) expect(result.res.text, label).toContain(message);
@@ -17857,7 +17863,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       // guard (422 with the saved collection); CSRF still runs first, and an
       // unsupported media type is still 415.
       for (const [label, lock, message] of LOCKS) {
-        const release = persisted(label);
+        const release = await persisted(label);
         lock(release);
         try {
           const result = await send(release.id, { body: withToken(raw()) });
@@ -17900,7 +17906,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
       for (const [lockLabel, lock] of LOCKS) {
         for (const [label, raw] of malformedBodies) {
           const name = `${lockLabel} / ${label}`;
-          const release = persisted(name);
+          const release = await persisted(name);
           // B is a missing saved member: it must still be listed.
           db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(B());
           lock(release);
@@ -17935,7 +17941,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         role: index === 0 ? 'primary' : (index === 150 ? 'bogus' : (index === 299 ? 'preview' : 'attachment')),
         sortOrder: 1000 - index,
       }));
-      const release = persisted('large compact');
+      const release = await persisted('large compact');
       // The expanded keyed shape of this draft is 1,201 fields: over the
       // unchanged 1,000-parameter parser limit, refused (413) before CSRF and
       // the route. This is why the retry form uses the compact carrier.
@@ -17982,7 +17988,7 @@ describe('Manage Assets Save validation SQL bounds (B-F3)', () => {
         body: withToken(`${large.map((id) => `selectedAssetIds=${id}`).join('&')}&roleOrder=${encodeURIComponent(JSON.stringify(compact))}`),
       });
       expect(big.requestBytes.toString('latin1').split('\r\n\r\n')[1].split('&')).toHaveLength(519);
-      expect(big.sql.validation).toBe(2);
+      expect(big.sql.validation).toBe(0);
       expectSaved(big, bigRelease, 'large 517 compact', compact);
     }, C1_TIMEOUT_MS);
   });

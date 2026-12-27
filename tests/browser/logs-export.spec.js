@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, logsOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -25,7 +25,7 @@ test('Export logs downloads every matching entry without disturbing the Logs pag
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const repository = app.locals.applicationLogRepository;
+    const repository = logsOf(app);
     repository.clear();
     for (let index = 0; index < 40; index += 1) {
       repository.insert({

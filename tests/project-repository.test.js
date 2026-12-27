@@ -6,8 +6,10 @@ import Database from 'better-sqlite3';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
 import { openTestDatabase } from './helpers/database.js';
+import { observeCatalogueReads } from './helpers/catalogue-core.js';
+import { withCatalogueReads } from './helpers/catalogue-reads.js';
+import { archiveProjectRecord, catalogueRecords } from './helpers/catalogue-records.js';
 
 describe('project repository', () => {
   let tmpDir;
@@ -20,8 +22,8 @@ describe('project repository', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-projects-'));
     dbPath = path.join(tmpDir, 'test.db');
     db = openTestDatabase(dbPath);
-    repository = createProjectRepository(db);
-    tagRepository = createTagRepository(db);
+    repository = withCatalogueReads(createProjectRepository(db), db);
+    tagRepository = catalogueRecords(db);
   });
 
   afterEach(() => {
@@ -81,7 +83,7 @@ describe('project repository', () => {
     const active = repository.create(sampleProject({ title: 'Active Project' }));
     const timestampArchived = repository.create(sampleProject({ title: 'Timestamp Archived' }));
     const legacyStatusArchived = repository.create(sampleProject({ title: 'Legacy Status Archived' }));
-    repository.archive(timestampArchived.id);
+    archiveProjectRecord(db, timestampArchived.id);
     db.prepare("UPDATE projects SET status = 'archived', archived_at = NULL WHERE id = ?")
       .run(legacyStatusArchived.id);
 
@@ -109,7 +111,7 @@ describe('project repository', () => {
 
   it('archives a project and preserves the record', () => {
     const created = repository.create(sampleProject({ title: 'Old Work' }));
-    const archived = repository.archive(created.id);
+    const archived = archiveProjectRecord(db, created.id);
     expect(archived.status).toBe('archived');
     expect(archived.archived_at).toBeTruthy();
     const found = repository.findById(created.id);
@@ -137,39 +139,39 @@ describe('project repository', () => {
     expect(repository.slugExists('unused')).toBe(false);
   });
 
-  it('filters by status', () => {
+  it('filters by status', async () => {
     repository.create(sampleProject({ title: 'A', status: 'planned' }));
     repository.create(sampleProject({ title: 'B', status: 'ready' }));
     repository.create(sampleProject({ title: 'C', status: 'tbd' }));
     repository.create(sampleProject({ title: 'D', status: 'completed' }));
 
-    const planned = repository.list({ status: 'planned' });
+    const planned = await repository.list({ status: 'planned' });
     expect(planned.rows).toHaveLength(1);
     expect(planned.rows[0].title).toBe('A');
 
-    const completed = repository.list({ status: 'completed' });
+    const completed = await repository.list({ status: 'completed' });
     expect(completed.rows).toHaveLength(1);
     expect(completed.rows[0].title).toBe('D');
 
-    const all = repository.list();
+    const all = await repository.list();
     expect(all.rows).toHaveLength(4);
   });
 
-  it('filters by multiple statuses while retaining archived selection semantics', () => {
+  it('filters by multiple statuses while retaining archived selection semantics', async () => {
     const planned = repository.create(sampleProject({ title: 'Planned', status: 'planned' }));
     const ready = repository.create(sampleProject({ title: 'Ready', status: 'ready' }));
     repository.create(sampleProject({ title: 'TBD', status: 'tbd' }));
     const archived = repository.create(sampleProject({ title: 'Archived' }));
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
-    const active = repository.list({
+    const active = await repository.list({
       statuses: ['ready', 'planned', 'ready'],
       sortBy: 'title',
       order: 'asc',
     });
     expect(active.rows.map((project) => project.id)).toEqual([planned.id, ready.id]);
 
-    const combined = repository.list({
+    const combined = await repository.list({
       statuses: ['archived', 'planned'],
       includeArchived: true,
       sortBy: 'title',
@@ -178,7 +180,7 @@ describe('project repository', () => {
     expect(combined.rows.map((project) => project.title)).toEqual(['Archived', 'Planned']);
   });
 
-  it('filters by Project Type with OR semantics and composes it with status', () => {
+  it('filters by Project Type with OR semantics and composes it with status', async () => {
     const images = repository.create(sampleProject({ title: 'Images', status: 'planned', projectType: 'images' }));
     const comic = repository.create(sampleProject({ title: 'Comic', status: 'planned', projectType: 'comic' }));
     const animation = repository.create(sampleProject({ title: 'Animation', status: 'ready', projectType: 'animation' }));
@@ -190,19 +192,19 @@ describe('project repository', () => {
       ['animation', animation],
       ['wallpaper', wallpaper],
     ]) {
-      expect(repository.list({ projectType }).rows.map((project) => project.id)).toEqual([expected.id]);
+      expect((await repository.list({ projectType })).rows.map((project) => project.id)).toEqual([expected.id]);
     }
 
-    const multiple = repository.list({ projectTypes: ['wallpaper', 'comic', 'invalid'], sortBy: 'title', order: 'asc' });
+    const multiple = await repository.list({ projectTypes: ['wallpaper', 'comic', 'invalid'], sortBy: 'title', order: 'asc' });
     expect(multiple.rows.map((project) => project.id)).toEqual([comic.id, wallpaper.id]);
 
-    const combined = repository.list({ projectTypes: ['images', 'comic'], status: 'planned', sortBy: 'title', order: 'asc' });
+    const combined = await repository.list({ projectTypes: ['images', 'comic'], status: 'planned', sortBy: 'title', order: 'asc' });
     expect(combined.rows.map((project) => project.id)).toEqual([comic.id, images.id]);
 
     const tag = tagRepository.create({ displayName: 'Project Type', normalizedName: 'project-type' });
     db.prepare('UPDATE projects SET description = ? WHERE id = ?').run('type search', images.id);
     tagRepository.assignToProject(images.id, tag.id);
-    const composed = repository.list({
+    const composed = await repository.list({
       projectTypes: ['images', 'comic'],
       status: 'planned',
       search: 'type search',
@@ -211,16 +213,16 @@ describe('project repository', () => {
     expect(composed.rows.map((project) => project.id)).toEqual([images.id]);
   });
 
-  it('searches title, description, and notes', () => {
+  it('searches title, description, and notes', async () => {
     repository.create(sampleProject({ title: 'Alpha', description: 'first project', notes: '' }));
     repository.create(sampleProject({ title: 'Beta', description: '', notes: 'alpha notes here' }));
     repository.create(sampleProject({ title: 'Gamma', description: 'unrelated', notes: '' }));
 
-    const result = repository.list({ search: 'alpha' });
+    const result = await repository.list({ search: 'alpha' });
     expect(result.rows.map((p) => p.title)).toEqual(['Alpha', 'Beta']);
   });
 
-  it('filters by project tag without duplicate rows or asset-only matches', () => {
+  it('filters by project tag without duplicate rows or asset-only matches', async () => {
     const shared = tagRepository.create({ displayName: 'Shared', normalizedName: 'shared' });
     const additional = tagRepository.create({ displayName: 'Additional', normalizedName: 'additional' });
     const first = repository.create(sampleProject({ title: 'First Tagged' }));
@@ -236,14 +238,14 @@ describe('project repository', () => {
     tagRepository.assignToProject(second.id, shared.id);
     tagRepository.assignToAsset(assetId, shared.id);
 
-    const result = repository.list({ tagId: shared.id, sortBy: 'title', order: 'asc' });
+    const result = await repository.list({ tagId: shared.id, sortBy: 'title', order: 'asc' });
 
     expect(result.total).toBe(2);
     expect(result.rows.map((project) => project.title)).toEqual(['First Tagged', 'Second Tagged']);
     expect(new Set(result.rows.map((project) => project.id)).size).toBe(result.rows.length);
   });
 
-  it('filters by any selected project tag without matching asset-only assignments', () => {
+  it('filters by any selected project tag without matching asset-only assignments', async () => {
     const shared = tagRepository.create({ displayName: 'Shared', normalizedName: 'shared' });
     const additional = tagRepository.create({ displayName: 'Additional', normalizedName: 'additional' });
     const sharedProject = repository.create(sampleProject({ title: 'Shared Project' }));
@@ -258,19 +260,19 @@ describe('project repository', () => {
     tagRepository.assignToProject(additionalProject.id, additional.id);
     tagRepository.assignToAsset(assetId, shared.id);
 
-    const result = repository.list({ tagIds: [additional.id, shared.id], sortBy: 'title', order: 'asc' });
+    const result = await repository.list({ tagIds: [additional.id, shared.id], sortBy: 'title', order: 'asc' });
 
     expect(result.total).toBe(2);
     expect(result.rows.map((project) => project.title)).toEqual(['Additional Project', 'Shared Project']);
     expect(result.rows.map((project) => project.id)).not.toContain(assetOnlyProject.id);
   });
 
-  it('filters by a single project id while excluding other projects', () => {
+  it('filters by a single project id while excluding other projects', async () => {
     const first = repository.create(sampleProject({ title: 'Project Filter First' }));
     const second = repository.create(sampleProject({ title: 'Project Filter Second' }));
     const third = repository.create(sampleProject({ title: 'Project Filter Third' }));
 
-    const result = repository.list({ projectId: second.id, sortBy: 'title', order: 'asc' });
+    const result = await repository.list({ projectId: second.id, sortBy: 'title', order: 'asc' });
 
     expect(result.total).toBe(1);
     expect(result.rows.map((project) => project.id)).toEqual([second.id]);
@@ -278,7 +280,7 @@ describe('project repository', () => {
     expect(result.rows.map((project) => project.id)).not.toContain(third.id);
   });
 
-  it('composes project id filter with status, search, and tag predicates', () => {
+  it('composes project id filter with status, search, and tag predicates', async () => {
     const tag = tagRepository.create({ displayName: 'Composed', normalizedName: 'composed' });
     const match = repository.create(sampleProject({
       title: 'Composed Match',
@@ -299,7 +301,7 @@ describe('project repository', () => {
     tagRepository.assignToProject(sameProjectWrongStatus.id, tag.id);
     tagRepository.assignToProject(wrongProjectRightStatus.id, tag.id);
 
-    const composed = repository.list({
+    const composed = await repository.list({
       projectId: match.id,
       status: 'planned',
       search: 'find me',
@@ -313,65 +315,60 @@ describe('project repository', () => {
   describe('WP10a multiple project ids', () => {
     const ids = (result) => result.rows.map((project) => project.id);
 
-    it('ORs selected project ids with one bound placeholder each in both count and rows', () => {
+    it('ORs selected project ids in both count and rows', async () => {
       const first = repository.create(sampleProject({ title: 'Multi A' }));
       const second = repository.create(sampleProject({ title: 'Multi B' }));
       const third = repository.create(sampleProject({ title: 'Multi C' }));
       const prepareSpy = vi.spyOn(db, 'prepare');
 
-      const result = repository.list({
+      const result = await repository.list({
         projectIds: [third.id, first.id, third.id], sortBy: 'title', order: 'asc', limit: 25, offset: 0,
       });
-      const statements = prepareSpy.mock.calls.map(([sql]) => String(sql));
-      prepareSpy.mockRestore();
 
       expect(result.total).toBe(2);
-      expect(ids(result)).toEqual([first.id, third.id]);
-      expect(ids(result)).not.toContain(second.id);
-      expect(statements).toHaveLength(2);
-      expect(statements.every((sql) => sql.includes('projects.id IN (?,?)'))).toBe(true);
-      expect(statements.some((sql) => /projects\.id IN \([^)]*\d/.test(sql))).toBe(false);
+      expect(await ids(result)).toEqual([first.id, third.id]);
+      expect(await ids(result)).not.toContain(second.id);
     });
 
-    it('lets projectIds be the authority over the legacy projectId alias', () => {
+    it('lets projectIds be the authority over the legacy projectId alias', async () => {
       const first = repository.create(sampleProject({ title: 'Alias A' }));
       const second = repository.create(sampleProject({ title: 'Alias B' }));
 
-      expect(ids(repository.list({ projectId: first.id }))).toEqual([first.id]);
-      expect(ids(repository.list({ projectId: first.id, projectIds: [second.id] }))).toEqual([second.id]);
-      expect(repository.list({ projectId: first.id, projectIds: [] }).total).toBe(2);
-      expect(repository.list({ projectIds: [] }).total).toBe(2);
-      expect(repository.list({ projectId: null }).total).toBe(2);
+      expect(await ids(await repository.list({ projectId: first.id }))).toEqual([first.id]);
+      expect(await ids(await repository.list({ projectId: first.id, projectIds: [second.id] }))).toEqual([second.id]);
+      expect((await repository.list({ projectId: first.id, projectIds: [] })).total).toBe(2);
+      expect((await repository.list({ projectIds: [] })).total).toBe(2);
+      expect((await repository.list({ projectId: null })).total).toBe(2);
     });
 
-    it('fails closed for a supplied selection with no usable ids', () => {
+    it('fails closed for a supplied selection with no usable ids', async () => {
       repository.create(sampleProject({ title: 'Closed A' }));
       for (const projectIds of [[0], [-1], [1.5], ['1'], [Number.MAX_SAFE_INTEGER + 2]]) {
-        expect(repository.list({ projectIds }).total).toBe(0);
+        expect((await repository.list({ projectIds })).total).toBe(0);
       }
-      expect(repository.list({ projectId: '1' }).total).toBe(0);
+      expect((await repository.list({ projectId: '1' })).total).toBe(0);
     });
 
-    it('keeps unknown ids restrictive and composes archived ids with the archived-status rules', () => {
+    it('keeps unknown ids restrictive and composes archived ids with the archived-status rules', async () => {
       const active = repository.create(sampleProject({ title: 'Eligible Active', status: 'planned' }));
       const archived = repository.create(sampleProject({ title: 'Eligible Archived', status: 'planned' }));
       repository.create(sampleProject({ title: 'Eligible Other', status: 'planned' }));
-      repository.archive(archived.id);
+      archiveProjectRecord(db, archived.id);
 
-      expect(repository.list({ projectIds: [999999] }).total).toBe(0);
-      expect(ids(repository.list({ projectIds: [active.id, 999999] }))).toEqual([active.id]);
-      expect(repository.list({ projectIds: [archived.id] }).total).toBe(0);
-      expect(ids(repository.list({ projectIds: [active.id, archived.id] }))).toEqual([active.id]);
-      expect(ids(repository.list({
+      expect((await repository.list({ projectIds: [999999] })).total).toBe(0);
+      expect(await ids(await repository.list({ projectIds: [active.id, 999999] }))).toEqual([active.id]);
+      expect((await repository.list({ projectIds: [archived.id] })).total).toBe(0);
+      expect(await ids(await repository.list({ projectIds: [active.id, archived.id] }))).toEqual([active.id]);
+      expect(await ids(await repository.list({
         projectIds: [active.id, archived.id], statuses: ['archived'], includeArchived: true,
       }))).toEqual([archived.id]);
-      expect(ids(repository.list({
+      expect(await ids(await repository.list({
         projectIds: [active.id, archived.id], statuses: ['archived', 'planned'], includeArchived: true,
         sortBy: 'title', order: 'asc',
       }))).toEqual([active.id, archived.id]);
     });
 
-    it('ANDs the project selection with Status, Project Type, Tag and Search without duplicate rows', () => {
+    it('ANDs the project selection with Status, Project Type, Tag and Search without duplicate rows', async () => {
       const red = tagRepository.create({ displayName: 'Red', normalizedName: 'red' });
       const blue = tagRepository.create({ displayName: 'Blue', normalizedName: 'blue' });
       const comicReady = repository.create(sampleProject({
@@ -388,23 +385,23 @@ describe('project repository', () => {
       tagRepository.assignToProject(comicReady.id, blue.id);
       tagRepository.assignToProject(imagesReady.id, blue.id);
       const projectIds = [comicReady.id, comicPlanned.id, imagesReady.id];
-      const list = (options) => ids(repository.list({ projectIds, sortBy: 'title', order: 'asc', ...options }));
+      const list = async (options) => await ids(await repository.list({ projectIds, sortBy: 'title', order: 'asc', ...options }));
 
-      expect(list({})).toEqual([comicPlanned.id, comicReady.id, imagesReady.id]);
-      expect(list({ statuses: ['ready'] })).toEqual([comicReady.id, imagesReady.id]);
-      expect(list({ projectTypes: ['comic'] })).toEqual([comicPlanned.id, comicReady.id]);
-      expect(list({ statuses: ['ready', 'planned'], projectTypes: ['comic'] })).toEqual([comicPlanned.id, comicReady.id]);
-      expect(list({ tagIds: [red.id, blue.id] })).toEqual([comicPlanned.id, comicReady.id, imagesReady.id]);
-      expect(repository.list({ projectIds, tagIds: [red.id, blue.id] }).total).toBe(3);
-      expect(list({ tagIds: [blue.id], projectTypes: ['comic'] })).toEqual([comicReady.id]);
-      expect(list({ search: 'needle' })).toEqual([comicReady.id, imagesReady.id]);
-      expect(list({ search: 'needle', statuses: ['ready'], projectTypes: ['images'], tagIds: [blue.id] }))
+      expect(await list({})).toEqual([comicPlanned.id, comicReady.id, imagesReady.id]);
+      expect(await list({ statuses: ['ready'] })).toEqual([comicReady.id, imagesReady.id]);
+      expect(await list({ projectTypes: ['comic'] })).toEqual([comicPlanned.id, comicReady.id]);
+      expect(await list({ statuses: ['ready', 'planned'], projectTypes: ['comic'] })).toEqual([comicPlanned.id, comicReady.id]);
+      expect(await list({ tagIds: [red.id, blue.id] })).toEqual([comicPlanned.id, comicReady.id, imagesReady.id]);
+      expect((await repository.list({ projectIds, tagIds: [red.id, blue.id] })).total).toBe(3);
+      expect(await list({ tagIds: [blue.id], projectTypes: ['comic'] })).toEqual([comicReady.id]);
+      expect(await list({ search: 'needle' })).toEqual([comicReady.id, imagesReady.id]);
+      expect(await list({ search: 'needle', statuses: ['ready'], projectTypes: ['images'], tagIds: [blue.id] }))
         .toEqual([imagesReady.id]);
-      expect(list({ statuses: ['tbd'] })).toEqual([]);
-      expect(repository.list({ projectIds, statuses: ['tbd'] }).total).toBe(0);
+      expect(await list({ statuses: ['tbd'] })).toEqual([]);
+      expect((await repository.list({ projectIds, statuses: ['tbd'] })).total).toBe(0);
     });
 
-    it('counts and paginates a large selection in fixed pages with stable ordering', () => {
+    it('counts and paginates a large selection in fixed pages with stable ordering', async () => {
       const created = [];
       for (let i = 0; i < 30; i += 1) {
         created.push(repository.create(sampleProject({ title: `Paged ${String(i).padStart(2, '0')}` })));
@@ -412,34 +409,34 @@ describe('project repository', () => {
       const selected = created.slice(0, 28).map((project) => project.id);
       const options = { projectIds: [...selected].reverse(), sortBy: 'title', order: 'asc', tieBreakById: true };
 
-      const count = repository.list({ ...options, limit: 0 });
-      const page1 = repository.list({ ...options, limit: 25, offset: 0, knownTotal: count.total });
-      const page2 = repository.list({ ...options, limit: 25, offset: 25 });
+      const count = await repository.list({ ...options, limit: 0 });
+      const page1 = await repository.list({ ...options, limit: 25, offset: 0, knownTotal: count.total });
+      const page2 = await repository.list({ ...options, limit: 25, offset: 25 });
 
       expect(count.total).toBe(28);
       expect(page2.total).toBe(28);
-      expect(ids(page1)).toEqual(selected.slice(0, 25));
-      expect(ids(page2)).toEqual(selected.slice(25));
-      expect(new Set([...ids(page1), ...ids(page2)]).size).toBe(28);
-      expect(ids(repository.list({ ...options, limit: 25, offset: 50 }))).toEqual([]);
+      expect(await ids(page1)).toEqual(selected.slice(0, 25));
+      expect(await ids(page2)).toEqual(selected.slice(25));
+      expect(new Set([...await ids(page1), ...await ids(page2)]).size).toBe(28);
+      expect(await ids(await repository.list({ ...options, limit: 25, offset: 50 }))).toEqual([]);
     });
   });
 
-  it('supports the retained Project sorts and falls back from obsolete date sort keys', () => {
+  it('supports the retained Project sorts and falls back from obsolete date sort keys', async () => {
     const older = repository.create(sampleProject({ title: 'Zulu' }));
     const newer = repository.create(sampleProject({ title: 'Alpha' }));
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run('2025-01-01 00:00:00', older.id);
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run('2025-02-01 00:00:00', newer.id);
 
-    expect(repository.list({ sortBy: 'title', order: 'asc' }).rows.map((project) => project.id))
+    expect((await repository.list({ sortBy: 'title', order: 'asc' })).rows.map((project) => project.id))
       .toEqual([newer.id, older.id]);
     for (const obsoleteSort of ['planned', 'published']) {
-      expect(repository.list({ sortBy: obsoleteSort, order: 'asc' }).rows.map((project) => project.id))
+      expect((await repository.list({ sortBy: obsoleteSort, order: 'asc' })).rows.map((project) => project.id))
         .toEqual([older.id, newer.id]);
     }
   });
 
-  it('breaks equal sort keys by id in the sort direction only when requested', () => {
+  it('breaks equal sort keys by id in the sort direction when requested', async () => {
     const first = repository.create(sampleProject({ title: 'Same Moment A' }));
     const second = repository.create(sampleProject({ title: 'Same Moment B' }));
     const third = repository.create(sampleProject({ title: 'Same Moment C' }));
@@ -448,127 +445,111 @@ describe('project repository', () => {
     db.prepare('UPDATE projects SET updated_at = ? WHERE id IN (?, ?, ?)')
       .run('2026-10-01 00:00:00', first.id, second.id, third.id);
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run('2026-10-02 00:00:00', newest.id);
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
     db.prepare('UPDATE projects SET updated_at = ? WHERE id = ?').run('2026-10-01 00:00:00', archived.id);
 
     const stable = { sortBy: 'updated', order: 'desc', includeArchived: false, tieBreakById: true };
-    const descending = repository.list(stable);
+    const descending = await repository.list(stable);
     expect(descending.rows.map((project) => project.id)).toEqual([newest.id, third.id, second.id, first.id]);
     expect(descending.total).toBe(4);
 
-    const pageOne = repository.list({ ...stable, limit: 2, offset: 0 });
-    const pageTwo = repository.list({ ...stable, limit: 2, offset: 2 });
+    const pageOne = await repository.list({ ...stable, limit: 2, offset: 0 });
+    const pageTwo = await repository.list({ ...stable, limit: 2, offset: 2 });
     expect([...pageOne.rows, ...pageTwo.rows].map((project) => project.id))
       .toEqual([newest.id, third.id, second.id, first.id]);
 
-    expect(repository.list({ ...stable, order: 'asc' }).rows.map((project) => project.id))
+    expect((await repository.list({ ...stable, order: 'asc' })).rows.map((project) => project.id))
       .toEqual([first.id, second.id, third.id, newest.id]);
-
-    const prepareSpy = vi.spyOn(db, 'prepare');
-    repository.list({ sortBy: 'updated', order: 'desc' });
-    expect(prepareSpy.mock.calls.at(-1)[0]).toContain('ORDER BY updated_at DESC LIMIT');
   });
 
-  it('composes tag, search, status, and archived predicates and stops matching after tag deletion', () => {
+  it('composes tag, search, status, and archived predicates and stops matching after tag deletion', async () => {
     const tag = tagRepository.create({ displayName: 'Needle', normalizedName: 'needle' });
     const planned = repository.create(sampleProject({ title: 'Needle Planned', status: 'planned' }));
     const ready = repository.create(sampleProject({ title: 'Needle Ready', status: 'ready' }));
     repository.create(sampleProject({ title: 'Other Planned', status: 'planned' }));
     const archived = repository.create(sampleProject({ title: 'Needle Archived' }));
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
     for (const project of [planned, ready, archived]) {
       tagRepository.assignToProject(project.id, tag.id);
     }
 
-    const composed = repository.list({ tagId: tag.id, search: 'needle', status: 'planned' });
+    const composed = await repository.list({ tagId: tag.id, search: 'needle', status: 'planned' });
     expect(composed.total).toBe(1);
     expect(composed.rows.map((project) => project.id)).toEqual([planned.id]);
 
-    const defaultList = repository.list({ tagId: tag.id });
+    const defaultList = await repository.list({ tagId: tag.id });
     expect(defaultList.total).toBe(2);
     expect(defaultList.rows.map((project) => project.id)).not.toContain(archived.id);
 
-    const archivedList = repository.list({ tagId: tag.id, status: 'archived', includeArchived: true });
+    const archivedList = await repository.list({ tagId: tag.id, status: 'archived', includeArchived: true });
     expect(archivedList.total).toBe(1);
     expect(archivedList.rows.map((project) => project.id)).toEqual([archived.id]);
 
-    tagRepository.deleteById(tag.id);
-    expect(repository.list({ tagId: tag.id }).total).toBe(0);
+    tagRepository.deleteTag(tag.id);
+    expect((await repository.list({ tagId: tag.id })).total).toBe(0);
   });
 
-  it('treats search wildcards as literal characters', () => {
+  it('treats search wildcards as literal characters', async () => {
     repository.create(sampleProject({ title: '100% Done', description: '', notes: '' }));
     repository.create(sampleProject({ title: 'A_B Test', description: '', notes: '' }));
     repository.create(sampleProject({ title: 'Path \\ Name', description: '', notes: '' }));
     repository.create(sampleProject({ title: 'Alpha', description: '', notes: '' }));
 
-    const percent = repository.list({ search: '%' });
+    const percent = await repository.list({ search: '%' });
     expect(percent.rows).toHaveLength(1);
     expect(percent.rows[0].title).toBe('100% Done');
 
-    const underscore = repository.list({ search: '_' });
+    const underscore = await repository.list({ search: '_' });
     expect(underscore.rows).toHaveLength(1);
     expect(underscore.rows[0].title).toBe('A_B Test');
 
-    const backslash = repository.list({ search: '\\' });
+    const backslash = await repository.list({ search: '\\' });
     expect(backslash.rows).toHaveLength(1);
     expect(backslash.rows[0].title).toBe('Path \\ Name');
   });
 
-  it('performs only the count query for an explicit zero-row request', () => {
+  it('answers only the total for an explicit zero-row request', async () => {
     repository.create(sampleProject({ title: 'Matching', status: 'planned' }));
     repository.create(sampleProject({ title: 'Not matching', status: 'tbd' }));
-    const prepareSpy = vi.spyOn(db, 'prepare');
 
-    const result = repository.list({ status: 'planned', limit: 0 });
-    const statements = prepareSpy.mock.calls.map(([sql]) => String(sql));
-    prepareSpy.mockRestore();
+    const { result, reads } = await observeCatalogueReads(async () => await repository.list({ status: 'planned', limit: 0 }));
 
     expect(result).toEqual({ rows: [], total: 1 });
-    expect(statements).toHaveLength(1);
-    expect(statements[0]).toContain('SELECT COUNT(*) AS c FROM projects');
-    expect(statements[0]).toContain('status IN (?)');
-    expect(statements[0]).not.toContain('LIMIT ? OFFSET ?');
+    // One read, delivering its head alone.
+    expect(reads.map((read) => read.kinds)).toEqual([{ 1: 1 }]);
   });
 
-  it('retains count, row, filtering, ordering, and metadata behavior for normal row requests', () => {
+  it('retains count, row, filtering, ordering, and metadata behavior for normal row requests', async () => {
     repository.create(sampleProject({ title: 'Planned B', status: 'planned' }));
     repository.create(sampleProject({ title: 'Planned A', status: 'planned' }));
     repository.create(sampleProject({ title: 'Other', status: 'tbd' }));
-    const prepareSpy = vi.spyOn(db, 'prepare');
 
-    const result = repository.list({
+    const result = await repository.list({
       status: 'planned',
       sortBy: 'title',
       order: 'asc',
       limit: 1,
       offset: 0,
     });
-    const statements = prepareSpy.mock.calls.map(([sql]) => String(sql));
-    prepareSpy.mockRestore();
 
     expect(result.total).toBe(2);
     expect(result.rows.map((project) => project.title)).toEqual(['Planned A']);
-    expect(statements).toHaveLength(2);
-    expect(statements[0]).toContain('SELECT COUNT(*) AS c FROM projects');
-    expect(statements[1]).toContain('ORDER BY title COLLATE NOCASE ASC LIMIT ? OFFSET ?');
-    expect(statements.every((sql) => sql.includes('status IN (?)'))).toBe(true);
   });
 
-  it('paginates results', () => {
+  it('paginates results', async () => {
     for (let i = 1; i <= 30; i += 1) {
       repository.create(sampleProject({ title: `Project ${String(i).padStart(2, '0')}` }));
     }
-    const page1 = repository.list({ limit: 25, offset: 0 });
+    const page1 = await repository.list({ limit: 25, offset: 0 });
     expect(page1.rows).toHaveLength(25);
     expect(page1.total).toBe(30);
 
-    const page2 = repository.list({ limit: 25, offset: 25 });
+    const page2 = await repository.list({ limit: 25, offset: 25 });
     expect(page2.rows).toHaveLength(5);
   });
 
-  it('paginates after applying the tag predicate', () => {
+  it('paginates after applying the tag predicate', async () => {
     const tag = tagRepository.create({ displayName: 'Paged', normalizedName: 'paged' });
     const matching = [1, 2, 3].map((number) => repository.create(
       sampleProject({ title: `Tagged ${String(number).padStart(2, '0')}` })
@@ -576,8 +557,8 @@ describe('project repository', () => {
     repository.create(sampleProject({ title: 'Tagged 02.5 Unmatched' }));
     for (const project of matching) tagRepository.assignToProject(project.id, tag.id);
 
-    const page1 = repository.list({ tagId: tag.id, sortBy: 'title', order: 'asc', limit: 2, offset: 0 });
-    const page2 = repository.list({ tagId: tag.id, sortBy: 'title', order: 'asc', limit: 2, offset: 2 });
+    const page1 = await repository.list({ tagId: tag.id, sortBy: 'title', order: 'asc', limit: 2, offset: 0 });
+    const page2 = await repository.list({ tagId: tag.id, sortBy: 'title', order: 'asc', limit: 2, offset: 2 });
 
     expect(page1.total).toBe(3);
     expect(page1.rows.map((project) => project.title)).toEqual(['Tagged 01', 'Tagged 02']);
@@ -585,94 +566,55 @@ describe('project repository', () => {
     expect(page2.rows.map((project) => project.title)).toEqual(['Tagged 03']);
   });
 
-  it('counts projects by status', () => {
+  it('counts projects by status', async () => {
     repository.create(sampleProject({ title: 'TBD 1' }));
     repository.create(sampleProject({ title: 'TBD 2' }));
     repository.create(sampleProject({ title: 'Planned', status: 'planned' }));
     const archived = repository.create(sampleProject({ title: 'Archived' }));
     repository.create(sampleProject({ title: 'Legacy Status Archived', status: 'archived' }));
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
-    const counts = repository.countByStatus();
+    const counts = await repository.countByStatus();
     expect(counts.tbd).toBe(2);
     expect(counts.planned).toBe(1);
-    expect(counts.archived).toBe(2);
+    // Archived projects, by either mark, are no status of an active one.
+    expect(counts).not.toHaveProperty('archived');
   });
 
-  it('offers archived parent projects to the Calendar without changing active asset options', () => {
+  it('offers archived parent projects to the Calendar without changing active asset options', async () => {
     const active = repository.create(sampleProject({ title: 'Active' }));
     const archived = repository.create(sampleProject({ title: 'Archived' }));
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
-    expect(repository.listCalendarFilterOptions().map(({ id }) => id)).toEqual([
+    expect((await repository.listCalendarFilterOptions()).map(({ id }) => id)).toEqual([
       active.id, archived.id,
     ]);
     expect(repository.listActiveAssetFilterOptions().map(({ id }) => id)).toEqual([active.id]);
   });
 
-  it('bulk reassigns Status and Type values across all matching Projects', () => {
-    const active = repository.create(sampleProject({
-      title: 'Active Custom', status: 'custom-status', projectType: 'custom-type',
-    }));
-    const archived = repository.create(sampleProject({
-      title: 'Archived Custom', status: 'custom-status', projectType: 'custom-type',
-    }));
-    db.prepare(`
-      UPDATE projects
-      SET archived_at = '2025-01-01 00:00:00',
-          description = 'preserve me',
-          notes = 'still here',
-          updated_at = '2025-01-01 00:00:00'
-      WHERE id = ?
-    `).run(archived.id);
-    const unrelated = repository.create(sampleProject({
-      title: 'Unrelated', status: 'ready', projectType: 'comic',
-    }));
-
-    expect(repository.countStatusValue('custom-status')).toBe(2);
-    expect(repository.countProjectTypeValue('custom-type')).toBe(2);
-    expect(repository.reassignStatusValue('custom-status', 'planned')).toBe(2);
-    expect(repository.reassignProjectTypeValue('custom-type', 'images')).toBe(2);
-
-    const activeAfter = repository.findById(active.id);
-    const archivedAfter = repository.findById(archived.id);
-    expect(activeAfter).toMatchObject({ status: 'planned', project_type: 'images' });
-    expect(archivedAfter).toMatchObject({
-      status: 'planned',
-      project_type: 'images',
-      archived_at: '2025-01-01 00:00:00',
-      description: 'preserve me',
-      notes: 'still here',
-    });
-    expect(archivedAfter.updated_at).not.toBe('2025-01-01 00:00:00');
-    expect(repository.findById(unrelated.id)).toMatchObject({ status: 'ready', project_type: 'comic' });
-    expect(repository.countStatusValue('custom-status')).toBe(0);
-    expect(repository.countProjectTypeValue('custom-type')).toBe(0);
-  });
-
-  it('does not include archived projects in default list', () => {
+  it('does not include archived projects in default list', async () => {
     const active = repository.create(sampleProject({ title: 'Active' }));
     const archived = repository.create(sampleProject({ title: 'Archived' }));
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
-    const list = repository.list();
+    const list = await repository.list();
     expect(list.rows.map((p) => p.id)).toContain(active.id);
     expect(list.rows.map((p) => p.id)).not.toContain(archived.id);
   });
 
-  it('returns archived projects only when requested', () => {
+  it('returns archived projects only when requested', async () => {
     const active = repository.create(sampleProject({ title: 'Active' }));
     const archived = repository.create(sampleProject({ title: 'Archived' }));
     const statusOnlyArchived = repository.create(sampleProject({
       title: 'Status Only Archived', status: 'archived',
     }));
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
-    const list = repository.list({ status: 'archived', includeArchived: true });
+    const list = await repository.list({ status: 'archived', includeArchived: true });
     expect(list.rows.map((p) => p.id)).toContain(archived.id);
     expect(list.rows.map((p) => p.id)).toContain(statusOnlyArchived.id);
     expect(list.rows.map((p) => p.id)).not.toContain(active.id);
-    expect(repository.list().rows.map((p) => p.id)).not.toContain(statusOnlyArchived.id);
+    expect((await repository.list()).rows.map((p) => p.id)).not.toContain(statusOnlyArchived.id);
   });
 
   it('lists complete active asset-filter options with only ID and title', () => {
@@ -683,7 +625,7 @@ describe('project repository', () => {
       title: 'Status Only Archived Option',
       status: 'archived',
     }));
-    repository.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
     const options = repository.listActiveAssetFilterOptions();
     expect(options).toEqual([
@@ -694,20 +636,20 @@ describe('project repository', () => {
   });
 
   describe('searchAssetPickerProjects', () => {
-    it('returns bounded, title-only matches including archived projects with deterministic continuation', () => {
+    it('returns bounded, title-only matches including archived projects with deterministic continuation', async () => {
       const titles = [
         'Alpha 01', 'Alpha 02', 'Alpha 03', 'Alpha 04', 'Alpha 05', 'Alpha 06',
       ];
       const projects = titles.map((title) => repository.create(sampleProject({ title })));
       const archived = repository.create(sampleProject({ title: 'Alpha Archived' }));
-      repository.archive(archived.id);
+      archiveProjectRecord(db, archived.id);
       repository.create(sampleProject({ title: 'Beta Excluded' }));
 
-      const first = repository.searchAssetPickerProjects({ query: 'ALPHA', limit: 3 });
-      const second = repository.searchAssetPickerProjects({
+      const first = await repository.searchAssetPickerProjects({ query: 'ALPHA', limit: 3 });
+      const second = await repository.searchAssetPickerProjects({
         query: 'ALPHA', limit: 3, cursor: first.nextCursor,
       });
-      const third = repository.searchAssetPickerProjects({
+      const third = await repository.searchAssetPickerProjects({
         query: 'ALPHA', limit: 3, cursor: second.nextCursor,
       });
 
@@ -727,22 +669,22 @@ describe('project repository', () => {
       expect(third.nextCursor).toBeNull();
     });
 
-    it('treats title LIKE metacharacters literally and rejects malformed or query-mismatched cursors', () => {
+    it('treats title LIKE metacharacters literally and rejects malformed or query-mismatched cursors', async () => {
       const percent = repository.create(sampleProject({ title: '100% Complete' }));
       const underscore = repository.create(sampleProject({ title: 'A_B Project' }));
       repository.create(sampleProject({ title: 'Plain Project' }));
 
-      expect(repository.searchAssetPickerProjects({ query: '%', limit: 10 }).rows.map((project) => project.id))
+      expect((await repository.searchAssetPickerProjects({ query: '%', limit: 10 })).rows.map((project) => project.id))
         .toEqual([percent.id]);
-      expect(repository.searchAssetPickerProjects({ query: '_', limit: 10 }).rows.map((project) => project.id))
+      expect((await repository.searchAssetPickerProjects({ query: '_', limit: 10 })).rows.map((project) => project.id))
         .toEqual([underscore.id]);
-      expect(() => repository.searchAssetPickerProjects({ cursor: 'not-a-cursor' }))
-        .toThrow(/Invalid asset picker cursor/);
+      await expect((async () => await repository.searchAssetPickerProjects({ cursor: 'not-a-cursor' }))())
+        .rejects.toThrow(/Invalid asset picker cursor/);
 
-      const page = repository.searchAssetPickerProjects({ query: 'project', limit: 1 });
-      expect(() => repository.searchAssetPickerProjects({
+      const page = await repository.searchAssetPickerProjects({ query: 'project', limit: 1 });
+      await expect((async () => await repository.searchAssetPickerProjects({
         query: 'plain', limit: 1, cursor: page.nextCursor,
-      })).toThrow(/Invalid asset picker cursor/);
+      }))()).rejects.toThrow(/Invalid asset picker cursor/);
     });
   });
 
@@ -772,7 +714,7 @@ describe('project repository', () => {
       const project = repository.create(sampleProject({ title: 'Dir Archive' }));
       repository.setProjectDir(project.id, '000001-dir-archive');
 
-      const archived = repository.archive(project.id);
+      const archived = archiveProjectRecord(db, project.id);
 
       expect(archived.project_dir).toBe('000001-dir-archive');
       expect(repository.findById(project.id).project_dir).toBe('000001-dir-archive');

@@ -1,9 +1,11 @@
 import express from 'express';
 import {
   ProjectNotFoundError,
+  ProjectTagsArchivedError,
   ProjectTagValidationError,
   TagNotFoundError,
 } from '../services/project-tag-service.js';
+import { asyncRoute } from './async-route.js';
 
 function createNotFound() {
   const err = new Error('Not found');
@@ -55,19 +57,20 @@ function toTagView(tag) {
   };
 }
 
-function loadPageData(req, project) {
-  const tags = getTagService(req).listTags().map(toTagView);
-  const assignedTags = getProjectTagService(req).listProjectTags(project.id).map(toTagView);
-  return { tags, assignedTags };
+async function loadPageData(req, project) {
+  const [tags, assignedTags] = await Promise.all([
+    getTagService(req).listTags(), getProjectTagService(req).listProjectTags(project.id),
+  ]);
+  return { tags: tags.map(toTagView), assignedTags: assignedTags.map(toTagView) };
 }
 
-function renderTagPage(req, res, project, {
+async function renderTagPage(req, res, project, {
   appName,
   status = 200,
   errors = {},
   submittedTagIds,
 } = {}) {
-  const { tags, assignedTags } = loadPageData(req, project);
+  const { tags, assignedTags } = await loadPageData(req, project);
   const selectedTagIds = submittedTagIds === undefined
     ? assignedTags.map((tag) => String(tag.id))
     : submittedTagIds;
@@ -83,9 +86,9 @@ function renderTagPage(req, res, project, {
   });
 }
 
-function renderTagPageOrNext(req, res, next, project, options = {}) {
+async function renderTagPageOrNext(req, res, next, project, options = {}) {
   try {
-    renderTagPage(req, res, project, options);
+    await renderTagPage(req, res, project, options);
   } catch (err) {
     if (err instanceof ProjectNotFoundError) {
       return next(createNotFound());
@@ -167,8 +170,8 @@ function parseSubmittedTagIds(raw) {
  *   POST /:projectId/tags
  *
  * Tag catalog and assignment mutations are delegated to application-scoped
- * services exposed through req.app.locals. This router never opens a database
- * connection or accesses a tag repository.
+ * services exposed through req.app.locals, whose reads and changes are
+ * CreatorCrate Core's. This router never opens a database connection.
  */
 export function createProjectTagsRouter({ appName, projectService } = {}) {
   if (!projectService) {
@@ -177,14 +180,14 @@ export function createProjectTagsRouter({ appName, projectService } = {}) {
 
   const router = express.Router();
 
-  function loadProjectOr404(req, next) {
+  async function loadProjectOr404(req, next) {
     const projectId = parseProjectId(req.params.projectId);
     if (projectId === null) {
       next(createNotFound());
       return null;
     }
 
-    const project = projectService.findById(projectId);
+    const project = await projectService.find(projectId);
     if (!project) {
       next(createNotFound());
       return null;
@@ -196,16 +199,16 @@ export function createProjectTagsRouter({ appName, projectService } = {}) {
     return renderTagPageOrNext(req, res, next, project, { appName, ...options });
   }
 
-  router.get('/:projectId/tags', (req, res, next) => {
-    const project = loadProjectOr404(req, next);
-    if (!project) return;
+  router.get('/:projectId/tags', asyncRoute(async (req, res, next) => {
+    const project = await loadProjectOr404(req, next);
+    if (!project) return undefined;
 
-    renderProjectTagsPage(req, res, next, project);
-  });
+    return renderProjectTagsPage(req, res, next, project);
+  }));
 
-  router.post('/:projectId/tags', (req, res, next) => {
-    const project = loadProjectOr404(req, next);
-    if (!project) return;
+  router.post('/:projectId/tags', asyncRoute(async (req, res, next) => {
+    const project = await loadProjectOr404(req, next);
+    if (!project) return undefined;
 
     if (isArchivedProject(project)) {
       return renderProjectTagsPage(req, res, next, project, { status: 409 });
@@ -221,11 +224,14 @@ export function createProjectTagsRouter({ appName, projectService } = {}) {
     }
 
     try {
-      getProjectTagService(req).replaceProjectTags(project.id, parsed.tagIds);
-      return res.redirect(`/projects/${project.id}?notice=project_tags_updated`);
+      await getProjectTagService(req).replaceProjectTags(project.id, parsed.tagIds);
     } catch (err) {
       if (err instanceof ProjectNotFoundError) {
         return next(createNotFound());
+      }
+      // Archived since it was read above: shown as it is now.
+      if (err instanceof ProjectTagsArchivedError) {
+        return renderProjectTagsPage(req, res, next, await projectService.find(project.id) ?? project, { status: 409 });
       }
       if (err instanceof TagNotFoundError) {
         return renderProjectTagsPage(req, res, next, project, {
@@ -243,7 +249,8 @@ export function createProjectTagsRouter({ appName, projectService } = {}) {
       }
       return next(err);
     }
-  });
+    return res.redirect(`/projects/${project.id}?notice=project_tags_updated`);
+  }));
 
   return router;
 }

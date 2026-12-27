@@ -83,6 +83,7 @@ impl Site {
             codec: (&self.codec, &self.codec),
             settings: Settings::default(),
             backup_retention: 10,
+            debug_logs: false,
             prepared: None,
             legacy_adoption: LegacyAdoption::Dormant,
         }
@@ -376,6 +377,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
             codec: (&site.codec, &site.codec),
             settings: Settings::default(),
             backup_retention: 10,
+            debug_logs: false,
             prepared: None,
             legacy_adoption: LegacyAdoption::Dormant,
         };
@@ -415,6 +417,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
                 codec: (&site.codec, &site.codec),
                 settings: Settings::default(),
                 backup_retention: 10,
+            debug_logs: false,
                 prepared: None,
                 legacy_adoption: LegacyAdoption::Dormant,
             };
@@ -474,6 +477,7 @@ impl Fresh {
             codec: (&self.codec, &self.codec),
             settings: Settings::default(),
             backup_retention: 10,
+            debug_logs: false,
             prepared,
             legacy_adoption: LegacyAdoption::Dormant,
         };
@@ -1229,37 +1233,41 @@ fn a_joined_read_thread_whose_close_fails_is_incomplete_retirement() {
     retained_until_exit(&site.root);
 }
 
-/// DBF-L4-WP3-WP1-R1 F03 in the composition: a Backup validation inside its
-/// integrity check when retirement begins observes the read service's
-/// retirement and is interrupted; its connection closes, every read thread
-/// is joined, the application database's closure is confirmed and the
+/// DBF-L4-WP3-WP1-R1 F03 in the composition: a Backup listing between its
+/// scan steps when retirement begins observes the read service's retirement
+/// and is interrupted; every read thread is joined, the application database's closure is confirmed and the
 /// installation released within the one retirement deadline.
 #[test]
-fn a_backup_validation_at_retirement_is_interrupted_and_the_installation_released() {
-    use std::sync::atomic::Ordering;
+fn a_backup_listing_at_retirement_is_interrupted_and_the_installation_released() {
     let _turn = turn();
     let site = Site::over(Harness::new(true));
-    let name = "creatorcrate-2026-01-05T000000Z.sqlite";
     let backups = site.root.join(crate::backup::DIRECTORY);
-    crate::backup::held::large_backup(&backups, name);
-    let (hold, held, _release) = crate::backup::held::Hold::new(&backups, 3);
-    let stopped = Arc::clone(&hold.stopped);
-    hold.arm();
+    std::fs::create_dir_all(&backups).unwrap();
+    for n in 0..2 * crate::backup::ENTRIES_PER_STEP {
+        std::fs::write(backups.join(format!("creatorcrate-2026-01-05T000000Z-{n}.sqlite")), b"").unwrap();
+    }
     let managed = Arc::new(crate::backup::Managed::new(&site.root, &site.database, 0));
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (go_tx, go) = std::sync::mpsc::channel::<()>();
+    *managed.hold.listing.lock().unwrap() = Some((reached_tx, go));
     let retiring = Arc::new(Mutex::new(None));
     let began = Arc::clone(&retiring);
     hook::arm_retirement(move |reads| {
-        let request = json!({ "filename": name });
-        let read = crate::backup::read(managed, "backup_validate", request.as_object().unwrap()).unwrap();
+        let request = json!({ "limit": 1 });
+        let read = crate::backup::read(managed, "backup_list", request.as_object().unwrap()).unwrap();
         reads.submit_backup(crate::backup::READ_FAILED, read).unwrap();
-        held.recv_timeout(Duration::from_secs(30)).expect("the validation held inside its integrity check");
+        reached.recv_timeout(Duration::from_secs(30)).expect("the listing held between its steps");
         *began.lock().unwrap() = Some(Instant::now());
+        // Goes on only once the retirement that follows has begun.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(go_tx);
+        });
     });
     let _discard = DiscardRoot;
     let (code, err) = served_session(&site);
     let took = retiring.lock().unwrap().expect("the hook ran").elapsed();
-    eprintln!("CONNECTED Backup validation at retirement: settled {took:?} after the hold\n{err}");
-    assert!(stopped.load(Ordering::SeqCst), "the integrity check observed the retirement");
+    eprintln!("CONNECTED Backup listing at retirement: settled {took:?} after the hold\n{err}");
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("native database closed") && err.contains("installation released"), "{err}");
     assert!(!err.contains("read service still running") && !err.contains("retirement incomplete"), "{err}");
@@ -1907,6 +1915,7 @@ fn connected_lifecycle_preserves_the_logical_database_identity_and_never_enrolls
                         codec: (&site.codec, &site.codec),
                         settings: Settings::default(),
                         backup_retention: 10,
+            debug_logs: false,
                         prepared: None,
                         legacy_adoption: LegacyAdoption::Dormant,
                     };

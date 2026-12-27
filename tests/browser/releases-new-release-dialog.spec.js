@@ -6,6 +6,8 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords, signatureRecords } from '../helpers/release-records.js';
+import { socialPrepRecords } from '../helpers/social-prep-records.js';
 
 // New Release creates in place from Releases: the host page is never
 // navigated or replaced, its list refreshes with a GET, and the create POST
@@ -21,10 +23,10 @@ async function withReleasesApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-    const signature = app.locals.releaseSignatureSettingsService
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
+    const signature = signatureRecords(db)
       .add({ name: 'Default Signature', body: 'Signed by default' }).entries[0];
-    app.locals.releaseSignatureSettingsService.setDefault(signature.id);
+    signatureRecords(db).setDefault(signature.id);
     const first = app.locals.projectService.create({ title: 'First Releases Project' });
     const second = app.locals.projectService.create({ title: 'Second Releases Project' });
     server = app.listen(0, '127.0.0.1');
@@ -140,7 +142,7 @@ test('the Releases toolbar creates a scheduled release in place and keeps the fi
       project_id: first.id, notes: 'Toolbar notes', description: 'Signed by default',
       planned_date: '2027-06-07', planned_time: '14:45', patreon_url: 'https://example.com/zulu',
     });
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(created[0].id)
+    expect(socialPrepRecords(db).listPlatformsByReleaseId(created[0].id)
       .filter((row) => row.is_selected === 1).map((row) => row.platform)).toEqual(['x']);
     await expect(feedback.getByRole('link', { name: 'View Release' })).toHaveAttribute('href', `/releases/${created[0].id}`);
     await expect(region).toContainText('Zulu Toolbar Release');

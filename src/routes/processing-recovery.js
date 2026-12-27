@@ -1,4 +1,5 @@
 import express from 'express';
+import { asyncRoute } from './async-route.js';
 
 // Native recovery identifiers as the worker parses them; the worker validates
 // every value again against its records.
@@ -207,18 +208,18 @@ export function createProcessingRecoveryRouter({
     };
   };
 
-  const known = (req, res) => {
+  const known = async (req, res) => {
     const id = projectId(req.params.id);
-    if (!projectService.findById(id)) {
+    if (!await projectService.find(id)) {
       sendError(res, 404, 'PROJECT_NOT_FOUND', 'Project not found.');
       return null;
     }
     return id;
   };
 
-  router.get(base, async (req, res) => {
+  router.get(base, asyncRoute(async (req, res) => {
     try {
-      const id = known(req, res);
+      const id = await known(req, res);
       if (id === null) return undefined;
       const { database, after, reports } = body(req.query, [], ['database', 'after', 'reports']);
       if (database !== undefined || after !== undefined || reports !== undefined) served(database);
@@ -237,11 +238,11 @@ export function createProcessingRecoveryRouter({
     } catch (error) {
       return handleError(error, res);
     }
-  });
+  }));
 
-  router.get(`${base}/obligations`, async (req, res) => {
+  router.get(`${base}/obligations`, asyncRoute(async (req, res) => {
     try {
-      const id = known(req, res);
+      const id = await known(req, res);
       if (id === null) return undefined;
       const query = body(req.query, ['database', 'operation', 'decision']);
       served(query.database);
@@ -253,11 +254,11 @@ export function createProcessingRecoveryRouter({
     } catch (error) {
       return handleError(error, res);
     }
-  });
+  }));
 
-  const action = (name, run) => router.post(`${base}/${name}`, async (req, res) => {
+  const action = (name, run) => router.post(`${base}/${name}`, asyncRoute(async (req, res) => {
     try {
-      const id = known(req, res);
+      const id = await known(req, res);
       if (id === null) return undefined;
       const { database, ...fields } = body(req.body, ['database'], Object.keys(req.body ?? {}));
       served(database);
@@ -265,7 +266,7 @@ export function createProcessingRecoveryRouter({
     } catch (error) {
       return handleError(error, res);
     }
-  });
+  }));
 
   action('check', async (id, value) => {
     body(value, []);

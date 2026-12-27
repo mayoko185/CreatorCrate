@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './helpers/app.js';
+import { NativeBackupError } from '../src/native/backup-client.js';
 import { closeDatabase, openDatabase } from '../src/db.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
@@ -26,6 +27,7 @@ import { formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { savedSettingsOf } from './helpers/saved-settings.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
@@ -92,8 +94,7 @@ function backupActivityRecords(db) {
 function createRejectingLogger() {
   return {
     info() { throw new Error('simulated activity logger failure'); },
-    rebindRepository() {},
-    prune() {},
+    async record() { return false; },
   };
 }
 
@@ -257,7 +258,7 @@ describe('settings — backup management HTTP', () => {
       expect(res.text).toContain('Next scan');
       expect(res.text).toContain(`${formatLocalDate(nextScan)} ${formatLocalTime(nextScan)}`);
 
-      configuredApp.locals.clockFormatSettingsService.setClockFormat('12h');
+      savedSettingsOf(db).setClockFormat('12h');
       const twelveHour = await configuredAuth.agent.get('/settings').expect(200);
       expect(twelveHour.text).toContain(`${formatLocalDate(lastScan)} 1:05 PM`);
       expect(twelveHour.text).toContain(`${formatLocalDate(nextScan)} 2:30 PM`);
@@ -357,7 +358,7 @@ describe('settings — backup management HTTP', () => {
       const relativeBefore = (await agent.get('/settings').expect(200)).text
         .match(/<span class="settings-stat-label">Latest backup<\/span>\s*<span class="settings-stat-value">([^<]+)<\/span>/)?.[1];
       expect(relativeBefore).toBeTruthy();
-      app.locals.clockFormatSettingsService.setClockFormat('12h');
+      savedSettingsOf(db).setClockFormat('12h');
       for (const page of pages) {
         const html = (await agent.get(page).expect(200)).text;
         expect(html).toContain('2026-08-02T1:05:42.123 PM Z');
@@ -397,6 +398,130 @@ describe('settings — backup management HTTP', () => {
     it('states that project files are not included', async () => {
       const res = await agent.get('/settings/backups').expect(200);
       expect(res.text).toContain('Project files and media stored under <code>PROJECTS_ROOT</code> are not included in backups');
+    });
+  });
+
+  // ─── Verification ──────────────────────────────────────────────────────────
+
+  describe('POST /settings/backups/:filename/verify', () => {
+    const statusOf = async (filename) => (await agent.get('/settings/backups').expect(200)).text
+      .match(new RegExp(`data-backup-filename="${filename}"[\\s\\S]*?status-badge--\\w+">([^<]+)<`))[1];
+
+    it('shows a Backup as verified only once someone verified it, and no more once its file changed', async () => {
+      const { filename } = await backupService.createBackup(db);
+      expect(await statusOf(filename)).toBe('Not verified');
+      const res = await agent.post(`/settings/backups/${filename}/verify`).type('form').send({ _csrf: csrfToken }).expect(302);
+      expect(res.headers.location).toBe('/settings/backups?notice=backup_verified');
+      expect(await statusOf(filename)).toBe('Verified');
+      expect((await agent.get('/settings').expect(200)).text).toContain('1 of 1 verified');
+
+      const file = path.join(backupService.directory, filename);
+      fs.writeFileSync(file, 'not a database');
+      fs.utimesSync(file, new Date(0), new Date(0));
+      expect(await statusOf(filename)).toBe('Not verified');
+      const failed = await agent.post(`/settings/backups/${filename}/verify`).type('form').send({ _csrf: csrfToken }).expect(302);
+      expect(failed.headers.location).toBe('/settings/backups?notice=backup_verify_failed');
+      expect(await statusOf(filename)).toBe('Failed');
+      // It can still be deleted.
+      await agent.post(`/settings/backups/${filename}/delete`).type('form').send({ _csrf: csrfToken }).expect(302);
+      expect(fs.existsSync(file)).toBe(false);
+    });
+
+    it('requires the session and its CSRF token, and never verifies on a GET', async () => {
+      const { filename } = await backupService.createBackup(db);
+      const verify = vi.spyOn(backupService, 'verifyBackup');
+      await agent.post(`/settings/backups/${filename}/verify`).type('form').send({}).expect(403);
+      await agent.post(`/settings/backups/${filename}/verify`).type('form').send({ _csrf: 'forged' }).expect(403);
+      const anonymous = await request(app).post(`/settings/backups/${filename}/verify`).type('form').send({ _csrf: csrfToken });
+      expect([302, 303, 401, 403]).toContain(anonymous.status);
+      expect(anonymous.headers.location ?? '').not.toContain('notice=');
+      await agent.get(`/settings/backups/${filename}/verify`).expect(404);
+      expect(verify).not.toHaveBeenCalled();
+    });
+
+    it('never exposes internal exception text', async () => {
+      const { filename } = await backupService.createBackup(db);
+      const failing = vi.spyOn(backupService, 'verifyBackup').mockRejectedValue(new Error('EIO /secret/path'));
+      const res = await agent.post(`/settings/backups/${filename}/verify`).set('Accept', 'application/json').type('form').send({ _csrf: csrfToken }).expect(503);
+      expect(res.text).not.toContain('secret');
+      expect(res.body).toMatchObject({ status: 'not_performed', notice: { variant: 'error' } });
+      failing.mockRestore();
+      const missing = await agent.post('/settings/backups/creatorcrate-2020-01-01T000000Z.sqlite/verify').type('form').send({ _csrf: csrfToken }).expect(302);
+      expect(missing.headers.location).toBe('/settings/backups?notice=backup_verify_not_found');
+    });
+
+    it('answers an error it did not expect, and an ending it does not know', async () => {
+      const verify = vi.spyOn(backupService, 'verifyBackup');
+      const post = () => agent.post('/settings/backups/creatorcrate-2026-01-01T000000Z.sqlite/verify')
+        .set('Accept', 'application/json').type('form').send({ _csrf: csrfToken });
+      // An answer that cannot be written as JSON fails after the verification.
+      verify.mockResolvedValueOnce({ status: 'verified', completedAt: 1n });
+      const failed = await post().expect(500);
+      expect(failed.text).not.toContain('BigInt');
+      // Names every object inherits are no known endings.
+      for (const ending of ['constructor', '__proto__', 'toString', 'other']) {
+        verify.mockRejectedValueOnce(new NativeBackupError(ending, 'internal'));
+        const res = await post().expect(503);
+        expect(res.body).toMatchObject({ status: ending, notice: { text: expect.stringMatching(/could not be confirmed/) } });
+      }
+      await agent.get('/settings/backups').expect(200);
+    });
+
+    it('gives the page the same Verifying status that a listed row has', async () => {
+      const { filename } = await backupService.createBackup(db);
+      const listed = await backupService.listBackupPage();
+      vi.spyOn(backupService, 'listBackupPage').mockResolvedValue({
+        ...listed,
+        backups: listed.backups.map((backup) => ({ ...backup, verification: { status: 'verifying', completedAt: null } })),
+      });
+      const { text } = await agent.get('/settings/backups').expect(200);
+      const template = /<template data-backup-verifying-status>([\s\S]*?)<\/template>/.exec(text)[1].trim();
+      const row = new RegExp(`data-backup-filename="${filename}"[\\s\\S]*?<td data-backup-verification-status>([\\s\\S]*?)</td>`).exec(text)[1].trim();
+      expect(template).toContain('>Verifying<');
+      expect(row).toBe(template);
+    });
+  });
+
+  describe('failure reasons', () => {
+    const REASON = 'Backup failed the SQLite integrity check.';
+    const pages = (filename) => ['delete', 'restore'].map((page) => `/settings/backups/${filename}/${page}`);
+
+    it('shows why a Backup failed on its confirmation pages only, and only while it is Failed', async () => {
+      const { filename } = await backupService.createBackup(db);
+      const verify = () => agent.post(`/settings/backups/${filename}/verify`).type('form').send({ _csrf: csrfToken }).expect(302);
+      const expectNoReasons = async () => {
+        for (const url of pages(filename)) {
+          const { text } = await agent.get(url).expect(200);
+          expect(text).not.toContain('Failure reasons');
+          expect(text).not.toContain('backup-verification-errors');
+        }
+      };
+      await expectNoReasons();
+      await verify();
+      await expectNoReasons();
+
+      fs.writeFileSync(path.join(backupService.directory, filename), 'not a database');
+      await verify();
+      for (const url of pages(filename)) {
+        const { text } = await agent.get(url).expect(200);
+        expect(text).toMatch(/status-badge--error">Failed<[\s\S]*?Checked \d{4}-/);
+        expect(text).toMatch(new RegExp(`<dt>Failure reasons</dt>\\s*<dd>\\s*<ul class="backup-verification-errors">\\s*<li>${REASON}</li>\\s*</ul>`));
+      }
+      expect((await agent.get('/settings/backups').expect(200)).text).not.toContain(REASON);
+    });
+
+    it('lists every reason, escaped', async () => {
+      const { filename } = await backupService.createBackup(db);
+      const found = await backupService.findBackup(filename);
+      vi.spyOn(backupService, 'findBackup').mockResolvedValue({
+        ...found,
+        verification: { status: 'failed', completedAt: '2026-01-02T03:04:05.000Z', errors: [REASON, '<img src=x onerror="alert(1)">'] },
+      });
+      for (const url of pages(filename)) {
+        const { text } = await agent.get(url).expect(200);
+        expect(text).toContain(`<li>${REASON}</li><li>&lt;img src=x onerror=&quot;alert(1)&quot;&gt;</li>`);
+        expect(text).not.toContain('<img src=x');
+      }
     });
   });
 
@@ -612,6 +737,7 @@ describe('settings — backup management HTTP', () => {
           onDatabaseReplaced: (newDb) => { replacedDb = newDb; },
           authConfig: AUTH_CONFIG,
           applicationLogger: createRejectingLogger(),
+          recordUnderMaintenance: async () => { throw new Error('simulated activity logger failure'); },
         }
       );
       const { agent: rejectingAgent, csrfToken: rejectingCsrf } = await authenticate(appWithRejectingLogger);

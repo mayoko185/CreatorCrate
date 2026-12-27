@@ -6,11 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openDatabase, closeDatabase } from '../src/db.js';
-import {
-  createCreationOperationRepository,
-  readCreationGeneration,
-  CREATION_GENERATION_META_KEY,
-} from '../src/data/creation-operation-repository.js';
+import { readCreationGeneration, CREATION_GENERATION_META_KEY } from '../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './helpers/creation-ledger.js';
 import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));

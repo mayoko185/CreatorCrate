@@ -14,9 +14,9 @@ import { RELEASE_CREATE_OPERATION as TYPE, RELEASE_CREATE_SCOPE as SCOPE } from 
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 const PEPPER = '6'.repeat(64);
-const T0 = 1_800_000_000_000;
 
 function insertProject(db, title, { archived = false } = {}) {
   const id = Number(db.prepare(
@@ -84,8 +84,8 @@ describe('ID-06.1 standard Release creation (keyed POST /releases)', () => {
   const closeOp = (ticket) => agent.post('/creation-operations/close').set('X-CSRF-Token', csrf).set('Idempotency-Key', ticket).send({});
   const recover = (operationId) => agent.post('/creation-operations/recover')
     .set('X-CSRF-Token', csrf).send({ operationType: TYPE, scope: SCOPE, operationId });
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-06.1 injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   // The New Release dialog's submission (release-form-fields.njk).
   const dialogBody = (overrides = {}) => ({
@@ -116,11 +116,10 @@ describe('ID-06.1 standard Release creation (keyed POST /releases)', () => {
       appDataRoot,
       authConfig: AUTH_CONFIG,
       authentication: installationAuthentication(PEPPER),
-      creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));
-    app.locals.socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
+    releaseRecords(db).savePreparation({ platforms: ['patreon', 'x', 'bluesky'] });
     projectId = insertProject(db, 'Release Host');
   });
 

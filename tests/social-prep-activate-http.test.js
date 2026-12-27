@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
-import { createApp } from './helpers/app.js';
+import { createApp, logsOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 describe('Social Preparation activation HTTP', () => {
   let app;
@@ -16,6 +17,7 @@ describe('Social Preparation activation HTTP', () => {
   let db;
   let releaseId;
   let tmpDir;
+  let releases;
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-activate-'));
@@ -29,9 +31,9 @@ describe('Social Preparation activation HTTP', () => {
       "INSERT INTO releases (project_id, title, description, notes, planned_date, published_date) VALUES (?, 'Release title', 'Release body', 'Private release Notes', '2026-07-15', '2026-08-01')"
     ).run(projectId).lastInsertRowid);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG, authentication: installationAuthentication('7'.repeat(64)) });
-    app.locals.socialPrepSettingsService.setEnabled(true);
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-    app.locals.socialPrepRepository.ensurePlatforms(releaseId, ['x', 'bluesky']);
+    releases = releaseRecords(db);
+    releases.savePreparation({ enabled: true, platforms: ['x', 'bluesky'] });
+    releases.choosePlatforms(releaseId, ['x', 'bluesky']);
     ({ agent, csrfToken } = await authenticate(app));
   });
 
@@ -39,6 +41,12 @@ describe('Social Preparation activation HTTP', () => {
     closeDatabase(db);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  function postingCompletion() {
+    const chosen = releases.platforms(releaseId).filter((row) => row.is_selected === 1);
+    const postedCount = chosen.filter((row) => row.status === 'posted').length;
+    return { postedCount, totalCount: chosen.length, isComplete: postedCount === chosen.length };
+  }
 
   // Every browser activation and reissue carries its own creation ticket.
   async function ticket(operationType) {
@@ -78,7 +86,7 @@ describe('Social Preparation activation HTTP', () => {
     expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_sessions').get().count).toBe(0);
     expect(db.prepare('SELECT COUNT(*) AS count FROM creation_operations').get().count).toBe(0);
     expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_creation_operations').get().count).toBe(0);
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId).every((row) => row.attempts === 0 && row.session_id === null)).toBe(true);
+    expect(releases.platforms(releaseId).every((row) => row.attempts === 0 && row.session_id === null)).toBe(true);
   });
 
   it('requires browser authentication and CSRF, persists only a digest, and returns a minimal fresh URI', async () => {
@@ -104,7 +112,7 @@ describe('Social Preparation activation HTTP', () => {
 
   it('lets the publication handoff activate all server-authoritative pending targets without publication side effects', async () => {
     const releaseBefore = db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId);
-    const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    const publicationEventsBefore = logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
     const response = await expectStatus(activate({}), 201);
@@ -114,7 +122,7 @@ describe('Social Preparation activation HTTP', () => {
     expect(uri.protocol).toBe('creatorcrate-social:');
     expect(uri.searchParams.get('v')).toBe('2');
     expect(db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId)).toEqual(releaseBefore);
-    expect(app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    expect(logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published')).toHaveLength(publicationEventsBefore);
   });
 
@@ -122,7 +130,7 @@ describe('Social Preparation activation HTTP', () => {
     const first = await expectStatus(activate({ platforms: ['x'] }), 201);
     const oldIntent = new URL(first.body.uri).searchParams.get('intent');
     const releaseBefore = db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId);
-    const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    const publicationEventsBefore = logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
     const replacement = await expectStatus(reissue(first.body.sessionId), 201);
@@ -137,7 +145,7 @@ describe('Social Preparation activation HTTP', () => {
     await request(app).post('/social-prep/redeem').send({ intent: oldIntent }).expect(401);
     await request(app).post('/social-prep/redeem').send({ intent: newIntent }).expect(200);
     expect(db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId)).toEqual(releaseBefore);
-    expect(app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    expect(logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published')).toHaveLength(publicationEventsBefore);
   });
 
@@ -208,9 +216,9 @@ describe('Social Preparation activation HTTP', () => {
   });
 
   it('maps disabled activation to the stable error without creating a helper attempt', async () => {
-    app.locals.socialPrepSettingsService.setEnabled(false);
+    releases.savePreparation({ enabled: false });
     const releaseBefore = db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId);
-    const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    const publicationEventsBefore = logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
     const response = await expectStatus(activate({ platforms: ['x'] }), 422);
@@ -218,9 +226,9 @@ describe('Social Preparation activation HTTP', () => {
     expect(response.body.error.code).toBe('social_prep_disabled');
     expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_sessions').get().count).toBe(0);
     expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_session_assets').get().count).toBe(0);
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId).every((row) => row.attempts === 0)).toBe(true);
+    expect(releases.platforms(releaseId).every((row) => row.attempts === 0)).toBe(true);
     expect(db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId)).toEqual(releaseBefore);
-    expect(app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    expect(logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published')).toHaveLength(publicationEventsBefore);
   });
 
@@ -233,8 +241,8 @@ describe('Social Preparation activation HTTP', () => {
   ])('reopens %s in one fresh attempt without republishing the release', async (_name, completedTargets, expectedPlatforms) => {
     const requestedPlatforms = completedTargets.map(([platform]) => platform);
     if (requestedPlatforms.includes('patreon')) {
-      app.locals.socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
-      app.locals.socialPrepRepository.ensurePlatforms(releaseId, ['patreon']);
+      releases.savePreparation({ platforms: ['patreon', 'x', 'bluesky'] });
+      releases.choosePlatforms(releaseId, ['patreon', 'x', 'bluesky']);
     }
     const update = db.prepare(`UPDATE release_social_platforms
       SET status = ?, attempts = 1, prepared_at = ?, updated_at = '2026-08-02 00:00:00'
@@ -243,7 +251,7 @@ describe('Social Preparation activation HTTP', () => {
       update.run(status, status === 'prepared' ? '2026-08-02 00:00:00' : null, releaseId, platform);
     }
     const releaseBefore = db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId);
-    const publicationEventsBefore = app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    const publicationEventsBefore = logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published').length;
 
     const response = await expectStatus(activate({ reprepare: true }), 201);
@@ -256,12 +264,12 @@ describe('Social Preparation activation HTTP', () => {
     expect(db.prepare('SELECT kind, state, media_token_hash FROM social_prep_sessions WHERE id = ?').get(response.body.sessionId))
       .toEqual({ kind: 'reprepare', state: 'issued', media_token_hash: null });
     expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_sessions WHERE release_id = ?').get(releaseId).count).toBe(1);
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)
+    expect(releases.platforms(releaseId)
       .filter((row) => expectedPlatforms.includes(row.platform))
       .map((row) => ({ platform: row.platform, sessionId: row.session_id, status: row.status, attempts: row.attempts })))
       .toEqual(expectedPlatforms.map((platform) => ({ platform, sessionId: response.body.sessionId, status: 'pending', attempts: 2 })));
     expect(db.prepare('SELECT planned_date, published_date FROM releases WHERE id = ?').get(releaseId)).toEqual(releaseBefore);
-    expect(app.locals.applicationLogRepository.findPage({ subsystem: 'releases' })
+    expect(logsOf(app).findPage({ subsystem: 'releases' })
       .filter((entry) => entry.event === 'release.published')).toHaveLength(publicationEventsBefore);
   });
 
@@ -278,21 +286,21 @@ describe('Social Preparation activation HTTP', () => {
       await request(app).post(`/social-prep/${first.body.sessionId}/platforms/${platform}/posted`)
         .set('Authorization', authorization).expect(200);
     }
-    const before = Object.fromEntries(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)
+    const before = Object.fromEntries(releases.platforms(releaseId)
       .map((row) => [row.platform, row]));
-    expect(app.locals.socialPrepService.getPostingCompletion(releaseId))
+    expect(postingCompletion())
       .toEqual({ postedCount: 2, totalCount: 2, isComplete: true });
 
     const response = await expectStatus(activate({ platforms: ['x'], reprepare: true }), 201);
 
     expect(response.body).toMatchObject({ ok: true, platforms: ['x'] });
-    const after = Object.fromEntries(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)
+    const after = Object.fromEntries(releases.platforms(releaseId)
       .map((row) => [row.platform, row]));
     expect(after.x).toMatchObject({ status: 'pending', posted_at: null, session_id: response.body.sessionId, attempts: 2 });
     expect(after.bluesky).toMatchObject({
       status: 'posted', posted_at: before.bluesky.posted_at, session_id: first.body.sessionId, attempts: 1,
     });
-    expect(app.locals.socialPrepService.getPostingCompletion(releaseId))
+    expect(postingCompletion())
       .toEqual({ postedCount: 1, totalCount: 2, isComplete: false });
     await request(app).post(`/social-prep/${first.body.sessionId}/platforms/x/posted`)
       .set('Authorization', authorization).expect(409)

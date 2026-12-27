@@ -7,12 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import http from 'node:http';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { BookValidationError } from '../src/services/book-service.js';
 import { updateBookWithUploadedCover as updateBookWithUploadedCoverHandler } from '../src/middleware/book-edit-multipart.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -37,7 +37,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       appDataRoot: tmp, authConfig: AUTH_CONFIG,
     });
     ({ agent, csrfToken } = await authenticate(app));
-    book = app.locals.bookService.createBook({ title: 'Original' });
+    book = shelfOf(app).createBook({ title: 'Original' });
     bytes = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer();
   });
   afterEach(() => {
@@ -57,8 +57,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     const res = await agent.post(`/notes/books/${book.id}`).set('Content-Type', 'multipart/form-data; boundary=native')
       .send(wire).expect(302);
     expect(res.headers.location).toBe(`/notes/books/${book.id}`);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Title only');
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(current);
+    expect(shelfOf(app).getBook(book.id).title).toBe('Title only');
+    expect(shelfOf(app).coverOf(book.id)).toEqual(current);
     expect(db.prepare('SELECT * FROM book_primary_images').all()).toEqual(selections);
     counts(1, kind === 'managed_asset' ? 1 : 0);
     if (current) retained(current);
@@ -98,7 +98,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       currentCover: { kind: 'none', id: '' },
       refreshUrl: `/notes/books/${book.id}`,
     });
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Immediate title');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Immediate title');
     expect(ingestion).not.toHaveBeenCalled();
     expect(files()).toHaveLength(0);
   });
@@ -115,12 +115,12 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       values: { title: '   ' },
       currentCover: { kind: 'none', id: '' },
     });
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Original');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original');
   });
   it('acknowledges immediate multipart cover persistence with the new expected identity', async () => {
     const res = await post().set('Accept', 'application/json').field('title', 'Cover title')
       .attach('cover', bytes, 'cover.png').expect(200);
-    const source = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    const source = shelfOf(app).coverOf(book.id);
 
     expect(res.body).toEqual({
       status: 'success',
@@ -134,7 +134,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   });
   it('returns current cover authority after an immediate stale-cover conflict', async () => {
     await post().field('title', 'First cover').attach('cover', bytes, 'first.png').expect(302);
-    const current = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    const current = shelfOf(app).coverOf(book.id);
     const res = await agent.post(`/notes/books/${book.id}`).set('Accept', 'application/json')
       .field('_csrf', csrfToken).field('title', 'Stale attempt')
       .field('expectedCoverKind', 'none').field('coverReplacementConfirmed', 'false')
@@ -145,8 +145,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       code: 'STALE_SOURCE',
       currentCover: current,
     });
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(current);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('First cover');
+    expect(shelfOf(app).coverOf(book.id)).toEqual(current);
+    expect(shelfOf(app).getBook(book.id).title).toBe('First cover');
     counts(1, 1);
     expect(files()).toHaveLength(1);
   });
@@ -159,7 +159,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
 
     const saved = await post().field('title', 'Updated from list').field('returnTo', returnTo).attach('cover', bytes, 'cover.png').expect(302);
     expect(saved.headers.location).toBe(returnTo);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Updated from list');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Updated from list');
     counts(1, 1);
     expect(files()).toHaveLength(1);
   });
@@ -189,7 +189,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     const record = source();
     expect(res.headers.location).toBe(`/notes/books/${savedBook.id}`);
     expect(record.namespace).toBe('book-covers');
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual({ kind: 'managed_asset', id: record.id });
+    expect(shelfOf(app).coverOf(book.id)).toEqual({ kind: 'managed_asset', id: record.id });
     expect(fs.readFileSync(path.join(tmp, 'assets', record.storage_key))).toEqual(upload);
     expect(files()).toHaveLength(1);
     expect(db.prepare("SELECT * FROM application_logs WHERE event = 'book.updated'").all()).toHaveLength(1);
@@ -279,7 +279,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   function select(source) {
     if (!source) return;
     const covers = app.locals.bookPrimaryImageService;
-    if (source.kind === 'project_asset') covers.setPrimaryImage(book.id, source.id);
+    if (source.kind === 'project_asset') shelfOf(app).selectCover(book.id, source.id);
     else covers.setManagedPrimaryImage(book.id, source.id);
   }
   it.each(['none', 'project_asset', 'managed_asset'])('renders the current %s snapshot and resets authorization on retry', async (kind) => {
@@ -329,7 +329,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     const replacement = await makeAnimatedWebp(3, { width: 6, height: 4 });
     await upload(current, current ? 'true' : null, replacement).expect(302)
       .expect('Location', `/notes/books/${book.id}`);
-    const selected = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    const selected = shelfOf(app).coverOf(book.id);
     const record = app.locals.managedAssetRepository.findById(selected.id);
     expect(selected).toEqual({ kind: 'managed_asset', id: record.id });
     expect(record).toMatchObject({ namespace: 'book-covers', mime_type: 'image/webp',
@@ -355,7 +355,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   it.each(['project_asset', 'managed_asset'])('hosts invalid replacement validation and preserves the current %s cover', async (kind) => {
     const current = await makeSource(kind, 'original-cover');
     select(current);
-    const originalBook = app.locals.bookService.getBook(book.id);
+    const originalBook = shelfOf(app).getBook(book.id);
     const originalRecords = db.prepare('SELECT * FROM managed_assets').all();
     const originalFiles = files();
     const res = await upload(current, 'true', Buffer.from('private invalid bytes'))
@@ -370,8 +370,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     expect(res.text).not.toMatch(/private invalid bytes|storage_key/);
     expect(res.text).not.toContain(tmp);
     for (const record of originalRecords) expect(res.text).not.toContain(record.storage_key);
-    expect(app.locals.bookService.getBook(book.id)).toEqual(originalBook);
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(current);
+    expect(shelfOf(app).getBook(book.id)).toEqual(originalBook);
+    expect(shelfOf(app).coverOf(book.id)).toEqual(current);
     retained(current);
     expect(db.prepare('SELECT * FROM managed_assets').all()).toEqual(originalRecords);
     expect(files()).toEqual(originalFiles);
@@ -386,8 +386,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     const old = await makeSource(kind, 'old');
     select(old);
     await upload(old).expect(302).expect('Location', `/notes/books/${book.id}`);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Updated');
-    const selected = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    expect(shelfOf(app).getBook(book.id).title).toBe('Updated');
+    const selected = shelfOf(app).coverOf(book.id);
     expect(selected.kind).toBe('managed_asset');
     expect(selected).not.toEqual(old);
     retained(old);
@@ -400,8 +400,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     for (const confirmed of [null, 'false', '1', 'on', 'TRUE']) {
       const res = await upload(old, confirmed).expect(422);
       expect(res.text).toMatch(/<dialog[^>]*id="book-edit-dialog"[^>]*\bopen/);
-      expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(old);
-      expect(app.locals.bookService.getBook(book.id).title).toBe('Original');
+      expect(shelfOf(app).coverOf(book.id)).toEqual(old);
+      expect(shelfOf(app).getBook(book.id).title).toBe('Original');
       expect(files()).toHaveLength(before);
     }
     counts(1, kind === 'managed_asset' ? 1 : 0);
@@ -424,8 +424,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     const rollback = vi.spyOn(app.locals.managedAssetRepository, 'rollbackCommitted');
     const res = await upload(old, old ? 'true' : null).expect(409);
     expect(res.body.code).toBe('STALE_SOURCE');
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(newer);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Original');
+    expect(shelfOf(app).coverOf(book.id)).toEqual(newer);
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original');
     expect(rollback).toHaveBeenCalledOnce();
     expect(files()).toHaveLength(before);
     counts(1, Number(from === 'managed_asset') + Number(to === 'managed_asset'));
@@ -451,7 +451,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     const res = await upload(current, 'true', await makeAnimatedWebp(3, { width: 5, height: 4 })).expect(409);
     expect(res.body.code).toBe('STALE_SOURCE');
     expect(rollback).toHaveBeenCalledOnce();
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(newer);
+    expect(shelfOf(app).coverOf(book.id)).toEqual(newer);
     expect(db.prepare('SELECT count(*) AS n FROM managed_assets').get().n).toBe(2);
     expect(files()).toHaveLength(2);
     expect(fs.readFileSync(path.join(tmp, 'assets', currentRecord.storage_key))).toEqual(currentBytes);
@@ -466,7 +466,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       if (multipart) for (const [name, value] of Object.entries(fields)) submission = submission.field(name, value);
       else submission = submission.type('form').send(fields);
       await submission.expect(302).expect('Location', `/notes/books/${book.id}`);
-      expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(old);
+      expect(shelfOf(app).coverOf(book.id)).toEqual(old);
     }
     counts(1, kind === 'managed_asset' ? 1 : 0);
     retained(old);
@@ -478,8 +478,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     db.exec("CREATE TEMP TRIGGER fail_replace BEFORE UPDATE ON book_primary_images BEGIN SELECT RAISE(ABORT, 'private failure'); END");
     const res = await upload(old).expect(500);
     expect(res.text).not.toContain('private failure');
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(old);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Original');
+    expect(shelfOf(app).coverOf(book.id)).toEqual(old);
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original');
     expect(files()).toHaveLength(before);
     counts(1, kind === 'managed_asset' ? 1 : 0);
     retained(old);
@@ -489,7 +489,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     select(old);
     db.exec("CREATE TEMP TRIGGER fail_animated_replace BEFORE UPDATE ON book_primary_images BEGIN SELECT RAISE(ABORT, 'private failure'); END");
     await upload(old, 'true', await makeAnimatedWebp(2, { width: 4, height: 3 })).expect(500);
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(old);
+    expect(shelfOf(app).coverOf(book.id)).toEqual(old);
     retained(old);
     counts(1, 1);
     expect(files()).toHaveLength(1);
@@ -499,8 +499,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     select(old);
     const before = files().length;
     await upload(old, 'true', Buffer.from('invalid')).expect(422);
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(old);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Original');
+    expect(shelfOf(app).coverOf(book.id)).toEqual(old);
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original');
     expect(files()).toHaveLength(before);
     retained(old);
   });
@@ -515,7 +515,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     await submission.attach('cover', bytes, 'cover.png').expect(422);
     counts();
     expect(files()).toHaveLength(0);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Original');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original');
   });
   it('does not extend pre-CSRF parsing to reorder or nested Book actions', async () => {
     for (const endpoint of ['reorder', `${book.id}/delete`, `${book.id}/chapters`]) {
@@ -586,8 +586,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     res.destroyed = true;
     release.resolve();
     expect(await result).toBeNull();
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Original');
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toBeNull();
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original');
+    expect(shelfOf(app).coverOf(book.id)).toBeNull();
     counts();
     expect(files()).toHaveLength(0);
   });

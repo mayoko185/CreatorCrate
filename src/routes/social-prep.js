@@ -1,14 +1,15 @@
 import express from 'express';
-import { SocialPrepServiceError } from '../services/social-prep-service.js';
-import { digestToken, generateIntentToken, generateMediaToken } from '../services/social-prep-tokens.js';
-import { formatSocialPrepTimestamp } from '../data/social-prep-repository.js';
+import { LAUNCH_MINUTES, SocialPrepServiceError } from '../services/social-prep-service.js';
+import { digestToken, generateIntentToken } from '../services/social-prep-tokens.js';
+import { createOpenLocallySettingsService } from '../services/open-locally-settings-service.js';
+import { asyncRoute } from './async-route.js';
 import { buildSocialContent } from '../services/social-content-builder.js';
 import { buildOpenLocallyPath } from '../util/open-locally.js';
 import { buildSocialPrepUri, isSocialPrepIntentToken } from '../util/social-prep-uri.js';
-import { SocialPrepCapabilityError, createSocialPrepCapabilityService } from '../services/social-prep-capability.js';
+import { SocialPrepCapabilityError } from '../services/social-prep-capability.js';
 import { SocialPrepMediaError, createSocialPrepMediaService } from '../services/social-prep-media-service.js';
 import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
-import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import { runNativeCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 import {
   SOCIAL_PREP_ACTIVATE_OPERATION,
   SOCIAL_PREP_REISSUE_OPERATION,
@@ -192,15 +193,9 @@ function capabilityError(res, error) {
   return res.status(error.status).json({ ok: false, error: { code: error.code, message: error.message } });
 }
 
-function platformStatusPayload(row) {
-  return {
-    platform: row.platform,
-    status: row.status,
-    detailCode: row.detail_code,
-    attempts: row.attempts,
-    preparedAt: row.prepared_at,
-  };
-}
+const platformStatusPayload = ({
+  platform, status, detailCode, attempts, preparedAt,
+}) => ({ platform, status, detailCode, attempts, preparedAt });
 
 function postingConfirmationPayload({ target, completion }, sessionId) {
   return {
@@ -271,40 +266,34 @@ function assetPayload(asset, windowsPath) {
   };
 }
 
-function getWindowsPath(asset, release, projectService, openLocallySettingsService) {
-  const windowsRoot = openLocallySettingsService.getWindowsProjectsPath();
-  const project = projectService.repository.findById(release.project_id);
-  return buildOpenLocallyPath({
-    windowsRoot,
-    projectDir: project?.project_dir,
-    assetRelativePath: asset.relativePath,
+function buildRedeemPayload(prepared) {
+  const platforms = prepared.platforms.map(({ platform }) => platform);
+  const content = buildSocialContent({ release: prepared, releaseAssets: prepared.assets, platforms });
+  // The setting as it was read with the preparation: a redemption has no
+  // request settings of its own.
+  const windowsRoot = createOpenLocallySettingsService({
+    settings: { getValue: () => prepared.windowsRoot },
+  }).getWindowsProjectsPath();
+  const windowsPath = ({ relativePath }) => buildOpenLocallyPath({
+    windowsRoot, projectDir: prepared.projectDir, assetRelativePath: relativePath,
   });
-}
-
-function buildRedeemPayload({ session, socialPrepRepository, releaseService, projectService, openLocallySettingsService }) {
-  const release = releaseService.repository.findById(session.release_id);
-  if (!release) throw new Error('Redeemed Social Preparation session has no release.');
-  const platforms = socialPrepRepository.listPlatformsByReleaseId(session.release_id)
-    .filter((platform) => platform.session_id === session.id)
-    .map((platform) => platform.platform);
-  const snapshots = socialPrepRepository.listSessionAssets(session.id);
-  const content = buildSocialContent({ release, releaseAssets: snapshots, platforms });
   return {
     ok: true,
-    sessionId: session.id,
-    releaseId: session.release_id,
-    attemptDeadlineAt: session.attempt_deadline_at,
+    sessionId: prepared.id,
+    releaseId: prepared.releaseId,
+    attemptDeadlineAt: prepared.attemptDeadlineAt,
     platforms: platforms.map((platform) => ({
       platform,
       ...(content[platform].title === undefined ? {} : { title: content[platform].title }),
       body: content[platform].body,
-      assets: content[platform].includedAssets.map((asset) => assetPayload(asset, getWindowsPath(asset, release, projectService, openLocallySettingsService))),
+      assets: content[platform].includedAssets.map((asset) => assetPayload(asset, windowsPath(asset))),
     })),
   };
 }
 
-function launchExpiry(socialPrepService) {
-  return formatSocialPrepTimestamp(new Date(Date.now() + socialPrepService.intentTtlMinutes * 60_000));
+// As the database writes its times: UTC, to the second.
+function launchExpiry() {
+  return new Date(Date.now() + LAUNCH_MINUTES * 60_000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 function issuesFromFields(fields) {
@@ -314,14 +303,14 @@ function issuesFromFields(fields) {
 }
 
 /**
- * ID-11b.1 — JSON presentation of a keyed activation or reissue. Only the
- * delivery whose own launch digest the first commit executed returns the
+ * JSON presentation of a keyed activation or reissue. Only the delivery that
+ * itself committed the attempt, with its own launch digest, returns the
  * launch URI; every replay (lost response, concurrent same-ticket delivery)
  * identifies the attempt with `launchWithheld: true`, because the raw intent
  * is never stored and a replay must not mint another. A status read does not
  * pass through here: it names the attempt only in `creation.result`.
  */
-function keyedPreparationPresentation({ intent, req, socialPrepRepository }) {
+function keyedPreparationPresentation({ intent, req }) {
   return (disposition) => {
     if (disposition.disposition === 'committed') {
       const attempt = disposition.result?.state === 'available' ? disposition.result.result : null;
@@ -332,9 +321,7 @@ function keyedPreparationPresentation({ intent, req, socialPrepRepository }) {
         platforms: attempt.platforms,
         attempt: { sessionId: attempt.sessionId, kind: attempt.kind, state: attempt.state },
       };
-      const ownLaunch = disposition.replayed === false
-        && socialPrepRepository.findSessionById(attempt.sessionId)?.intent_hash === digestToken(intent);
-      return ownLaunch
+      return disposition.replayed === false
         ? { ...answer, uri: buildSocialPrepUri({ origin: requestOrigin(req), intent }) }
         : { ...answer, launchWithheld: true };
     }
@@ -361,64 +348,68 @@ function keyedPreparationPresentation({ intent, req, socialPrepRepository }) {
  * every maintained browser caller sends a creation ticket, and a request
  * without one is answered `key-required` before anything is read or written.
  */
-export function createSocialPrepActivationRouter({ socialPrepService, socialPrepRepository, creationOperationOrchestrator } = {}) {
-  if (!socialPrepService || !socialPrepRepository || !creationOperationOrchestrator) {
-    throw new Error('createSocialPrepActivationRouter requires Social Preparation and creation-operation dependencies.');
+export function createSocialPrepActivationRouter({ catalogueChanges, creationOperationOrchestrator } = {}) {
+  if (!catalogueChanges || !creationOperationOrchestrator) {
+    throw new Error('createSocialPrepActivationRouter requires the catalogue changes and the creation operations.');
   }
   const router = express.Router();
 
-  function keyed(req, res, next, operationType) {
-    const refuseUnkeyed = () => sendCreationDisposition(req, res, { disposition: 'key-required' });
-    if (!extractCreationTicket(req).present) return refuseUnkeyed();
+  const keyed = (operationType) => asyncRoute(async (req, res) => {
+    if (!extractCreationTicket(req).present) return sendCreationDisposition(req, res, { disposition: 'key-required' });
     const releaseId = parseReleaseId(req.params.id);
     if (releaseId === null) return invalidActivationInput(res, [{ code: 'invalid_release_id', severity: 'blocking' }]);
-    try {
-      // Generated for this delivery only. Its digest travels in the admitted
-      // intent (never fingerprinted); the raw value is returned only if this
-      // delivery's own execution committed it.
-      const intent = generateIntentToken();
-      return runCreationDelivery({
-        orchestrator: creationOperationOrchestrator,
-        req,
-        res,
-        operationType,
-        scope: socialPrepCreationScope(releaseId),
-        input: {
-          request: separateCreationTransport(req.body ?? {}),
-          launch: { intentHash: digestToken(intent), expiresAt: launchExpiry(socialPrepService) },
-        },
-        presentation: keyedPreparationPresentation({ intent, req, socialPrepRepository }),
-        legacy: refuseUnkeyed,
-      });
-    } catch (error) {
-      return next(error);
-    }
-  }
+    // Generated for this delivery only. Its digest travels beside the admitted
+    // intent (never fingerprinted); the raw value is returned only if this
+    // delivery's own execution committed it.
+    const intent = generateIntentToken();
+    return runNativeCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType,
+      scope: socialPrepCreationScope(releaseId),
+      input: {
+        request: separateCreationTransport(req.body ?? {}),
+        launch: { intentHash: digestToken(intent), expiresAt: launchExpiry() },
+      },
+      deliverNatively: (delivered, request) => catalogueChanges.create(delivered, request),
+      presentation: keyedPreparationPresentation({ intent, req }),
+    });
+  });
 
-  router.post('/:id/social-prep/activate', express.json(), (req, res, next) => keyed(req, res, next, SOCIAL_PREP_ACTIVATE_OPERATION));
-  router.post('/:id/social-prep/reissue', express.json(), (req, res, next) => keyed(req, res, next, SOCIAL_PREP_REISSUE_OPERATION));
+  router.post('/:id/social-prep/activate', express.json(), keyed(SOCIAL_PREP_ACTIVATE_OPERATION));
+  router.post('/:id/social-prep/reissue', express.json(), keyed(SOCIAL_PREP_REISSUE_OPERATION));
   return router;
 }
 
-/** Capability-authenticated native-helper endpoint; intentionally mounted before browser auth/CSRF. */
-export function createSocialPrepCapabilityRouter({ socialPrepService, socialPrepRepository, releaseService, projectService, openLocallySettingsService, applicationLogger = null, db, projectsRoot, now } = {}) {
-  if (!socialPrepService || !socialPrepRepository || !releaseService?.repository || !projectService?.repository || !openLocallySettingsService || !db) {
-    throw new Error('createSocialPrepCapabilityRouter requires Social Preparation, release, project, and Open Locally dependencies.');
-  }
+/**
+ * The native helper's endpoint, intentionally mounted before browser
+ * authentication and CSRF: each request is authorized by the capability it
+ * presents, which CreatorCrate Core alone verifies, and by nothing else.
+ */
+export function createSocialPrepCapabilityRouter({ socialPrepService, applicationLogger = null, projectsRoot } = {}) {
+  if (!socialPrepService) throw new Error('createSocialPrepCapabilityRouter requires the Social Preparation service.');
   const router = express.Router();
   router.use(express.json());
   router.use(express.urlencoded({ extended: true }));
-  const capabilityService = createSocialPrepCapabilityService({ socialPrepRepository, now });
-  const mediaService = projectsRoot ? createSocialPrepMediaService({ db, projectsRoot, socialPrepRepository }) : null;
-  router.get('/social-prep/:sessionId/assets/:assetId', (req, res, next) => {
+  const mediaService = projectsRoot ? createSocialPrepMediaService({ projectsRoot, socialPrepService }) : null;
+  // Who asks, and about which session, as every request below names it.
+  const claimOf = (req) => ({ authorization: req.get('authorization'), sessionId: req.params.sessionId });
+  router.get('/social-prep/:sessionId/assets/:assetId', asyncRoute(async (req, res, next) => {
     try {
-      capabilityService.authenticate({ authorization: req.get('authorization'), sessionId: req.params.sessionId });
       const assetId = Number(req.params.assetId);
       if (!Number.isSafeInteger(assetId) || assetId <= 0) {
+        // Told only to whoever holds the session.
+        await socialPrepService.status(claimOf(req));
         return res.status(404).json({ ok: false, error: { code: 'asset_not_in_preparation', message: 'The asset is not in this preparation.' } });
       }
-      if (!mediaService) throw new SocialPrepMediaError('asset_unavailable', 404, 'The asset is unavailable.');
-      const download = mediaService.prepareDownload({ sessionId: req.params.sessionId, assetId });
+      if (!mediaService) {
+        await socialPrepService.status(claimOf(req));
+        throw new SocialPrepMediaError('asset_unavailable', 404, 'The asset is unavailable.');
+      }
+      const download = await mediaService.prepareDownload({ ...claimOf(req), assetId });
+      // The helper may have gone while its asset was looked up.
+      if (res.destroyed) return download.cleanup();
       res.set(download.headers);
       const cleanup = () => download.cleanup();
       res.once('close', cleanup);
@@ -434,154 +425,107 @@ export function createSocialPrepCapabilityRouter({ socialPrepService, socialPrep
       }
       return next(error);
     }
-  });
-  router.get('/social-prep/:sessionId/status', (req, res, next) => {
+  }));
+  router.get('/social-prep/:sessionId/status', asyncRoute(async (req, res, next) => {
     try {
-      const session = capabilityService.authenticate({ authorization: req.get('authorization'), sessionId: req.params.sessionId });
-      const platforms = socialPrepRepository.listPlatformsByReleaseId(session.release_id)
-        .filter((platform) => platform.session_id === session.id)
-        .map(platformStatusPayload);
+      const session = await socialPrepService.status(claimOf(req));
       return res.json({
         ok: true,
         sessionId: session.id,
         state: session.state,
-        attemptDeadlineAt: session.attempt_deadline_at,
-        platforms,
+        attemptDeadlineAt: session.attemptDeadlineAt,
+        platforms: session.platforms.map(platformStatusPayload),
       });
     } catch (error) {
       if (error instanceof SocialPrepCapabilityError) return capabilityError(res, error);
       return next(error);
     }
-  });
-  router.get('/social-prep/:sessionId/platforms/:platform/posted', (req, res, next) => {
+  }));
+  router.get('/social-prep/:sessionId/platforms/:platform/posted', asyncRoute(async (req, res, next) => {
     try {
-      const result = socialPrepService.readPostingConfirmation({
-        sessionId: req.params.sessionId,
-        platform: req.params.platform,
-        authenticate: () => capabilityService.authenticateConfirmation({
-          authorization: req.get('authorization'), sessionId: req.params.sessionId,
-        }),
-      });
+      const result = await socialPrepService.readPostingConfirmation({ ...claimOf(req), platform: req.params.platform });
       return res.json(postingConfirmationPayload(result, req.params.sessionId));
     } catch (error) {
       if (error instanceof SocialPrepCapabilityError) return capabilityError(res, error);
       if (error instanceof SocialPrepServiceError) return activationError(res, error);
       return next(error);
     }
-  });
-  router.post('/social-prep/:sessionId/platforms/:platform/posted', (req, res, next) => {
+  }));
+  router.post('/social-prep/:sessionId/platforms/:platform/posted', asyncRoute(async (req, res, next) => {
     if (!hasEmptyRequestEntity(req)) {
       return res.status(422).json({ ok: false, error: { code: 'validation_failed', message: 'Social Preparation validation failed.' } });
     }
     try {
-      const result = socialPrepService.confirmPlatformPosted({
-        sessionId: req.params.sessionId,
-        platform: req.params.platform,
-        authenticate: () => capabilityService.authenticateConfirmation({
-          authorization: req.get('authorization'), sessionId: req.params.sessionId,
-        }),
-      });
+      const result = await socialPrepService.confirmPlatformPosted({ ...claimOf(req), platform: req.params.platform });
       return res.json(postingConfirmationPayload(result, req.params.sessionId));
     } catch (error) {
       if (error instanceof SocialPrepCapabilityError) return capabilityError(res, error);
       if (error instanceof SocialPrepServiceError) return activationError(res, error);
       return next(error);
     }
-  });
+  }));
   // The release is always derived from the authorized session; the manual
   // window bounds this authority and a link write never extends it.
-  router.get('/social-prep/:sessionId/release-link', (req, res, next) => {
+  router.get('/social-prep/:sessionId/release-link', asyncRoute(async (req, res, next) => {
     try {
-      const result = socialPrepService.readReleaseLink({
-        authenticate: () => capabilityService.authenticateReleaseLink({
-          authorization: req.get('authorization'), sessionId: req.params.sessionId,
-        }),
-      });
-      return res.json({ ok: true, sessionId: req.params.sessionId, releaseLink: result.releaseLink });
+      const releaseLink = await socialPrepService.readReleaseLink(claimOf(req));
+      return res.json({ ok: true, sessionId: req.params.sessionId, releaseLink });
     } catch (error) {
       try { return releaseLinkError(res, error); } catch (unhandled) { return next(unhandled); }
     }
-  });
-  router.patch('/social-prep/:sessionId/release-link', (req, res, next) => {
+  }));
+  router.patch('/social-prep/:sessionId/release-link', asyncRoute(async (req, res, next) => {
     const input = readReleaseLinkInput(req);
     if (!input) return invalidActivationInput(res, [{ code: 'invalid_input', severity: 'blocking' }]);
     try {
-      const result = socialPrepService.updateReleaseLink({
-        ...input,
-        authenticate: () => capabilityService.authenticateReleaseLink({
-          authorization: req.get('authorization'), sessionId: req.params.sessionId,
-        }),
-      });
+      const result = await socialPrepService.updateReleaseLink({ ...claimOf(req), ...input });
       return res.json({ ok: true, sessionId: req.params.sessionId, releaseLink: result.releaseLink, changed: result.changed });
     } catch (error) {
       try { return releaseLinkError(res, error); } catch (unhandled) { return next(unhandled); }
     }
-  });
-  router.patch('/social-prep/:sessionId/platforms/:platform', (req, res, next) => {
+  }));
+  router.patch('/social-prep/:sessionId/platforms/:platform', asyncRoute(async (req, res, next) => {
     try {
-      const session = capabilityService.authenticate({ authorization: req.get('authorization'), sessionId: req.params.sessionId });
       const input = readPlatformStatusInput(req.body);
       if (!input) {
+        // Told only to whoever holds the session.
+        await socialPrepService.status(claimOf(req));
         return res.status(422).json({ ok: false, error: { code: 'validation_failed', message: 'Social Preparation validation failed.' } });
       }
-      const platform = socialPrepRepository.listPlatformsByReleaseId(session.release_id)
-        .find((row) => row.platform === req.params.platform);
-      if (!platform) {
-        return res.status(404).json({ ok: false, error: { code: 'platform_not_in_release', message: 'The platform is not in this release.' } });
-      }
-      const updated = socialPrepService.recordPlatformStatus({
-        releaseId: session.release_id,
-        platform: req.params.platform,
-        sessionId: session.id,
-        ...input,
-      });
-      if (!updated) {
-        const currentSession = socialPrepRepository.findSessionById(session.id);
-        if (currentSession?.state === 'finished') {
-          return res.status(409).json({ ok: false, error: { code: 'attempt_finished', message: 'The preparation attempt has finished.' } });
-        }
-        if (currentSession?.state !== 'redeemed') {
-          return res.status(409).json({ ok: false, error: { code: 'attempt_not_active', message: 'The preparation attempt is not active.' } });
-        }
-        return res.status(409).json({ ok: false, error: { code: 'attempt_superseded', message: 'The preparation attempt was superseded.' } });
-      }
+      const updated = await socialPrepService.recordPlatformStatus({ ...claimOf(req), platform: req.params.platform, ...input });
       const diagnostic = input.status === 'failed' ? readFailureDiagnostic(input.message, req.params.platform) : null;
       if (diagnostic) {
         try {
-          const release = releaseService.repository.findById(session.release_id);
           applicationLogger?.error?.({
             kind: 'diagnostic',
             subsystem: 'social_preparation',
             event: 'social_preparation.adapter_failed',
             message: 'A social-preparation adapter failed; see the bounded diagnostic context.',
-            projectId: release?.project_id ?? null,
+            projectId: updated.projectId,
             // The capability/session ID is never logged. The non-secret release ID
             // identifies this authoritative row together with platform and attempt.
-            context: { release_id: session.release_id, platform: req.params.platform, attempt: updated.attempts, diagnostic },
+            context: { release_id: updated.releaseId, platform: req.params.platform, attempt: updated.attempts, diagnostic },
           });
         } catch {
           // Post-commit reporting must not change the existing helper status result.
         }
       }
-      return res.json({ ok: true, sessionId: session.id, platform: platformStatusPayload(updated) });
+      return res.json({ ok: true, sessionId: req.params.sessionId, platform: platformStatusPayload(updated) });
     } catch (error) {
       if (error instanceof SocialPrepCapabilityError) return capabilityError(res, error);
+      if (error instanceof SocialPrepServiceError && error.code === 'platform_not_in_release') {
+        return res.status(404).json({ ok: false, error: { code: error.code, message: 'The platform is not in this release.' } });
+      }
       if (error instanceof SocialPrepServiceError) return activationError(res, error);
       return next(error);
     }
-  });
-  router.post('/social-prep/redeem', (req, res, next) => {
+  }));
+  router.post('/social-prep/redeem', asyncRoute(async (req, res) => {
     const intent = req.body?.intent;
     if (!isSocialPrepIntentToken(intent)) return invalidIntent(res);
-    try {
-      const mediaToken = generateMediaToken();
-      const session = socialPrepService.redeem({ intentHash: digestToken(intent), mediaTokenHash: digestToken(mediaToken) });
-      if (!session) return invalidIntent(res);
-      const payload = buildRedeemPayload({ session, socialPrepRepository, releaseService, projectService, openLocallySettingsService });
-      return res.json({ ...payload, mediaToken });
-    } catch (error) {
-      return next(error);
-    }
-  });
+    const redeemed = await socialPrepService.redeem(intent);
+    if (!redeemed) return invalidIntent(res);
+    return res.json({ ...buildRedeemPayload(redeemed.prepared), mediaToken: redeemed.mediaToken });
+  }));
   return router;
 }

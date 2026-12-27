@@ -7,6 +7,8 @@ import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
 import { openTestDatabase } from './helpers/database.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
+import { savedSettingsOf } from './helpers/saved-settings.js';
 
 describe('Social Preparation capability HTTP', () => {
   let app;
@@ -29,8 +31,8 @@ describe('Social Preparation capability HTTP', () => {
       "INSERT INTO releases (project_id, title, description, notes, published_date) VALUES (?, 'Snapshot title', 'Snapshot body', 'Private Notes', '2026-08-01')"
     ).run(projectId).lastInsertRowid);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot });
-    repository = app.locals.socialPrepRepository;
-    app.locals.openLocallySettingsService.setWindowsProjectsPath('D:\\Projects');
+    repository = socialPrepRecords(db);
+    savedSettingsOf(db).setWindowsProjectsPath('D:\\Projects');
     intent = generateIntentToken();
     repository.insertSession({
       id: 'session-1', releaseId, kind: 'initial', intentHash: digestToken(intent),

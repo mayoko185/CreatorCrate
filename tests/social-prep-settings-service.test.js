@@ -10,6 +10,7 @@ import {
   SOCIAL_PREP_ENABLED_KEY,
   SOCIAL_PREP_PLATFORMS_KEY,
 } from '../src/services/social-prep-settings-service.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 import { openTestDatabase } from './helpers/database.js';
 
 describe('Social Preparation settings service', () => {
@@ -22,7 +23,9 @@ describe('Social Preparation settings service', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-settings-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     repository = createAppMetaRepository(db);
-    service = createSocialPrepSettingsService({ appMetaRepository: repository });
+    service = createSocialPrepSettingsService({
+      settings: { getValue: (key) => repository.getValue(key), refresh: async () => {} }, changes: catalogueChangesOf(db),
+    });
   });
 
   afterEach(() => {
@@ -34,39 +37,30 @@ describe('Social Preparation settings service', () => {
     expect(service.getSettings()).toEqual({ enabled: false, platforms: [] });
   });
 
-  it('stores enabled state using the app_meta boolean convention', () => {
-    expect(service.setEnabled(true)).toBe('1');
-    expect(repository.getValue(SOCIAL_PREP_ENABLED_KEY)).toBe('1');
-    expect(service.isEnabled()).toBe(true);
-
-    expect(service.setEnabled(false)).toBe('0');
-    expect(repository.getValue(SOCIAL_PREP_ENABLED_KEY)).toBe('0');
-    expect(service.isEnabled()).toBe(false);
+  it('stores enabled state using the app_meta boolean convention', async () => {
+    for (const [enabled, stored] of [[true, '1'], [false, '0']]) {
+      await service.save({ enabled, platforms: [] });
+      expect(repository.getValue(SOCIAL_PREP_ENABLED_KEY)).toBe(stored);
+      expect(service.isEnabled()).toBe(enabled);
+    }
   });
 
-  it('stores selected platforms in canonical order as a comma-separated value', () => {
-    expect(service.setPlatforms(['bluesky', 'patreon'])).toBe('patreon,bluesky');
+  it('stores selected platforms in canonical order as a comma-separated value', async () => {
+    await service.save({ enabled: true, platforms: ['bluesky', 'patreon'] });
     expect(repository.getValue(SOCIAL_PREP_PLATFORMS_KEY)).toBe('patreon,bluesky');
     expect(service.getPlatforms()).toEqual(['patreon', 'bluesky']);
   });
 
-  it('allows an empty platform selection', () => {
-    expect(service.setPlatforms([])).toBe('');
-    expect(service.getPlatforms()).toEqual([]);
+  it('allows an empty platform selection', async () => {
+    await service.save({ enabled: true, platforms: [] });
+    expect(service.getSettings()).toEqual({ enabled: true, platforms: [] });
   });
 
-  it('reports whether an enabled or platform value changed', () => {
-    expect(service.setEnabledWithOutcome(false)).toEqual({ value: '0', changed: false });
-    expect(service.setEnabledWithOutcome(true)).toEqual({ value: '1', changed: true });
-    expect(service.setPlatformsWithOutcome([])).toEqual({ value: '', changed: false });
-    expect(service.setPlatformsWithOutcome(['x'])).toEqual({ value: 'x', changed: true });
-  });
-
-  it('rejects unknown and duplicate platforms', () => {
-    expect(() => service.setPlatforms(['mastodon']))
-      .toThrow(SocialPrepSettingsValidationError);
-    expect(() => service.setPlatforms(['x', 'x']))
-      .toThrow(SocialPrepSettingsValidationError);
+  it('rejects unknown and duplicate platforms and stores neither setting', async () => {
+    for (const platforms of [['mastodon'], ['x', 'x']]) {
+      await expect(service.save({ enabled: true, platforms })).rejects.toThrow(SocialPrepSettingsValidationError);
+    }
+    expect(service.getSettings()).toEqual({ enabled: false, platforms: [] });
   });
 
   it('returns no platforms for malformed stored values', () => {
@@ -83,11 +77,11 @@ describe('Social Preparation settings service', () => {
     }
   });
 
-  it('requires valid dependencies and enabled state', () => {
+  it('requires valid dependencies and enabled state', async () => {
     expect(() => createSocialPrepSettingsService({})).toThrow(
-      'createSocialPrepSettingsService requires an appMetaRepository dependency.'
+      'createSocialPrepSettingsService requires a settings dependency.'
     );
-    expect(() => service.setEnabled('true')).toThrow(
+    await expect(service.save({ enabled: 'true', platforms: [] })).rejects.toThrow(
       'Social Preparation enabled state must be a boolean.'
     );
   });

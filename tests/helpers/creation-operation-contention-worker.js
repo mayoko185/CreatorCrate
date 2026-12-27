@@ -3,7 +3,7 @@
 // of ledger primitive over the supplied operations as fast as it can.
 import { parentPort, workerData } from 'node:worker_threads';
 import Database from 'better-sqlite3';
-import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './creation-ledger.js';
 
 const { dbPath, action, operations, now, fingerprint, barrier } = workerData;
 const db = new Database(dbPath, { timeout: 20000 });

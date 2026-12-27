@@ -10,6 +10,7 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf, projectPageDefaultsOf } from '../helpers/saved-settings.js';
 
 /*
  * Filters & Defaults M3 F7 — a toolbar Grid/List click made while Project
@@ -59,7 +60,7 @@ test.afterAll(async () => {
 
 // Global Project Assets defaults are application-wide; each test starts clean.
 test.beforeEach(() => {
-  app.locals.pageDefaultsService.resetGlobalPageDefaults('projectAssets');
+  pageDefaultsOf(db).resetGlobalPageDefaults('projectAssets');
 });
 
 const PAGE = 'projectAssets';
@@ -91,7 +92,7 @@ async function createProject(title, names = ORIGINAL_FILES) {
 // Stored exactly as the HTTP suites seed them: project rows with an active
 // project scope, and global app_meta keys.
 function saveProjectDefaults(projectId, values) {
-  const repository = app.locals.projectPageDefaultRepository;
+  const repository = projectPageDefaultsOf(db);
   repository.setPageScope(projectId, PAGE, 'project');
   Object.entries(values).forEach(([option, value]) => repository.setOption(projectId, PAGE, option, value));
 }

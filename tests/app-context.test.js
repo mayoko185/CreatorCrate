@@ -16,9 +16,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { createApplicationContext, enableAuthentication } from './helpers/app.js';
+import { createApplicationContext, enableAuthentication, logsOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
+import { WorkerErrorResponse, OBSERVATIONS } from '../src/native/worker-protocol.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
@@ -26,8 +26,10 @@ import { createAssetCategoryRepository } from '../src/data/asset-category-reposi
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { openTestDatabase } from './helpers/database.js';
+import { createCatalogueCore, isCatalogueRequest } from './helpers/catalogue-core.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
@@ -110,8 +112,6 @@ describe('live restore — same-process application context', () => {
     // The context adopted a genuinely new connection — proof the swap happened.
     expect(appContext.db).not.toBe(dbBeforeRestore);
     expect(maintenanceState.active).toBe(false);
-    expect(appContext.app.locals.applicationLogger.getRepository())
-      .toBe(appContext.app.locals.applicationLogRepository);
     expect(
       appContext.db.prepare("SELECT COUNT(*) AS c FROM application_logs WHERE event = 'backup.restored'").get().c
     ).toBe(1);
@@ -159,7 +159,7 @@ describe('live restore — same-process application context', () => {
     const backupRes = await request(appContext.handleRequest).post('/settings/backups').expect(302);
     expect(backupRes.headers.location).toBe('/settings/backups?notice=backup_created');
     const [backupFilename] = backupService.filenames();
-    appContext.app.locals.applicationLogRepository.insert({
+    logsOf(appContext.app).insert({
       occurredAtMs: Date.now(), level: 'info', kind: 'activity', subsystem: 'settings',
       event: 'state_b.only', message: 'Written after the backup.', context: {},
     });
@@ -201,7 +201,7 @@ describe('live restore — same-process application context', () => {
     const projectService = createProjectService(appContext.db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(appContext.db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(appContext.db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(appContext.db),
     });
     const project = projectService.create({
       title: 'Restore Wiring Project', description: '', notes: '', status: 'tbd', priority: 'normal',
@@ -214,11 +214,15 @@ describe('live restore — same-process application context', () => {
     expect(asset).toBeTruthy();
     const preferenceServiceBeforeRestore = appContext.app.locals.assetBrowserPreferenceService;
     const primaryImageServiceBeforeRestore = appContext.app.locals.projectPrimaryImageService;
-    primaryImageServiceBeforeRestore.setPrimaryImage(project.id, asset.id);
-    expect(preferenceServiceBeforeRestore.getProjectPreference(project.id)).toEqual({
-      mode: 'inherit',
-      categoryId: null,
-    });
+    await primaryImagesOf(appContext.db).setPrimaryImage(project.id, asset.id);
+    // What the pages show through both services: the asset as the project's
+    // primary image, and the assets under the project's default category.
+    const shown = async () => {
+      const viewer = await request(appContext.handleRequest).get(`/projects/${project.id}/assets/${asset.id}`).expect(200);
+      expect(viewer.text).toContain(`/projects/${project.id}/assets/${asset.id}/primary-image/remove`);
+      await request(appContext.handleRequest).get(`/projects/${project.id}/assets?view=list`).expect(200);
+    };
+    await shown();
 
     // 2. Back up the database (backups are DB-only — project files on disk
     //    are untouched by backup/restore, so no filesystem mutation happens
@@ -247,17 +251,10 @@ describe('live restore — same-process application context', () => {
     // the restored database; the old service closed over the pre-restore DB.
     const preferenceServiceAfterRestore = appContext.app.locals.assetBrowserPreferenceService;
     expect(preferenceServiceAfterRestore).not.toBe(preferenceServiceBeforeRestore);
-    expect(preferenceServiceAfterRestore.getProjectPreference(project.id)).toEqual({
-      mode: 'inherit',
-      categoryId: null,
-    });
 
     const primaryImageServiceAfterRestore = appContext.app.locals.projectPrimaryImageService;
     expect(primaryImageServiceAfterRestore).not.toBe(primaryImageServiceBeforeRestore);
-    expect(primaryImageServiceAfterRestore.getPrimaryImage(project.id)).toMatchObject({
-      id: asset.id,
-      project_id: project.id,
-    });
+    await shown();
 
     const renamed = appContext.app.locals.assetActionService.renameAsset(project.id, restoredAsset.id, 'still-works.png');
     expect(renamed.filename).toBe('still-works.png');
@@ -525,6 +522,8 @@ describe('application context — native recovery across reconstruction', () => 
   let projectsRoot;
   let asked;
   let connection;
+  // Makes a database the one the session's worker serves.
+  let serving;
 
   // A database holding one project, under its own generation.
   function database(name, projectId) {
@@ -542,11 +541,16 @@ describe('application context — native recovery across reconstruction', () => 
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
     asked = [];
-    // The host's one session, which outlives every graph; it answers nothing.
+    let open = null;
+    serving = (db) => { open = db; };
+    const core = createCatalogueCore(() => open);
+    // The host's one session, which outlives every graph; it answers nothing but the reads a request begins with.
     connection = {
       state: 'ready', jobs: true, recovery: true, correlated: true, exited: new Promise(() => {}),
-      async jobRequest(type, fields) {
-        asked.push([type, fields]);
+      async jobRequest(type, fields, options) {
+        if (isCatalogueRequest(type)) return core.jobRequest(type, fields, options);
+        // The log and its retention are the context's own, whatever graph it has.
+        if (!OBSERVATIONS.has(type)) asked.push([type, fields]);
         throw new WorkerErrorResponse({ code: 'unavailable', message: 'not served', id: null });
       },
     };
@@ -556,6 +560,7 @@ describe('application context — native recovery across reconstruction', () => 
   it('gives every graph its own client over the one session, and asks it nothing by building one', async () => {
     const first = database('first', 1);
     const second = database('second', 2);
+    serving(first);
     const context = createApplicationContext({
       appName: APP_NAME, projectsRoot, appOpts: { appDataRoot: tmpDir, nativeConnection: connection },
     }, first);
@@ -565,13 +570,15 @@ describe('application context — native recovery across reconstruction', () => 
     expect(recoveryRequests()).toEqual([1]);
 
     context.replaceDatabase(second);
+    serving(second);
     expect(asked).toHaveLength(1);
     expect((await listing(context.handleRequest, 1)).status).toBe(404);
     await listing(context.handleRequest, 2);
     expect(recoveryRequests()).toEqual([1, 2]);
     // The replaced graph reaches nothing once its database is closed.
     closeDatabase(first);
-    expect((await listing(replaced, 1)).status).toBeGreaterThanOrEqual(500);
+    // Core answers it from the database served now, which has no such project.
+    expect((await listing(replaced, 1)).status).toBe(404);
     expect(recoveryRequests()).toEqual([1, 2]);
 
     // An authentication change rebuilds over the same database.
@@ -583,6 +590,7 @@ describe('application context — native recovery across reconstruction', () => 
 
   it('keeps the published graph\'s recovery when a candidate cannot be built', async () => {
     const first = database('first', 1);
+    serving(first);
     const context = createApplicationContext({
       appName: APP_NAME, projectsRoot, appOpts: { appDataRoot: tmpDir, nativeConnection: connection },
     }, first);

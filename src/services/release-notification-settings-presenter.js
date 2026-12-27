@@ -1,10 +1,6 @@
 import { formatLocalDate, formatLocalTime } from '../util/date.js';
 import { AssetCategoryValidationError, parseEnabledField } from './asset-category-validation.js';
-import { resolveReleaseSchedule } from './release-notification-service.js';
-import {
-  RELEASE_NOTIFICATION_CHANNELS,
-  RELEASE_NOTIFICATION_TIMING_LIMITS,
-} from './release-notification-settings-service.js';
+import { RELEASE_NOTIFICATION_CHANNELS, RELEASE_NOTIFICATION_TIMING_LIMITS } from './release-notification-channels.js';
 
 export const CHANNEL_DEFINITIONS = Object.freeze({
   email: Object.freeze({ label: 'Email', acceptedBy: 'SMTP' }),
@@ -264,19 +260,12 @@ export function presentRecentResult(channel, entry, clockFormat) {
   };
 }
 
-export function presentTestFeedback(channel, entry, clockFormat) {
-  const { acceptedBy } = CHANNEL_DEFINITIONS[channel];
-  if (entry.state === 'accepted') {
-    return { variant: 'success', text: `Test notification accepted by ${acceptedBy}.` };
+/** How a test ended (`{ outcome, failureCode }`); it is one attempt, never tried again. */
+export function presentTestFeedback(channel, { outcome, failureCode }) {
+  if (outcome === 'accepted') {
+    return { variant: 'success', text: `Test notification accepted by ${CHANNEL_DEFINITIONS[channel].acceptedBy}.` };
   }
-  const nextRetry = formatInstant(entry.nextRetryAt, clockFormat);
-  if (entry.state === 'retry_scheduled') {
-    return {
-      variant: 'warning',
-      text: `Test notification not accepted yet: ${failureMessage(entry.code)}.${nextRetry ? ` Next retry ${nextRetry}.` : ''}`,
-    };
-  }
-  return { variant: 'error', text: `Test notification failed: ${failureMessage(entry.code)}.` };
+  return { variant: 'error', text: `Test notification failed: ${failureMessage(failureCode)}.` };
 }
 
 export function presentNotReadyTestFeedback(channel, readiness) {
@@ -368,7 +357,7 @@ function findDurationUnit(unit) {
 }
 
 /**
- * Convert an amount + unit pair to WP1's whole-minute representation. An
+ * Convert an amount + unit pair to the whole minutes that are stored. An
  * unparseable amount is passed through unchanged so the core validator stays
  * the authority that rejects it. An unknown unit never falls back to minutes;
  * parseSubmittedPreferences reports it before anything is saved.
@@ -391,7 +380,7 @@ function readEnabled(body, name, errors, errorKey) {
 }
 
 /**
- * Read the submitted form into WP1's preference input. Only the structural
+ * Read the submitted form into the preferences Core is given. Only the structural
  * checks needed to build that input happen here; every business rule
  * (ranges, dependencies, duplicate instants) is left to the core validator.
  */
@@ -496,14 +485,12 @@ export function isValidTimeZone(value) {
   }
 }
 
-/** Example schedule for a date-only release planned tomorrow, in server-local time. */
-export function presentDateOnlyExample(settings, now, clockFormat) {
-  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-  const plannedDate = formatLocalDate(tomorrow);
-  const schedule = resolveReleaseSchedule({ planned_date: plannedDate, planned_time: null }, settings);
-  if (!schedule) return null;
-  return {
-    plannedDate,
-    scheduledAt: `${formatLocalDate(schedule.scheduledAt)} ${formatLocalTime(schedule.scheduledAt, clockFormat)}`,
-  };
+/**
+ * The schedule CreatorCrate Core gives a release planned for tomorrow without a
+ * time (`{ plannedDate, scheduledAt }`), in server-local time; null without one.
+ */
+export function presentDateOnlyExample(example, clockFormat) {
+  if (!example) return null;
+  const { plannedDate, scheduledAt } = example;
+  return { plannedDate, scheduledAt: `${formatLocalDate(scheduledAt)} ${formatLocalTime(scheduledAt, clockFormat)}` };
 }

@@ -13,7 +13,7 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { getLocalTodayIso } from '../src/util/date.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';

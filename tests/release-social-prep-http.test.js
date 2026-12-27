@@ -2,18 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseService } from '../src/services/release-service.js';
-import { createSocialPrepService } from '../src/services/social-prep-service.js';
-import { createSocialPrepSettingsService } from '../src/services/social-prep-settings-service.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
 
 describe('release Social Preparation publishing', () => {
   let app;
@@ -22,10 +18,7 @@ describe('release Social Preparation publishing', () => {
   let db;
   let tmpDir;
   let projectsRoot;
-  let socialPrepSettingsService;
-  let failSocialInitialization;
-  let initializedPlatforms;
-  let observedPublishedDate;
+  let releases;
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-social-prep-http-'));
@@ -35,39 +28,13 @@ describe('release Social Preparation publishing', () => {
     fs.mkdirSync(appDataRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
 
-    const appMetaRepository = createAppMetaRepository(db);
-    socialPrepSettingsService = createSocialPrepSettingsService({ appMetaRepository });
-    const releaseService = createReleaseService({ db });
-    const socialPrepRepository = createSocialPrepRepository(db);
-    const baseSocialPrepService = createSocialPrepService({
-      db,
-      socialPrepRepository,
-      socialPrepSettingsService,
-      releaseService,
-    });
-    failSocialInitialization = false;
-    initializedPlatforms = [];
-    observedPublishedDate = null;
-    const socialPrepService = {
-      ...baseSocialPrepService,
-      initializePlatformState(releaseId, platforms) {
-        observedPublishedDate = releaseService.findRelease(releaseId).published_date;
-        initializedPlatforms = platforms;
-        if (failSocialInitialization) throw new Error('Social Preparation initialization failed');
-        return baseSocialPrepService.initializePlatformState(releaseId, platforms);
-      },
-    };
-
+    releases = releaseRecords(db);
     const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot },
       {
         appDataRoot,
         authentication,
-        releaseService,
-        socialPrepSettingsService,
-        socialPrepRepository,
-        socialPrepService,
       },
     );
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
@@ -117,13 +84,13 @@ describe('release Social Preparation publishing', () => {
   }
 
   function selectPlatforms(releaseId, platforms) {
-    app.locals.socialPrepRepository.replaceSelectedPlatforms(releaseId, platforms);
+    socialPrepRecords(db).replaceSelectedPlatforms(releaseId, platforms);
   }
 
   it('supplies saved mixed target facts to the detail model while globally disabled without GET mutations', async () => {
     const { releaseId, releaseLocation } = await createRelease();
-    socialPrepSettingsService.setPlatforms(['x']);
-    const repository = app.locals.socialPrepRepository;
+    releases.savePreparation({ platforms: ['x'] });
+    const repository = socialPrepRecords(db);
     repository.ensurePlatforms(releaseId, ['bluesky', 'x', 'patreon']);
     db.prepare(`UPDATE release_social_platforms SET status = 'failed', attempts = 2,
       prepared_at = '2029-01-01 00:00:00', message = 'PRIVATE_MESSAGE', detail_code = 'PRIVATE_CODE'
@@ -146,7 +113,6 @@ describe('release Social Preparation publishing', () => {
       expect(response.text).not.toMatch(/PRIVATE|message|detail_code|session|token|helper|published/i);
       expect(repository.listPlatformsByReleaseId(releaseId)).toEqual(before);
       expect(db.prepare('SELECT total_changes() AS n').get().n).toBe(changes);
-      expect(initializedPlatforms).toEqual([]);
     } finally {
       render.mockRestore();
     }
@@ -154,8 +120,8 @@ describe('release Social Preparation publishing', () => {
 
   it('supplies no targets for an older release despite enabled current defaults, without initialization', async () => {
     const { releaseId, releaseLocation } = await createRelease();
-    socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
-    socialPrepSettingsService.setEnabled(true);
+    releases.savePreparation({ platforms: ['patreon', 'x', 'bluesky'] });
+    releases.savePreparation({ enabled: true });
     const changes = db.prepare('SELECT total_changes() AS n').get().n;
     const render = vi.spyOn(app, 'render').mockImplementation((_view, model, callback) => {
       callback(null, JSON.stringify(model.socialPreparation));
@@ -169,7 +135,6 @@ describe('release Social Preparation publishing', () => {
         postingCompletion: { postedCount: 0, totalCount: 3, isComplete: false },
       });
       expect(platformRows(releaseId)).toEqual([]);
-      expect(initializedPlatforms).toEqual([]);
       expect(db.prepare('SELECT total_changes() AS n').get().n).toBe(changes);
     } finally {
       render.mockRestore();
@@ -194,12 +159,11 @@ describe('release Social Preparation publishing', () => {
 
     expect(published.headers.location).toBe(releaseLocation);
     expect(platformRows(releaseId)).toEqual([]);
-    expect(initializedPlatforms).toEqual([]);
   });
 
   it('renders shared preparation once for saved platforms and keeps issues visible', async () => {
-    socialPrepSettingsService.setEnabled(true);
-    socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
+    releases.savePreparation({ enabled: true });
+    releases.savePreparation({ platforms: ['patreon', 'x', 'bluesky'] });
     const { projectId, releaseId, releaseLocation } = await createRelease();
     selectPlatforms(releaseId, ['patreon', 'x']);
     addReleaseAsset(releaseId, projectId, 'first-primary.png', 'primary', 0);
@@ -253,13 +217,13 @@ describe('release Social Preparation publishing', () => {
   });
 
   it('initializes only configured selected platforms after publication and adds the preparation marker', async () => {
-    socialPrepSettingsService.setEnabled(true);
-    socialPrepSettingsService.setPlatforms(['patreon', 'x']);
+    releases.savePreparation({ enabled: true });
+    releases.savePreparation({ platforms: ['patreon', 'x'] });
     const { releaseId, releaseLocation } = await createRelease();
     selectPlatforms(releaseId, ['patreon', 'x']);
     selectPlatforms(releaseId, ['x']);
 
-    const before = app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId);
+    const before = socialPrepRecords(db).listPlatformsByReleaseId(releaseId);
     expect(before.find((row) => row.platform === 'patreon')).toMatchObject({ is_selected: 0, status: 'pending' });
     const review = await agent.get(`${releaseLocation}?publish=1`).expect(200);
     const reviewDialog = review.text.slice(review.text.indexOf('id="release-publish-dialog"'));
@@ -275,9 +239,7 @@ describe('release Social Preparation publishing', () => {
       .set('Content-Type', 'application/x-www-form-urlencoded')
       .expect(302);
 
-    expect(observedPublishedDate).toBe('2026-08-02');
-    expect(initializedPlatforms).toEqual(['x']);
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)).toEqual(before);
+    expect(socialPrepRecords(db).listPlatformsByReleaseId(releaseId)).toEqual(before);
     expect(published.headers.location).toBe(`${releaseLocation}?prep=1`);
     expect(db.prepare('SELECT published_date FROM releases WHERE id = ?').get(releaseId).published_date).toBe('2026-08-02');
 
@@ -308,30 +270,9 @@ describe('release Social Preparation publishing', () => {
     expect(db.prepare('SELECT published_date FROM releases WHERE id = ?').get(releaseId).published_date).toBe('2026-08-02');
   });
 
-  it('keeps the release published when Social Preparation initialization fails', async () => {
-    socialPrepSettingsService.setEnabled(true);
-    socialPrepSettingsService.setPlatforms(['bluesky']);
-    failSocialInitialization = true;
-    const { releaseId, releaseLocation } = await createRelease();
-    selectPlatforms(releaseId, ['bluesky']);
-
-    const published = await agent
-      .post(`${releaseLocation}/publish`)
-      .send(`_csrf=${encodeURIComponent(csrfToken)}`)
-      .send('publishedDate=2026-08-03')
-      .send('socialPlatforms=bluesky')
-      .set('Content-Type', 'application/x-www-form-urlencoded')
-      .expect(302);
-
-    expect(observedPublishedDate).toBe('2026-08-03');
-    expect(db.prepare('SELECT published_date FROM releases WHERE id = ?').get(releaseId).published_date).toBe('2026-08-03');
-    expect(platformRows(releaseId)).toEqual([{ platform: 'bluesky', status: 'pending' }]);
-    expect(published.headers.location).toBe(releaseLocation);
-  });
-
   it('publishes zero selected platforms without creating configured targets', async () => {
-    socialPrepSettingsService.setEnabled(true);
-    socialPrepSettingsService.setPlatforms(['patreon', 'x']);
+    releases.savePreparation({ enabled: true });
+    releases.savePreparation({ platforms: ['patreon', 'x'] });
     const { releaseId, releaseLocation } = await createRelease();
     const detail = await agent.get(`${releaseLocation}?publish=1`).expect(200);
     const dialog = detail.text.slice(detail.text.indexOf('id="release-publish-dialog"'));
@@ -343,7 +284,6 @@ describe('release Social Preparation publishing', () => {
       .send({ _csrf: csrfToken, socialPlatforms: ['patreon', 'x'] })
       .set('Content-Type', 'application/x-www-form-urlencoded').expect(302);
     expect(published.headers.location).toBe(releaseLocation);
-    expect(initializedPlatforms).toEqual([]);
     expect(platformRows(releaseId)).toEqual([]);
     expect(db.prepare('SELECT published_date FROM releases WHERE id = ?').get(releaseId).published_date).not.toBeNull();
   });

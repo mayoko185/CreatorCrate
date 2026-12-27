@@ -10,6 +10,8 @@ import { CLOCK_FORMAT_KEY } from '../src/services/clock-format-settings-service.
 import { PROJECT_IMAGE_SETTINGS } from '../src/services/project-image-settings-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
 
 const GLOBAL_ASSET_BROWSER_DEFAULT_KEY = 'asset_browser.default_category';
 
@@ -233,7 +235,7 @@ describe('settings — page defaults HTTP', () => {
   // defaults generation in the same transaction, so an explicit Calendar Save
   // or Reset defaults prepared before it is rejected and cannot overwrite it.
   it('advances the Calendar defaults generation on a legacy write and fences an older explicit Save', async () => {
-    const service = app.locals.pageDefaultsService;
+    const service = pageDefaultsOf(db);
     const generationKey = 'page_defaults_generation.calendar';
     expect(service.getMutationGeneration('calendar')).toBe(0);
 
@@ -289,7 +291,7 @@ describe('settings — page defaults HTTP', () => {
     ];
 
     function generation(page) {
-      return app.locals.pageDefaultsService.getMutationGeneration(page);
+      return pageDefaultsOf(db).getMutationGeneration(page);
     }
 
     function releasesRows() {
@@ -525,7 +527,7 @@ describe('settings — page defaults HTTP', () => {
       imagesPreviewFormat: 'original', _csrf: csrfToken,
     }).expect(302);
 
-    expect(app.locals.projectImageSettingsService.getPolicy()).toEqual({
+    expect(savedSettingsOf(db).getImagePolicy()).toEqual({
       thumbnail: { format: 'png', webpQuality: 72, maxDimension: 320 },
       preview: { format: 'original', webpQuality: 88, maxDimension: 1920 },
     });
@@ -632,11 +634,11 @@ describe('settings — page defaults HTTP', () => {
   });
 
   it('renders and persists the live ordered Project Type default by stable value', async () => {
-    const custom = app.locals.projectOptionCatalogueService.addOption('projectType', {
+    const custom = catalogueRecords(db).addOption('projectType', {
       name: 'Interactive Story',
       color: '#123456',
     });
-    app.locals.projectOptionCatalogueService.reorderOptions('projectType', [
+    catalogueRecords(db).reorderOptions('projectType', [
       custom.value, 'images', 'comic', 'animation', 'wallpaper',
     ]);
 
@@ -807,8 +809,7 @@ describe('settings — page defaults HTTP', () => {
   it('preserves a completed Settings mutation when activity logging fails', async () => {
     const failingLogger = {
       info() { throw new Error('logger unavailable'); },
-      rebindRepository() {},
-      prune() {},
+      async record() { return false; },
     };
     const failingApp = createApp(
       { appName: 'CreatorCrate', db },

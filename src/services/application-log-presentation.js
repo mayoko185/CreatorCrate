@@ -1,6 +1,8 @@
-// Shared Settings → Logs presentation helpers. The viewer and the TXT export
-// both read records through formatLogRecord so they apply the same defensive
-// sanitization to persisted log text and context.
+// Settings → Logs presentation helpers. A record is shown through
+// formatLogRecord, which sanitizes its stored text and context defensively: an
+// earlier version may have stored what is no longer. CreatorCrate Core applies
+// the same rules to what it exports
+// (native/creatorcrate-native/src/persistence/logs/safe.rs).
 
 const LOG_CONTEXT_SENSITIVE_KEY = /(?:authorization|cookie|credential|csrf|password|secret|session|token|watermark|(?:^|[_-])(?:request|body|headers?|options?)(?:[_-]|$)|(?:request|body|headers?|options?)(?:body|payload|data|headers?|options?)$)/i;
 const LOG_SENSITIVE_TEXT = /(?:\b(?:proxy-)?authorization\s*:\s*(?:bearer|basic|digest)\s+\S+|\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}|\b(?:api[ _-]?key|access[ _-]?token|refresh[ _-]?token|session(?:[ _-]?id)?|password|secret|credential)\b(?:\s*[:=]\s*|\s+[\"'(\[<]\s*)\S+|\b(?:cookie|set-cookie)\s*:\s*[^;\r\n]+)/i;
@@ -90,8 +92,8 @@ export const LOG_TIME_OPTIONS = Object.freeze([
 
 /**
  * One reusable timestamp formatter for a timezone and clock format. Building
- * Intl.DateTimeFormat is expensive, so callers formatting many records (the
- * TXT export) create one and pass it to formatLogRecord.
+ * Intl.DateTimeFormat is expensive, so callers formatting many records create
+ * one and pass it to formatLogRecord.
  */
 export function createLogTimestampFormatter(timezone, clockFormat) {
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -136,9 +138,4 @@ export function formatLogRecord(
     correlationId: safeLogViewerText(record.correlation_id, null),
     contextEntries: safeLogContextEntries(record.context_json),
   };
-}
-
-/** One fixed lower bound for a relative time preset, or undefined for any time. */
-export function resolveLogSinceMs(time, nowMs) {
-  return time && Object.hasOwn(LOG_TIME_PRESETS, time) ? Math.max(0, nowMs - LOG_TIME_PRESETS[time]) : undefined;
 }

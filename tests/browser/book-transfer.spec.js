@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -17,8 +17,8 @@ test('Book transfer stays explicit, reports outcomes, and refreshes from canonic
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const first = app.locals.bookService.createBook({ title: 'First Book' });
-    const second = app.locals.bookService.createBook({ title: 'Second Book' });
+    const first = shelfOf(app).createBook({ title: 'First Book' });
+    const second = shelfOf(app).createBook({ title: 'Second Book' });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -129,7 +129,7 @@ test('Book transfer stays explicit, reports outcomes, and refreshes from canonic
         }) });
         return;
       }
-      imported = app.locals.bookService.createBook({ title: 'Book-1' });
+      imported = shelfOf(app).createBook({ title: 'Book-1' });
       await new Promise((resolve) => setTimeout(resolve, 75));
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
         success: true,
@@ -265,7 +265,7 @@ test('empty Notes shelf gains its first exportable Book after import without nav
     let importPosts = 0;
     await page.route('**/notes/books/import', async (route) => {
       importPosts += 1;
-      const imported = app.locals.bookService.createBook({ title: 'First Imported Book' });
+      const imported = shelfOf(app).createBook({ title: 'First Imported Book' });
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
         success: true,
         importedBookCount: 1,
@@ -310,7 +310,7 @@ test('real WP6 archives survive in-flight disabling before and after canonical r
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Portable Book' });
+    shelfOf(app).createBook({ title: 'Portable Book' });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     await page.goto(`http://127.0.0.1:${server.address().port}/notes`);

@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { openTestDatabase } from '../helpers/database.js';
 
 // WP6.4: Create Note on Project Detail. The host that mounts the Notes Edit Page
@@ -47,12 +47,14 @@ async function withProject(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Host Project', status: 'tbd' });
     const other = projectService.create({ title: 'Other Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    const alpha = noteService.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const alpha = noteRecords.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
     const assets = createAssetRepository(db);
     const art = assets.upsert(project.id, 'art/cover.png', {
       filename: 'cover.png', extension: 'png', mimeType: 'image/png', sizeBytes: 4096, modifiedAt: '2026-08-06 12:00:00',
@@ -82,7 +84,7 @@ async function withProject(page, run) {
     const dialog = page.locator('#project-note-create-dialog');
     const editDialog = page.locator('#note-edit-dialog');
     const t = {
-      app, db, origin, project, other, book, chapter, alpha, art, noteService, log, dialog, editDialog, hostPath, createPath,
+      app, db, origin, project, other, book, chapter, alpha, art, noteRecords, log, dialog, editDialog, hostPath, createPath,
       // WP04A-3: Create Note is written with the CodeMirror Notes editor (its
       // source lives in the host's shadow root, which locators pierce).
       editor: dialog.locator('#content-editor .cm-content'),
@@ -470,7 +472,7 @@ test('a Chapter or a Book location, the title, Markdown and Assets reach the WP6
     expect(t.log.posts[0].headers().accept).toBe('application/json');
 
     const [createdId] = t.notes().filter((id) => !before.includes(id));
-    expect(t.noteService.getNote(createdId)).toMatchObject({
+    expect(t.noteRecords.getNote(createdId)).toMatchObject({
       title: 'Chapter Note', content: 'Plain then **bold words**', chapter_id: t.chapter.id, book_id: t.book.id,
       projectIds: [t.project.id], assetIds: [t.art.id],
     });
@@ -515,7 +517,7 @@ test('a Chapter or a Book location, the title, Markdown and Assets reach the WP6
     await t.create.click();
     await expect(t.dialog).toBeHidden();
     const bookId = t.notes().filter((id) => !before.includes(id)).pop();
-    expect(t.noteService.getNote(bookId)).toMatchObject({
+    expect(t.noteRecords.getNote(bookId)).toMatchObject({
       title: 'Book Note', book_id: t.book.id, chapter_id: null, projectIds: [t.project.id], assetIds: [],
     });
     expect((await t.created()).map((entry) => entry.noteId)).toEqual([String(createdId), String(bookId)]);
@@ -773,7 +775,7 @@ test('an open Create draft cannot be replaced by Edit, and a created note leaves
     await t.editDialog.locator('[name="title"]').fill('Alpha Edited');
     await t.editDialog.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(t.editDialog).toBeHidden();
-    expect(t.noteService.getNote(t.alpha.id).title).toBe('Alpha Edited');
+    expect(t.noteRecords.getNote(t.alpha.id).title).toBe('Alpha Edited');
     expect(await page.evaluate(() => window.__edited)).toEqual(['saved']);
     expect(await t.created()).toHaveLength(1);
     const pin = page.locator(`[data-project-related-note-pin="${t.alpha.id}"]`);
@@ -918,7 +920,7 @@ test('WP6.4-F1 C/E: a refusal stays editable, and a whole acknowledgement confir
     await t.editDialog.locator('[name="title"]').fill('Alpha After Create');
     await t.editDialog.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(t.editDialog).toBeHidden();
-    expect(t.noteService.getNote(t.alpha.id).title).toBe('Alpha After Create');
+    expect(t.noteRecords.getNote(t.alpha.id).title).toBe('Alpha After Create');
     expect(await t.created()).toHaveLength(1);
     await t.kept();
   });
@@ -943,7 +945,7 @@ test('WP6.5: an empty section shows Create new note; created notes appear in pla
   await page.setViewportSize({ width: 1280, height: 520 });
   await withProject(page, async (t) => {
     // No qualifying note: the section, heading, empty state and action still show.
-    t.noteService.updateNote(t.alpha.id, { title: 'Alpha Page', content: 'Alpha body', projectIds: [] });
+    t.noteRecords.updateNote(t.alpha.id, { title: 'Alpha Page', content: 'Alpha body', projectIds: [] });
     await t.visit();
     await expect(page.locator('[data-project-detail-region="related-notes"]')).toHaveCount(1);
     await expect(t.section).toHaveCount(1);
@@ -982,7 +984,7 @@ test('WP6.5: an empty section shows Create new note; created notes appear in pla
     await expect(t.refreshNote).toHaveCount(0);
     expect(t.log.refreshes).toEqual([`GET ${t.hostPath}`]);
     expect(t.log.posts).toHaveLength(1);
-    expect(t.noteService.getNote(first)).toMatchObject({ chapter_id: t.chapter.id, projectIds: [t.project.id], assetIds: [t.art.id] });
+    expect(t.noteRecords.getNote(first)).toMatchObject({ chapter_id: t.chapter.id, projectIds: [t.project.id], assetIds: [t.art.id] });
 
     // The first note is expanded by hand; the next id is already pinned here.
     await t.disclosure(first).click();
@@ -1059,9 +1061,9 @@ test('WP6.5: a created note whose refresh fails stays created; Retry only reads,
     await expect(t.opener).toBeEnabled();
 
     // HTTP 200 whose Notes read failed: not a refresh; the cards and Retry stay.
-    const service = t.noteService;
+    const service = t.app.locals.noteService;
     const read = service.listRelatedNotesForProject;
-    service.listRelatedNotesForProject = () => { throw new Error('SQLITE_BUSY'); };
+    service.listRelatedNotesForProject = async () => { throw new Error('SQLITE_BUSY'); };
     await t.retry.click();
     await expect.poll(() => t.log.refreshes.length).toBe(2);
     await expect(t.retry).toBeVisible();

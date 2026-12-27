@@ -7,8 +7,8 @@ import {
   ARCHIVED_PROJECT_STATUS,
 } from '../data/project-repository.js';
 import { createTagRepository } from '../data/tag-repository.js';
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import { createAppMetaRepository } from '../data/app-meta-repository.js';
-import { createReleaseRepository } from '../data/release-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../data/project-directory-ownership-repository.js';
 import { createPageDefaultsService } from './page-defaults-service.js';
 import {
@@ -45,6 +45,14 @@ export class ProjectNotFoundError extends Error {
     super(`Project ${id} not found`);
     this.name = 'ProjectNotFoundError';
     this.status = 404;
+  }
+}
+
+/** Archiving found the project archived already. Nothing changed. */
+export class ProjectAlreadyArchivedError extends Error {
+  constructor(id) {
+    super(`Project ${id} is already archived.`);
+    this.name = 'ProjectAlreadyArchivedError';
   }
 }
 
@@ -91,8 +99,6 @@ const TAGS_UNCHANGED = Symbol('tags-unchanged');
  *   Direct callers fall back to the same service over `db`.
  * @param {object} [deps.projectRepository] - Shared repository for the current
  *   application graph. Defaults to a repository over `db` for direct callers.
- * @param {object} [deps.tagRepository] - Shared tag repository for atomic
- *   requested-tag validation and assignment during project creation/update.
  * @param {object} [deps.projectDirectoryOwnershipRepository] - Shared
  *   project-directory ownership repository (PM-1A). Defaults to a repository
  *   over `db` for direct callers.
@@ -113,10 +119,14 @@ export function createProjectService(
     pageDefaultsService,
     projectOptionCatalogueService,
     projectRepository,
-    tagRepository,
     projectDirectoryOwnershipRepository,
-    onReleaseNotificationStateChanged = null,
     projectOperationCoordinator = null,
+    // The project list and filter options, read by CreatorCrate Core
+    // (src/native/catalogue-client.js).
+    catalogueReads = null,
+    // Archiving, decided and written by CreatorCrate Core
+    // (src/native/catalogue-changes.js).
+    catalogueChanges = null,
   } = {}
 ) {
   if (!assetCategoryService) {
@@ -132,13 +142,12 @@ export function createProjectService(
   }
 
   const repository = projectRepository ?? createProjectRepository(db);
-  const tags = tagRepository ?? createTagRepository(db);
-  const releaseRepository = createReleaseRepository(db);
+  const tags = createTagRepository(db);
   const ownershipRepository = projectDirectoryOwnershipRepository
     ?? createProjectDirectoryOwnershipRepository(db);
   const ownershipVerifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository, projectsRoot });
   const creationDefaultsService = pageDefaultsService ?? createPageDefaultsService({
-    appMetaRepository: createAppMetaRepository(db),
+    settings: createAppMetaRepository(db),
     projectOptionCatalogueService,
   });
   if (typeof creationDefaultsService.getSavedDefault !== 'function') {
@@ -163,14 +172,15 @@ export function createProjectService(
   /**
    * Record a project-update diagnostic. The caller's own update transaction
    * has always ended (rolled back) by the time this runs; when an outer,
-   * caller-owned transaction is still open (e.g. release publication), the
-   * write is deferred until it has finished so the diagnostic cannot be
-   * rolled back with it. A logging failure never reaches the caller.
+   * caller-owned transaction is still open (e.g. release publication), it is
+   * recorded once that has finished, and only in the log of the database it
+   * is about: a Restore may put another in its place meanwhile. A logging
+   * failure never reaches the caller.
    */
   function logUpdateDiagnostic(level, event, message, projectId, context, error) {
-    const write = () => {
+    const write = (logger) => {
       try {
-        applicationLogger?.[level]?.({
+        logger?.[level]?.({
           event,
           kind: 'diagnostic',
           subsystem: 'projects',
@@ -184,8 +194,8 @@ export function createProjectService(
       }
     };
     try {
-      if (db?.inTransaction) setImmediate(write);
-      else write();
+      if (db?.inTransaction) setImmediate(write, applicationLogger?.captured?.() ?? applicationLogger);
+      else write(applicationLogger);
     } catch {
       // Diagnostic persistence must not alter the update result or rollback.
     }
@@ -747,43 +757,27 @@ export function createProjectService(
       }
     },
 
-    archive(id) {
-      const project = repository.findById(id);
-      if (!project) {
-        throw new ProjectNotFoundError(id);
-      }
-
-      if (isProjectArchived(project)) {
-        throw new Error('Project is already archived.');
-      }
-
-      // ── Execution ───────────────────────────────────────────────────
-      // Archiving is a database transition only. The existing project_dir
-      // is preserved and the filesystem directory is never inspected,
-      // moved, or renamed — it can be missing and archive still succeeds.
-
+    /**
+     * Archives a project: a change of its record alone, decided and written by
+     * CreatorCrate Core. The project's directory is never inspected, moved or
+     * renamed, and may be missing. Resolves with what changed of the record.
+     */
+    async archive(id) {
+      let archived;
       try {
-        const archived = repository.archive(id);
-        if (!archived) {
-          throw new Error('Failed to archive project in database.');
+        archived = await catalogueChanges.archiveProject(id);
+      } catch (error) {
+        if (error instanceof CatalogueChangeRefusal) {
+          if (error.code === 'project_not_found') throw new ProjectNotFoundError(id);
+          if (error.code === 'project_archived') throw new ProjectAlreadyArchivedError(id);
         }
-        logActivity('project.archived', archived, {
-          status: archived.status,
-          projectType: archived.project_type,
-        });
-        // Queued notifications for this project's releases are now stale; the
-        // notification core revalidates before sending regardless.
-        try { onReleaseNotificationStateChanged?.(null); } catch { /* best-effort */ }
-        return archived;
-      } catch (err) {
-        // Log the primary failure (safe relative path, no absolute paths)
-        console.error(
-          `[CreatorCrate] Archive failed for project ${id} ` +
-          `(${project.project_dir}): ${err.message}`
-        );
-
-        throw new Error('Project archive failed. Please try again.');
+        throw error;
       }
+      logActivity('project.archived', archived, {
+        status: archived.status,
+        projectType: archived.project_type,
+      });
+      return archived;
     },
 
     /**
@@ -807,16 +801,7 @@ export function createProjectService(
         staged = quarantineProjectDirForDeletion(project, { ownershipVerifier, ownershipRepository });
 
         const deleteInTransaction = db.transaction(() => {
-          // releases.project_id intentionally remains ON DELETE RESTRICT.
-          // Reuse the release repository's hard-delete primitive so its
-          // release_assets cascade semantics stay centralized.
-          const releases = releaseRepository.findByProjectId(id, { includeArchived: true });
-          for (const release of releases) {
-            if (!releaseRepository.delete(release.id)) {
-              throw new Error(`Release ${release.id} could not be deleted.`);
-            }
-          }
-
+          repository.deleteReleases(id);
           const deleted = repository.deleteById(id);
           if (!deleted) {
             throw new ProjectNotFoundError(id);
@@ -881,8 +866,19 @@ export function createProjectService(
       return repository.findBySlug(slug);
     },
 
+    /** One project's record, or null (`projects.find` in src/native/catalogue-client.js). */
+    find(id) {
+      return catalogueReads.projects.find(id);
+    },
+
+    /** Those of `ids` that exist, by id. */
+    named(ids) {
+      return catalogueReads.projects.named(ids);
+    },
+
+    /** One page of the project list (`projects.list` in src/native/catalogue-client.js). */
     list(options = {}) {
-      return repository.list(options);
+      return catalogueReads.projects.list(options);
     },
 
     /**
@@ -898,21 +894,23 @@ export function createProjectService(
     },
 
     listCalendarFilterOptions() {
-      return repository.listCalendarFilterOptions();
-    },
-
-    countByStatus() {
-      return repository.countByStatus();
+      return catalogueReads.projects.calendarOptions();
     },
   };
 
   if (projectOperationCoordinator) {
     // Each is synchronous end to end, so holding the coordination for the
     // whole call covers every read, rename and commit it makes.
-    for (const name of ['update', 'archive', 'deleteProject']) {
+    for (const name of ['update', 'deleteProject']) {
       const unguarded = service[name];
       service[name] = (id, ...args) => projectOperationCoordinator.run(id, () => unguarded(id, ...args));
     }
+    // Archiving refuses an active project as they do, instead of waiting for it.
+    const { archive } = service;
+    service.archive = async (id) => {
+      if (projectOperationCoordinator.isActive(id)) return projectOperationCoordinator.run(id, () => null);
+      return projectOperationCoordinator.runAsync(id, () => archive(id));
+    };
   }
   return service;
 }

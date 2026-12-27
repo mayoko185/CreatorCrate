@@ -105,7 +105,7 @@ function projectFallbackExplanation(reason) {
  * Resolution and validation remain in the injected domain service; this
  * helper only turns those results and category rows into render-ready values.
  */
-export function buildProjectAssetBrowserPreferenceModel({
+export async function buildProjectAssetBrowserPreferenceModel({
   projectId,
   preferenceService,
   categories,
@@ -115,10 +115,10 @@ export function buildProjectAssetBrowserPreferenceModel({
   const allCategories = normalizeCategories(categories);
   const enabledCategories = allCategories.filter((category) => category.enabled);
   const state = typeof preferenceService.getProjectPreferenceState === 'function'
-    ? preferenceService.getProjectPreferenceState(projectId)
+    ? await preferenceService.getProjectPreferenceState(projectId)
     : null;
-  const preference = state?.preference || preferenceService.getProjectPreference(projectId);
-  const resolution = state?.resolution || preferenceService.resolveEffectiveCategory(projectId);
+  const preference = state?.preference || await preferenceService.getProjectPreference(projectId);
+  const resolution = state?.resolution || await preferenceService.resolveEffectiveCategory(projectId);
   const storedValue = projectStoredValue(preference);
   const storedCategory = preference?.mode === 'category'
     ? allCategories.find((category) => category.id === preference.categoryId)

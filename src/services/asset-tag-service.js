@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import { AssetNotFoundError } from './release-service.js';
 import { TagNotFoundError } from './tag-service.js';
 
@@ -8,10 +9,10 @@ export { AssetNotFoundError, TagNotFoundError };
  * Reviewed-state witness for a complete-set tag replacement (WP10A1-F3).
  *
  * A tag form renders this token for the tag set it shows as saved; the save
- * carries it back next to the desired selection. replaceAssetTags (with
- * `expectedReview`) recomputes it from the assignments it reads inside the
- * replacement's own transaction and refuses the save before anything changes
- * when they differ: a replacement reviewed against one saved set can never
+ * carries it back next to the desired selection. CreatorCrate Core recomputes
+ * it from the assignments it reads inside the replacement's own transaction
+ * (native/creatorcrate-native/src/persistence/tagging.rs, `review`) and refuses
+ * the save before anything changes when they differ: a replacement reviewed against one saved set can never
  * overwrite a different, newer set — however late it reaches the service, and
  * from whichever document it was sent.
  *
@@ -55,12 +56,6 @@ export function isAssetTagReviewToken(value) {
   return typeof value === 'string' && TAG_REVIEW_PATTERN.test(value);
 }
 
-function assetTagReviewMatches(saved, submitted) {
-  const expected = assetTagReviewToken(saved);
-  if (!expected || !isAssetTagReviewToken(submitted)) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(submitted));
-}
-
 /** The reviewed-state witness was missing or not a well-formed token. */
 export class AssetTagReviewInvalidError extends Error {
   constructor() {
@@ -75,6 +70,14 @@ export class AssetTagSetStaleError extends Error {
     super('Asset tag set changed since it was reviewed');
     this.name = 'AssetTagSetStaleError';
     this.assetId = assetId;
+  }
+}
+
+/** The asset's project is archived, so its tags cannot change. Nothing changed. */
+export class AssetTagsArchivedError extends Error {
+  constructor(assetId) {
+    super(`The project of asset ${assetId} is archived`);
+    this.name = 'AssetTagsArchivedError';
   }
 }
 
@@ -94,54 +97,28 @@ function assertPositiveIntegerId(value, fieldLabel) {
   }
 }
 
-function assertTagIdArray(tagIds) {
-  if (!Array.isArray(tagIds)) {
-    throw new AssetTagValidationError({ tagIds: 'tagIds must be an array.' });
-  }
-
-  for (const tagId of tagIds) {
-    assertPositiveIntegerId(tagId, 'tagId');
-  }
-}
-
 /**
+ * The tags of assets as the pages use them. CreatorCrate Core reads them and
+ * decides every replacement in one transaction.
+ *
  * @param {object} deps
- * @param {ReturnType<import('../data/tag-repository.js').createTagRepository>} deps.tagRepository
- * @param {ReturnType<import('../data/asset-repository.js').createAssetRepository>} deps.assetRepository
+ * @param {object} deps.tags - the catalogue's tag reads (src/native/catalogue-client.js)
+ * @param {object} deps.changes - src/native/catalogue-changes.js
  */
-export function createAssetTagService({ tagRepository, assetRepository, applicationLogger = null } = {}) {
-  if (!tagRepository) {
-    throw new Error('createAssetTagService requires a tagRepository dependency.');
-  }
-  if (!assetRepository) {
-    throw new Error('createAssetTagService requires an assetRepository dependency.');
+export function createAssetTagService({ tags, changes, applicationLogger = null } = {}) {
+  if (!tags || !changes) {
+    throw new Error('createAssetTagService requires its tags and changes dependencies.');
   }
 
-  function requireAsset(assetId) {
-    const asset = assetRepository.findById(assetId);
-    if (!asset) {
-      throw new AssetNotFoundError(assetId);
-    }
-    return asset;
-  }
-
-  function requireTag(tagId) {
-    const tag = tagRepository.findById(tagId);
-    if (!tag) {
-      throw new TagNotFoundError(tagId);
-    }
-    return tag;
-  }
-
-  function logActivity(event, asset, tagId, assignmentCount) {
+  function logActivity(event, projectId, assignmentCount) {
     try {
       applicationLogger?.info?.({
         event,
         kind: 'activity',
         subsystem: 'tags',
         message: 'Asset tag activity completed.',
-        projectId: asset.project_id,
-        context: { tagId, assetCount: 1, assignmentCount },
+        projectId,
+        context: { tagId: null, assetCount: 1, assignmentCount },
       });
     } catch {
       // Activity logging must never alter a completed asset-tag mutation.
@@ -149,75 +126,40 @@ export function createAssetTagService({ tagRepository, assetRepository, applicat
   }
 
   return {
-    listAssetTags(assetId) {
+    async listAssetTags(assetId) {
       assertPositiveIntegerId(assetId, 'assetId');
-      requireAsset(assetId);
-      return tagRepository.listForAsset(assetId);
-    },
-
-    assignTagToAsset(assetId, tagId) {
-      assertPositiveIntegerId(assetId, 'assetId');
-      assertPositiveIntegerId(tagId, 'tagId');
-      const asset = requireAsset(assetId);
-      requireTag(tagId);
-      const assigned = tagRepository.assignToAsset(assetId, tagId);
-      if (assigned) logActivity('asset.tags.assigned', asset, tagId, 1);
+      const assigned = await tags.ofAsset(assetId);
+      if (!assigned) throw new AssetNotFoundError(assetId);
       return assigned;
     },
 
-    removeTagFromAsset(assetId, tagId) {
-      assertPositiveIntegerId(assetId, 'assetId');
-      assertPositiveIntegerId(tagId, 'tagId');
-      const asset = requireAsset(assetId);
-      requireTag(tagId);
-      const removed = tagRepository.removeFromAsset(assetId, tagId);
-      if (removed) logActivity('asset.tags.removed', asset, tagId, 1);
-      return removed;
-    },
-
     /**
-     * Replace the asset's complete tag set (an empty array removes every tag).
-     *
-     * `options.expectedReview` (an assetTagReviewToken) makes the replacement
-     * conditional: the stored set is read and compared inside the replacement
-     * transaction, and a mismatch throws AssetTagSetStaleError before any
-     * assignment changes. When the key is present its value must be a token
-     * (AssetTagReviewInvalidError otherwise). Callers that pass no options keep
-     * the unconditional replacement.
+     * Gives the project's asset exactly these tags; an empty list removes
+     * every one. `expectedReview` is the witness of the set the selection was
+     * reviewed against (assetTagReviewToken): a stored set it does not witness
+     * refuses the replacement (AssetTagSetStaleError) before any assignment
+     * changes. Once this resolves, the stored set is exactly `tagIds`.
      */
-    replaceAssetTags(assetId, tagIds, options = {}) {
+    async replaceAssetTags({ projectId, assetId, tagIds, expectedReview }) {
+      assertPositiveIntegerId(projectId, 'projectId');
       assertPositiveIntegerId(assetId, 'assetId');
-      assertTagIdArray(tagIds);
-      const reviewed = Boolean(options) && Object.hasOwn(options, 'expectedReview');
-      if (reviewed && !isAssetTagReviewToken(options.expectedReview)) {
-        throw new AssetTagReviewInvalidError();
-      }
-
-      const uniqueTagIds = [...new Set(tagIds)];
-      const asset = requireAsset(assetId);
-      for (const tagId of uniqueTagIds) {
-        requireTag(tagId);
-      }
-
-      const currentTagIds = tagRepository.listForAsset(assetId).map((tag) => tag.id);
-      const currentTagIdSet = new Set(currentTagIds);
-      const desiredTagIdSet = new Set(uniqueTagIds);
-      const assignedCount = uniqueTagIds.filter((tagId) => !currentTagIdSet.has(tagId)).length;
-      const removedCount = currentTagIds.filter((tagId) => !desiredTagIdSet.has(tagId)).length;
-      const precondition = reviewed
-        ? (storedTagIds) => {
-          if (!assetTagReviewMatches(
-            { projectId: asset.project_id, assetId, tagIds: storedTagIds },
-            options.expectedReview,
-          )) {
-            throw new AssetTagSetStaleError(assetId);
-          }
+      if (!Array.isArray(tagIds)) throw new AssetTagValidationError({ tagIds: 'tagIds must be an array.' });
+      tagIds.forEach((tagId) => assertPositiveIntegerId(tagId, 'tagId'));
+      if (!isAssetTagReviewToken(expectedReview)) throw new AssetTagReviewInvalidError();
+      let applied;
+      try {
+        applied = await changes.replaceAssetTags(projectId, assetId, [...new Set(tagIds)], expectedReview);
+      } catch (error) {
+        if (error instanceof CatalogueChangeRefusal) {
+          if (error.code === 'asset_not_found' || error.code === 'project_not_found') throw new AssetNotFoundError(assetId);
+          if (error.code === 'project_archived') throw new AssetTagsArchivedError(assetId);
+          if (error.code === 'tag_not_found') throw new TagNotFoundError(tagIds.join(', '));
+          if (error.code === 'tag_set_stale') throw new AssetTagSetStaleError(assetId);
         }
-        : undefined;
-      const resultingTags = tagRepository.replaceForAsset(assetId, uniqueTagIds, { precondition });
-      if (assignedCount > 0) logActivity('asset.tags.assigned', asset, null, assignedCount);
-      if (removedCount > 0) logActivity('asset.tags.removed', asset, null, removedCount);
-      return resultingTags;
+        throw error;
+      }
+      if (applied.assigned > 0) logActivity('asset.tags.assigned', projectId, applied.assigned);
+      if (applied.removed > 0) logActivity('asset.tags.removed', projectId, applied.removed);
     },
   };
 }

@@ -1,11 +1,12 @@
 /**
  * Open locally settings service.
  *
- * Owns the configured Windows projects root used to build v2 "Open locally"
- * URIs. The value is stored in app_meta under `open_locally.windows_projects_path`
- * and is validated for shape only — the app runs in Docker/Linux, so the
- * service can never verify that the Windows path actually exists.
+ * The configured Windows projects root used to build v2 "Open locally" URIs,
+ * stored in app_meta under `open_locally.windows_projects_path`. CreatorCrate
+ * Core checks a submitted one and stores it; only its shape is checked, as the
+ * application runs in Docker/Linux and can never verify that it exists.
  */
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 
 export const OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY = 'open_locally.windows_projects_path';
 
@@ -46,9 +47,9 @@ function hasAlternateDataStreamSyntax(value) {
 }
 
 /**
- * Validate the shape of a Windows projects root path. Returns the normalized
- * value (trailing separators removed) or throws
- * OpenLocallySettingsValidationError. Never touches the filesystem.
+ * A stored Windows projects root as URIs are built from it, normalized
+ * (trailing separators removed), or OpenLocallySettingsValidationError for a
+ * value of another shape. Never touches the filesystem.
  */
 export function validateWindowsProjectsPath(value) {
   if (!isNonEmptyString(value)) {
@@ -99,12 +100,24 @@ export function validateWindowsProjectsPath(value) {
 
 /**
  * @param {object} deps
- * @param {ReturnType<import('../data/app-meta-repository.js').createAppMetaRepository>} deps.appMetaRepository
+ * @param {{ getValue: Function, refresh?: Function }} deps.settings - the stored settings
+ * @param {object} [deps.changes] - src/native/catalogue-changes.js
  */
-export function createOpenLocallySettingsService({ appMetaRepository } = {}) {
-  if (!appMetaRepository || typeof appMetaRepository.getValue !== 'function'
-    || typeof appMetaRepository.setValue !== 'function') {
-    throw new Error('createOpenLocallySettingsService requires an appMetaRepository dependency.');
+export function createOpenLocallySettingsService({ settings, changes = null } = {}) {
+  if (typeof settings?.getValue !== 'function') {
+    throw new Error('createOpenLocallySettingsService requires a settings dependency.');
+  }
+
+  async function store(folder) {
+    let changed;
+    try {
+      changed = await changes.setOpenLocally(folder);
+    } catch (error) {
+      if (error instanceof CatalogueChangeRefusal && error.fields) throw new OpenLocallySettingsValidationError(error.fields);
+      throw error;
+    }
+    await settings.refresh();
+    return { changed };
   }
 
   return {
@@ -112,8 +125,8 @@ export function createOpenLocallySettingsService({ appMetaRepository } = {}) {
      * The configured Windows projects root, or null when not configured.
      */
     getWindowsProjectsPath() {
-      const stored = appMetaRepository.getValue(OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY);
-      // An empty string is the cleared sentinel written by clearWindowsProjectsPath.
+      const stored = settings.getValue(OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY);
+      // An empty string is the cleared sentinel.
       if (stored === undefined || stored === null || stored === '') return null;
       try {
         return validateWindowsProjectsPath(stored);
@@ -124,44 +137,10 @@ export function createOpenLocallySettingsService({ appMetaRepository } = {}) {
       }
     },
 
-    /**
-     * Validate and persist the Windows projects root. Returns the normalized
-     * stored value.
-     */
-    setWindowsProjectsPath(value) {
-      const normalized = validateWindowsProjectsPath(value);
-      return appMetaRepository.setValue(OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY, normalized);
-    },
+    /** Stores the Windows projects root: `{ changed }`. */
+    setWindowsProjectsPath: (value) => store(value),
 
-    setWindowsProjectsPathWithOutcome(value) {
-      const normalized = validateWindowsProjectsPath(value);
-      return appMetaRepository.setValueWithOutcome(
-        OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY,
-        normalized,
-      );
-    },
-
-    /**
-     * Remove the configured Windows projects root. Returns true when a value
-     * was present, false when nothing was stored.
-     */
-    clearWindowsProjectsPath() {
-      const stored = appMetaRepository.getValue(OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY);
-      const hadValue = stored !== undefined && stored !== null && stored !== '';
-      if (hadValue) {
-        appMetaRepository.setValue(OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY, '');
-      }
-      return hadValue;
-    },
-
-    clearWindowsProjectsPathWithOutcome() {
-      const previousValue = appMetaRepository.getValue(OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY);
-      if (!previousValue) {
-        return { value: '', changed: false };
-      }
-
-      appMetaRepository.setValue(OPEN_LOCALLY_WINDOWS_PROJECTS_PATH_KEY, '');
-      return { value: '', changed: true };
-    },
+    /** Removes the configured one: `{ changed }`, false when none was. */
+    clearWindowsProjectsPath: () => store(null),
   };
 }

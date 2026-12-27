@@ -233,6 +233,9 @@ pub struct Composition {
     restoration: Option<Arc<crate::restore::Authority>>,
     /// Whether it takes over the legacy recovery records of outgoing writers.
     legacy_adoption: LegacyAdoption,
+    /// Whether the application's log keeps records of the level `debug`
+    /// (`crate::observations`).
+    debug_logs: bool,
 }
 
 /// Why a project's directory was not proven the project's own
@@ -305,6 +308,7 @@ impl Composition {
             backups: None,
             restoration: None,
             legacy_adoption: LegacyAdoption::Dormant,
+            debug_logs: false,
         })
     }
 
@@ -337,6 +341,7 @@ impl Composition {
             backups: None,
             restoration: None,
             legacy_adoption: LegacyAdoption::Dormant,
+            debug_logs: false,
         })
     }
 
@@ -370,6 +375,17 @@ impl Composition {
     pub fn with_legacy_adoption(mut self, adoption: LegacyAdoption) -> Composition {
         self.legacy_adoption = adoption;
         self
+    }
+
+    /// Says whether the application's log keeps records of the level `debug`;
+    /// without it, it keeps none.
+    pub fn with_debug_logs(mut self, kept: bool) -> Composition {
+        self.debug_logs = kept;
+        self
+    }
+
+    pub(crate) fn keeps_debug_logs(&self) -> bool {
+        self.debug_logs
     }
 
     pub(crate) fn legacy_adoption(&self) -> LegacyAdoption {
@@ -3098,7 +3114,9 @@ mod tests {
         );
         assert_eq!(granted[5]["code"], "read_expired");
         assert_eq!(granted[6]["code"], "unknown_read");
-        assert_eq!(fx.engine.resources().in_use(crate::jobs::Resource::Reads), crate::jobs::Need::default());
+        // Every read returned what it held; the service keeps its fixed table.
+        let table = crate::jobs::Need::new(0, crate::jobs::resources::SNAPSHOT_TABLE_BYTES);
+        assert_eq!(fx.engine.resources().in_use(crate::jobs::Resource::Reads), table);
     }
 
     #[test]

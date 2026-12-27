@@ -142,11 +142,16 @@ impl Peer {
         reply
     }
 
-    fn hello(&mut self) {
-        let hello = json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "correlated", "authentication"] });
+    /// Negotiates the session's capabilities, all of `asked` granted.
+    fn hello(&mut self, asked: &[&str]) {
+        let hello = json!({ "type": "hello", "protocol": 3, "capabilities": asked });
         self.requests.write_all(&frame(&hello)).unwrap();
         let reply = self.receive();
-        assert_eq!(reply["capabilities"], json!(["jobs", "authentication", "correlated"]), "{reply}");
+        let mut granted: Vec<&str> = reply["capabilities"].as_array().unwrap().iter().map(|name| name.as_str().unwrap()).collect();
+        let mut asked = asked.to_vec();
+        granted.sort_unstable();
+        asked.sort_unstable();
+        assert_eq!(granted, asked, "{reply}");
     }
 
     fn begin(&mut self, operation: &str, inputs: Value) -> Value {
@@ -239,6 +244,11 @@ fn session(world: &World, peer: impl FnOnce(&mut Peer)) -> (u8, Occupancy, Strin
 
 /// Runs one session of `jobs` over pipes; see [`session`].
 fn session_with(jobs: &Jobs<'_>, peer: impl FnOnce(&mut Peer)) -> (u8, Occupancy, String) {
+    session_granted(jobs, &["jobs", "correlated", "authentication"], peer)
+}
+
+/// Runs one session of `jobs` granted `capabilities`; see [`session`].
+fn session_granted(jobs: &Jobs<'_>, capabilities: &[&str], peer: impl FnOnce(&mut Peer)) -> (u8, Occupancy, String) {
     let (session_input, requests) = io::pipe().unwrap();
     let (replies, session_output) = io::pipe().unwrap();
     thread::scope(|scope| {
@@ -250,7 +260,7 @@ fn session_with(jobs: &Jobs<'_>, peer: impl FnOnce(&mut Peer)) -> (u8, Occupancy
             (code, occupancy, String::from_utf8(diagnostics).unwrap())
         });
         let mut driving = Peer { requests, replies, next: 1 };
-        driving.hello();
+        driving.hello(capabilities);
         peer(&mut driving);
         drop(driving);
         session.join().unwrap()
@@ -1168,4 +1178,13 @@ fn a_keyed_creation_beyond_one_frame_is_accepted_only_as_its_authority_bound_it(
 }
 
 mod abandonment;
+mod backup;
+mod catalogue;
+mod creations;
+mod helper;
 mod issuance;
+mod notes;
+mod notifications;
+mod observations;
+mod settings;
+mod transfer;

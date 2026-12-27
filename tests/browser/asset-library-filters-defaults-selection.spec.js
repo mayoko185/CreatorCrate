@@ -3,6 +3,7 @@ import {
   checkedValues, choose, closeDialog, createLibraryFixture, dialog, dropdown, openDialog, openDropdown, query,
   renderedAssetIds, settled, summaryText, totalText, watch,
 } from './asset-library-filters-defaults-fixture.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // WP9b C–H, J, U, V: Projects / Project Types multi-selection on the real
 // Asset Library — repeated URL keys, server results, Select all, hidden and
@@ -466,12 +467,12 @@ test('F1-B: a debounced results Search adopted by the NSFW refresh installs and 
 
 test('F1-C/D: an adopted pending edit keeps repeated Projects, Types and Category, Tag and Extension restrictions', async ({ page }) => {
   const { comicA, images, comicB } = await seed();
-  const tags = fixture.state.app.locals.tagService;
-  const keep = tags.listTags?.().find((tag) => (tag.display_name ?? tag.displayName) === 'Keep')?.id
+  const tags = catalogueRecords(fixture.state.db);
+  const keep = tags.list().find((tag) => tag.display_name === 'Keep')?.id
     ?? tags.createTag({ name: 'Keep' }).id;
   const taggedImages = images.assetIds.slice(0, 2);
   for (const id of [...comicA.assetIds, ...taggedImages, ...comicB.assetIds]) {
-    fixture.state.app.locals.assetTagService.replaceAssetTags(id, [keep]);
+    tags.replaceAssetTags(id, [keep]);
   }
   const pngOf = (ids) => ids.filter((id) => fixture.state.db
     .prepare('SELECT filename FROM assets WHERE id = ?').get(id).filename.endsWith('.png'));

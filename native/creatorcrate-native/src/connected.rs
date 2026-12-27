@@ -180,6 +180,9 @@ pub(crate) struct Configuration<'a> {
     /// (`BACKUP_RETENTION_COUNT`; zero keeps all), applied by the managed
     /// Backup authority the composition grants (`crate::backup`).
     pub(crate) backup_retention: u64,
+    /// Whether the application's log keeps records of the level `debug`
+    /// (`PERSIST_DEBUG_LOGS`).
+    pub(crate) debug_logs: bool,
     /// The installation root's ownership, held since the deployment's storage
     /// preparation prepared the root (`elevation`): startup binds it instead
     /// of acquiring its own, so exclusion is continuous from preparation on.
@@ -404,6 +407,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         codec: (node, adapter),
         settings,
         backup_retention,
+        debug_logs,
         prepared,
         legacy_adoption,
     } = configuration;
@@ -522,7 +526,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     let backups = crate::backup::Managed::new(root, database, backup_retention);
     let restoration = Arc::new(crate::restore::Authority::new(database, establishing.migrations));
     let authorities = Some((backups, Arc::clone(&restoration)));
-    let composition = match crate::reserved_workspace(&mut store, database, projects, authorities, legacy_adoption) {
+    let composition = match crate::reserved_workspace(&mut store, database, projects, authorities, legacy_adoption, debug_logs) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
@@ -621,6 +625,13 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     };
     restoration.attach_engine(&engine);
     restoration.attach_reads(Arc::clone(&reads));
+    if let Some(managed) = composition.backups()
+        && let Err(e) = managed.attach_observations(engine.resources())
+    {
+        // Backups stay listed, created, deleted and restored; none can be
+        // reported verified.
+        let _ = writeln!(err, "{NAME}: Backup verifications cannot be recorded in this session: {e}");
+    }
     observe_readiness(covered, err);
     let mut automatic = match Automatic::start(&engine, Arc::clone(&reads), Arc::clone(&composition)) {
         Ok(automatic) => Some(automatic),

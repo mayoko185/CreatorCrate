@@ -9,6 +9,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord } from '../helpers/catalogue-records.js';
 
 // Project Assets heading tooltips in real Chromium: Manually scan, Remove
 // missing assets, and Edit project keep their tooltips inside the viewport,
@@ -24,7 +25,7 @@ let archivedId;
 
 async function createProject(title, projectsRoot) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
-  const [category] = app.locals.projectAssetCategoryService.list(project.id);
+  const [category] = app.locals.projectAssetCategoryService.listForReorder(project.id);
   const categoryDir = path.join(projectsRoot, project.project_dir, category.directory_slug);
   fs.mkdirSync(categoryDir, { recursive: true });
   for (const name of ['kept.png', 'gone.png']) {
@@ -57,7 +58,7 @@ test.beforeAll(async () => {
   });
   activeId = await createProject('Heading Tooltips Active', projectsRoot);
   archivedId = await createProject('Heading Tooltips Archived', projectsRoot);
-  app.locals.projectService.archive(archivedId);
+  archiveProjectRecord(db, archivedId);
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;

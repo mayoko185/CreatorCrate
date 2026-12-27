@@ -34,7 +34,7 @@ const { createApp } = await import('./helpers/app.js');
 const { createApplicationContext, enableAuthentication } = await import('./helpers/app.js');
 const { createShutdownHandler } = await import('../src/server.js');
 const { createProjectRepository } = await import('../src/data/project-repository.js');
-const { createAssetRepository } = await import('../src/data/asset-repository.js');
+const { createAssetRepository } = await import('./helpers/stored-assets.js');
 const { formatProjectDirName } = await import('../src/storage/project-storage.js');
 const {
   ComicPreparationCacheError, createComicPreparationCache, defaultComicPreparationCacheRoot,

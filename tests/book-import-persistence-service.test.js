@@ -242,6 +242,10 @@ function failingRepository(db, method, occurrence = 1) {
 }
 
 describe('Book import persistence service', () => {
+  // In a transaction of the caller, as an import with cover files has it.
+  const persisting = (service) => (validatedPlan) => (
+    db.transaction(() => service.persistValidatedPlanInTransaction(validatedPlan)).immediate()
+  );
   let db;
   let databasePath;
   let tmpDir;
@@ -268,8 +272,7 @@ describe('Book import persistence service', () => {
     const sourceAssociations = sourceBook.pages[0].associations;
     const filesBefore = fs.readdirSync(tmpDir).sort();
 
-    const result = createBookImportPersistenceService({ db })
-      .persistValidatedPlan(plan([sourceBook]));
+    const result = persisting(createBookImportPersistenceService({ db }))(plan([sourceBook]));
     const imported = result.books[0];
 
     expect(result).toMatchObject({
@@ -412,8 +415,7 @@ describe('Book import persistence service', () => {
       data: JSON.stringify(source),
     }]));
 
-    const result = createBookImportPersistenceService({ db })
-      .persistValidatedPlan(validatedPlan);
+    const result = persisting(createBookImportPersistenceService({ db }))(validatedPlan);
 
     expect(result.books[0]).toMatchObject({
       sourceBookKey: 'parsed-book',
@@ -427,8 +429,7 @@ describe('Book import persistence service', () => {
     const first = populatedBook({ key: 'first', title: 'First' });
     const second = emptyBook({ key: 'second', title: 'Second' });
 
-    const result = createBookImportPersistenceService({ db })
-      .persistValidatedPlan(plan([first, second]));
+    const result = persisting(createBookImportPersistenceService({ db }))(plan([first, second]));
 
     expect(db.prepare('SELECT title FROM books ORDER BY sort_order, id').pluck().all())
       .toEqual(['First', 'Second']);
@@ -468,7 +469,7 @@ describe('Book import persistence service', () => {
     existing.forEach((title, index) => {
       db.prepare('INSERT INTO books (title, sort_order) VALUES (?, ?)').run(title, index);
     });
-    const result = createBookImportPersistenceService({ db }).persistValidatedPlan(plan(
+    const result = persisting(createBookImportPersistenceService({ db }))(plan(
       incoming.map(([key, title]) => emptyBook({ key, title })),
     ));
 
@@ -500,7 +501,7 @@ describe('Book import persistence service', () => {
     const repository = failingRepository(db, method, occurrence);
     const service = createBookImportPersistenceService({ db, repository });
 
-    expect(() => service.persistValidatedPlan(plan(books))).toThrowError(
+    expect(() => persisting(service)(plan(books))).toThrowError(
       expect.objectContaining({
         name: 'BookImportPersistenceError',
         code: 'IMPORT_PERSISTENCE_FAILED',
@@ -529,8 +530,7 @@ describe('Book import persistence service', () => {
     };
 
     try {
-      const result = createBookImportPersistenceService({ db, repository })
-        .persistValidatedPlan(plan([emptyBook({ title: 'Book' })]));
+      const result = persisting(createBookImportPersistenceService({ db, repository }))(plan([emptyBook({ title: 'Book' })]));
       expect(result.books[0].destinationTitle).toBe('Book-1');
       expect(rivalError?.code).toMatch(/^SQLITE_BUSY/);
       expect(db.prepare('SELECT title FROM books ORDER BY sort_order, id').pluck().all())
@@ -538,17 +538,6 @@ describe('Book import persistence service', () => {
     } finally {
       closeDatabase(rival);
     }
-  });
-
-  it('refuses nested use so the persistence layer retains outer transaction ownership', () => {
-    const service = createBookImportPersistenceService({ db });
-    const nestedCall = db.transaction(() => service.persistValidatedPlan(plan([emptyBook()])));
-
-    expect(() => nestedCall()).toThrowError(expect.objectContaining({
-      name: 'BookImportPersistenceError',
-      code: 'TRANSACTION_OWNERSHIP_REQUIRED',
-    }));
-    expect(db.prepare('SELECT COUNT(*) FROM books').pluck().get()).toBe(0);
   });
 
   it('exposes the same persistence algorithm to a caller-owned transaction', () => {
@@ -567,8 +556,7 @@ describe('Book import persistence service', () => {
     const invalidAfterValidation = populatedBook();
     invalidAfterValidation.pages[1].chapterKey = 'missing-chapter';
 
-    expect(() => createBookImportPersistenceService({ db })
-      .persistValidatedPlan(plan([invalidAfterValidation]))).toThrowError(
+    expect(() => persisting(createBookImportPersistenceService({ db }))(plan([invalidAfterValidation]))).toThrowError(
       expect.objectContaining({
         name: 'BookImportPersistenceError',
         code: 'IMPORT_INTEGRITY_ERROR',
@@ -584,7 +572,7 @@ describe('Book import persistence service', () => {
     });
 
     let thrown;
-    try { service.persistValidatedPlan(plan([emptyBook()])); } catch (error) { thrown = error; }
+    try { persisting(service)(plan([emptyBook()])); } catch (error) { thrown = error; }
     expect(thrown).toBeInstanceOf(BookImportPersistenceError);
     expect(thrown).toMatchObject({ code: 'IMPORT_PERSISTENCE_FAILED', status: 500 });
     expect(thrown.cause?.message).toBe('Injected listBookTitles failure');

@@ -14,7 +14,7 @@ use crate::persistence::Store;
 use crate::persistence::tests::{GENERATION, application_database};
 
 /// The fixture operator's owner key and its ticket of the given row.
-fn expected(kind: &str, scope: &str, operation: &str, generation: &str, deadline: i64, capability: Capability) -> (String, String) {
+pub(super) fn expected(kind: &str, scope: &str, operation: &str, generation: &str, deadline: i64, capability: Capability) -> (String, String) {
     let keys = Security::derive_uncovered(crate::authentication::service_tests::PEPPER).unwrap();
     let session = crate::authentication::service::ResolvedSession::fixture(USERNAME, "unused");
     let owner = keys.creation_owner_key(CreationOwner::Operator(&session)).unwrap();
@@ -65,14 +65,14 @@ impl Ledger {
 /// shape of the Authentication dimension whose write owner's store loses the
 /// commit confirmations `lost` marks (an actual commit reported as an I/O
 /// failure), and the authentication owner installed in it.
-struct Fixture {
+pub(super) struct Fixture {
     ledger: Ledger,
     composition: Arc<crate::recovery::job::Composition>,
     reads: crate::reads::Reads,
-    world: World,
+    pub(super) world: World,
 }
 
-fn fixture(lost: &[bool]) -> Fixture {
+pub(super) fn fixture(lost: &[bool]) -> Fixture {
     let scratch = crate::filesystem::workspace::tests::Scratch::new();
     let database = application_database(&scratch, "app.db", Some(include_str!("../../../../../schema/effects.sql")));
     rusqlite::Connection::open(&database)
@@ -85,7 +85,8 @@ fn fixture(lost: &[bool]) -> Fixture {
     let ledger = Ledger { scratch, database };
     let composition = Arc::new(
         crate::recovery::job::Composition::open(&ledger.database, GENERATION, &ledger.scratch.subdir("projects"), &ledger.scratch.subdir("native"), "projects")
-            .unwrap(),
+            .unwrap()
+            .with_backups(crate::backup::Managed::new(&ledger.scratch.path, &ledger.database, 0)),
     );
     let limits = Limits { specification_bytes: 1 << 20, affected_paths: 100, ..Limits::QUALIFICATION };
     let mut capacities = crate::jobs::capacities(&limits);
@@ -112,7 +113,16 @@ fn fixture(lost: &[bool]) -> Fixture {
 }
 
 impl Fixture {
-    fn jobs(&self) -> Jobs<'_> {
+    /// A connection of the application to its database.
+    pub(super) fn application(&self) -> rusqlite::Connection {
+        self.ledger.conn()
+    }
+
+    pub(super) fn backups(&self) -> &Arc<crate::backup::Managed> {
+        self.composition.backups().unwrap()
+    }
+
+    pub(super) fn jobs(&self) -> Jobs<'_> {
         Jobs {
             engine: &self.world.engine,
             staging: None,
@@ -127,7 +137,7 @@ impl Fixture {
         self.world.engine.ledger().in_use(Resource::Structures).bytes
     }
 
-    fn finish(self) {
+    pub(super) fn finish(self) {
         let Fixture { ledger, composition, reads, world } = self;
         drop(reads);
         world.finish();
@@ -165,7 +175,7 @@ fn saturate(ledger: &Arc<ResourceLedger>, units: bool, bytes: Option<u64>) -> Ve
 
 impl Peer {
     /// Logs the fixture operator in: its session token and CSRF token.
-    fn operator(&mut self) -> (String, String) {
+    pub(super) fn operator(&mut self) -> (String, String) {
         let login = json!({ "username": inline(&units(USERNAME)), "password": inline(&units(PASSWORD)) });
         let token = self.complete("login", login)["token"].as_str().unwrap().to_owned();
         let csrf = self.complete("lookup", json!({ "token": inline(&units(&token)) }))["csrf_token"].as_str().unwrap().to_owned();
@@ -174,7 +184,7 @@ impl Peer {
 
     /// Authorizes the issuance request `kind` naming `members`; the result
     /// and the held authority.
-    fn authorize_issuance(&mut self, kind: &str, submission: u64, members: &Value, inputs: Value) -> (Value, Held) {
+    pub(super) fn authorize_issuance(&mut self, kind: &str, submission: u64, members: &Value, inputs: Value) -> (Value, Held) {
         let mut target = json!({ "action": kind, "target_submission": submission });
         for (name, value) in members.as_object().unwrap() {
             let name = match name.as_str() {
@@ -199,14 +209,14 @@ impl Peer {
 
     /// Authorizes and sends one issuance request (`kind`) naming `members`;
     /// the authorization's result, the acceptance reply and the authority.
-    fn issuance(&mut self, kind: &str, submission: u64, members: &Value, inputs: Value) -> (Value, Value, Held) {
+    pub(super) fn issuance(&mut self, kind: &str, submission: u64, members: &Value, inputs: Value) -> (Value, Value, Held) {
         let (authorized, held) = self.authorize_issuance(kind, submission, members, inputs);
         let accepted = self.issue_under(kind, submission, members, &held);
         (authorized, accepted, held)
     }
 
     /// Waits for an accepted issuance job to end.
-    fn ended(engine: &Engine, accepted: &Value) -> u64 {
+    pub(super) fn ended(engine: &Engine, accepted: &Value) -> u64 {
         assert_eq!(accepted["type"], "job", "{accepted}");
         let job = accepted["job_id"].as_u64().unwrap();
         wait_for("the issuance ends", || {
@@ -217,7 +227,7 @@ impl Peer {
 
     /// Waits for an accepted issuance job, reads its retained result as its
     /// delivery owner and releases it.
-    fn delivered(&mut self, engine: &Engine, accepted: &Value) -> Value {
+    pub(super) fn delivered(&mut self, engine: &Engine, accepted: &Value) -> Value {
         let job = Peer::ended(engine, accepted);
         let owner = accepted["owner"].as_str().unwrap().to_owned();
         let status = self.call(json!({ "type": "job_query", "job_id": job, "owner": owner }));

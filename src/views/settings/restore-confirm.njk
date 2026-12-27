@@ -1,4 +1,5 @@
 {% extends "layout.njk" %}
+{% import "settings/backup-verification.njk" as backupVerification %}
 
 {% set page_title = "Settings — Restore Database" %}
 {% block body_class %}settings-page{% endblock %}
@@ -16,26 +17,26 @@
           <dd>{{ backup.createdAt | formatIsoTimestamp(clockFormat) }}</dd>
           <dt>Size</dt>
           <dd>{{ (backup.sizeBytes / 1024) | round(1) }} KB</dd>
-          <dt>Validation</dt>
-          <dd>
-            {% if backup.valid %}
-              <span class="status-badge status-badge--success">Valid</span>
-            {% else %}
-              <span class="status-badge status-badge--error">Invalid</span>
-            {% endif %}
-          </dd>
+          <dt>Verification</dt>
+          <dd>{{ backupVerification.state(backup.verification, clockFormat) }}</dd>
+          {{ backupVerification.failureReasons(backup.verification) }}
         </dl>
       </div>
 
       <div class="destructive-section">
         <h2>Replace current database?</h2>
+        {% if backup.verification.status == 'failed' %}
+          <p>This backup failed its last verification, so it cannot be restored.</p>
+        {% else %}
+          <p>Before anything is replaced, the selected backup is checked completely, whether or not it was verified earlier. If that check fails, nothing is changed.</p>
+        {% endif %}
         <p>This will permanently replace the current SQLite application database with the selected backup. All projects, releases, and asset records created or modified since this backup was taken will be lost.</p>
         <p>Media files and project files stored under <code>PROJECTS_ROOT</code> will <strong>not</strong> be changed.</p>
         <p>During the restore, the application will be briefly unavailable to other requests. This action cannot be undone.</p>
         <form method="post" action="/settings/backups/{{ backup.filename }}/restore">
           <input type="hidden" name="_csrf" value="{{ _csrf }}">
           <div class="form-actions">
-            <button type="submit" class="button button-danger">Restore Database</button>
+            <button type="submit" class="button button-danger"{% if backup.verification.status == 'failed' %} disabled{% endif %}>Restore Database</button>
             <a class="button button-secondary" href="/settings/backups">Cancel</a>
           </div>
         </form>

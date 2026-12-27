@@ -22,47 +22,27 @@
  * (`input-invalid`, ticket unused): anything the existing route rejects as
  * malformed input.
  *
- * Execution: `create` builds the existing Social Preparation service and its
- * repositories over the transaction-scoped write handle of that one call
- * (never the app-graph service), so the session, its asset snapshot, the
- * platform reassignment (and, for reissue, the expiry of the replaced
- * session), the stable result identity (social_prep_creation_operations) and
- * the committed receipt commit in the orchestrator's completion transaction
- * together. Every eligibility, ownership, expiry and single-use rule is the
- * service's own; its refusals become definitive rejected receipts with
- * nothing written.
+ * The attempt is recorded by CreatorCrate Core (`completion` and `ledger`
+ * 'native'): the session, its asset snapshot, the platforms it has (and, for
+ * reissue, the expiry of the replaced session), the stable result identity
+ * and the committed receipt are one transaction of its write owner, which a
+ * redemption of the replaced session waits for or comes before. Every
+ * eligibility, ownership, expiry and single-use rule is Core's; its refusals
+ * are definitive rejected receipts with nothing written.
  *
- * Launch secrets: the session stores only the digest of the launch intent the
- * route generated for this delivery. The raw intent never enters the intent
- * snapshot, the receipt or the identity row, and `resolveResult` exposes no
- * digest. Only the delivery whose own digest was executed (a first commit,
- * `replayed: false`) can return the launch URI; a replay identifies the same
- * attempt without minting a successor or another capability. A fresh launch
- * for an unredeemed attempt is an explicit reissue under its own ticket.
- *
- * Trust boundary (ARCHITECTURE.md, "Transaction-scoped adapter access"): no
- * hook in this module captures or reaches an unrestricted connection,
- * repository or service.
+ * Launch secrets: Core receives only the digest of the launch intent the
+ * route generated for this delivery, and its expiry (`delivery`, no part of
+ * the fingerprint). The raw intent never leaves the route, and no receipt,
+ * result or status carries the digest. Only the delivery that itself
+ * committed (`replayed: false`) can return the launch URI; a replay
+ * identifies the same attempt without minting a successor or another
+ * capability. A fresh launch for an unredeemed attempt is an explicit reissue
+ * under its own ticket.
  */
-import { createAppMetaRepository } from '../data/app-meta-repository.js';
-import { createReleaseRepository } from '../data/release-repository.js';
-import { createSocialPrepRepository, formatSocialPrepTimestamp } from '../data/social-prep-repository.js';
-import {
-  createSocialPrepCreationIdentityRecorder,
-  createSocialPrepCreationResultReader,
-} from '../data/social-prep-creation-identity.js';
-import { createSocialPrepService, SocialPrepServiceError } from './social-prep-service.js';
-import { createSocialPrepSettingsService } from './social-prep-settings-service.js';
-import {
-  CreationInputError,
-  CreationRefusal,
-  defineCreationAdapter,
-} from './creation-operation-orchestrator.js';
+import { CreationInputError, defineCreationAdapter } from './creation-operation-orchestrator.js';
 
 export const SOCIAL_PREP_ACTIVATE_OPERATION = 'releases.social-prep.activate';
 export const SOCIAL_PREP_REISSUE_OPERATION = 'releases.social-prep.reissue';
-/** Result reference kind: `{ kind, id: identity row id, key: operation id }`. */
-export const SOCIAL_PREP_ATTEMPT_RESULT_KIND = 'social_prep_attempt';
 
 const SCOPE = /^releases\/([1-9][0-9]{0,15})\/social-prep$/;
 const MAX_SESSION_ID_LENGTH = 128;
@@ -84,7 +64,7 @@ function releaseIdOf(scope) {
 
 /**
  * Versioned by name: a released code never changes meaning. Each is the
- * upper-case form of the SocialPrepServiceError code it records.
+ * upper-case form of the code the route answers with.
  */
 export const SOCIAL_PREP_CREATION_REFUSALS = Object.freeze({
   SOCIAL_PREP_DISABLED: 'Social Preparation is turned off.',
@@ -97,7 +77,7 @@ export const SOCIAL_PREP_CREATION_REFUSALS = Object.freeze({
   ATTEMPT_NOT_REISSUABLE: 'That preparation attempt can no longer be reissued.',
 });
 
-/** Public (route) form of a refusal code: the service's own lower-case code. */
+/** Public (route) form of a refusal code. */
 export function socialPrepRefusalErrorCode(outcomeCode) {
   return Object.hasOwn(SOCIAL_PREP_CREATION_REFUSALS, outcomeCode) ? outcomeCode.toLowerCase() : null;
 }
@@ -145,7 +125,7 @@ function canonicalizeActivation(input) {
   }
   const reprepare = body.reprepare ?? false;
   return {
-    intent: { platforms, reprepare, ...launch },
+    intent: { platforms, reprepare, delivery: launch },
     fingerprintFields: [
       ['platforms', platforms === null ? null : { set: platforms }],
       ['reprepare', reprepare],
@@ -162,136 +142,51 @@ function canonicalizeReissue(input) {
     throw malformed('invalid_input');
   }
   return {
-    intent: { sessionId: body.sessionId, ...launch },
+    intent: { sessionId: body.sessionId, delivery: launch },
     fingerprintFields: [['session', body.sessionId]],
   };
 }
 
-// ─── Execution over the transaction-scoped handle ──────────────────────────
-
-function refusalOf(error) {
-  if (!(error instanceof SocialPrepServiceError)) return null;
-  const code = error.code.toUpperCase();
-  if (!Object.hasOwn(SOCIAL_PREP_CREATION_REFUSALS, code)) return null;
-  const fields = Array.isArray(error.issues)
-    ? Object.fromEntries(error.issues
-      .filter((issue) => typeof issue?.code === 'string')
-      .map((issue) => [issue.code, typeof issue.severity === 'string' ? issue.severity : 'blocking']))
-    : null;
-  return new CreationRefusal(code, { fields, message: SOCIAL_PREP_CREATION_REFUSALS[code] });
-}
-
 /**
- * @param {object} [deps]
- * @param {() => Date} [deps.now] - the Social Preparation clock (the same one
- *   the app-graph service uses), so keyed and unkeyed attempts agree on
- *   expiry and staleness.
- * @param {object|null} [deps.nativePendingPaths] - the app-graph service's
- *   native pending-path protection. It reads through the application's own
- *   connection, which the completion transaction runs on, so a keyed attempt
- *   is checked in the transaction that records its snapshot.
+ * The production Social Preparation creation adapters. `reads` are the
+ * catalogue's of releases (catalogue-client.js), for the release a scope is of.
  */
-export function createSocialPrepCreationAdapters({ now = () => new Date(), nativePendingPaths = null } = {}) {
-  function serviceOver(db) {
-    return createSocialPrepService({
-      db,
-      socialPrepRepository: createSocialPrepRepository(db),
-      socialPrepSettingsService: createSocialPrepSettingsService({ appMetaRepository: createAppMetaRepository(db) }),
-      releaseService: { repository: createReleaseRepository(db) },
-      now,
-      nativePendingPaths,
-    });
-  }
-
-  function execute({ db, scope, operationId }, run) {
-    const releaseId = releaseIdOf(scope);
-    if (releaseId === null) throw new Error('Social Preparation creation scope is invalid.');
-    let attempt;
-    try {
-      attempt = run(serviceOver(db), releaseId);
-    } catch (error) {
-      const refusal = refusalOf(error);
-      if (refusal) throw refusal;
-      throw error;
-    }
-    const id = createSocialPrepCreationIdentityRecorder(db).record(attempt.session.id, operationId, attempt.platforms);
-    return { resultRefs: [{ kind: SOCIAL_PREP_ATTEMPT_RESULT_KIND, id, key: operationId }] };
-  }
-
-  // A committed receipt resolves to its attempt only while the identity row
-  // pairs the referenced id with the receipt's own operation id, the session
-  // still exists and it belongs to the scope's Release. The answer names the
-  // attempt and its current state; it never carries a launch secret or digest.
-  function resolveAttempt({ db, resultRefs: refs, scope }) {
-    const ref = Array.isArray(refs) ? refs.find((candidate) => candidate?.kind === SOCIAL_PREP_ATTEMPT_RESULT_KIND) : null;
-    const releaseId = releaseIdOf(scope);
-    if (!ref || !Number.isSafeInteger(ref.id) || typeof ref.key !== 'string' || releaseId === null) return { state: 'unauthorized' };
-    const attempt = createSocialPrepCreationResultReader(db).findAttempt(ref.id, ref.key);
-    if (!attempt) return { state: 'deleted' };
-    const session = db.prepare('SELECT id, release_id, kind, state, expires_at FROM social_prep_sessions WHERE id = ?').get(attempt.sessionId);
-    if (!session) return { state: 'deleted' };
-    if (session.release_id !== releaseId) return { state: 'unauthorized' };
-    const lapsed = session.state === 'issued' && formatSocialPrepTimestamp(now()) >= session.expires_at;
-    return {
-      state: 'available',
-      result: {
-        sessionId: session.id,
-        releaseId: session.release_id,
-        kind: session.kind,
-        state: lapsed ? 'expired' : session.state,
-        platforms: attempt.platforms,
-      },
-    };
-  }
-
+export function createSocialPrepCreationAdapters({ reads }) {
   const shared = {
     execution: 'database',
+    completion: 'native',
+    ledger: 'native',
     keyEnforcement: 'required',
     refusalCodes: Object.keys(SOCIAL_PREP_CREATION_REFUSALS),
     parseScope(raw) {
       const releaseId = releaseIdOf(raw);
       return releaseId === null ? null : socialPrepCreationScope(releaseId);
     },
-    authorizeScope({ db, scope }) {
-      const releaseId = releaseIdOf(scope);
-      return releaseId !== null && db.prepare('SELECT 1 FROM releases WHERE id = ?').get(releaseId) !== undefined;
-    },
-    resolveResult: resolveAttempt,
+    authorizeScope: ({ scope }) => releaseIdOf(scope) !== null,
+    // The attempt as it stands now; no capability or digest is told with it.
+    presentNativeResult: ({ entity }) => ({
+      sessionId: entity.session_id, releaseId: entity.release_id, kind: entity.kind, state: entity.state, platforms: entity.platforms,
+    }),
     describeRefusal(code) {
       return SOCIAL_PREP_CREATION_REFUSALS[code] ? { message: SOCIAL_PREP_CREATION_REFUSALS[code] } : null;
     },
-    describeScope({ db, scope }) {
-      const releaseId = releaseIdOf(scope);
-      const title = releaseId === null ? null : db.prepare('SELECT title FROM releases WHERE id = ?').pluck().get(releaseId);
-      return typeof title === 'string' && title.length > 0 ? `Social Preparation — ${title}` : 'Social Preparation';
+    async describeScope({ scope }) {
+      const release = await reads.find(releaseIdOf(scope));
+      return release?.title ? `Social Preparation — ${release.title}` : 'Social Preparation';
     },
   };
-
   return [
     defineCreationAdapter({
       ...shared,
       operationType: SOCIAL_PREP_ACTIVATE_OPERATION,
       label: 'Prepare social posts',
       canonicalize: canonicalizeActivation,
-      create: (call) => execute(call, (service, releaseId) => service.activate({
-        releaseId,
-        platforms: call.intent.platforms ?? undefined,
-        reprepare: call.intent.reprepare,
-        intentHash: call.intent.intentHash,
-        expiresAt: call.intent.expiresAt,
-      })),
     }),
     defineCreationAdapter({
       ...shared,
       operationType: SOCIAL_PREP_REISSUE_OPERATION,
       label: 'Reissue social preparation',
       canonicalize: canonicalizeReissue,
-      create: (call) => execute(call, (service, releaseId) => service.reissue({
-        releaseId,
-        sessionId: call.intent.sessionId,
-        intentHash: call.intent.intentHash,
-        expiresAt: call.intent.expiresAt,
-      })),
     }),
   ];
 }

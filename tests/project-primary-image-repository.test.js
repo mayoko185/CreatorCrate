@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import {
   createProjectPrimaryImageRepository,
   PRIMARY_IMAGE_PROVENANCE,
@@ -61,10 +61,8 @@ describe('project primary-image repository', () => {
     });
   }
 
-  it('has no initial selection and returns an empty batch for no IDs', () => {
+  it('has no initial selection', () => {
     expect(repository.findByProjectId(project.id)).toBeUndefined();
-    expect(repository.findByProjectIds([])).toEqual([]);
-    expect(repository.findByProjectIds([project.id])).toEqual([]);
   });
 
   it('sets and reads a selected reference', () => {
@@ -121,49 +119,6 @@ describe('project primary-image repository', () => {
     expect(db.prepare(
       'SELECT COUNT(*) FROM project_primary_images WHERE project_id = ?'
     ).pluck().get(project.id)).toBe(1);
-  });
-
-  it('clears a matching selection and reports whether a row was removed', () => {
-    const asset = createAsset(project.id, 'cover.png');
-    repository.setPrimaryImage(project.id, asset.id);
-
-    expect(repository.clearPrimaryImageIfMatches(project.id, asset.id)).toBe(true);
-    expect(repository.findByProjectId(project.id)).toBeUndefined();
-    expect(repository.clearPrimaryImageIfMatches(project.id, asset.id)).toBe(false);
-  });
-
-  it('leaves a newer selection intact when clearing a stale expected asset', () => {
-    const first = createAsset(project.id, 'first.png');
-    const second = createAsset(project.id, 'second.png');
-    repository.setPrimaryImage(project.id, first.id);
-    repository.setPrimaryImage(project.id, second.id);
-
-    expect(repository.clearPrimaryImageIfMatches(project.id, first.id)).toBe(false);
-    expect(repository.findByProjectId(project.id)).toEqual({
-      project_id: project.id,
-      asset_id: second.id,
-      provenance: PRIMARY_IMAGE_PROVENANCE.MANUAL,
-    });
-  });
-
-  it('finds selections for multiple projects in one batch lookup', () => {
-    const firstAsset = createAsset(project.id, 'first.png');
-    const secondAsset = createAsset(otherProject.id, 'second.png');
-    repository.setPrimaryImage(project.id, firstAsset.id);
-    repository.setPrimaryImage(otherProject.id, secondAsset.id);
-
-    expect(repository.findByProjectIds([otherProject.id, project.id, otherProject.id])).toEqual([
-      {
-        project_id: project.id,
-        asset_id: firstAsset.id,
-        provenance: PRIMARY_IMAGE_PROVENANCE.MANUAL,
-      },
-      {
-        project_id: otherProject.id,
-        asset_id: secondAsset.id,
-        provenance: PRIMARY_IMAGE_PROVENANCE.MANUAL,
-      },
-    ]);
   });
 
   it('retains the selection while the asset is missing and after same-ID restoration', () => {

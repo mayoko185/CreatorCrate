@@ -10,7 +10,7 @@ import yazl from 'yazl';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { createProjectRepository } from '../../src/data/project-repository.js';
 import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
@@ -20,6 +20,7 @@ import { formatProjectDirName } from '../../src/storage/project-storage.js';
 import { bindTestProjectOwnership } from '../helpers/project-ownership.js';
 import { makeZip } from '../helpers/zip-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // B6: Asset Details opens its own image (only) in the unified viewer, on the
 // real page with isolated SQLite/filesystem data. The viewer is a single-image
@@ -554,7 +555,7 @@ test('kind changes, lost originals and deletion: the viewer updates or retires, 
 let goneTagCount = 0;
 async function holdTagRefreshIntoGone(page, f, filename) {
   goneTagCount += 1;
-  const tag = app.locals.tagService.createTag({ name: `Gone viewer ${goneTagCount}` });
+  const tag = catalogueRecords(db).createTag({ name: `Gone viewer ${goneTagCount}` });
   const assetId = f.assetId(filename);
   const detailsPath = `/projects/${f.id}/assets/${assetId}`;
   const control = await open(page, f.url(filename));
@@ -796,7 +797,7 @@ test.describe('C2b: Asset Details Read Comic (compiled bundle)', () => {
       previewService: capp.locals.previewService,
       fileExists: (filename) => fs.existsSync(path.join(absDir, filename)),
       url: (assetId) => `/projects/${project.id}/assets/${assetId}`,
-      tag: () => { tagCount += 1; return capp.locals.tagService.createTag({ name: `Comic gone ${tagCount}` }); },
+      tag: () => { tagCount += 1; return catalogueRecords(db).createTag({ name: `Comic gone ${tagCount}` }); },
       // Deletes the record only (the archive stays on disk), and puts the
       // same record back: a later current read of the same identity is 200.
       deleteRow(assetId) {

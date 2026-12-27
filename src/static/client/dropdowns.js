@@ -29,6 +29,7 @@ const FILTERS_DEFAULTS_DIALOG_BODY_CLASS = 'filters-defaults-dialog-body';
 const CC_DROPDOWN_PANEL_SELECTOR = '.asset-filter-multiselect-panel';
 const CC_DROPDOWN_OVERLAY_ATTRIBUTE = 'data-cc-dropdown-overlay';
 const CC_DROPDOWN_OVERLAY_STATE = '__creatorCrateDropdownOverlayState';
+const CC_DROPDOWN_OPTION_SEQUENCE = '__creatorCrateDropdownOptionSequence';
 const CC_DROPDOWN_VIEWPORT_GUTTER = 8;
 const CC_DROPDOWN_PANEL_GAP = 4;
 
@@ -773,6 +774,54 @@ export function syncCreatorCrateDropdownOptionThumbnail(label, thumbnail) {
   enhancePreview(root);
 }
 
+// Rows keep their ids while the options around them come and go, so a new row's id is
+// never derived from its position: a label whose `for` names an id that another row
+// already has selects that other row's value.
+function creatorCrateDropdownOptionIds(dropdown, inputs) {
+  const prefix = `${dropdown.id || 'cc-dropdown'}-native-option-`;
+  const taken = new Set(inputs.map((input) => input.getAttribute?.('id')));
+  return () => {
+    let id;
+    do {
+      const sequence = dropdown[CC_DROPDOWN_OPTION_SEQUENCE] ?? 0;
+      dropdown[CC_DROPDOWN_OPTION_SEQUENCE] = sequence + 1;
+      id = `${prefix}${sequence}`;
+    } while (taken.has(id));
+    return id;
+  };
+}
+
+// An option's name is the first text of its label outside the decorative thumbnail.
+function creatorCrateDropdownOptionNameNode(element) {
+  for (const child of Array.from(element?.childNodes || [])) {
+    if (child.nodeType === 3 && String(child.nodeValue).trim() !== '') return child;
+    if (child.nodeType !== 1 || child.classList?.contains?.('cc-dropdown-option-thumbnail')) continue;
+    const name = creatorCrateDropdownOptionNameNode(child);
+    if (name) return name;
+  }
+  return null;
+}
+
+// Only the name is rewritten: a suffix or an image that shares the label belongs to its renderer.
+function syncCreatorCrateDropdownOptionName(label, name) {
+  const node = creatorCrateDropdownOptionNameNode(label);
+  if (!node || node.nodeValue.trim() === name.trim()) return;
+  node.nodeValue = `${name}${/\s*$/.exec(node.nodeValue)[0]}`;
+}
+
+// Moves only rows that are out of place, so the others keep focus and scroll position.
+function orderCreatorCrateDropdownRows(container, rows) {
+  const current = Array.from(container.children || []).filter((child) => rows.includes(child));
+  rows.forEach((row, index) => {
+    if (current[index] === row) return;
+    const previous = current.indexOf(row);
+    if (previous >= 0) current.splice(previous, 1);
+    if (current[index]) container.insertBefore?.(row, current[index]);
+    else container.appendChild?.(row);
+    current.splice(index, 0, row);
+  });
+}
+
 function syncCreatorCrateDropdownOptionsFromNative(dropdown) {
   const nativeSelect = creatorCrateDropdownNativeSelect(dropdown);
   const mode = creatorCrateDropdownMode(dropdown);
@@ -786,10 +835,15 @@ function syncCreatorCrateDropdownOptionsFromNative(dropdown) {
     .filter((input) => !nativeValues.has(String(input.value ?? '')))
     .forEach((input) => input.closest?.('.asset-filter-multiselect-option')?.remove?.());
 
-  const existingInputs = new Map(
-    creatorCrateDropdownInputs(dropdown, mode).map(input => [String(input.value ?? ''), input]),
-  );
-  const existingValues = new Set(existingInputs.keys());
+  const inputs = creatorCrateDropdownInputs(dropdown, mode);
+  const existingInputs = new Map();
+  inputs.forEach((input) => {
+    const value = String(input.value ?? '');
+    if (!existingInputs.has(value)) existingInputs.set(value, input);
+  });
+  const nextOptionId = creatorCrateDropdownOptionIds(dropdown, inputs);
+  const synchronizedValues = new Set();
+  const rows = [];
   const panel = dropdown.querySelector?.(CC_DROPDOWN_OPTION_LIST_SELECTOR)
     || dropdown.querySelector?.('.asset-filter-multiselect-panel');
   const document = dropdown.ownerDocument || globalThis.document;
@@ -801,11 +855,20 @@ function syncCreatorCrateDropdownOptionsFromNative(dropdown) {
     : panel;
   const targetContainer = optionList || panel;
 
-  nativeOptions.forEach((option, index) => {
+  nativeOptions.forEach((option) => {
     const value = creatorCrateDropdownNativeValue(option);
-    if (existingValues.has(value)) {
-      const input = existingInputs.get(value);
-      syncCreatorCrateDropdownOptionThumbnail(input?.closest?.('label'), readCreatorCrateDropdownThumbnail(option));
+    if (synchronizedValues.has(value)) return;
+    synchronizedValues.add(value);
+    const name = option.textContent || value;
+    const existing = existingInputs.get(value);
+    if (existing) {
+      const label = existing.closest?.('label');
+      syncCreatorCrateDropdownOptionThumbnail(label, readCreatorCrateDropdownThumbnail(option));
+      // Select all leads the list under its own name, even when a native option has its value.
+      if (isCreatorCrateDropdownSelectAllInput(existing)) return;
+      syncCreatorCrateDropdownOptionName(label, name);
+      const row = existing.closest?.('.asset-filter-multiselect-option');
+      if (row) rows.push(row);
       return;
     }
 
@@ -815,7 +878,7 @@ function syncCreatorCrateDropdownOptionsFromNative(dropdown) {
     const label = document.createElement('label');
     const input = document.createElement('input');
     const span = document.createElement('span');
-    const optionId = `${dropdown.id || 'cc-dropdown'}-native-option-${index}`;
+    const optionId = nextOptionId();
     label.setAttribute?.('for', optionId);
     input.setAttribute?.('id', optionId);
     input.setAttribute?.('type', mode === 'single' ? 'radio' : 'checkbox');
@@ -824,14 +887,14 @@ function syncCreatorCrateDropdownOptionsFromNative(dropdown) {
     if (option.getAttribute?.('data-dialog-submitted-value') !== null) {
       input.setAttribute?.('data-dialog-submitted-value', '');
     }
-    span.textContent = option.textContent || value;
+    span.textContent = name;
     label.appendChild?.(input);
     label.appendChild?.(span);
     syncCreatorCrateDropdownOptionThumbnail(label, readCreatorCrateDropdownThumbnail(option));
     wrapper.appendChild?.(label);
-    targetContainer.appendChild?.(wrapper);
-    existingValues.add(value);
+    rows.push(wrapper);
   });
+  orderCreatorCrateDropdownRows(targetContainer, rows);
 }
 
 function syncCreatorCrateDropdownInputsFromNative(dropdown) {

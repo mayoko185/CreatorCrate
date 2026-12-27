@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
@@ -38,9 +38,10 @@ async function withHosts(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { noteService, chapterService, bookService } = app.locals;
-    const book = bookService.createBook({ title: 'Host Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Host Chapter' });
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Host Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Host Chapter' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const projectId = db.prepare("INSERT INTO projects (title, slug, description, notes, status, project_type) VALUES ('Alpha', 'alpha', '', '', 'tbd', 'images')").run().lastInsertRowid;
 
@@ -60,7 +61,7 @@ async function withHosts(page, run) {
     const dialog = page.locator('#note-create-dialog');
     const editor = dialog.locator('#content-editor .cm-content');
     await run({
-      app, db, origin, book, chapter, projectId, log, dialog, editor, noteService,
+      app, db, origin, book, chapter, projectId, log, dialog, editor, noteRecords,
       title: dialog.locator('[name="title"]'),
       create: dialog.getByRole('button', { name: 'Create', exact: true }),
       close: dialog.getByRole('button', { name: 'Close New Page' }),
@@ -72,7 +73,7 @@ async function withHosts(page, run) {
       projectSummary: dialog.locator('#note-projects-form summary'),
       mainTitles: () => page.locator('.notes-chapter-pages .notes-page-nav-link').allTextContents(),
       navTitles: () => page.locator('.notes-chapter-detail-sidebar .notes-book-nav-item--current .notes-book-nav-pages a').allTextContents(),
-      saved: () => noteService.listNotes().map((note) => note.title),
+      saved: () => noteRecords.listNotes().map((note) => note.title),
       visit: async (pathname) => {
         hostPath = pathname;
         log.navigations.length = 0;
@@ -104,7 +105,7 @@ async function withHosts(page, run) {
 
 test('Chapter Detail creates in place from the editor, once, and the host follows', async ({ page }) => {
   await withHosts(page, async (t) => {
-    t.noteService.createNote({ chapterId: t.chapter.id, title: 'First Page' });
+    t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'First Page' });
     await t.visit(`/notes/chapters/${t.chapter.id}`);
     await expect(t.orderTrigger).toHaveCount(0);
     await page.evaluate(() => {
@@ -127,7 +128,7 @@ test('Chapter Detail creates in place from the editor, once, and the host follow
     await t.kept();
     expect(t.log.posts).toHaveLength(1);
     expect(t.log.posts[0].postData()).toContain('Typed+in+the+editor');
-    const created = t.noteService.listNotesForChapter(t.chapter.id).at(-1);
+    const created = t.noteRecords.listNotesForChapter(t.chapter.id).at(-1);
     expect(created).toMatchObject({ title: 'Second Page', chapter_id: t.chapter.id, book_id: t.book.id });
     expect(created.content).toBe('Typed in the editor');
     await expect(page.locator('[data-page-view]')).toHaveAttribute('href', `/notes/${created.id}`);
@@ -188,7 +189,7 @@ test('Book Detail creates a direct Page and updates navigator, previews and choi
     await t.kept();
     expect(t.log.posts).toHaveLength(1);
 
-    const created = t.noteService.listNotes().at(-1);
+    const created = t.noteRecords.listNotes().at(-1);
     expect(created).toMatchObject({ title: 'Direct Page', book_id: t.book.id, chapter_id: null });
     await expect(page.locator('[data-page-view]')).toHaveAttribute('href', `/notes/${created.id}`);
     const sidebarPages = page.locator('.notes-book-detail-sidebar:not(.notes-book-detail-sidebar--embedded) .notes-book-nav a.notes-book-nav-page-link');
@@ -203,16 +204,16 @@ test('Book Detail creates a direct Page and updates navigator, previews and choi
 test('Book Detail keeps a random preview sample rather than redrawing it', async ({ page }) => {
   await withHosts(page, async (t) => {
     const titles = Array.from({ length: 8 }, (_, index) => `Sampled ${index}`);
-    titles.forEach((title) => t.noteService.createNote({ bookId: t.book.id, title }));
+    titles.forEach((title) => t.noteRecords.createNote({ bookId: t.book.id, title }));
     // Pins each read's sample so the two differ: the host's first read, then the refresh's.
     const [first, second] = [titles.slice(0, 2), titles.slice(2, 4)];
     const hostPath = `/notes/books/${t.book.id}`;
-    t.app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(t.book.id, {
-      mode: 'selected', randomCount: 2, selectedPageIds: t.noteService.listNotes().filter((note) => first.includes(note.title)).map((note) => note.id),
+    shelfOf(t.app).setPreviews(t.book.id, {
+      mode: 'selected', randomCount: 2, selectedPageIds: t.noteRecords.listNotes().filter((note) => first.includes(note.title)).map((note) => note.id),
     });
     await t.visit(hostPath);
-    t.app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(t.book.id, {
-      mode: 'selected', randomCount: 2, selectedPageIds: t.noteService.listNotes().filter((note) => second.includes(note.title)).map((note) => note.id),
+    shelfOf(t.app).setPreviews(t.book.id, {
+      mode: 'selected', randomCount: 2, selectedPageIds: t.noteRecords.listNotes().filter((note) => second.includes(note.title)).map((note) => note.id),
     });
     const previews = page.locator('.notes-page-preview-title');
     await expect(previews).toHaveText(first);
@@ -254,9 +255,9 @@ test('a refusal keeps the draft, editor and connections, and the corrected draft
     await t.create.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.posts).toHaveLength(2);
-    const created = t.noteService.listNotes().at(-1);
+    const created = t.noteRecords.listNotes().at(-1);
     expect(created.content).toBe('Keep this draft and more');
-    expect(t.noteService.getNote(created.id).projectIds).toEqual([t.projectId]);
+    expect(t.noteRecords.getNote(created.id).projectIds).toEqual([t.projectId]);
 
     await t.openDialog(t.trigger);
     await expect(t.summary).toBeHidden();
@@ -401,7 +402,7 @@ test('a create held pending refuses later edits and creates exactly what was sub
     expect(sent.get('title')).toBe('Frozen Page');
     expect(sent.get('content')).toBe('Frozen words');
     expect(sent.get('chapterId')).toBe(String(t.chapter.id));
-    const created = t.noteService.listNotesForChapter(t.chapter.id).at(-1);
+    const created = t.noteRecords.listNotesForChapter(t.chapter.id).at(-1);
     expect(created).toMatchObject({ title: 'Frozen Page', content: 'Frozen words', chapter_id: t.chapter.id });
     await expect.poll(t.mainTitles).toEqual(['Frozen Page']);
 
@@ -452,9 +453,9 @@ test('a held create keeps its connection and a held refusal returns the draft ed
     await t.create.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.posts).toHaveLength(2);
-    const created = t.noteService.listNotes().at(-1);
+    const created = t.noteRecords.listNotes().at(-1);
     expect(created).toMatchObject({ title: 'Corrected', content: 'Refused words fixed' });
-    expect(t.noteService.getNote(created.id).projectIds).toEqual([t.projectId]);
+    expect(t.noteRecords.getNote(created.id).projectIds).toEqual([t.projectId]);
     await t.kept();
   });
 });
@@ -514,7 +515,7 @@ test('a deleted parent is refused with the draft kept', async ({ page }) => {
     await t.visit(`/notes/chapters/${t.chapter.id}`);
     await t.openDialog(t.trigger);
     await t.title.fill('Orphan');
-    t.app.locals.chapterService.deleteChapter(t.chapter.id);
+    shelfOf(t.app).deleteChapter(t.chapter.id);
     await t.create.click();
     await expect(t.summary).toContainText('This Chapter is no longer available.');
     await expect(t.title).toHaveValue('Orphan');
@@ -525,7 +526,7 @@ test('a deleted parent is refused with the draft kept', async ({ page }) => {
 
 test('a failed refresh keeps the confirmation and recovers with reads only', async ({ page }) => {
   await withHosts(page, async (t) => {
-    t.noteService.createNote({ chapterId: t.chapter.id, title: 'First Page' });
+    t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'First Page' });
     const hostPath = `/notes/chapters/${t.chapter.id}`;
     await t.visit(hostPath);
     await page.route(`**${hostPath}`, (route) => route.abort('failed'));
@@ -535,7 +536,7 @@ test('a failed refresh keeps the confirmation and recovers with reads only', asy
     await expect(t.dialog).toBeHidden();
     await expect(t.feedback).toContainText('Page “Second Page” created.');
     await expect(t.feedback).toContainText('The Page was created, but this page could not refresh.');
-    const created = t.noteService.listNotesForChapter(t.chapter.id).at(-1);
+    const created = t.noteRecords.listNotesForChapter(t.chapter.id).at(-1);
     await expect(page.locator('[data-page-view]')).toHaveAttribute('href', `/notes/${created.id}`);
     expect(await t.mainTitles()).toEqual(['First Page']);
 
@@ -553,7 +554,7 @@ test('a failed refresh keeps the confirmation and recovers with reads only', asy
 
 test('a refresh landing over a Change order draft leaves that draft alone', async ({ page }) => {
   await withHosts(page, async (t) => {
-    ['Page A', 'Page B'].forEach((title) => t.noteService.createNote({ chapterId: t.chapter.id, title }));
+    ['Page A', 'Page B'].forEach((title) => t.noteRecords.createNote({ chapterId: t.chapter.id, title }));
     const hostPath = `/notes/chapters/${t.chapter.id}`;
     await t.visit(hostPath);
 

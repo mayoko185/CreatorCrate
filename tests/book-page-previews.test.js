@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
 import {
@@ -11,6 +11,7 @@ import {
 } from '../src/routes/notes.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
 
 function page(id, title = `Page ${id}`, content = `Content ${id}`) {
   return { id, title, content, updated_at: `2026-09-${String(id).padStart(2, '0')} 12:00:00` };
@@ -51,7 +52,7 @@ function insertAsset(db, projectId, filename) {
 }
 
 describe('Book Page preview selection', () => {
-  it('flattens direct and Chapter Pages in authoritative order with their existing content', () => {
+  it('flattens direct and Chapter Pages in authoritative order', () => {
     const book = { title: 'Preview Book' };
     const contents = [
       { type: 'page', page: page(1, 'Direct Page', '  Direct\n content  ') },
@@ -65,11 +66,8 @@ describe('Book Page preview selection', () => {
 
     expect(candidates.map(({ id }) => id)).toEqual([1, 2, 3]);
     expect(candidates[0]).toMatchObject({
-      title: 'Direct Page', contextKind: 'book', contextTitle: 'Preview Book',
-      content: '  Direct\n content  ', updatedAt: '2026-09-01 12:00:00',
+      title: 'Direct Page', contextKind: 'book', contextTitle: 'Preview Book', updatedAt: '2026-09-01 12:00:00',
     });
-    expect(candidates[1].content).toHaveLength(170);
-    expect(candidates[2].content).toBe('');
   });
 
   it.each([1, 5, 25])('samples %i Random Pages without replacement', (randomCount) => {
@@ -183,18 +181,18 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('formats Book details and Page preview clocks without changing stored timestamps', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Clock Book' });
-    const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Clock Page' });
+    const book = shelfOf(app).createBook({ title: 'Clock Book' });
+    const page = pagesOf(app).createNote({ bookId: book.id, title: 'Clock Page' });
     db.prepare("UPDATE books SET created_at = '2026-09-07 13:05:42', updated_at = '2026-09-08 00:06:07' WHERE id = ?").run(book.id);
     db.prepare("UPDATE notes SET updated_at = '2026-09-09 13:05:42' WHERE id = ?").run(page.id);
 
-    app.locals.clockFormatSettingsService.setClockFormat('12h');
+    savedSettingsOf(db).setClockFormat('12h');
     const response12h = (await agent.get(`/notes/books/${book.id}`).expect(200)).text;
     expect(response12h).toContain('<dd>2026-09-07 1:05:42 PM</dd>');
     expect(response12h).toContain('<dd>2026-09-08 12:06:07 AM</dd>');
     expect(previewSection(response12h)).toContain('Updated 2026-09-09 1:05:42 PM');
 
-    app.locals.clockFormatSettingsService.setClockFormat('24h');
+    savedSettingsOf(db).setClockFormat('24h');
     const response24h = (await agent.get(`/notes/books/${book.id}`).expect(200)).text;
     expect(response24h).toContain('<dd>2026-09-07 13:05:42</dd>');
     expect(response24h).toContain('<dd>2026-09-08 00:06:07</dd>');
@@ -206,10 +204,10 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('persists the complete Book defaults payload through the existing atomic route with global and per-Book scope', async () => {
-    const firstBook = app.locals.bookService.createBook({ title: 'First Defaults Book' });
-    const secondBook = app.locals.bookService.createBook({ title: 'Second Defaults Book' });
-    const firstPage = app.locals.noteService.createNote({ bookId: firstBook.id, title: 'First selected Page' });
-    const secondPage = app.locals.noteService.createNote({ bookId: firstBook.id, title: 'Second selected Page' });
+    const firstBook = shelfOf(app).createBook({ title: 'First Defaults Book' });
+    const secondBook = shelfOf(app).createBook({ title: 'Second Defaults Book' });
+    const firstPage = pagesOf(app).createNote({ bookId: firstBook.id, title: 'First selected Page' });
+    const secondPage = pagesOf(app).createNote({ bookId: firstBook.id, title: 'Second selected Page' });
 
     await agent.post(`/notes/books/${firstBook.id}/defaults`).type('form').send({
       _csrf: csrfToken,
@@ -219,13 +217,13 @@ describe('Book Page preview HTTP rendering', () => {
       selectedPageIds: [String(firstPage.id), String(secondPage.id)],
     }).expect(302).expect('Location', `/notes/books/${firstBook.id}?notice=book_detail_defaults_saved`);
 
-    expect(app.locals.pageDefaultsService.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'collapsed' });
-    expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(firstBook.id)).toEqual({
+    expect(pageDefaultsOf(db).resolvePageDefaults('bookDetail')).toEqual({ navigation: 'collapsed' });
+    expect(shelfOf(app).previewsOf(firstBook.id)).toEqual({
       mode: 'selected',
       randomCount: 12,
       selectedPageIds: [firstPage.id, secondPage.id],
     });
-    expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(secondBook.id)).toEqual({
+    expect(shelfOf(app).previewsOf(secondBook.id)).toEqual({
       mode: 'random',
       randomCount: 5,
       selectedPageIds: [],
@@ -233,8 +231,8 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('uses Random/5 by default, includes a single Book Page, and re-samples per request', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Book Random Model' });
-    const first = app.locals.noteService.createNote({ bookId: book.id, title: 'First Eligible' });
+    const book = shelfOf(app).createBook({ title: 'Book Random Model' });
+    const first = pagesOf(app).createNote({ bookId: book.id, title: 'First Eligible' });
     const capture = captureBookDetailLocals(app);
 
     try {
@@ -244,8 +242,8 @@ describe('Book Page preview HTTP rendering', () => {
       });
       expect(previewSection(singlePageResponse.text)).toContain(`href="/notes/${first.id}"`);
 
-      const second = app.locals.noteService.createNote({ bookId: book.id, title: 'Second Eligible' });
-      app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+      const second = pagesOf(app).createNote({ bookId: book.id, title: 'Second Eligible' });
+      shelfOf(app).setPreviews(book.id, {
         mode: 'random', randomCount: 1, selectedPageIds: [],
       });
       vi.spyOn(Math, 'random').mockReturnValueOnce(0).mockReturnValueOnce(0.99);
@@ -260,19 +258,20 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('builds the Book-detail model from its single contents and persisted-settings loads', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Book Model' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Nested Context' });
-    const direct = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Preview' });
-    const nested = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested Preview' });
-    app.locals.bookService.reorderBookContents(book.id, [
+    const book = shelfOf(app).createBook({ title: 'Book Model' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Nested Context' });
+    const direct = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Preview' });
+    const nested = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested Preview' });
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: direct.id },
       { type: 'chapter', id: chapter.id },
     ]);
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5, selectedPageIds: [nested.id, direct.id],
     });
-    const authoritativeContents = app.locals.bookService.listBookContents(book.id);
-    const contentsSpy = vi.spyOn(app.locals.bookService, 'listBookContents').mockReturnValue(authoritativeContents);
+    const authoritativeContents = shelfOf(app).listBookContents(book.id);
+    const contentsSpy = vi.spyOn(app.locals.bookService, 'getBookContents')
+      .mockResolvedValue({ book, contents: authoritativeContents, unplaced: 0 });
     const settingsSpy = vi.spyOn(app.locals.bookPagePreviewSettingsService, 'getBookPagePreviewSettings');
     const capture = captureBookDetailLocals(app);
 
@@ -298,15 +297,15 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('renders Markdown only after Random preview resolution', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Render After Resolution' });
+    const book = shelfOf(app).createBook({ title: 'Render After Resolution' });
     for (let index = 0; index < 4; index += 1) {
-      app.locals.noteService.createNote({
+      pagesOf(app).createNote({
         bookId: book.id,
         title: `Candidate ${index + 1}`,
         content: `Rendered body ${index + 1}`,
       });
     }
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'random', randomCount: 1, selectedPageIds: [],
     });
     const renderMarkdownPreview = vi.spyOn(app.locals.markdownRenderer, 'renderMarkdownPreview');
@@ -317,8 +316,8 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('renders sanitized Markdown previews while preserving heading, link, code, table, image, and empty behavior', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Markdown Preview Book' });
-    const rendered = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Markdown Preview Book' });
+    const rendered = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Rendered Page',
       content: [
@@ -335,7 +334,7 @@ describe('Book Page preview HTTP rendering', () => {
         '![remote image](https://example.com/image.png)',
       ].join('\n'),
     });
-    const codeTable = app.locals.noteService.createNote({
+    const codeTable = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Code and table',
       content: [
@@ -348,22 +347,22 @@ describe('Book Page preview HTTP rendering', () => {
         '```',
       ].join('\n'),
     });
-    const long = app.locals.noteService.createNote({
+    const long = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Long Page',
       content: `${'x'.repeat(481)} OMITTED-LONG-TAIL`,
     });
-    const differentHeading = app.locals.noteService.createNote({
+    const differentHeading = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Different Title',
       content: '# Retained heading\n\nBody.',
     });
-    const empty = app.locals.noteService.createNote({
+    const empty = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Empty Page',
       content: '   ',
     });
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5,
       selectedPageIds: [empty.id, differentHeading.id, rendered.id, codeTable.id, long.id],
     });
@@ -400,14 +399,14 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('distinguishes genuine empty content from a nonempty preview truncated before HTML can render', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Empty Preview States' });
-    const empty = app.locals.noteService.createNote({ bookId: book.id, title: 'Empty', content: ' \n\t ' });
-    const oversizedTable = app.locals.noteService.createNote({
+    const book = shelfOf(app).createBook({ title: 'Empty Preview States' });
+    const empty = pagesOf(app).createNote({ bookId: book.id, title: 'Empty', content: ' \n\t ' });
+    const oversizedTable = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Oversized Table',
       content: [`| ${'h'.repeat(481)} |`, '| --- |', '| body |'].join('\n'),
     });
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5, selectedPageIds: [empty.id, oversizedTable.id],
     });
 
@@ -432,9 +431,9 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('supplies persisted Book previews across every shared Book-detail shell', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Shared Shell' });
-    const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Eligible Page' });
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    const book = shelfOf(app).createBook({ title: 'Shared Shell' });
+    const page = pagesOf(app).createNote({ bookId: book.id, title: 'Eligible Page' });
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5, selectedPageIds: [page.id],
     });
     const capture = captureBookDetailLocals(app);
@@ -469,13 +468,13 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('renders Random/5 previews on Book detail with direct and Chapter Pages, but not on Page detail', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Random Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Random Chapter' });
-    const current = app.locals.noteService.createNote({ bookId: book.id, title: 'Book-owned Page' });
-    const direct = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Candidate' });
-    const nested = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested Candidate' });
+    const book = shelfOf(app).createBook({ title: 'Random Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Random Chapter' });
+    const current = pagesOf(app).createNote({ bookId: book.id, title: 'Book-owned Page' });
+    const direct = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Candidate' });
+    const nested = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested Candidate' });
     for (let index = 0; index < 2; index += 1) {
-      app.locals.noteService.createNote({ chapterId: chapter.id, title: `Extra ${index}` });
+      pagesOf(app).createNote({ chapterId: chapter.id, title: `Extra ${index}` });
     }
 
     const response = await agent.get(`/notes/books/${book.id}`).expect(200);
@@ -491,10 +490,10 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('re-samples Random membership on each Book-detail request', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Repeated Random Book' });
-    const first = app.locals.noteService.createNote({ bookId: book.id, title: 'First Random Candidate' });
-    const second = app.locals.noteService.createNote({ bookId: book.id, title: 'Second Random Candidate' });
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    const book = shelfOf(app).createBook({ title: 'Repeated Random Book' });
+    const first = pagesOf(app).createNote({ bookId: book.id, title: 'First Random Candidate' });
+    const second = pagesOf(app).createNote({ bookId: book.id, title: 'Second Random Candidate' });
+    shelfOf(app).setPreviews(book.id, {
       mode: 'random', randomCount: 1, selectedPageIds: [],
     });
     vi.spyOn(Math, 'random').mockReturnValueOnce(0).mockReturnValueOnce(0.99);
@@ -509,33 +508,34 @@ describe('Book Page preview HTTP rendering', () => {
   });
 
   it('renders Selected previews in Book order and keeps every Page-detail shell preview-free', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Selected Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Selected Chapter' });
+    const book = shelfOf(app).createBook({ title: 'Selected Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Selected Chapter' });
     const projectId = insertProject(db, 'Preview Project');
     const assetId = insertAsset(db, projectId, 'preview-asset.png');
-    const current = app.locals.noteService.createNote({
+    const current = pagesOf(app).createNote({
       bookId: book.id, title: 'Current Direct', content: 'Stored current body',
       projectIds: [projectId], assetIds: [assetId],
     });
-    const direct = app.locals.noteService.createNote({
+    const direct = pagesOf(app).createNote({
       bookId: book.id, title: 'A very long direct preview title that must wrap without widening the Page detail content column',
       content: '  Direct\n preview   excerpt  ',
     });
-    const nested = app.locals.noteService.createNote({
+    const nested = pagesOf(app).createNote({
       chapterId: chapter.id, title: 'Nested Preview', content: '',
     });
-    app.locals.bookService.reorderBookContents(book.id, [
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: current.id },
       { type: 'page', id: direct.id },
       { type: 'chapter', id: chapter.id },
     ]);
     db.prepare("UPDATE notes SET updated_at = '2026-09-07 10:11:12' WHERE id = ?").run(direct.id);
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5, selectedPageIds: [nested.id, current.id, direct.id],
     });
 
     const settingsSpy = vi.spyOn(app.locals.bookPagePreviewSettingsService, 'getBookPagePreviewSettings');
     const contentsSpy = vi.spyOn(app.locals.bookService, 'listBookContents');
+    const textsSpy = vi.spyOn(app.locals.bookService, 'getPageTexts');
     const bookResponse = await agent.get(`/notes/books/${book.id}`).expect(200);
     const previews = previewSection(bookResponse.text);
     expect(previews).toContain(`href="/notes/${current.id}"`);
@@ -556,6 +556,8 @@ describe('Book Page preview HTTP rendering', () => {
 
     settingsSpy.mockClear();
     contentsSpy.mockClear();
+    expect(textsSpy).toHaveBeenCalledTimes(1);
+    textsSpy.mockClear();
     const pageResponses = [
       await agent.get(`/notes/${current.id}`).expect(200),
       await agent.get(`/notes/${current.id}/edit`).expect(200),
@@ -572,20 +574,21 @@ describe('Book Page preview HTTP rendering', () => {
     }
 
     expect(settingsSpy).not.toHaveBeenCalled();
+    expect(textsSpy).not.toHaveBeenCalled();
     expect(contentsSpy).toHaveBeenCalledTimes(3);
     expect(contentsSpy).toHaveBeenCalledWith(book.id);
-    expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id).selectedPageIds)
+    expect(shelfOf(app).previewsOf(book.id).selectedPageIds)
       .toContain(current.id);
   });
 
   it('renders both Book-host empty states with Book-appropriate wording', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Empty State Book' });
+    const book = shelfOf(app).createBook({ title: 'Empty State Book' });
 
     const random = previewSection((await agent.get(`/notes/books/${book.id}`).expect(200)).text);
     expect(random).toContain('No Pages to preview.');
     expect(random).not.toContain('No other Pages');
 
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5, selectedPageIds: [],
     });
     const selected = previewSection((await agent.get(`/notes/books/${book.id}`).expect(200)).text);

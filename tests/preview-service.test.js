@@ -5,7 +5,7 @@ import path from 'node:path';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import {
@@ -18,7 +18,7 @@ import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { inspectSourceAnimation } from '../src/services/source-animation.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
-import { createGeneratedImageRebuildService } from '../src/services/generated-image-rebuild-service.js';
+import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
 import {
@@ -1000,7 +1000,7 @@ describe('project image policy derivatives', () => {
       modifiedAt: fs.statSync(filePath).mtime.toISOString(),
     });
     const imageSettings = createProjectImageSettingsService({
-      appMetaRepository: settings(),
+      settings: settings(),
       sourceAnimationService: createSourceAnimationService({
         assetRepository: h.assetRepo,
         projectRepository: h.projectRepo,
@@ -1109,12 +1109,12 @@ describe('project image policy derivatives', () => {
     const result = await service.getPreview(project.id, asset.id);
     const repaired = h.assetRepo.findById(asset.id);
     const fingerprint = projectImagePolicyFingerprint(
-      createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy(), repaired);
+      createProjectImageSettingsService({ settings: settings() }).getPolicy(), repaired);
     expect(attempts).toBe(2);
     expect(repaired).toMatchObject({ source_animated: after, size_bytes: bytes.length,
       modified_at: fs.statSync(filePath).mtime.toISOString(), updated_at: updatedAt });
-    expect(h.assetRepo.reconcileSourceAnimation(asset,
-      { size: asset.size_bytes, mtime: asset.modified_at }, before)).toBeUndefined();
+    expect(h.assetRepo.reconcileSource(asset,
+      { size: asset.size_bytes, mtime: asset.modified_at, animated: before })).toBeUndefined();
     expect(h.assetRepo.findById(asset.id).source_animated).toBe(after);
     expect(result.revision).toBe(buildAssetRevisionToken(repaired, fingerprint));
     expect(readCurrentPointer(h.previewRoot, project.id, asset.id).pointer.revision)
@@ -1362,7 +1362,7 @@ describe('project image policy derivatives', () => {
       const { project, absPath, asset } = await source(name, bytes);
       expect(inspectSourceAnimation(path.join(absPath, name), name.split('.').pop()))
         .toBe(/\.(gif|webp)$/.test(name) ? animated : null);
-      const firstPolicy = createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+      const firstPolicy = createProjectImageSettingsService({ settings: settings() }).getPolicy();
       const firstFingerprint = projectImagePolicyFingerprint(firstPolicy, asset);
       const firstRendered = buildAssetPreviewModel(asset, projectImagePresentationPolicy(firstPolicy));
       const first = await h.service.getThumbnail(project.id, asset.id);
@@ -1370,7 +1370,7 @@ describe('project image policy derivatives', () => {
       expect(readMetaFile(publishedFile(h, project.id, asset.id, META_FILENAME)).meta.policyFingerprint)
         .toBe(firstFingerprint);
       set('images.preview.webp_quality', 71);
-      const nextPolicy = createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+      const nextPolicy = createProjectImageSettingsService({ settings: settings() }).getPolicy();
       const nextFingerprint = projectImagePolicyFingerprint(nextPolicy, asset);
       const nextRendered = buildAssetPreviewModel(asset, projectImagePresentationPolicy(nextPolicy));
       const next = await h.service.getThumbnail(project.id, asset.id);
@@ -1506,7 +1506,7 @@ describe('project image policy derivatives', () => {
     const { project, asset } = await source('fallback.png', await makePng(900, 700));
     const first = await h.service.getThumbnail(project.id, asset.id);
     set('images.thumbnail.format', 'png');
-    const target = createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+    const target = createProjectImageSettingsService({ settings: settings() }).getPolicy();
     const gate = makeGate();
     let entered;
     const started = new Promise((resolve) => { entered = resolve; });
@@ -1536,7 +1536,7 @@ describe('project image policy derivatives', () => {
     const { project, asset } = await source('force.png', await makePng(900, 700));
     await h.service.getThumbnail(project.id, asset.id);
     const prior = readCurrentPointer(h.previewRoot, project.id, asset.id).pointer;
-    const target = createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+    const target = createProjectImageSettingsService({ settings: settings() }).getPolicy();
     const result = await h.service.ensureTargetGeneration(project.id, asset.id, target,
       () => true, { force: true });
     const current = readCurrentPointer(h.previewRoot, project.id, asset.id).pointer;
@@ -1649,7 +1649,7 @@ describe('project image policy derivatives', () => {
     const { project, asset } = await source('obsolete.png', await makePng(900, 700));
     const first = await h.service.getThumbnail(project.id, asset.id);
     set('images.thumbnail.format', 'png');
-    const target = createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+    const target = createProjectImageSettingsService({ settings: settings() }).getPolicy();
     let authoritative = true;
     const worker = makeHookedService(h, { beforePointerWrite: () => { authoritative = false; } });
     await expect(worker.ensureTargetGeneration(project.id, asset.id, target,
@@ -1695,7 +1695,7 @@ describe('project image policy derivatives', () => {
   });
 
   it('scopes rebuilds to effective output for raster, animation, and Krita', () => {
-    const base = createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+    const base = createProjectImageSettingsService({ settings: settings() }).getPolicy();
     const png = { ...base, thumbnail: { ...base.thumbnail, format: 'png' },
       preview: { ...base.preview, format: 'png' } };
     const hiddenQuality = { ...png, thumbnail: { ...png.thumbnail, webpQuality: 10 },
@@ -1721,7 +1721,7 @@ describe('project image policy derivatives', () => {
   });
 
   describe('selective derivative reuse', () => {
-    const targetPolicy = () => createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+    const targetPolicy = () => createProjectImageSettingsService({ settings: settings() }).getPolicy();
 
     function tracked(hooks = {}) {
       const staged = [];
@@ -2047,7 +2047,7 @@ describe('project image policy derivatives', () => {
   });
 
   describe('shared processing admission', () => {
-    const targetPolicy = () => createProjectImageSettingsService({ appMetaRepository: settings() }).getPolicy();
+    const targetPolicy = () => createProjectImageSettingsService({ settings: settings() }).getPolicy();
 
     // Wraps a real shared pool so tests can observe admissions and occupy
     // its slots directly; the preview service only ever sees `service`.
@@ -2732,9 +2732,9 @@ describe('project image policy derivatives', () => {
         assets.push(fixture);
       }
       const pool = admissionPool(1);
-      const imageSettings = createProjectImageSettingsService({ appMetaRepository: settings() });
+      const imageSettings = createProjectImageSettingsService({ settings: settings() });
       const repository = createGeneratedImageRebuildRepository(h.db, settings());
-      const rebuild = createGeneratedImageRebuildService({
+      const rebuild = createQueuedRebuildService({
         repository, imageSettings, previewService: admittedService(pool),
         maintenanceState: { active: false },
         managedUploadTracker: { begin: () => ({ complete() {} }) },
@@ -2764,8 +2764,8 @@ describe('project image policy derivatives', () => {
         if (gated === 2) allGated.release();
         return gate.promise;
       } });
-      const imageSettings = createProjectImageSettingsService({ appMetaRepository: settings() });
-      const rebuild = createGeneratedImageRebuildService({
+      const imageSettings = createProjectImageSettingsService({ settings: settings() });
+      const rebuild = createQueuedRebuildService({
         repository: createGeneratedImageRebuildRepository(h.db, settings()),
         imageSettings, previewService: service,
         maintenanceState: { active: false },
@@ -4356,7 +4356,7 @@ describe('preview-service concurrent generation', () => {
     });
     const revC = buildAssetRevisionToken(h.assetRepo.findById(asset.id),
       projectImagePolicyFingerprint(createProjectImageSettingsService({
-        appMetaRepository: createAppMetaRepository(h.db),
+        settings: createAppMetaRepository(h.db),
       }).getPolicy()));
     expect(revC).not.toBe(revA);
 
@@ -4770,7 +4770,7 @@ describe('preview-service generated-image publication journal', () => {
 
   const repo = () => createGeneratedImagePublicationRepository(h.db);
   const targetPolicy = () => createProjectImageSettingsService({
-    appMetaRepository: createAppMetaRepository(h.db),
+    settings: createAppMetaRepository(h.db),
   }).getPolicy();
 
   function journaledService(repository, hooks) {
@@ -5174,7 +5174,7 @@ describe('preview-service explicit optimized revision continuity', () => {
     const { project, absPath } = h.createProject('Optimized continuity');
     const file = writeProjectFile(absPath, 'art.png', await makePng(64, 64));
     const asset = h.indexAsset(project, 'art.png');
-    const settings = createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(h.db) });
+    const settings = createProjectImageSettingsService({ settings: createAppMetaRepository(h.db) });
     const model = buildAssetPreviewModel(asset, settings.getPresentationPolicy());
     return { project, asset, file, sources: model.imageSources };
   }

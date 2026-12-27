@@ -30,9 +30,6 @@ export function createManagedAssetRepository(db) {
     RETURNING ${COLUMNS}
   `);
   const findStmt = db.prepare(`SELECT ${COLUMNS} FROM managed_assets WHERE id = ?`);
-  const referencedStmt = db.prepare(`
-    SELECT 1 FROM book_primary_images WHERE managed_asset_id = ? LIMIT 1
-  `);
   const rollbackStmt = db.prepare(`
     DELETE FROM managed_assets
     WHERE ${COLUMNS.split(', ').map((column) => `${column} = @${column}`).join(' AND ')}
@@ -70,10 +67,6 @@ export function createManagedAssetRepository(db) {
     },
     findById(id) {
       return findStmt.get(id);
-    },
-    /** Single-record metadata reads are bounded; no library listing API. */
-    isReferenced(id) {
-      return referencedStmt.get(id) !== undefined;
     },
   };
 }

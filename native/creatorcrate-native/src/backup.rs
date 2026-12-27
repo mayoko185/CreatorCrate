@@ -1,10 +1,11 @@
 //! Native managed application database Backup (DBF-L4-WP3; L4-WP3-D01): the
 //! permanent owner of the application database snapshots in the managed
 //! Backup directory (`APP_DATA_ROOT/backups`), their creation, validation,
-//! listing, deletion, retention and publication. Creation and deletion are
-//! one gated continuation job kind, [`KIND`], whose typed specification
-//! names the operation; listing and validation are records-only reads of the
-//! session's read service ([`READS`]).
+//! listing, deletion, retention and publication. Creation, deletion and
+//! explicit verification ([`verification`]) are one gated continuation job
+//! kind, [`KIND`], whose typed specification names the operation; listing and
+//! inspection are records-only reads of the session's read service
+//! ([`READS`]).
 //!
 //! **Snapshot.** A creation opens its own source connection to the live
 //! database and its own destination connection to a new file in a private
@@ -22,8 +23,8 @@
 //!
 //! **Publication.** The completed destination is closed, reopened once to
 //! convert it to a standalone rollback-journal (DELETE) file, its owned
-//! sidecars are removed, and it is validated exactly as a listed Backup is
-//! ([`check`]): first it waits, holding no worker, for its staged validation
+//! sidecars are removed, and it is validated completely, as an explicit
+//! verification and a Restore do ([`check`]): first it waits, holding no worker, for its staged validation
 //! eligibility ([`eligibility`], L4-WP3-D03), so concurrent validations
 //! never occupy every execution slot, and gives that back once the check has
 //! ended. It is also checked to carry the source snapshot's creation
@@ -51,39 +52,49 @@
 //! after a keyset cursor, with the counts of the Backups on either side, so
 //! nothing is silently truncated, every Backup stays reachable, and a page
 //! holds at most one entry more than its limit however many Backups exist
-//! (L4-WP3-D04). Validity is one Backup per read ([`check`]), so a read never
-//! holds a read thread for more than one Backup's validation, and carries
-//! that Backup's listing metadata, so one selected Backup is found without
-//! listing any other. A deletion removes exactly the selected managed file
-//! after the same checks.
+//! (L4-WP3-D04). The same one pass counts every Backup by what is known of
+//! its validity. One selected Backup is inspected without listing any other. A
+//! deletion removes exactly the selected managed file after the same checks.
+//!
+//! **Validity.** Only a complete validation ([`check`]) establishes whether a
+//! Backup is valid, and its cost grows with the Backup, so no read performs
+//! one: listing and inspecting open no Backup and report what the session's
+//! observations hold ([`observation`]), a Backup nobody verified in this
+//! session, or that changed since, being `unverified`. A verification runs
+//! only where a client asks for it. What was observed says nothing about
+//! corruption since then, and nothing that must not act on a corrupted Backup
+//! consults it: a Restore always validates its own copy completely.
 //!
 //! **Coordination.** Only actual name conflicts are coordinated: every
 //! publication rename and every deletion or pruning unlink, each a single
 //! short call, is made under the authority's one name lock, so no deletion
 //! can remove a name a concurrent publication has just taken. Nothing is held
-//! across a snapshot, a validation or a wait, so creations, listings and
-//! deletions run concurrently.
+//! across a snapshot, a validation or a wait, so creations, listings,
+//! verifications and deletions run concurrently.
 //!
 //! **Lifecycle.** Every connection this job opens is owned by its
 //! continuation and closed when its operation ends; a stop or the session's
 //! retirement ends a creation at its next step, closing both connections and
 //! removing its staging directory before the job ends, so the engine's
 //! retirement settles it like any other continuation. A stop never interrupts
-//! a publication rename or a deletion already begun. A read opens only the
-//! one Backup it validates, read-only and immutable, and closes it before it
-//! answers; the read service's retirement waits for the read being served,
-//! as for every read, within the session's one retirement deadline.
+//! a publication rename or a deletion already begun. A read opens nothing but
+//! the managed directory; the read service's retirement waits for the read
+//! being served, as for every read, within the session's one retirement
+//! deadline.
 //!
 //! **Accounting.** The job's structure capacity ([`Backing::structure_bytes`])
 //! covers what its continuation, outcome, names and paths hold at their
 //! largest. A read holds the read service's own reservation of one read and
-//! its maximal result, which bounds its page. The SQLite connections' own
+//! its maximal result, which bounds its page. The observations hold a standing
+//! reservation of their one fixed allocation. The SQLite connections' own
 //! memory (page caches) follows the provisional SQLite accounting of every
 //! native connection; concurrent Backup jobs are bounded by the engine's
 //! continuation capacity and reads by the read capacity.
 
+mod observation;
 #[cfg(test)]
 mod tests;
+mod verification;
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -101,11 +112,12 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension as _, ffi};
 use serde_json::{Value, json};
 
 use crate::jobs::{
-    Class, Completion, Continuation, Declared, Execution, Identity, Need, Next, Reservation, Resource, Retained, SpecificationAuthority, Wait,
+    Bound, Class, Completion, Continuation, Declared, Execution, Identity, Need, Next, Reservation, Resource, Retained, SpecificationAuthority, Wait,
 };
 use crate::persistence::StopSignal;
 use crate::recovery::job::Composition;
 use crate::specification::json::{self as spec, Node};
+use observation::{FileIdentity, ObservationTable, Observed, Status, errors_of};
 
 /// The job kind, and the key of its retained result's summary.
 pub const KIND: &str = "database_backup";
@@ -164,13 +176,15 @@ const fn allocated(bytes: usize) -> u64 {
 
 /// The managed Backup authority the connected composition grants
 /// ([`Composition::with_backups`]): the managed directory, the live database
-/// it protects and the retention it applies, and the one lock of name
-/// mutations.
+/// it protects and the retention it applies, the one lock of name mutations,
+/// and the session's observations of the Backups' validity.
 pub struct Managed {
     directory: PathBuf,
     database: PathBuf,
     retention: u64,
     names: Mutex<()>,
+    /// Taken after `names` where both are, and never held across I/O.
+    observations: Mutex<Option<Box<ObservationTable>>>,
     #[cfg(test)]
     pub(crate) hold: Hold,
 }
@@ -201,6 +215,10 @@ pub(crate) struct Hold {
     pub(crate) staged: Mutex<Option<Box<dyn FnOnce(&Path) + Send>>>,
     /// The most entries a listing page held at once.
     pub(crate) listing_peak: std::sync::atomic::AtomicUsize,
+    /// Explicit verifications that began to wait for their eligibility.
+    pub(crate) verifications_waited: std::sync::atomic::AtomicUsize,
+    /// The name of a Backup whose storage establishes no identity.
+    pub(crate) unidentified: Mutex<Option<String>>,
 }
 
 #[cfg(test)]
@@ -236,6 +254,7 @@ impl Managed {
             database: database.to_owned(),
             retention,
             names: Mutex::new(()),
+            observations: Mutex::new(None),
             #[cfg(test)]
             hold: Hold::default(),
         }
@@ -482,8 +501,7 @@ pub fn validate(path: &Path) -> Validity {
 /// older history is supported; a newer one is refused). Opening is never
 /// taken as validity, and nothing is initialized, migrated or repaired.
 ///
-/// `stop` (the read service's retirement, or a creation's job stop) is
-/// observed before the file is opened and, through SQLite's progress
+/// `stop` (its job's stop) is observed before the file is opened and, through SQLite's progress
 /// handler on its connection, while its statements run: SQLite's own
 /// interruption then ends the check as [`Validation::Interrupted`], never as
 /// an error of the file. Its connection is closed before this returns.
@@ -791,9 +809,10 @@ fn text(node: Option<Node<'_>>, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("\"{name}\" must be a string"))
 }
 
-/// One operation of a Backup job, validated from its specification. Both
-/// change the managed directory, so both are CSRF-protected jobs; listing
-/// and validation are reads ([`READS`]).
+/// One operation of a Backup job that changes the managed directory,
+/// validated from its specification. Every operation of the kind, an explicit
+/// verification ([`verification`]) included, is a CSRF-protected job; listing
+/// and inspection are reads ([`READS`]).
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
     Create,
@@ -902,6 +921,9 @@ impl BackupOutcome {
 
 /// The job's retained result as the job reply reports it, under [`KIND`].
 pub fn summary(retained: &Retained) -> Option<Value> {
+    if let Some(verified) = retained.0.downcast_ref::<verification::VerifyOutcome>() {
+        return Some(verified.summary());
+    }
     let outcome = retained.0.downcast_ref::<BackupOutcome>()?;
     let mut summary = json!({
         "operation": outcome.operation,
@@ -938,6 +960,7 @@ pub fn summary(retained: &Retained) -> Option<Value> {
 struct Found {
     key: Key,
     size_bytes: u64,
+    identity: Option<FileIdentity>,
 }
 
 /// A bounded pass over the managed directory, resumable between steps.
@@ -984,6 +1007,7 @@ impl Scan {
             let more = found(Found {
                 key: Key { modified_ms: modified_ms(&metadata), name: name.to_owned() },
                 size_bytes: metadata.len(),
+                identity: managed.identity_of(name, &metadata),
             });
             if !more {
                 break;
@@ -995,7 +1019,8 @@ impl Scan {
 
 /// Removes the managed entry `name` if it is still the regular, non-link,
 /// non-live file it was: under the name lock, so no concurrent publication
-/// can have taken the name since. `Ok(None)` if it was already gone.
+/// can have taken the name since. `Ok(None)` if it was already gone. What was
+/// known of its validity is forgotten unless it is certainly still there.
 fn remove(managed: &Managed, name: &str) -> Result<Option<()>, Removal> {
     let path = managed.directory.join(name);
     let _names = managed.lock();
@@ -1005,7 +1030,10 @@ fn remove(managed: &Managed, name: &str) -> Result<Option<()>, Removal> {
     }
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            managed.forget(name);
+            return Ok(None);
+        }
         Err(e) => return Err(Removal::Failed(e.to_string())),
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -1015,12 +1043,17 @@ fn remove(managed: &Managed, name: &str) -> Result<Option<()>, Removal> {
         return Err(Removal::Refused("active_database"));
     }
     match fs::remove_file(&path) {
-        Ok(()) => Ok(Some(())),
+        Ok(()) => {
+            managed.forget(name);
+            Ok(Some(()))
+        }
         Err(e) => match fs::symlink_metadata(&path) {
             // Still there: certainly not removed.
             Ok(_) => Err(Removal::Failed(e.to_string())),
-            Err(gone) if gone.kind() == io::ErrorKind::NotFound => Err(Removal::Uncertain(e.to_string())),
-            Err(_) => Err(Removal::Uncertain(e.to_string())),
+            Err(_) => {
+                managed.forget(name);
+                Err(Removal::Uncertain(e.to_string()))
+            }
         },
     }
 }
@@ -1032,8 +1065,8 @@ enum Removal {
     Uncertain(String),
 }
 
-/// The wait of a copied snapshot for its staged validation eligibility
-/// (L4-WP3-D03): one unit of the engine's staged validations, whose capacity
+/// The wait of a copied snapshot, or of an explicit verification, for its
+/// staged validation eligibility (L4-WP3-D03): one unit of the engine's staged validations, whose capacity
 /// leaves at least one execution slot to other work. The wait holds no
 /// worker; a stop or the session's retirement ends it like any ordinary
 /// capacity wait, and the snapshot is then discarded unpublished.
@@ -1133,12 +1166,12 @@ impl Backing {
         matches!(&self.state, State::Creating(creating) if matches!(**creating, Creating::Copied { .. }))
     }
 
-    fn start(mut self: Box<Self>, specification: crate::jobs::Specification) -> Next {
+    fn start(mut self: Box<Self>, execution: &Execution<'_>, specification: crate::jobs::Specification) -> Next {
         if self.grant != GRANT {
             return Next::Done(Err(bounded(format_args!("a Backup job is granted only {GRANT:?}"))));
         }
         // A creation binding authorizes only a keyed creation, never this.
-        if matches!(specification.admission, SpecificationAuthority::Authorized { creation: Some(_) }) {
+        if matches!(specification.admission, SpecificationAuthority::Authorized(Bound::Creation(_))) {
             return Next::Done(Err("a creation authority binds only a keyed creation".to_owned()));
         }
         // A Restore operation is the Restore owner's (`crate::restore`),
@@ -1155,6 +1188,15 @@ impl Backing {
         // unconfirmed admits Backup jobs only for that settlement.
         if self.composition.restoration().is_some_and(|authority| authority.excluding()) {
             return Next::Done(Err("the application database is being replaced or adopted; no Backup runs until its Restore settles".to_owned()));
+        }
+        if let Some(verify) = verification::parse(&specification.bytes) {
+            let filename = match verify {
+                Ok(filename) => filename,
+                Err(error) => return Next::Done(Err(bounded(error))),
+            };
+            let crate::jobs::Specification { reservation, bytes, .. } = specification;
+            drop(bytes);
+            return verification::Verifying::begin(&self.composition, execution, filename, reservation);
         }
         let request = match Request::parse(&specification.bytes) {
             Ok(request) => request,
@@ -1554,11 +1596,11 @@ impl Backing {
 }
 
 /// The records-only reads of the managed Backups, served by the session's
-/// read service: a listing page (`backup_list`) and one Backup's validity
-/// (`backup_validate`). They change nothing, so they are request-bound
-/// reads without CSRF, as the Settings pages that show them are `GET`
-/// pages; creation and deletion stay CSRF-protected jobs.
-pub const READS: [&str; 2] = ["backup_list", "backup_validate"];
+/// read service: a listing page (`backup_list`) and one Backup
+/// (`backup_inspect`). They change nothing and open no Backup, so they are
+/// request-bound reads without CSRF, as the Settings pages that show them are
+/// `GET` pages; creation, deletion and verification are CSRF-protected jobs.
+pub const READS: [&str; 2] = ["backup_list", "backup_inspect"];
 
 /// The error code of a read that could not inspect the managed directory.
 pub const READ_FAILED: &str = "backup_unavailable";
@@ -1568,30 +1610,32 @@ pub const READ_FAILED: &str = "backup_unavailable";
 /// `backup_list` (`{ "limit": 1..=PAGE_LIMIT, "after"?: null | { "name",
 /// "modified_ms" }, "before"?: null | { "name", "modified_ms" } }`, at most
 /// one cursor) answers `{ "type": "backup_list", "entries": [{ "filename",
-/// "created_at", "modified_ms", "size_bytes" }], "total", "newer", "older",
-/// "next", "previous" }`: at most `limit` managed Backups, newest first,
-/// the newest older than `after`, the oldest newer than `before`, or the
-/// newest of all; `total` every managed Backup enumerated, `newer` and
-/// `older` those newer and older than the page (for an empty page, those on
+/// "created_at", "modified_ms", "size_bytes", "verification": { "status",
+/// "completed_at" } }], "total", "newer", "older", "next", "previous",
+/// "verification_counts": { "verified", "failed", "unverified",
+/// "unavailable", "verifying" } }`: at most `limit` managed Backups, newest
+/// first, the newest older than `after`, the oldest newer than `before`, or
+/// the newest of all; `total` every managed Backup enumerated, the counts
+/// those of each status, adding up to it, `newer` and `older` those newer and older than the page (for an empty page, those on
 /// either side of its cursor), `next` the `after` cursor of the older page
 /// and `previous` the `before` cursor of the newer page, each null when
 /// nothing lies that way. One page enumerates the whole directory holding at
 /// most `limit + 1` entries, so nothing is silently truncated and nothing
 /// accumulates with the number of Backups.
 ///
-/// `backup_validate` (`{ "filename" }`) answers `{ "type":
-/// "backup_validate", "filename", "state", "errors", "entry" }`, `state`
-/// being `valid`, `invalid` (with [`check`]'s errors) or `absent`: not a
-/// managed Backup any more, or the live database, which is never opened as
-/// one; `entry` the listing metadata of a Backup a listing presents, else
-/// null.
+/// `backup_inspect` (`{ "filename" }`) answers `{ "type":
+/// "backup_inspect", "filename", "entry", "verification" }`: `entry` the
+/// listing metadata of the Backup and `verification` its `status`,
+/// `completed_at` and [`check`]'s `errors` when it `failed`, or both null
+/// when a listing does not present it: not a managed Backup any more, or the
+/// live database. Nothing is opened or listed for it.
 ///
 /// Both run on the read service as Backup reads
 /// ([`crate::reads::Reads::submit_backup`]): no connection or read
 /// transaction of the application database is opened or held for them.
-/// The service's retirement interrupts either while it runs, and it is then
-/// answered as unserved (`read_unavailable`), never as a partial listing or
-/// an invalid Backup.
+/// The service's retirement interrupts a listing between its steps, and it is
+/// then answered as unserved (`read_unavailable`), never as a partial listing
+/// or with partial counts.
 pub fn read(managed: Arc<Managed>, kind: &str, object: &serde_json::Map<String, Value>) -> Result<crate::reads::BackupRead, (&'static str, String)> {
     let malformed = |message: String| ("malformed_message", message);
     match kind {
@@ -1633,22 +1677,15 @@ pub fn read(managed: Arc<Managed>, kind: &str, object: &serde_json::Map<String, 
                 })
             }))
         }
-        "backup_validate" => {
+        "backup_inspect" => {
             let filename = object
                 .get("filename")
                 .and_then(Value::as_str)
                 .filter(|name| is_managed(name))
-                .ok_or_else(|| malformed("\"backup_validate\" requires a managed Backup \"filename\"".to_owned()))?
+                .ok_or_else(|| malformed("\"backup_inspect\" requires a managed Backup \"filename\"".to_owned()))?
                 .to_owned();
-            Ok(Box::new(move |serving| {
-                let (answer, closed) = validity_of(&managed, &filename, &serving.retirement());
-                if !closed {
-                    serving.close_failed();
-                }
-                answer.map_err(|unserved| match unserved {
-                    Unserved::Failed(e) => (READ_FAILED, bounded(format_args!("the Backup cannot be inspected: {e}"))),
-                    Unserved::Interrupted => unserved_answer(),
-                })
+            Ok(Box::new(move |_| {
+                inspect(&managed, &filename).map_err(|e| (READ_FAILED, bounded(format_args!("the Backup cannot be inspected: {e}"))))
             }))
         }
         other => Err(("unsupported_message", format!("unsupported message type {:?}", crate::specification::shown(other)))),
@@ -1679,6 +1716,7 @@ fn unserved_answer() -> (&'static str, String) {
 struct Listed {
     key: Key,
     size_bytes: u64,
+    observed: Observed,
 }
 
 /// Where a listing page lies (L4-WP3-D04): the newest entries strictly older
@@ -1690,7 +1728,7 @@ enum Cursor {
     Before(Key),
 }
 
-/// The listing metadata of a managed entry, as a page and a validity answer
+/// The listing metadata of a managed entry, as a page and an inspection
 /// present it.
 fn entry_json(key: &Key, size_bytes: u64) -> Value {
     json!({
@@ -1701,6 +1739,15 @@ fn entry_json(key: &Key, size_bytes: u64) -> Value {
     })
 }
 
+/// What is known of a managed entry's validity, as a page presents it: a page
+/// has no room for the messages of a failed one, which its inspection has.
+fn observed_json(observed: Observed) -> Value {
+    json!({
+        "status": observed.status.name(),
+        "completed_at": observed.completed_at_ms.and_then(crate::authentication::service::iso_timestamp),
+    })
+}
+
 fn cursor_json(key: &Key) -> Value {
     json!({ "name": key.name, "modified_ms": key.modified_ms })
 }
@@ -1708,6 +1755,7 @@ fn cursor_json(key: &Key) -> Value {
 /// One page of the managed listing at `cursor`, newest first, with the
 /// counts of managed entries newer and older than the page, so every entry
 /// stays reachable from any page and an empty page still tells what exists.
+/// Every entry is counted by what is known of its validity in the same pass.
 /// The scan holds at most `limit + 1` entries and a few counters, however
 /// many Backups the directory holds. `stop` is observed before the scan and
 /// between its steps of [`ENTRIES_PER_STEP`] entries; once observed, nothing
@@ -1721,6 +1769,7 @@ fn list_page(managed: &Managed, cursor: Option<&Cursor>, limit: usize, stop: &St
     // `beyond`: entries on the cursor's own side (the cursor entry itself
     // included); `left`: candidates the page left out on its far side.
     let (mut total, mut beyond, mut left) = (0u64, 0u64, 0u64);
+    let mut counts = [0u64; Status::ALL.len()];
     #[cfg(test)]
     let mut step = 0;
     loop {
@@ -1734,6 +1783,10 @@ fn list_page(managed: &Managed, cursor: Option<&Cursor>, limit: usize, stop: &St
         }
         let finished = scan.next(managed, ENTRIES_PER_STEP, |found| {
             total += 1;
+            let observed = managed.observed(&found.key.name, found.identity, false);
+            for (status, count) in Status::ALL.iter().zip(counts.iter_mut()) {
+                *count += u64::from(*status == observed.status);
+            }
             let candidate = match cursor {
                 None => true,
                 Some(Cursor::After(after)) => found.key < *after,
@@ -1747,7 +1800,7 @@ fn list_page(managed: &Managed, cursor: Option<&Cursor>, limit: usize, stop: &St
             // cursor is left out: the oldest after a newer cursor (or none),
             // the newest before an older one.
             let at = page.partition_point(|listed| listed.key > found.key);
-            page.insert(at, Listed { key: found.key, size_bytes: found.size_bytes });
+            page.insert(at, Listed { key: found.key, size_bytes: found.size_bytes, observed });
             #[cfg(test)]
             managed.hold.listing_peak.fetch_max(page.len(), std::sync::atomic::Ordering::SeqCst);
             if page.len() > limit {
@@ -1769,7 +1822,16 @@ fn list_page(managed: &Managed, cursor: Option<&Cursor>, limit: usize, stop: &St
     };
     let next = if older > 0 { page.last().map(|listed| cursor_json(&listed.key)) } else { None };
     let previous = if newer > 0 { page.first().map(|listed| cursor_json(&listed.key)) } else { None };
-    let entries: Vec<Value> = page.iter().map(|listed| entry_json(&listed.key, listed.size_bytes)).collect();
+    let entries: Vec<Value> = page
+        .iter()
+        .map(|listed| {
+            let mut entry = entry_json(&listed.key, listed.size_bytes);
+            entry["verification"] = observed_json(listed.observed);
+            entry
+        })
+        .collect();
+    let counts: serde_json::Map<String, Value> =
+        Status::ALL.iter().zip(counts).map(|(status, count)| (status.name().to_owned(), count.into())).collect();
     Ok(json!({
         "type": "backup_list",
         "entries": entries,
@@ -1778,46 +1840,33 @@ fn list_page(managed: &Managed, cursor: Option<&Cursor>, limit: usize, stop: &St
         "older": older,
         "next": next,
         "previous": previous,
+        "verification_counts": counts,
     }))
 }
 
-/// The validity of the managed Backup `name`, its check observing `stop`,
-/// and whether the check's connection, if any, closed without failure. The
-/// answer's `entry` is the Backup's listing metadata when it is an entry a
-/// listing presents (a regular file, not a symbolic link, not the live
-/// database), else null: one selected Backup is found without listing any
-/// other (L4-WP3-D04).
-fn validity_of(managed: &Managed, name: &str, stop: &StopSignal) -> (Result<Value, Unserved>, bool) {
-    let answer = |state: &str, errors: &[&str], entry: Value| {
-        json!({ "type": "backup_validate", "filename": name, "state": state, "errors": errors, "entry": entry })
+/// The managed Backup `name` with what is known of its validity: its metadata
+/// is read once, nothing is opened and no other Backup is looked at
+/// (L4-WP3-D04). Only an entry a listing presents is one (a regular file, not
+/// a symbolic link, not the live database).
+fn inspect(managed: &Managed, name: &str) -> io::Result<Value> {
+    let answer = |entry: Value, verification: Value| {
+        json!({ "type": "backup_inspect", "filename": name, "entry": entry, "verification": verification })
     };
-    match managed.ready(false) {
-        Ok(true) => {}
-        Ok(false) => return (Ok(answer("absent", &[], Value::Null)), true),
-        Err(e) => return (Err(Unserved::Failed(e)), true),
+    if !managed.ready(false)? {
+        return Ok(answer(Value::Null, Value::Null));
     }
-    let path = managed.directory.join(name);
-    let entry = match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Ok(answer("absent", &[], Value::Null)), true),
-        Err(e) => return (Err(Unserved::Failed(e)), true),
-        // The live database is never opened as a Backup (an immutable open
-        // of a database being written reads it inconsistently).
-        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() && managed.live().is(&metadata) => {
-            return (Ok(answer("absent", &[], Value::Null)), true);
-        }
-        Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_file() => {
-            entry_json(&Key { modified_ms: modified_ms(&metadata), name: name.to_owned() }, metadata.len())
-        }
-        Ok(_) => Value::Null,
+    let metadata = match fs::symlink_metadata(managed.directory.join(name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(answer(Value::Null, Value::Null)),
+        metadata => metadata?,
     };
-    let Validated { validation, closed } = check(&path, stop);
-    let answered = match validation {
-        Validation::Interrupted => Err(Unserved::Interrupted),
-        Validation::Checked(validity) if validity.errors == [message::MISSING] => Ok(answer("absent", &[], Value::Null)),
-        Validation::Checked(validity) if validity.valid() => Ok(answer("valid", &[], entry)),
-        Validation::Checked(validity) => Ok(answer("invalid", &validity.errors, entry)),
-    };
-    (answered, closed)
+    if metadata.file_type().is_symlink() || !metadata.is_file() || managed.is_live(&metadata) {
+        return Ok(answer(Value::Null, Value::Null));
+    }
+    let observed = managed.observed(name, managed.identity_of(name, &metadata), true);
+    let mut verification = observed_json(observed);
+    verification["errors"] = json!(errors_of(observed.error_bits));
+    let key = Key { modified_ms: modified_ms(&metadata), name: name.to_owned() };
+    Ok(answer(entry_json(&key, metadata.len()), verification))
 }
 
 /// Creates a fresh private staging directory in the managed directory.
@@ -1940,6 +1989,9 @@ fn publish_at(managed: &Managed, staging: &Path, ms: i64) -> Published {
             }
         }
     }
+    if let Some((name, _)) = &published {
+        managed.forget(name);
+    }
     drop(names);
     let Some((name, target)) = published else {
         return Published::Failed(format!("no free managed name after {MAX_SUFFIXES} numeric suffixes"));
@@ -1998,7 +2050,7 @@ impl Continuation for Backing {
 
     fn resume(mut self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
         match completion {
-            Completion::Authorized(specification) => self.start(specification),
+            Completion::Authorized(specification) => self.start(execution, specification),
             Completion::Reserved(reservation) if self.awaits_validation() => self.validate_staged(execution, reservation),
             Completion::Reserved(reservation) => self.reserved(execution, reservation),
             Completion::Resumed => {

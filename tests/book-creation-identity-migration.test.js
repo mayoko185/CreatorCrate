@@ -8,9 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createBookCreationIdentityRecorder, createBookCreationResultReader,
-} from '../src/data/book-creation-identity.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -58,22 +55,24 @@ describe('migration 052 — book creation identity', () => {
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('constrains, freezes and cascades identity rows; the reader trusts only the pairing', () => {
+  it('constrains, freezes and cascades identity rows; a receipt resolves only by the pairing', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const [first, second] = seedBooks();
-    const recorder = createBookCreationIdentityRecorder(db);
-    const reader = createBookCreationResultReader(db);
-    recorder.record(first, OP);
-    expect(() => recorder.record(second, OP)).toThrow(/UNIQUE/);
-    expect(() => recorder.record(second, 'XYZ')).toThrow(/invalid/);
+    const record = db.prepare('INSERT INTO book_creation_operations (book_id, operation_id) VALUES (?, ?)');
+    // As Core resolves a receipt (persistence/books.rs, `created_book`).
+    const created = (id, operationId) => db.prepare(`SELECT id FROM books
+      WHERE id = (SELECT book_id FROM book_creation_operations WHERE book_id = ? AND operation_id = ?)`).pluck().get(id, operationId);
+    record.run(first, OP);
+    expect(() => record.run(second, OP)).toThrow(/UNIQUE/);
+    expect(() => record.run(second, 'XYZ')).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO book_creation_operations (book_id, operation_id) VALUES (?, ?)').run(second, 'A'.repeat(32))).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO book_creation_operations (book_id, operation_id) VALUES (?, ?)').run(9999, 'cd'.repeat(16))).toThrow(/FOREIGN KEY/);
     expect(() => db.prepare('UPDATE book_creation_operations SET operation_id = ? WHERE book_id = ?').run('ef'.repeat(16), first)).toThrow(/immutable/);
-    expect(reader.findCreatedBook(first, OP)).toEqual({ id: first, title: 'B1' });
-    expect(reader.findCreatedBook(second, OP)).toBeUndefined();
+    expect(created(first, OP)).toBe(first);
+    expect(created(second, OP)).toBeUndefined();
     db.prepare('DELETE FROM books WHERE id = ?').run(first);
     expect(db.prepare('SELECT COUNT(*) FROM book_creation_operations').pluck().get()).toBe(0);
     db.prepare("INSERT INTO books (id, title, sort_order) VALUES (?, 'Reused', 9)").run(first);
-    expect(reader.findCreatedBook(first, OP)).toBeUndefined();
+    expect(created(first, OP)).toBeUndefined();
   });
 });

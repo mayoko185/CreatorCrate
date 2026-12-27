@@ -35,18 +35,38 @@
 //! itself leaves it classified as every failed commit is ([`Attempted`]).
 //! None of them stops operating-system or storage I/O already under way.
 
+pub mod books;
+pub mod browsing;
 pub mod catalogue;
 pub mod category;
+pub mod covers;
+pub mod creation;
+pub mod default_categories;
+pub mod defaults;
 pub mod generated;
 pub mod identity;
 pub mod initialize;
 pub mod issuance;
 pub mod legacy;
+pub mod logs;
+pub mod notes;
+pub(crate) mod notifications;
 pub mod obligations;
+pub mod options;
 pub mod pepper_loss;
+pub mod presets;
+pub mod previews;
+pub mod primary_images;
 pub mod records;
 pub mod registration;
+pub mod releases;
 mod schema;
+pub mod settings;
+pub mod signatures;
+pub mod social_prep;
+pub mod tagging;
+pub mod transfer;
+pub mod watermarks;
 
 use std::ffi::c_int;
 use std::fmt;
@@ -519,6 +539,7 @@ impl Store {
             store.close()?;
             return Err(PersistenceError::GenerationMismatch);
         }
+        initialize::functions::register_lower(&store.conn)?;
         store.conn.pragma_update(None, "query_only", true)?;
         Ok(store)
     }
@@ -591,6 +612,17 @@ impl Store {
     pub fn open_expecting(path: &Path, generation: &str) -> Result<Store, PersistenceError> {
         let (store, shape) = Store::open_with(path, BUSY_TIMEOUT)?;
         store.expecting(generation, shape)
+    }
+
+    /// One integer a test's own statement answers.
+    #[cfg(test)]
+    pub(crate) fn sum_for_test(&self, sql: &str) -> i64 {
+        self.conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Reads nothing: whether the database answers a statement.
+    pub fn answers(&self) -> Result<(), PersistenceError> {
+        Ok(self.conn.query_row("SELECT 1", [], |_| Ok(()))?)
     }
 
     /// The database generation captured when the store was opened.
@@ -1004,6 +1036,18 @@ fn read_workspace_token(conn: &Connection) -> Result<Option<String>, Persistence
 /// 64 lowercase hex digits, as project ownership tokens are.
 pub fn is_workspace_token(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The storage class `typeof()` names.
+pub(crate) fn storage_class(named: rusqlite::types::ValueRef<'_>) -> rusqlite::types::Type {
+    use rusqlite::types::{Type, ValueRef};
+    match named {
+        ValueRef::Text(b"integer") => Type::Integer,
+        ValueRef::Text(b"real") => Type::Real,
+        ValueRef::Text(b"text") => Type::Text,
+        ValueRef::Text(b"blob") => Type::Blob,
+        _ => Type::Null,
+    }
 }
 
 pub(crate) fn now_ms() -> i64 {

@@ -8,7 +8,7 @@ import Database from 'better-sqlite3';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
 import {
@@ -16,7 +16,7 @@ import {
   GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY,
 } from '../src/data/generated-image-publication-lifecycle-repository.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
-import { createGeneratedImageRebuildService } from '../src/services/generated-image-rebuild-service.js';
+import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { createPreviewService, PreviewPublicationJournalError } from '../src/services/preview-service.js';
@@ -38,6 +38,7 @@ import {
   metaSourceGeneration,
 } from '../src/storage/preview-cache.js';
 import { openTestDatabase } from './helpers/database.js';
+import { duringCompetingWrite } from './helpers/write-lock.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -96,7 +97,7 @@ function makeHarness() {
       h.appMeta = createAppMetaRepository(db);
       h.lifecycleRepo = createGeneratedImagePublicationLifecycleRepository(db);
       h.publications = createGeneratedImagePublicationRepository(db);
-      h.imageSettings = createProjectImageSettingsService({ appMetaRepository: h.appMeta });
+      h.imageSettings = createProjectImageSettingsService({ settings: h.appMeta });
       h.preview = h.makePreview();
     },
     makePreview(overrides = {}) {
@@ -963,7 +964,7 @@ describe('generated-image publication state across database restore', () => {
     expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
 
     // The existing rebuild machinery republishes the row-less fresh pair.
-    const rebuild = createGeneratedImageRebuildService({
+    const rebuild = createQueuedRebuildService({
       repository: createGeneratedImageRebuildRepository(h.db, h.appMeta),
       imageSettings: h.imageSettings, previewService: h.preview,
       maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker(),
@@ -994,6 +995,57 @@ describe('generated-image publication lifecycle record', () => {
     expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'restore', phase: 'completed' });
     expect(h.lifecycleRepo.isPublicationIndexReady()).toBe(true);
   });
+
+  describe('while another process writes the database', () => {
+    const during = (operation) => duringCompetingWrite(h.databasePath, operation);
+
+    it('initialize waits for the other write and starts the pass', async () => {
+      expect(await during(() => h.lifecycleRepo.initialize()))
+        .toMatchObject({ value: { mode: 'upgrade', phase: 'running' }, waited: true });
+      expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'upgrade', phase: 'running' });
+    });
+
+    it('commitStep waits for the other write and advances the cursor', async () => {
+      const asset = await h.addAsset(h.createProject('Step'), 'step.png');
+      h.lifecycleRepo.initialize();
+      expect(await during(() => h.lifecycleRepo.commitStep(asset.id, 'missing')))
+        .toMatchObject({ value: { cursor: asset.id, repairRequired: true }, waited: true });
+      expect(h.lifecycleRepo.get()).toMatchObject({ cursor: asset.id, counts: { missing: 1 } });
+    });
+
+    it('complete waits for the other write and makes the index ready', async () => {
+      h.lifecycleRepo.initialize();
+      expect(await during(() => h.lifecycleRepo.complete()))
+        .toMatchObject({ value: { phase: 'completed' }, waited: true });
+      expect(h.lifecycleRepo.isPublicationIndexReady()).toBe(true);
+    });
+
+    it('a repair need waits for the other write and is recorded', async () => {
+      h.lifecycleRepo.initialize();
+      expect(await during(() => h.lifecycleRepo.markRepairRequired()))
+        .toMatchObject({ value: { repairRequired: true }, waited: true });
+      expect(h.lifecycleRepo.get().repairRequired).toBe(true);
+    });
+
+    it('a decision that reads first waits for the other write', async () => {
+      h.lifecycleRepo.initialize();
+      h.lifecycleRepo.markRepairRequired();
+      const decide = () => (h.lifecycleRepo.get().repairRequired ? h.lifecycleRepo.clearRepairRequired() : null);
+      expect(await during(() => h.lifecycleRepo.transaction(decide)))
+        .toMatchObject({ value: { repairRequired: false }, waited: true });
+      expect(h.lifecycleRepo.get().repairRequired).toBe(false);
+    });
+
+    it('a new installation completes its pass at once and reports no failure', async () => {
+      const events = [];
+      const record = (entry) => events.push(entry.event);
+      const lifecycle = makeLifecycle(h, { applicationLogger: { info: record, warn: record, error: record } });
+      lifecycle.prepare();
+      await during(() => { lifecycle.signal(); return lifecycle.waitForIdle(); });
+      expect(events).toEqual(['generated_images.publication.backfill_completed']);
+      expect(lifecycle.isPublicationIndexReady()).toBe(true);
+    });
+  });
 });
 
 describe('rebuild repair admission', () => {
@@ -1001,7 +1053,7 @@ describe('rebuild repair admission', () => {
   beforeEach(() => { h = makeHarness(); });
   afterEach(() => h.cleanup());
 
-  const rebuild = () => createGeneratedImageRebuildService({
+  const rebuild = () => createQueuedRebuildService({
     repository: createGeneratedImageRebuildRepository(h.db, h.appMeta),
     imageSettings: h.imageSettings, previewService: h.preview,
     maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker(),
@@ -1041,7 +1093,7 @@ describe('rebuild repair admission', () => {
       assets.push(asset);
     }
     let lifecycle = null;
-    const service = createGeneratedImageRebuildService({
+    const service = createQueuedRebuildService({
       repository: repository ?? createGeneratedImageRebuildRepository(h.db, h.appMeta),
       imageSettings: h.imageSettings, previewService: previewService ?? h.preview,
       maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker(),

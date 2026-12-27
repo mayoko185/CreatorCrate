@@ -7,6 +7,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { savedSettingsOf } from '../helpers/saved-settings.js';
 
 // Edit Project opens and saves in place from Projects, Project Assets and the
 // Dashboard's project information cards: the document is never navigated or
@@ -24,7 +25,7 @@ async function withHostApp(run) {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, { appDataRoot, authentication });
     const project = app.locals.projectService.create({ title: 'Host Original', notes: 'Host notes', status: 'tbd' });
-    const [category] = app.locals.projectAssetCategoryService.list(project.id);
+    const [category] = app.locals.projectAssetCategoryService.listForReorder(project.id);
     const categoryDir = path.join(projectsRoot, project.project_dir, category.directory_slug);
     fs.mkdirSync(categoryDir, { recursive: true });
     for (const name of ['first.png', 'second.png']) {
@@ -203,7 +204,7 @@ const projectDir = (db, id) => db.prepare('SELECT project_dir FROM projects WHER
 test('Project Assets re-reads Open locally after a rename without touching the asset region', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await withHostApp(async ({ origin, app, db, project }) => {
-    app.locals.openLocallySettingsService.setWindowsProjectsPath('D:\\CreatorCrate');
+    savedSettingsOf(db).setWindowsProjectsPath('D:\\CreatorCrate');
     const assetsPath = `/projects/${project.id}/assets?view=list`;
     await page.goto(origin + assetsPath);
     const navigations = trackNavigations(page);
@@ -242,7 +243,7 @@ test('Project Assets re-reads Open locally after a rename without touching the a
 test('a failed Open locally refresh disables the link and retries with a GET, never repeating the save', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await withHostApp(async ({ origin, app, db, project }) => {
-    app.locals.openLocallySettingsService.setWindowsProjectsPath('D:\\CreatorCrate');
+    savedSettingsOf(db).setWindowsProjectsPath('D:\\CreatorCrate');
     const assetsPath = `/projects/${project.id}/assets?view=list`;
     await page.goto(origin + assetsPath);
     const navigations = trackNavigations(page);

@@ -11,14 +11,23 @@
  */
 import crypto from 'node:crypto';
 import { createNativeAuthority } from '../../src/auth/native-authority.js';
-import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './creation-ledger.js';
 import { createCreationOperationOrchestrator } from '../../src/services/creation-operation-orchestrator.js';
 import {
   createNativeRequestCreationService,
   creationOwnerSubject,
   CURRENT_FINGERPRINT_VERSION,
 } from '../../src/services/creation-operation-service.js';
-import { WorkerErrorResponse } from '../../src/native/worker-protocol.js';
+import {
+  CATALOGUE_REQUESTS, CREATION_READS, HEALTH_READ, HELPER_CHANGE, NOTIFICATION_READ, NOTIFICATION_SUBMIT, OBSERVATIONS, OBSERVATION_APPEND,
+  WorkerErrorResponse,
+} from '../../src/native/worker-protocol.js';
+import { databaseGeneration } from '../../src/db.js';
+import { applicationLogsOf, asStored } from './application-logs.js';
+import { createCatalogueChangeCore } from './catalogue-changes-core.js';
+import { asCore, createCatalogueCore, isCatalogueRequest } from './catalogue-core.js';
+import { createCreationLedgerDouble } from './native-creation-ledger-double.js';
+import { createHelperSessionDouble, isCapability } from './helper-session-double.js';
 
 export const TEST_USERNAME = 'admin';
 export const TEST_PASSWORD = 'CorrectHorseBatteryStaple';
@@ -29,7 +38,7 @@ const USERNAME = /^[a-z0-9](?:[a-z0-9_.-]{1,62})[a-z0-9]$/;
 // Protected actions a plain GET may take without a submitted token.
 const READ_ACTIONS = new Set([
   'job_query', 'job_status', 'result_read', 'report_read', 'recovery_view', 'recovery_obligations',
-  'recovery_result', 'backup_list', 'backup_validate', 'creation_resume',
+  'recovery_result', 'backup_list', 'backup_inspect', 'creation_resume', ...CATALOGUE_REQUESTS, ...CREATION_READS,
 ]);
 
 const present = (value) => typeof value === 'string' && value.length > 0;
@@ -243,10 +252,18 @@ function createInstallation(name) {
         ? { outcome: 'fingerprint', version: CURRENT_FINGERPRINT_VERSION, digest }
         : { outcome: 'fingerprint_match', matches: stored.digest === digest };
     },
-    authorize({ action, ...evidence }) {
+    authorize({ action, creation, ...evidence }) {
+      // A capability is the only evidence of a helper's requests, and of no other.
+      if (HELPER_ACTIONS.has(action)) {
+        return isCapability(evidence.session) ? { outcome: 'authorized' } : { outcome: 'denied', code: 'capability_invalid' };
+      }
       const who = requester(evidence);
       if (!who) return { outcome: 'denied', code: 'unauthenticated' };
       if (!READ_ACTIONS.has(action) && !csrfVerified(evidence)) return { outcome: 'denied', code: 'csrf_invalid' };
+      if (creation !== undefined) {
+        const verified = verifyTicket(creation.ticket, creationOwnerKey(who));
+        if (!verified.ok) return { outcome: 'denied', code: verified.code };
+      }
       return { outcome: 'authorized' };
     },
   };
@@ -262,6 +279,7 @@ function createInstallation(name) {
 
   // Whom each authority resolved for a protected job request, as Core binds it.
   const authorities = new Map();
+  const capabilities = new Map();
   const client = {
     usage: () => ({ retained: 0, retainedCredential: 0 }),
     async withSession({ token }, use) {
@@ -275,11 +293,13 @@ function createInstallation(name) {
       const outcome = await answer('authorize', request);
       if (outcome.outcome !== 'authorized') return use(outcome, null);
       const authority = crypto.randomUUID();
-      authorities.set(authority, creationOwnerKey(requester(request)));
+      if (HELPER_ACTIONS.has(request.action)) capabilities.set(authority, request.session);
+      else authorities.set(authority, creationOwnerKey(requester(request)));
       try {
         return await use(outcome, { authority, authority_owner: 'test' });
       } finally {
         authorities.delete(authority);
+        capabilities.delete(authority);
       }
     },
   };
@@ -294,11 +314,16 @@ function createInstallation(name) {
     get enabled() { return enabled; },
     get sessionCount() { return sessions.size; },
     visitorToken,
+    /** The Undo token of a receipt, `{ deletionId, ownerKey, noteId, expiresAt }`. */
+    undoToken,
     creationOwnerKey,
     signTicket,
     verifyTicket,
     fingerprint,
     ownerOfAuthority: (authority) => authorities.get(authority) ?? null,
+    /** The capability an authority was resolved from, or null for an operator's. */
+    capabilityOfAuthority: (authority) => capabilities.get(authority) ?? null,
+    authorizes: (authority) => authorities.has(authority),
     /** Answers the next `method` request with `outcome` (a value, an Error or a function). */
     answerNext(method, outcome) {
       if (!answers[method]) throw new TypeError(`unknown owner request "${method}"`);
@@ -312,8 +337,10 @@ function createInstallation(name) {
     },
     issueSession,
     /** The `createApp` options of a graph of this installation. */
-    composition({ database, now, connection } = {}) {
-      const nativeConnection = connection ?? issuingConnection(installation, { database, now });
+    composition({
+      database, now, connection, notifications, observations,
+    } = {}) {
+      const nativeConnection = connection ?? issuingConnection(installation, { database, now, notifications, observations });
       return {
         nativeAuthority: createNativeAuthority({ connection: nativeConnection, client }),
         nativeConnection,
@@ -324,16 +351,34 @@ function createInstallation(name) {
   return installation;
 }
 
+const SCOPED_CREATIONS = new Set([
+  'notes.chapter.create', 'notes.page.create', 'notes.project-note.create', 'releases.selected-assets-release.create',
+  'releases.category-release.create', 'releases.social-prep.activate', 'releases.social-prep.reissue',
+]);
+const HELPER_ACTIONS = new Set([HELPER_CHANGE, 'helper_read']);
 const refusal = (code) => new WorkerErrorResponse({ code, message: `the test connection does not serve this (${code})`, id: null });
 
 /**
- * A host connection that serves creation-ticket issuance against `database()`
- * and refuses every other native request, so a graph over it reads Backups
- * and native processing as unavailable.
+ * A host connection that serves creation-ticket issuance and an owner's view
+ * of its creations against `database()`, has its catalogue reads and changes
+ * answered by real Core workers (catalogue-core.js,
+ * catalogue-changes-core.js) and refuses every other native request, so a graph over
+ * it reads Backups and native processing as unavailable. The application's own
+ * notification work is served only with `notifications`: every graph's
+ * context begins with some, for which each test would start two workers.
+ * What the application logs is stored as it is sent, and whether the database
+ * answers is asked of it directly; with `observations` Core serves both.
  */
-export function issuingConnection(installation, { database = () => null, now = () => Date.now() } = {}) {
+export function issuingConnection(installation, {
+  database = () => null, now = () => Date.now(), notifications = false, observations = false,
+} = {}) {
   const jobs = new Map();
   let nextJob = 0;
+  const catalogue = createCatalogueCore(database);
+  const changes = createCatalogueChangeCore(database);
+  const ownedCreations = createCreationLedgerDouble({ database, now });
+  const helperSessions = createHelperSessionDouble(database);
+  const reads = new Map();
 
   function decide(type, fields, ownerKey) {
     const db = database();
@@ -349,6 +394,13 @@ export function issuingConnection(installation, { database = () => null, now = (
     if (type === 'creation_recover' || type === 'creation_resume') {
       const row = ledger.findOwnedOperationById({ operationId: fields.operation_id, ownerKey });
       return row ? issued(row, 'verify') : { disposition: 'not-found' };
+    }
+    // Of a type whose ledger is Core's, Core alone looks for what the scope names.
+    if (SCOPED_CREATIONS.has(fields.operation_type)) {
+      const [, parent, id, category] = /^(book|chapter|project|release)s?[:/](\d+)(?::category:(\d+))?/.exec(fields.scope);
+      const named = category === undefined ? db.prepare(`SELECT 1 FROM ${parent}s WHERE id = ?`).get(Number(id))
+        : db.prepare('SELECT 1 FROM project_asset_categories WHERE project_id = ? AND id = ?').get(Number(id), Number(category));
+      if (!named) return { disposition: 'scope-not-found' };
     }
     return db.transaction(() => {
       const at = now();
@@ -366,7 +418,70 @@ export function issuingConnection(installation, { database = () => null, now = (
     }).immediate();
   }
 
+  // One observation, stored as Core would store what it is sent.
+  function observe(type, fields) {
+    const db = database();
+    if (!db?.open) throw refusal('database_unavailable');
+    const summary = { operation: type.replace('observation_', ''), outcome: 'committed', refusal: null, removed: null, failure: null };
+    if (fields.generation !== databaseGeneration(db)) return { ...summary, outcome: 'refused', refusal: 'stale_generation' };
+    if (type !== OBSERVATION_APPEND) return { ...summary, removed: 0 };
+    const {
+      occurred_at_ms: occurredAtMs, project_id: projectId, correlation_id: correlationId, level, kind, subsystem, event, message, context, error,
+    } = fields;
+    applicationLogsOf(db).insert(asStored({
+      occurredAtMs, projectId, correlationId, level, kind, subsystem, event, message, context, error,
+    }));
+    return summary;
+  }
+
   function respond(type, fields) {
+    if (OBSERVATIONS.has(type)) {
+      const observation = asCore(() => observe(type, fields));
+      nextJob += 1;
+      jobs.set(nextJob, { observation });
+      return { job_id: nextJob, state: 'queued', owner: String(900 + nextJob) };
+    }
+    if (type === HEALTH_READ) {
+      if (Object.keys(fields).length > 0) throw refusal('malformed_message');
+      try {
+        database().prepare('SELECT 1').get();
+      } catch {
+        throw refusal('health_unavailable');
+      }
+      nextJob += 1;
+      reads.set(-nextJob, { type: 'health' });
+      return { read_id: -nextJob, state: 'pending', owner: String(900 + nextJob) };
+    }
+    if (HELPER_ACTIONS.has(type)) {
+      const capability = installation.capabilityOfAuthority(fields.authority);
+      if (capability === null) throw refusal('authority_required');
+      nextJob += 1;
+      if (type === HELPER_CHANGE) {
+        jobs.set(nextJob, { helper_change: helperSessions.change(fields, capability) });
+        return { job_id: nextJob, state: 'queued', owner: String(900 + nextJob) };
+      }
+      const records = helperSessions.read(fields, capability);
+      reads.set(-nextJob, {
+        type: 'asset_presence', delivery: 'paged', format: 1, bytes: 1, records,
+      });
+      return { read_id: -nextJob, state: 'pending', owner: String(900 + nextJob) };
+    }
+    if (type === 'read_page' && reads.has(fields.read_id)) return { read_id: fields.read_id, next: 1, records: reads.get(fields.read_id).records };
+    if (CREATION_READS.has(type) || type === 'creation_close') {
+      const ownerKey = installation.ownerOfAuthority(fields.authority);
+      if (ownerKey === null) throw refusal('authority_required');
+      nextJob += 1;
+      if (type === 'creation_close') {
+        jobs.set(nextJob, { creation_close: ownedCreations.close(fields, ownerKey) });
+        return { job_id: nextJob, state: 'queued', owner: String(900 + nextJob) };
+      }
+      reads.set(-nextJob, ownedCreations.read(type, fields, ownerKey));
+      return { read_id: -nextJob, state: 'pending', owner: String(900 + nextJob) };
+    }
+    if (type === 'read_query' && reads.has(fields.read_id)) {
+      return { read_id: fields.read_id, state: 'completed', result: reads.get(fields.read_id) };
+    }
+    if (type === 'read_release' && reads.delete(fields.read_id)) return { read_id: fields.read_id, state: 'released' };
     if (type === 'creation_issue' || type === 'creation_prepare' || type === 'creation_recover' || type === 'creation_resume') {
       const ownerKey = installation.ownerOfAuthority(fields.authority);
       if (ownerKey === null) throw refusal('authority_required');
@@ -378,11 +493,11 @@ export function issuingConnection(installation, { database = () => null, now = (
         if (/SQLITE_BUSY/.test(error?.code ?? '')) throw refusal('busy');
         throw error;
       }
-      jobs.set(nextJob, summary);
+      jobs.set(nextJob, { creation_ticket: summary });
       return { job_id: nextJob, state: 'queued', owner: String(900 + nextJob) };
     }
     if (type === 'job_query' && jobs.has(fields.job_id)) {
-      return { job_id: fields.job_id, state: 'succeeded', result: { creation_ticket: jobs.get(fields.job_id) } };
+      return { job_id: fields.job_id, state: 'succeeded', result: jobs.get(fields.job_id) };
     }
     if (type === 'job_release' && jobs.delete(fields.job_id)) return { job_id: fields.job_id, state: 'succeeded' };
     throw refusal('unavailable');
@@ -408,6 +523,18 @@ export function issuingConnection(installation, { database = () => null, now = (
       if (refused) throw Object.assign(refused, { sent: false });
       options.onWrite?.();
       await null;
+      if (!notifications && (type === NOTIFICATION_READ || type === NOTIFICATION_SUBMIT)) throw refusal('unavailable');
+      if (observations && OBSERVATIONS.has(type)) return changes.jobRequest(type, fields, options);
+      if (observations && type === HEALTH_READ) return catalogue.jobRequest(type, fields, options);
+      if (changes.owns(type, fields)) {
+        const accepting = type === 'job_submit' || (type === 'job_proceed' && fields.proceed === true);
+        if (accepting && !installation.authorizes(fields.authority)) throw refusal('authority_required');
+        return changes.jobRequest(type, fields, options);
+      }
+      if (isCatalogueRequest(type) && !HELPER_ACTIONS.has(type) && !reads.has(fields.read_id)) {
+        if (CATALOGUE_REQUESTS.has(type) && !installation.authorizes(fields.authority)) throw refusal('authority_required');
+        return catalogue.jobRequest(type, fields, options);
+      }
       const reply = respond(type, fields);
       return options.consume ? options.consume(reply) : reply;
     },

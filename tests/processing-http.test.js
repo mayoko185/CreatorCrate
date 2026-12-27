@@ -14,11 +14,11 @@ import { createAssetProcessingPlanner } from '../src/services/asset-processing-p
 import { AssetProcessingError } from '../src/services/asset-processing-service.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
+import { loggerOver } from './helpers/application-logs.js';
 import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
+import { requireRecovery } from './helpers/processing-recovery-evidence.js';
 import { createWatermarkDefaultService } from '../src/services/watermark-default-service.js';
 import {
   WatermarkScaleMapServiceError,
@@ -27,6 +27,7 @@ import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '../
 import { ProjectOwnershipError } from '../src/services/project-directory-ownership.js';
 import { NativeProcessingError } from '../src/native/processing-client.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingConfigurationOf } from './helpers/processing-configuration.js';
 
 async function settle() {
   for (let index = 0; index < 6; index += 1) await Promise.resolve();
@@ -109,7 +110,7 @@ function createHarness(overrides = {}) {
   const createArchives = vi.fn(async () => ({ changedCount: 2 }));
   const renameAssets = vi.fn(async () => ({ requestedCount: 1, changedCount: 1 }));
   const services = {
-    projectService: { findById: vi.fn((id) => (id === 1 ? project : null)) },
+    projectService: { find: vi.fn(async (id) => (id === 1 ? project : null)) },
     assetRepository: {
       findProjectAssetsByCategoryInBrowserOrder: vi.fn(() => [
         { id: 4, is_present: 1 },
@@ -156,20 +157,19 @@ function createHarness(overrides = {}) {
     },
     watermarkDefaultService: {
       getDefaultWatermarkId: vi.fn(() => null),
-      setDefaultWatermarkId: vi.fn((id) => id),
+      setDefaultWatermarkId: vi.fn(async (watermarkId) => ({ watermarkId, changed: true })),
     },
     watermarkScaleMapService: {
       getScaleMap: vi.fn(() => ({ definition: { '1024x1024': 0.37, default: 0.1 } })),
-      replaceScaleMap: vi.fn((definition) => ({ definition })),
+      replaceScaleMap: vi.fn(async (definition) => ({ scaleMap: { definition }, entryCount: Object.keys(definition).length, changed: true })),
     },
     processingJobService,
     processingRecoveryGate: createRecoveryGate(),
     processingPresetService: {
       listPresets: vi.fn(() => []),
-      createPreset: vi.fn((input) => ({ id: 12, ...input })),
-      renamePreset: vi.fn(() => ({ id: 12, displayName: 'Renamed' })),
-      replacePreset: vi.fn(() => ({ id: 12, config: {} })),
-      deletePreset: vi.fn(),
+      renamePreset: vi.fn(async () => ({ preset: { id: 12, displayName: 'Renamed' }, changed: true })),
+      replacePreset: vi.fn(async () => ({ preset: { id: 12, config: {} }, changed: true })),
+      deletePreset: vi.fn(async () => {}),
       resolvePresetForExecution: vi.fn(() => ({ operationType: 'convert', options: { format: 'webp', quality: 85, originalHandling: 'keep' } })),
     },
     ...overrides,
@@ -630,15 +630,13 @@ describe('processing HTTP routes', () => {
 
   it('records one safe activity entry for each processing resource mutation', async () => {
     const applicationLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
-    const { app, services } = createHarness({
+    const { app } = createHarness({
       applicationLogger,
       processingPresetService: {
         listPresets: vi.fn(() => []),
-        createPreset: vi.fn((input) => ({ id: 12, operationType: input.operationType })),
-        importPresetBundle: vi.fn(() => ({ imported: 2, renamed: 1, presets: [] })),
-        renamePreset: vi.fn(() => ({ id: 12, operationType: 'convert' })),
-        replacePreset: vi.fn(() => ({ id: 12, operationType: 'convert' })),
-        deletePreset: vi.fn(),
+        renamePreset: vi.fn(async () => ({ preset: { id: 12, operationType: 'convert' }, changed: true })),
+        replacePreset: vi.fn(async () => ({ preset: { id: 12, operationType: 'convert' }, changed: true })),
+        deletePreset: vi.fn(async () => {}),
         resolvePresetForExecution: vi.fn(),
       },
     });
@@ -648,7 +646,7 @@ describe('processing HTTP routes', () => {
     await request(app).post('/processing/scale-map/replace').send({ definition: { default: 0.1 } }).expect(200);
     // Save as preset and Import presets are keyed creations (their activity
     // is recorded at the creation delivery boundary); without a key nothing
-    // reaches the preset service.
+    // is created.
     await request(app).post('/processing/presets').send({ operationType: 'convert', displayName: 'Safe', config: {} }).expect(503);
     await request(app).post('/processing/presets/import').send({ operationType: 'convert', presets: [] }).expect(503);
     await request(app).post('/processing/presets/12/rename').send({ displayName: 'Renamed' }).expect(200);
@@ -668,14 +666,12 @@ describe('processing HTTP routes', () => {
       expect.objectContaining({ event: 'processing.watermark.scan.completed', kind: 'diagnostic', context: { added: 1, updated: 0, restored: 0, removed: 0, total: 1 } }),
     ]));
     expect(JSON.stringify(entries)).not.toMatch(/mark\.png|relativePath|config|definition/i);
-    expect(services.processingPresetService.createPreset).not.toHaveBeenCalled();
-    expect(services.processingPresetService.importPresetBundle).not.toHaveBeenCalled();
   });
 
   it('persists a processing resource action through the real logger and application-log repository', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-resource-log-'));
     const db = openTestDatabase(path.join(directory, 'logs.db'));
-    const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
+    const applicationLogger = loggerOver(db);
 
     try {
       const { app } = createHarness({ applicationLogger });
@@ -692,12 +688,13 @@ describe('processing HTTP routes', () => {
   it('persists a changed Watermark default ID once through the real logger and application-log repository', async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-log-'));
     const db = openTestDatabase(path.join(directory, 'creatorcrate.db'));
-    const applicationLogger = createApplicationLogger({ repository: createApplicationLogRepository(db) });
+    const applicationLogger = loggerOver(db);
     const defaultWatermarkResourceService = {
       readCurrent: vi.fn((watermarkId) => ({ watermark: { id: watermarkId } })),
     };
+    db.prepare("INSERT INTO watermarks (id, display_name, storage_key, sha256, width, height) VALUES (17, 'w', 'w', ?, 1, 1)").run('a'.repeat(64));
     const watermarkDefaultService = createWatermarkDefaultService({
-      appMetaRepository: createAppMetaRepository(db),
+      ...processingConfigurationOf(db),
       watermarkService: defaultWatermarkResourceService,
     });
 
@@ -843,7 +840,7 @@ describe('processing HTTP routes', () => {
 
     function createTwoProjectHarness() {
       const projects = new Map([1, 2].map((id) => [id, { id, status: 'active', archived_at: null }]));
-      return createHarness({ projectService: { findById: vi.fn((id) => projects.get(id) || null) } });
+      return createHarness({ projectService: { find: vi.fn(async (id) => projects.get(id) || null) } });
     }
 
     it('gates only the project whose job reported RECOVERY_REQUIRED; a verified rollback stays retryable', async () => {
@@ -876,7 +873,7 @@ describe('processing HTTP routes', () => {
 
     it('refuses direct Preview and Apply submissions for a gated project regardless of client-supplied inputs', async () => {
       const { app, services } = createTwoProjectHarness();
-      services.processingRecoveryGate.markRecoveryRequired(1);
+      requireRecovery(services.processingRecoveryGate.db, 1);
 
       for (const operation of ['convert', 'workflow-prompt', 'watermark', 'archive', 'rename']) {
         for (const mode of ['plan', 'apply']) {
@@ -904,7 +901,7 @@ describe('processing HTTP routes', () => {
       let gate;
       const row = (projectId) => createAppMetaRepository(gate.db).getValue(`processing.recovery_required.v1.project.${projectId}`);
       const { app, services } = createHarness({
-        projectService: { findById: vi.fn((id) => projects.get(id) || null) },
+        projectService: { find: vi.fn(async (id) => projects.get(id) || null) },
         applicationLogger: { warn },
         // Never settles for project 1; fails for project 2.
         legacyEvidenceHandoff: (projectId, { hold }) => {
@@ -1058,7 +1055,7 @@ describe('processing HTTP routes', () => {
 
       const pending = request(app).post(`/projects/1/assets/processing/convert/${mode}`).send(convertBody).then((res) => res);
       await entered.promise;
-      services.processingRecoveryGate.markRecoveryRequired(1);
+      requireRecovery(services.processingRecoveryGate.db, 1);
       release.resolve();
       const res = await pending;
 
@@ -1071,7 +1068,7 @@ describe('processing HTTP routes', () => {
 
     it('refuses the Watermark preview image for a gated project without rendering', async () => {
       const { app, services } = createTwoProjectHarness();
-      services.processingRecoveryGate.markRecoveryRequired(1);
+      requireRecovery(services.processingRecoveryGate.db, 1);
       const body = { scope: { type: 'selected', assetIds: [9] }, options: { mode: 'patreon', outputFormat: 'png', deleteSource: false, watermarkId: 10 } };
 
       const gated = await request(app).post('/projects/1/assets/processing/watermark/preview-image').send(body).expect(409);
@@ -1099,7 +1096,7 @@ describe('processing HTTP routes', () => {
 
       const pending = request(app).post('/projects/1/assets/processing/watermark/preview-image').send(body).then((res) => res);
       await entered.promise;
-      services.processingRecoveryGate.markRecoveryRequired(1);
+      requireRecovery(services.processingRecoveryGate.db, 1);
       release.resolve();
       const res = await pending;
 

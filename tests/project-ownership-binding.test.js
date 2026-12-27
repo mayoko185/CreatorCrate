@@ -26,8 +26,9 @@ import {
 } from '../src/storage/project-ownership-marker.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
 
 const DEFAULT_CATEGORY_SLUGS = ['final', 'krz', 'wip', 'wm', 'wm-lq'];
 
@@ -62,7 +63,7 @@ describe('project directory ownership (PM-1B)', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService: createAssetCategoryService(assetCategoryRepository),
       assetBrowserPreferenceRepository,
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       projectRepository,
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
@@ -309,7 +310,7 @@ describe('project directory ownership (PM-1B)', () => {
 
       const edited = projectService.update(project.id, input('Alpha', { description: 'Edited', status: 'ready' }));
       expect(edited).toMatchObject({ description: 'Edited', status: 'ready' });
-      expect(projectService.archive(project.id).status).toBe('archived');
+      expect(archiveProjectRecord(db, project.id).status).toBe('archived');
 
       expect(openSpy).not.toHaveBeenCalled();
       expect(fs.existsSync(markerOf(dirOf(project)))).toBe(false);
@@ -469,7 +470,7 @@ describe('project directory ownership (PM-1B)', () => {
       const ids = categoryRows(project.id).map((row) => row.id).reverse();
       categoryService.reorder(project.id, ids);
       categoryService.add(project.id, { displayName: 'Later', directorySlug: 'later', enabled: false });
-      expect(projectService.archive(project.id).status).toBe('archived');
+      expect(archiveProjectRecord(db, project.id).status).toBe('archived');
       expectStillUnbound();
     });
 

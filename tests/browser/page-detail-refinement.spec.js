@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { build } from 'vite';
@@ -30,15 +30,15 @@ test('Page detail keeps its small content heading and omits a matching Markdown 
       { appName: 'CreatorCrate', db, projectsRoot },
       { appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetManifest },
     );
-    const book = app.locals.bookService.createBook({ title: 'Refinement Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Refinement Chapter' });
+    const book = shelfOf(app).createBook({ title: 'Refinement Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Refinement Chapter' });
     const storedMarkdown = '# Page Detail Refinement\n\nReadable Page content without a repeated title.\n\n## Legitimate section';
-    const note = app.locals.noteService.createNote({
+    const note = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Page Detail Refinement',
       content: storedMarkdown,
     });
-    const nonmatchingHeadingNote = app.locals.noteService.createNote({
+    const nonmatchingHeadingNote = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Different Page Title',
       content: '# Legitimate Markdown Heading\n\nThis heading must remain visible.',
@@ -197,8 +197,8 @@ test('Page and Revision Assets metadata wraps long relative paths inside its car
       { appName: 'CreatorCrate', db, projectsRoot },
       { appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetManifest },
     );
-    const book = app.locals.bookService.createBook({ title: 'Asset Wrap Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Asset Wrap Chapter' });
+    const book = shelfOf(app).createBook({ title: 'Asset Wrap Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Asset Wrap Chapter' });
     const project = app.locals.projectService.create({ title: 'Asset Wrap project', status: 'tbd' });
     const relativePath = `${'a'.repeat(95)}/file.txt`;
     const asset = db.prepare(`INSERT INTO assets
@@ -218,20 +218,20 @@ test('Page and Revision Assets metadata wraps long relative paths inside its car
       '| --- | --- |',
       '| Cell one | Cell two |',
     ].join('\n');
-    const note = app.locals.noteService.createNote({
+    const note = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Asset Wrap Page',
       content,
       projectIds: [project.id],
       assetIds: [asset.id],
     });
-    app.locals.noteService.updateNote(note.id, {
+    pagesOf(app).updateNote(note.id, {
       title: 'Asset Wrap Page',
       content: `${content}\n\nUpdated.`,
       projectIds: [project.id],
       assetIds: [asset.id],
     });
-    const [revision] = app.locals.noteService.listNoteRevisions(note.id);
+    const [revision] = pagesOf(app).listNoteRevisions(note.id);
     expect(revision).toBeTruthy();
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));

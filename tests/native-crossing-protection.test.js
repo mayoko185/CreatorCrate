@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { createApp } from './helpers/app.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
@@ -14,7 +14,6 @@ import { openTestDatabase } from './helpers/database.js';
 import { closeDatabase } from '../src/db.js';
 import { createNativePendingPaths } from '../src/native/pending-paths.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
-import { SOCIAL_PREP_ACTIVATE_OPERATION } from '../src/services/social-prep-creation-operations.js';
 
 const ROOT_LABEL = 'projects';
 
@@ -75,7 +74,7 @@ describe('native protection in the application graph', () => {
   const exists = (relativePath) => fs.existsSync(path.join(root, relativePath));
   const assets = () => app.locals.assetScanner.repository;
   const asset = (relativePath) => assets().findByProjectIdAndPath(project.id, relativePath);
-  const categories = () => app.locals.projectAssetCategoryService.list(project.id);
+  const categories = () => app.locals.projectAssetCategoryService.listForReorder(project.id);
   const category = (slug) => categories().find((row) => row.directory_slug === slug);
   const scan = () => app.locals.assetScanner.scanProjectAssets(project.id);
   const pendingError = expect.objectContaining({ code: 'NATIVE_PATH_PENDING' });
@@ -233,69 +232,6 @@ describe('native protection in the application graph', () => {
       release();
       await working;
     }
-  });
-
-  describe('a published release', () => {
-    let release;
-
-    beforeEach(() => {
-      write('held.png');
-      write('free.png');
-      scan();
-      release = db.prepare("INSERT INTO releases (project_id, title, description, notes) VALUES (?, 'Crossing release', 'Body', '') RETURNING *").get(project.id);
-      const social = app.locals.socialPrepSettingsService;
-      social.setEnabled(true);
-      social.setPlatforms(['x']);
-      app.locals.socialPrepRepository.ensurePlatforms(release.id, ['x']);
-    });
-
-    const attach = (relativePath) => db.prepare(
-      "INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, 'attachment', ?)",
-    ).run(release.id, asset(relativePath).id, relativePath === 'held.png' ? 0 : 1);
-    const publish = () => db.prepare("UPDATE releases SET published_date = '2026-08-01' WHERE id = ?").run(release.id);
-    const sessions = () => db.prepare('SELECT COUNT(*) AS n FROM social_prep_sessions').get().n;
-
-    async function activateKeyed() {
-      const issued = await agent.post('/creation-operations').set('X-CSRF-Token', csrf)
-        .send({ operationType: SOCIAL_PREP_ACTIVATE_OPERATION, scope: `releases/${release.id}/social-prep` });
-      expect(issued.status, JSON.stringify(issued.body)).toBe(201);
-      return agent.post(`/releases/${release.id}/social-prep/activate`).set('X-CSRF-Token', csrf)
-        .set('Idempotency-Key', issued.body.creation.ticket).send({ platforms: ['x'] });
-    }
-
-    it('snapshots no held asset for Social Preparation, keyed or not', async () => {
-      attach('held.png');
-      attach('free.png');
-      publish();
-      const settle = hold([{ path: 'held.png' }]);
-      const direct = () => app.locals.socialPrepService.activate({
-        releaseId: release.id, platforms: ['x'], intentHash: randomUUID(), expiresAt: new Date(Date.now() + 60_000),
-      });
-      expect(direct).toThrow(expect.objectContaining({ code: 'validation_failed',
-        issues: [expect.objectContaining({ code: 'asset_native_pending', assetId: asset('held.png').id })] }));
-      const refused = await activateKeyed();
-      expect(refused.status).toBe(422);
-      expect(JSON.stringify(refused.body)).toContain('asset_native_pending');
-      expect(sessions()).toBe(0);
-
-      settle();
-      expect((await activateKeyed()).status).toBe(201);
-      expect(sessions()).toBe(1);
-    });
-
-    it('prepares a release whose assets are free while another file of the project is held', async () => {
-      attach('free.png');
-      publish();
-      hold([{ path: 'held.png' }]);
-      expect((await activateKeyed()).status).toBe(201);
-    });
-
-    it('still attaches a held asset: an attachment names a row no native settlement removes', async () => {
-      hold([{ path: 'held.png' }]);
-      await post(`/projects/${project.id}/assets/add-to-release`, { releaseId: String(release.id), selectedAssetIds: String(asset('held.png').id) })
-        .expect(302);
-      expect(db.prepare('SELECT asset_id FROM release_assets WHERE release_id = ?').pluck().all(release.id)).toEqual([asset('held.png').id]);
-    });
   });
 
   it('protects held paths in the application\'s own composition', async () => {

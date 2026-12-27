@@ -7,6 +7,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // ID-06.1 — standard Release creation through the shared creation controller
 // on the three maintained surfaces: the Dashboard and Releases New Release
@@ -49,7 +50,7 @@ async function withApp(run) {
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot, authentication, creationOperationIntegrationRouter: responseDropper(control),
     });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
     const project = app.locals.projectService.create({ title: 'Keyed Release Project' });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
@@ -281,7 +282,7 @@ test('Project Detail standalone New Release: a removed platform is refused on th
     const platforms = form.locator('#release-platforms');
     if (!await platforms.evaluate((element) => element.open)) await platforms.locator('summary').click();
     await form.locator('input[name="selectedPlatforms"][value="x"]').check();
-    app.locals.socialPrepSettingsService.setPlatforms(['bluesky']);
+    releaseRecords(db).savePreparation({ platforms: ['bluesky'] });
     const answer = page.waitForResponse((response) => response.request().method() === 'POST'
       && new URL(response.url()).pathname === '/releases');
     await create.click();

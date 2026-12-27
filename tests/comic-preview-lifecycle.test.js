@@ -9,7 +9,7 @@ import request from 'supertest';
 import http from 'node:http';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository, normalizeGeneratedImagePublication } from '../src/data/generated-image-publication-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
@@ -50,7 +50,7 @@ beforeEach(async () => {
   project = projects.setProjectDir(project.id, path.basename(directory));
   bindTestProjectOwnership(db, project.id, directory);
   const appMeta = createAppMetaRepository(db);
-  const settings = createProjectImageSettingsService({ appMetaRepository: appMeta });
+  const settings = createProjectImageSettingsService({ settings: appMeta });
   const actualPool = createProcessingConcurrencyService({ concurrency: 1 });
   const pool = { ...actualPool, run: vi.fn(actualPool.run), tryRun: vi.fn(actualPool.tryRun) };
   const admission = createComicAdmission();

@@ -3,11 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
-import { createNoteDeletionSnapshotRepository } from '../src/data/note-deletion-snapshot-repository.js';
-import { createNoteDeletionId } from '../src/services/note-service.js';
+import { CatalogueChangeRefusal } from '../src/native/catalogue-changes.js';
+import { createNoteDeletionId, NoteDeletionUndoError } from '../src/services/note-service.js';
 import { AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf, TEST_PASSWORD, TEST_USERNAME } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -81,17 +81,21 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
     .send({ _csrf: csrf, ...(undoToken === undefined ? {} : { undoToken }) });
 
   function seed(target = app) {
-    const { bookService, chapterService, noteService } = target.locals;
-    const book = bookService.createBook({ title: 'Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
-    const first = noteService.createNote({ chapterId: chapter.id, title: 'First', content: 'one' });
-    const note = noteService.createNote({ chapterId: chapter.id, title: 'Doomed', content: SECRET_BODY });
-    const last = noteService.createNote({ chapterId: chapter.id, title: 'Last', content: 'three' });
-    noteService.updateNote(note.id, { title: 'Doomed', content: `${SECRET_BODY} revised` });
-    const direct = noteService.createNote({ bookId: book.id, title: 'Direct', content: 'direct' });
+    const pages = pagesOf(target);
+    const shelf = shelfOf(target);
+    const book = shelf.createBook({ title: 'Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Chapter' });
+    const first = pages.createNote({ chapterId: chapter.id, title: 'First', content: 'one' });
+    const note = pages.createNote({ chapterId: chapter.id, title: 'Doomed', content: SECRET_BODY });
+    const last = pages.createNote({ chapterId: chapter.id, title: 'Last', content: 'three' });
+    pages.updateNote(note.id, { title: 'Doomed', content: `${SECRET_BODY} revised` });
+    const direct = pages.createNote({ bookId: book.id, title: 'Direct', content: 'direct' });
     return { book, chapter, first, note, last, direct };
   }
 
+  // Core tells the time itself, so every deletion is made that much older.
+  const elevenMinutesLater = () => db.prepare('UPDATE note_deletion_snapshots SET created_at = created_at - ?, expires_at = expires_at - ?')
+    .run(ELEVEN_MINUTES_MS, ELEVEN_MINUTES_MS);
   const snapshotCount = () => db.prepare('SELECT COUNT(*) AS n FROM note_deletion_snapshots').get().n;
   const revisionIds = (noteId) => db.prepare('SELECT id FROM note_revisions WHERE note_id = ? ORDER BY id').all(noteId).map(({ id }) => id);
   const ownerKeyOf = (deletionId) => db.prepare('SELECT owner_key FROM note_deletion_snapshots WHERE id = ?').pluck().get(deletionId);
@@ -146,7 +150,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
 
       // Rendering, as a cancelled confirmation leaves it, creates no opportunity.
       expect(snapshotCount()).toBe(0);
-      expect(app.locals.noteRepository.findById(note.id)).toBeDefined();
+      expect(pagesOf(app).findById(note.id)).toBeDefined();
       await read(`/notes/page-deletions/${locators[0]}`).expect(404);
 
       await postDelete(note.id, locators[0]).expect(200);
@@ -176,9 +180,9 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       expect(response.headers['cache-control']).toBe('private, no-store');
       expect(response.text).not.toContain('undoToken');
       expectNoSecrets(response.text, deletionId);
-      expect(app.locals.noteRepository.findById(note.id)).toBeUndefined();
-      expect(app.locals.noteRepository.findById(first.id)).toBeDefined();
-      expect(app.locals.noteRepository.findById(last.id)).toBeDefined();
+      expect(pagesOf(app).findById(note.id)).toBeUndefined();
+      expect(pagesOf(app).findById(first.id)).toBeDefined();
+      expect(pagesOf(app).findById(last.id)).toBeDefined();
     });
 
     it('redirects a native POST to the parent with the public locator only', async () => {
@@ -204,7 +208,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       expect(json.body.message).toContain('Reload the Page');
       const native = await postDelete(note.id, deletionId, { accept: 'text/html' }).expect(422);
       expect(native.text).toContain('Reload the Page');
-      expect(app.locals.noteRepository.findById(note.id)).toBeDefined();
+      expect(pagesOf(app).findById(note.id)).toBeDefined();
       expect(revisionIds(note.id)).toEqual(revisions);
       expect(snapshotCount()).toBe(0);
     });
@@ -214,29 +218,25 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       const { deletionId } = await deleteOk(note.id);
       const response = await postDelete(last.id, deletionId).expect(409);
       expect(response.body.code).toBe('UNDO_DELETION_ID_CONFLICT');
-      expect(app.locals.noteRepository.findById(last.id)).toBeDefined();
+      expect(pagesOf(app).findById(last.id)).toBeDefined();
       expect(snapshotCount()).toBe(1);
     });
 
     it('rolls the deletion back when its snapshot cannot be written, and keeps the locator usable', async () => {
-      const failing = buildApp({
-        noteDeletionSnapshotRepository: {
-          ...createNoteDeletionSnapshotRepository(db),
-          insert() { throw new Error('SQLITE internal detail'); },
-        },
-      });
-      const who = await identify(failing);
-      const { note } = seed(failing);
+      const { note } = seed();
+      db.exec(`CREATE TRIGGER broken BEFORE INSERT ON note_deletion_snapshots
+        BEGIN SELECT RAISE(ABORT, 'SQLITE internal detail'); END`);
       const revisions = revisionIds(note.id);
       const deletionId = createNoteDeletionId();
-      const response = await postDelete(note.id, deletionId, { who, target: failing }).expect(500);
+      const response = await postDelete(note.id, deletionId).expect(500);
       expect(response.body).toEqual({
-        status: 'error', code: 'PAGE_OPERATION_FAILED', message: 'The Page could not be deleted. No changes were made.',
+        status: 'error', code: 'PAGE_OPERATION_FAILED', message: 'The change could not be made right now. Nothing was changed. Try again in a moment.',
       });
-      expect(failing.locals.noteRepository.findById(note.id)).toBeDefined();
+      expect(pagesOf(app).findById(note.id)).toBeDefined();
       expect(revisionIds(note.id)).toEqual(revisions);
       expect(snapshotCount()).toBe(0);
 
+      db.exec('DROP TRIGGER broken');
       await postDelete(note.id, deletionId).expect(200);
     });
 
@@ -248,7 +248,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       await postDelete(9999, createNoteDeletionId(), { accept: 'text/html' }).expect(404);
 
       await postDelete(note.id, createNoteDeletionId(), { csrf: 'wrong' }).expect(403);
-      expect(app.locals.noteRepository.findById(note.id)).toBeDefined();
+      expect(pagesOf(app).findById(note.id)).toBeDefined();
       expect(snapshotCount()).toBe(0);
     });
   });
@@ -292,8 +292,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
     it('reports an expired record truthfully with no token', async () => {
       const { note, chapter } = seed();
       const { deletionId } = await deleteOk(note.id);
-      const realNow = Date.now();
-      vi.spyOn(Date, 'now').mockReturnValue(realNow + ELEVEN_MINUTES_MS);
+      elevenMinutesLater();
 
       const response = await read(`/notes/page-deletions/${deletionId}`).expect(410);
       expect(response.body).toMatchObject({
@@ -325,7 +324,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
     it('restores the original Page once and refuses to repeat it', async () => {
       const { note, chapter, first, last } = seed();
       const revisions = revisionIds(note.id);
-      const before = app.locals.noteRepository.findById(note.id);
+      const before = pagesOf(app).findById(note.id);
       const { deletionId, undoToken } = await deleteAndGetToken(note.id);
 
       const response = await postRestore(deletionId, undoToken).expect(200);
@@ -339,9 +338,9 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       });
       expect(response.headers['cache-control']).toBe('private, no-store');
       expect(response.text).not.toContain(undoToken);
-      expect(app.locals.noteRepository.findById(note.id)).toEqual(before);
+      expect(pagesOf(app).findById(note.id)).toEqual(before);
       expect(revisionIds(note.id)).toEqual(revisions);
-      expect(app.locals.noteService.listNotesForChapter(chapter.id).map(({ id }) => id))
+      expect(pagesOf(app).listNotesForChapter(chapter.id).map(({ id }) => id))
         .toEqual([first.id, note.id, last.id]);
       await read(`/notes/${note.id}`).set('Accept', 'text/html').expect(200);
 
@@ -349,7 +348,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       expect(second.body).toMatchObject({
         status: 'error', code: 'UNDO_ALREADY_RESTORED', page: { id: note.id }, parent: { url: `/notes/chapters/${chapter.id}` },
       });
-      expect(app.locals.noteService.listNotesForChapter(chapter.id)).toHaveLength(3);
+      expect(pagesOf(app).listNotesForChapter(chapter.id)).toHaveLength(3);
     });
 
     it('refuses a wrong, missing or query-string token, CSRF failures and strangers, then still restores', async () => {
@@ -363,19 +362,22 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
         .set('Cookie', me.cookie).set('Accept', 'application/json').type('form').send({ _csrf: me.csrf }).expect(404);
       await postRestore(deletionId, undoToken, { csrf: 'wrong' }).expect(403);
       await postRestore(deletionId, undoToken, { who: stranger }).expect(404);
-      expect(app.locals.noteRepository.findById(note.id)).toBeUndefined();
+      expect(pagesOf(app).findById(note.id)).toBeUndefined();
 
       await postRestore(deletionId, undoToken).expect(200);
     });
 
     it('refuses an expired restore', async () => {
       const { note } = seed();
-      const { deletionId, undoToken } = await deleteAndGetToken(note.id);
-      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ELEVEN_MINUTES_MS);
+      const { deletionId } = await deleteAndGetToken(note.id);
+      elevenMinutesLater();
+      // The token of the receipt as it now stands.
+      const { owner_key: ownerKey, expires_at: expiresAt } = db.prepare('SELECT * FROM note_deletion_snapshots WHERE id = ?').get(deletionId);
+      const undoToken = installationAuthentication(root).undoToken({ deletionId, ownerKey, noteId: note.id, expiresAt });
 
       const response = await postRestore(deletionId, undoToken).expect(410);
       expect(response.body.code).toBe('UNDO_EXPIRED');
-      expect(app.locals.noteRepository.findById(note.id)).toBeUndefined();
+      expect(pagesOf(app).findById(note.id)).toBeUndefined();
     });
 
     it('refuses on an ordering conflict and allows the retry once it clears', async () => {
@@ -385,25 +387,26 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
 
       const refused = await postRestore(older.deletionId, older.undoToken).expect(409);
       expect(refused.body).toMatchObject({ status: 'error', code: 'UNDO_ORDER_CHANGED' });
-      expect(app.locals.noteRepository.findById(note.id)).toBeUndefined();
+      expect(pagesOf(app).findById(note.id)).toBeUndefined();
 
       await postRestore(newer.deletionId, newer.undoToken).expect(200);
       await postRestore(older.deletionId, older.undoToken).expect(200);
     });
 
     it('refuses when the parent has gone', async () => {
-      const { bookService, chapterService, noteService } = app.locals;
-      const book = bookService.createBook({ title: 'Lone Book' });
-      const direct = noteService.createNote({ bookId: book.id, title: 'Only', content: '' });
+      const pages = pagesOf(app);
+      const shelf = shelfOf(app);
+      const book = shelf.createBook({ title: 'Lone Book' });
+      const direct = pages.createNote({ bookId: book.id, title: 'Only', content: '' });
       const bookDeletion = await deleteAndGetToken(direct.id);
-      bookService.deleteBook(book.id);
+      shelf.deleteBook(book.id);
       expect((await postRestore(bookDeletion.deletionId, bookDeletion.undoToken).expect(409)).body.code).toBe('UNDO_PARENT_MISSING');
 
-      const home = bookService.createBook({ title: 'Home' });
-      const chapter = chapterService.createChapter({ bookId: home.id, title: 'Lone Chapter' });
-      const inChapter = noteService.createNote({ chapterId: chapter.id, title: 'Only', content: '' });
+      const home = shelf.createBook({ title: 'Home' });
+      const chapter = shelf.createChapter({ bookId: home.id, title: 'Lone Chapter' });
+      const inChapter = pages.createNote({ chapterId: chapter.id, title: 'Only', content: '' });
       const chapterDeletion = await deleteAndGetToken(inChapter.id);
-      chapterService.deleteChapter(chapter.id);
+      shelf.deleteChapter(chapter.id);
       expect((await postRestore(chapterDeletion.deletionId, chapterDeletion.undoToken).expect(409)).body.code).toBe('UNDO_PARENT_CHANGED');
     });
 
@@ -475,15 +478,16 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
 
       await deleteOk(note.id);
       expect((await discover(`chapterId=${chapter.id}`).expect(200)).body.deletions).toHaveLength(1);
-      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + ELEVEN_MINUTES_MS);
+      elevenMinutesLater();
       expect((await discover(`chapterId=${chapter.id}`).expect(200)).body.deletions).toEqual([]);
     });
 
     it('is bounded and says so', async () => {
-      const { noteService, bookService } = app.locals;
-      const book = bookService.createBook({ title: 'Many' });
+      const pages = pagesOf(app);
+      const shelf = shelfOf(app);
+      const book = shelf.createBook({ title: 'Many' });
       for (let index = 0; index < 11; index += 1) {
-        const page = noteService.createNote({ bookId: book.id, title: `P${index}`, content: '' });
+        const page = pages.createNote({ bookId: book.id, title: `P${index}`, content: '' });
         await deleteOk(page.id);
       }
       const { body } = await discover(`bookId=${book.id}`).expect(200);
@@ -510,7 +514,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       expect(body.deletions.map((deletion) => deletion.deletionId)).toEqual([deletionId]);
       const status = await read(body.deletions[0].statusUrl, who, restarted).expect(200);
       await postRestore(deletionId, status.body.undoToken, { who, target: restarted }).expect(200);
-      expect(restarted.locals.noteRepository.findById(note.id)).toBeDefined();
+      expect(pagesOf(restarted).findById(note.id)).toBeDefined();
     });
   });
 
@@ -606,7 +610,7 @@ describe.each(['disabled', 'session'])('Page deletion recovery over HTTP (%s ide
       expect(moved.body.status).toBe('success');
       expect(snapshotCount()).toBe(0);
 
-      for (const page of [first, note, last, direct]) app.locals.noteService.deleteNote(page.id);
+      for (const page of [first, note, last, direct]) pagesOf(app).deleteNote(page.id);
       await request(app).post(`/notes/chapters/${chapter.id}/delete`).set('Cookie', me.cookie).set('Accept', 'application/json').type('form')
         .send({ _csrf: me.csrf }).expect(200);
       await request(app).post(`/notes/books/${book.id}/delete`).set('Cookie', me.cookie).set('Accept', 'application/json').type('form')
@@ -636,13 +640,14 @@ describe('Page deletion recovery boundaries', () => {
   it('refuses every recovery operation, and the deletion itself, when Core cannot answer for Undo', async () => {
     const authentication = installationAuthentication(root);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: root, authentication });
-    const { noteService, bookService, chapterService } = app.locals;
-    const book = bookService.createBook({ title: 'Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
-    const note = noteService.createNote({ chapterId: chapter.id, title: 'Kept', content: 'Saved' });
-    noteService.updateNote(note.id, { title: 'Kept', content: 'Saved again' });
+    const pages = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Chapter' });
+    const note = pages.createNote({ chapterId: chapter.id, title: 'Kept', content: 'Saved' });
+    pages.updateNote(note.id, { title: 'Kept', content: 'Saved again' });
     const revisions = db.prepare('SELECT COUNT(*) AS n FROM note_revisions WHERE note_id = ?').get(note.id).n;
-    const deleteNote = vi.spyOn(noteService, 'deleteNote');
+    const deleteNote = vi.spyOn(app.locals.noteService, 'deleteNoteWithUndo');
     const deletionId = createNoteDeletionId();
     const { agent, csrfToken } = await getDisabledModeCsrf(app, root);
     const unanswered = async (call) => {
@@ -654,7 +659,7 @@ describe('Page deletion recovery boundaries', () => {
       await unanswered(agent.post(`/notes/${note.id}/delete`).set('Accept', accept).type('form').send({ deletionId, _csrf: csrfToken }));
     }
     expect(deleteNote).not.toHaveBeenCalled();
-    expect(noteService.getNote(note.id)).toBeDefined();
+    expect(pages.getNote(note.id)).toBeDefined();
     expect(db.prepare('SELECT COUNT(*) AS n FROM note_revisions WHERE note_id = ?').get(note.id).n).toBe(revisions);
     expect(db.prepare('SELECT COUNT(*) AS n FROM note_deletion_snapshots').get().n).toBe(0);
 
@@ -669,16 +674,36 @@ describe('Page deletion recovery boundaries', () => {
     }
   });
 
+  it.each([
+    ['too large to be kept for Undo', 'UNDO_SNAPSHOT_TOO_LARGE', 422, 'UNDO_SNAPSHOT_TOO_LARGE', 'too large to keep for Undo, so the Page was not deleted'],
+    ['asked for with another owner than Core derives', 'UNDO_UNAVAILABLE', 403, 'UNDO_OWNER_UNAVAILABLE', 'could not be verified, so the Page was not deleted'],
+  ])('deletes nothing and says why when a deletion is %s', async (_label, refused, status, code, message) => {
+    const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: root, authentication: installationAuthentication(root) });
+    const book = shelfOf(app).createBook({ title: 'Book' });
+    const note = pagesOf(app).createNote({ bookId: book.id, title: 'Kept', content: 'Saved' });
+    // As the service gives what Core refused (tests/note-service.test.js).
+    vi.spyOn(app.locals.noteService, 'deleteNoteWithUndo').mockImplementation(async () => {
+      throw new NoteDeletionUndoError(refused, { cause: new CatalogueChangeRefusal('delete_page', refused) });
+    });
+    const { agent, csrfToken } = await getDisabledModeCsrf(app, root);
+    const post = (accept) => agent.post(`/notes/${note.id}/delete`).set('Accept', accept).type('form')
+      .send({ deletionId: createNoteDeletionId(), _csrf: csrfToken }).expect(status);
+    expect((await post('application/json')).body).toEqual({ status: 'error', code, message: expect.stringContaining(message) });
+    expect((await post('text/html')).text).toContain(message);
+    expect(pagesOf(app).findById(note.id)).toBeDefined();
+  });
+
   it('requires a login, and a lost session loses access to its recovery', async () => {
     const appDataRoot = root;
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot, authentication, authConfig: AUTH_CONFIG,
     });
-    const { noteService, bookService } = app.locals;
-    const book = bookService.createBook({ title: 'Book' });
-    const note = noteService.createNote({ bookId: book.id, title: 'Doomed', content: '' });
-    const kept = noteService.createNote({ bookId: book.id, title: 'Kept', content: '' });
+    const pages = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Book' });
+    const note = pages.createNote({ bookId: book.id, title: 'Doomed', content: '' });
+    const kept = pages.createNote({ bookId: book.id, title: 'Kept', content: '' });
 
     const login = async () => {
       const agent = request.agent(app);
@@ -693,7 +718,7 @@ describe('Page deletion recovery boundaries', () => {
     await anonymous(request(app).get(`/notes/page-deletions/${createNoteDeletionId()}`));
     await anonymous(request(app).get(`/notes/page-deletions?bookId=${book.id}`));
     await anonymous(request(app).post(`/notes/page-deletions/${createNoteDeletionId()}/restore`).type('form').send({}));
-    expect(noteService.getNote(kept.id)).toBeDefined();
+    expect(pages.getNote(kept.id)).toBeDefined();
 
     const { agent, csrf } = await login();
     const deletionId = createNoteDeletionId();
@@ -714,9 +739,10 @@ describe('Page deletion recovery boundaries', () => {
   it('never lets a request body, query or header choose the owner', async () => {
     const authentication = installationAuthentication(root);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: root, authentication });
-    const { noteService, bookService } = app.locals;
-    const book = bookService.createBook({ title: 'Book' });
-    const note = noteService.createNote({ bookId: book.id, title: 'Doomed', content: '' });
+    const pages = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Book' });
+    const note = pages.createNote({ bookId: book.id, title: 'Doomed', content: '' });
     const jar = (response) => response.headers['set-cookie'].find((line) => line.startsWith('cc_csrf_anon=')).split(';')[0];
     const owner = jar(await request(app).get('/health'));
     const other = jar(await request(app).get('/health'));

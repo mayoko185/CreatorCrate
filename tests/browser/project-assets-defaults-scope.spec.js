@@ -9,6 +9,8 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
+import { pageDefaultsOf, projectPageDefaultsOf } from '../helpers/saved-settings.js';
 
 // WP7: Filters & Defaults saves defaults explicitly with Save new defaults.
 async function selectAndSave(page, locator, value) {
@@ -76,7 +78,7 @@ async function fixture({ many = false, extra = 0 } = {}) {
     for (const title of ['Scope Browser A', 'Scope Browser B']) {
       const project = app.locals.projectService.create({ title, status: 'tbd' });
       ids.push(project.id);
-      finalCategoryIds.push(app.locals.projectAssetCategoryService.list(project.id)
+      finalCategoryIds.push(app.locals.projectAssetCategoryService.listForReorder(project.id)
         .find((category) => category.directory_slug === 'final').id);
       await sharp({ create: { width: 12, height: 12, channels: 3, background: '#336699' } })
         .png().toFile(path.join(projectsRoot, project.project_dir, 'final', 'scope.png'));
@@ -102,9 +104,9 @@ async function fixture({ many = false, extra = 0 } = {}) {
     }
     const tagIds = {};
     if (many) {
-      for (const name of ['Alpha', 'Beta']) tagIds[name] = app.locals.tagService.createTag({ name }).id;
+      for (const name of ['Alpha', 'Beta']) tagIds[name] = catalogueRecords(db).createTag({ name }).id;
       db.prepare('SELECT id, filename FROM assets WHERE project_id = ?').all(ids[0]).forEach((asset) => {
-        app.locals.assetTagService.replaceAssetTags(asset.id, [asset.filename.endsWith('.jpg') ? tagIds.Beta : tagIds.Alpha]);
+        catalogueRecords(db).replaceAssetTags(asset.id, [asset.filename.endsWith('.jpg') ? tagIds.Beta : tagIds.Alpha]);
       });
     }
     server = app.listen(0, '127.0.0.1');
@@ -3264,8 +3266,8 @@ test('Reset filters restores saved/default filters, Sort, View and page size ove
     expect(params().get('view')).not.toBe('grid');
 
     // 2. Partial Project-only inheritance: only View is overridden (Grid).
-    f.app.locals.pageDefaultsService.saveProjectDefault('projectAssets', 'view', 'grid', undefined, { projectId });
-    f.app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'project', { projectId });
+    pageDefaultsOf(f.db).saveProjectDefault('projectAssets', 'view', 'grid', undefined, { projectId });
+    pageDefaultsOf(f.db).setPageDefaultScope('projectAssets', 'project', { projectId });
     await page.goto(`${bare}?view=list&sort=filename&order=asc&pageSize=25`);
     await openDialog();
     await expect(dialog.getByRole('radio', { name: 'Project only', exact: true })).toBeChecked();
@@ -3285,7 +3287,7 @@ test('Reset filters restores saved/default filters, Sort, View and page size ove
     await page.waitForTimeout(500);
     await expect(region.locator('.asset-grid')).toBeVisible();
     await expect(page.locator('#asset-view-filter')).toHaveValue('grid');
-    expect(f.app.locals.projectPageDefaultRepository.getPageOptions(projectId, 'projectAssets'))
+    expect(projectPageDefaultsOf(f.db).getPageOptions(projectId, 'projectAssets'))
       .toEqual({ view: 'grid' });
 
     // 7. While Reset owns its request, Save and scope activation are refused; afterwards both work.
@@ -3515,8 +3517,8 @@ test('Reset filters restores Grid style and Grid/List sizes without touching bro
     expect(await stored()).toEqual(['large', 'large']);
 
     // 2. Project only overrides Grid style (Uncropped); sizes inherit Global.
-    f.app.locals.pageDefaultsService.saveProjectDefault('projectAssets', 'gridStyle', 'uncropped', undefined, { projectId });
-    f.app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'project', { projectId });
+    pageDefaultsOf(f.db).saveProjectDefault('projectAssets', 'gridStyle', 'uncropped', undefined, { projectId });
+    pageDefaultsOf(f.db).setPageDefaultScope('projectAssets', 'project', { projectId });
     await page.goto(`${bare}?view=grid`);
     await openDialog();
     await expect(dialog.getByRole('radio', { name: 'Project only', exact: true })).toBeChecked();
@@ -3687,7 +3689,7 @@ test('F11: re-choosing the shown Grid style during a held Reset keeps it, by poi
 
   try {
     // Global saved Grid style: Cropped. Shown, unsaved: Uncropped.
-    f.app.locals.pageDefaultsService.saveDefault('projectAssets', 'gridStyle', 'cropped');
+    pageDefaultsOf(f.db).saveDefault('projectAssets', 'gridStyle', 'cropped');
     await page.goto(`${f.baseURL}/projects/${projectId}/assets?view=grid`);
     await h.open();
     await h.expectFields({ gridStyle: 'cropped' });
@@ -3724,7 +3726,7 @@ test('F11: re-choosing the shown Grid style during a held Reset keeps it, by poi
     const body = await h.saveAndSettle();
     expect([body.get('scope'), body.get('gridStyle')]).toEqual(['global', 'uncropped']);
     expect(h.posts).toHaveLength(1);
-    expect(f.app.locals.pageDefaultsService.getSavedDefault('projectAssets', 'gridStyle')).toBe('uncropped');
+    expect(pageDefaultsOf(f.db).getSavedDefault('projectAssets', 'gridStyle')).toBe('uncropped');
     expect(pageErrors).toEqual([]);
   } finally {
     await f.close();
@@ -3740,7 +3742,7 @@ test('F12: a shown Grid or List size re-chosen after a failed Reset survives fai
   await page.setViewportSize({ width: 1280, height: 900 });
   const [projectId] = f.ids;
   const h = await presentationHarness(page, projectId);
-  const pds = f.app.locals.pageDefaultsService;
+  const pds = pageDefaultsOf(f.db);
   // Reset fails `failures` times (the click, then each Retry but the last);
   // `between` runs after the first failure; the final Retry installs.
   const failingReset = async (failures, between) => {
@@ -3835,7 +3837,7 @@ test('F13: a Reset answered under a scope another tab activated adopts that scop
   await page.setViewportSize({ width: 1280, height: 900 });
   await tabB.setViewportSize({ width: 1280, height: 900 });
   const [projectId] = f.ids;
-  const pds = f.app.locals.pageDefaultsService;
+  const pds = pageDefaultsOf(f.db);
   const context_ = { projectId };
   const a = await presentationHarness(page, projectId);
   const b = await presentationHarness(tabB, projectId);
@@ -3969,7 +3971,7 @@ test('F14: a Reset that adopted another tab\'s scope but failed to install refus
   await page.setViewportSize({ width: 1280, height: 900 });
   await tabB.setViewportSize({ width: 1280, height: 900 });
   const [projectId] = f.ids;
-  const pds = f.app.locals.pageDefaultsService;
+  const pds = pageDefaultsOf(f.db);
   const context_ = { projectId };
   const a = await presentationHarness(page, projectId);
   const b = await presentationHarness(tabB, projectId);

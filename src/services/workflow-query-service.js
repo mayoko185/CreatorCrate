@@ -22,20 +22,10 @@
  *     are returned so templates can render safe empty states.
  */
 
-import { createReleaseRepository } from '../data/release-repository.js';
-import { createSocialPrepRepository } from '../data/social-prep-repository.js';
-import { createAppMetaRepository } from '../data/app-meta-repository.js';
 import { createSocialPrepSettingsService } from './social-prep-settings-service.js';
 import { buildReleaseSocialPrepPresentation } from './release-social-prep-presenter.js';
-import { ARCHIVED_PROJECT_STATUS, createProjectRepository } from '../data/project-repository.js';
-import { createAssetRepository } from '../data/asset-repository.js';
-import { createAssetCategoryRepository } from '../data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../data/asset-browser-preference-repository.js';
-import {
-  createProjectPrimaryImageRepository,
-  PRIMARY_IMAGE_PROVENANCE,
-} from '../data/project-primary-image-repository.js';
-import { createTagRepository } from '../data/tag-repository.js';
+import { requestSettings } from '../native/request-settings.js';
+import { PRIMARY_IMAGE_PROVENANCE } from '../data/project-primary-image-repository.js';
 import {
   AUTO_RENAME_UNAVAILABLE_REASONS,
   createAssetBrowserPreferenceService,
@@ -469,55 +459,35 @@ export function isPrimaryImageAssetUsable(asset, { kritaQuality = null } = {}) {
 
 /**
  * @param {object} deps
- * @param {import('better-sqlite3').Database} deps.db
  * @param {object} [deps.projectOptionCatalogueService] — required by the
  *   cross-project Asset Viewer page model
  * @param {object} [deps.assetWorkflowMetadataService] — source image metadata
  *   reader used for post-canonicalization Asset Viewer grid enrichment
- * @param {object} [deps.assetRepository] — asset repository for page-local
- *   batch enrichment
- * @param {object} [deps.releaseRepository] — release repository for page-local
- *   batch enrichment
- * @param {object} [deps.tagRepository] — shared project/asset tag repository
  * @param {object} [deps.pageDefaultsService] — source of the saved Calendar
  *   week start used by the Dashboard strip when a caller does not supply one
  */
 export function createWorkflowQueryService({
-  db,
+  catalogueReads,
   projectOptionCatalogueService,
   assetWorkflowMetadataService,
-  assetRepository: injectedAssetRepository,
-  projectPrimaryImageRepository,
   assetBrowserPreferenceService: injectedAssetBrowserPreferenceService,
-  releaseRepository: injectedReleaseRepository,
-  socialPrepRepository: injectedSocialPrepRepository,
   socialPrepSettingsService: injectedSocialPrepSettingsService,
-  tagRepository: injectedTagRepository,
   pageDefaultsService,
   imageDimensionConcurrencyService: injectedImageDimensionConcurrencyService,
   projectImageSettingsService: injectedProjectImageSettingsService,
 }) {
-  const imageSettings = injectedProjectImageSettingsService ?? createProjectImageSettingsService({
-    appMetaRepository: createAppMetaRepository(db),
-  });
+  const imageSettings = injectedProjectImageSettingsService ?? createProjectImageSettingsService({ settings: requestSettings });
   const imageFingerprint = () => imageSettings.getPresentationPolicy?.()
     ?? projectImagePresentationPolicy(imageSettings.getPolicy());
   const presentAssetPreview = (asset, fingerprint = imageFingerprint()) =>
     buildAssetPreviewModel(asset, fingerprint);
-  const projectRepository = createProjectRepository(db);
-  const releaseRepository = injectedReleaseRepository ?? createReleaseRepository(db);
-  const socialPrepRepository = injectedSocialPrepRepository ?? createSocialPrepRepository(db);
+  if (!catalogueReads) throw new TypeError('createWorkflowQueryService requires the catalogue reads of CreatorCrate Core.');
   const socialPrepSettingsService = injectedSocialPrepSettingsService
-    ?? createSocialPrepSettingsService({ appMetaRepository: createAppMetaRepository(db) });
-  const assetRepository = injectedAssetRepository ?? createAssetRepository(db);
-  const assetCategoryRepository = createAssetCategoryRepository(db);
-  const primaryImageRepository = projectPrimaryImageRepository ?? createProjectPrimaryImageRepository(db);
-  const tagRepository = injectedTagRepository ?? createTagRepository(db);
+    ?? createSocialPrepSettingsService({ settings: requestSettings });
   const assetBrowserPreferenceService = injectedAssetBrowserPreferenceService
     ?? createAssetBrowserPreferenceService({
-      preferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectRepository,
-      assetCategoryRepository,
+      settings: requestSettings,
+      reads: catalogueReads.projects,
     });
   const imageDimensionConcurrencyService = injectedImageDimensionConcurrencyService
     ?? createProcessingConcurrencyService({ concurrency: IMAGE_DIMENSION_IO_CONCURRENCY });
@@ -559,15 +529,11 @@ export function createWorkflowQueryService({
     });
   }
 
-  function buildAssetLibraryProjectOptionPresentation() {
-    if (typeof projectOptionCatalogueService?.getStatusCatalogue !== 'function'
-      || typeof projectOptionCatalogueService?.getProjectTypeCatalogue !== 'function') {
+  async function buildAssetLibraryProjectOptionPresentation() {
+    if (typeof projectOptionCatalogueService?.getCatalogues !== 'function') {
       throw new Error('Asset Library queries require a projectOptionCatalogueService dependency.');
     }
-    return buildProjectOptionPresentation({
-      status: projectOptionCatalogueService.getStatusCatalogue(),
-      projectType: projectOptionCatalogueService.getProjectTypeCatalogue(),
-    });
+    return buildProjectOptionPresentation(await projectOptionCatalogueService.getCatalogues());
   }
 
   function attachAssetInformationPresentation(assets, projectOptionPresentation, clockFormat = '24h') {
@@ -598,7 +564,9 @@ export function createWorkflowQueryService({
     if (!Array.isArray(assets) || assets.length === 0) return [];
 
     const projectOptionPresentation = options.projectOptionPresentation
-      ?? buildAssetLibraryProjectOptionPresentation();
+      ?? await buildAssetLibraryProjectOptionPresentation();
+    // The rows carry their releases and effective tags from the read that
+    // answered them, so the page describes one snapshot.
     const normalizedAssets = assets.map((asset) => ({
       ...asset,
       project_title: asset.project_title ?? project?.title ?? null,
@@ -606,9 +574,10 @@ export function createWorkflowQueryService({
       project_type: asset.project_type ?? project?.project_type ?? null,
       category_display_name: asset.category_display_name ?? asset.category?.displayName ?? null,
       category_enabled: asset.category_enabled ?? asset.category?.enabled ?? null,
+      release_titles: releaseTitlesOf(asset.release_usage ?? []),
     }));
     const presentedAssets = attachAssetInformationPresentation(
-      attachAssetLibraryReleaseTitles(attachAssetLibraryTags(normalizedAssets, tagRepository.list())),
+      normalizedAssets,
       projectOptionPresentation,
       options.clockFormat,
     );
@@ -616,16 +585,7 @@ export function createWorkflowQueryService({
       ? presentedAssets
       : await enrichAssetLibraryImageDimensions(presentedAssets, { project });
 
-    return dimensionedAssets.map((asset, index) => {
-      const effectiveTags = asset.tags;
-      const assignedTags = assets[index].tags;
-
-      return {
-        ...asset,
-        tags: assignedTags,
-        effectiveTags,
-      };
-    });
+    return dimensionedAssets.map((asset) => ({ ...asset, effectiveTags: asset.effectiveTags ?? [] }));
   }
 
   /**
@@ -668,10 +628,10 @@ export function createWorkflowQueryService({
 
   /**
    * Compose the release-first Dashboard model for one application-local
-   * `today`. Totals come from repository aggregates, never from displayed
-   * rows. Project image/tag enrichment and Social Preparation each run once
-   * over the deduplicated union of every displayed project and release.
-   * Read-only: no filesystem probes and no Social Preparation initialization.
+   * `today`. Everything it shows is one snapshot of the database
+   * (`releases.dashboard` in src/native/catalogue-client.js), its totals
+   * aggregates and never counted from the displayed rows. Read-only: no
+   * filesystem probes and no Social Preparation initialization.
    *
    * @param {object} [options]
    * @param {string} [options.today] application-local YYYY-MM-DD override
@@ -682,7 +642,7 @@ export function createWorkflowQueryService({
    *   `retainedReleases`, presented like every other row, so their title
    *   popovers can be refreshed even when no capped list includes them.
    */
-  function getDashboardData(options = {}) {
+  async function getDashboardData(options = {}) {
     const today = options.today || defaultToday();
     const weekStart = resolveDashboardWeekStart(options.weekStart);
     const tomorrow = addCalendarDays(today, 1);
@@ -690,85 +650,58 @@ export function createWorkflowQueryService({
     const stripStart = startOfCalendarWeek(today, weekStart);
     const stripEndExclusive = addCalendarDays(stripStart, DASHBOARD_STRIP_DAYS);
 
-    const scheduleSummary = releaseRepository.getDashboardScheduleSummary({ today, weekEnd });
-    const scheduledRows = releaseRepository.findDashboardScheduledReleases({
+    // Totals and rows alike exclude projects archived by either archived_at
+    // or the legacy status. The retained releases are not capped by
+    // `needsDate`: confirmations accumulate beyond the list they were
+    // scheduled from, and every one needs current titles.
+    const {
+      totals: scheduleSummary, groups: listed, days: calendarCounts, openDays: openDates,
+      projects: projectRows, total: projectTotal, statusCounts, missingAssetCount, summaries, next,
+    } = await catalogueReads.releases.dashboard({
       today,
       weekEnd,
-      laterLimit: DASHBOARD_LIMITS.laterReleases,
+      tomorrow,
+      stripStart,
+      stripEnd: stripEndExclusive,
+      limits: {
+        later: DASHBOARD_LIMITS.laterReleases,
+        undated: DASHBOARD_LIMITS.needsDate,
+        published: DASHBOARD_LIMITS.recentlyPublished,
+        openDays: DASHBOARD_LIMITS.openDays,
+        projects: DASHBOARD_LIMITS.projects,
+      },
+      retained: Array.isArray(options.retainedReleaseIds) ? options.retainedReleaseIds : [],
     });
-    const undatedRows = releaseRepository.findDashboardUndatedReleases(DASHBOARD_LIMITS.needsDate);
-    const publishedRows = releaseRepository.findRecentlyPublished(DASHBOARD_LIMITS.recentlyPublished);
-    // Not capped by `needsDate`: confirmations accumulate beyond the list
-    // they were scheduled from, and every one needs current titles.
-    const retainedReleaseIds = Array.isArray(options.retainedReleaseIds)
-      ? options.retainedReleaseIds
-      : [];
-    const retainedRows = retainedReleaseIds.length
-      ? releaseRepository.findDashboardReleasesByIds(retainedReleaseIds)
-      : [];
-    const calendarCounts = releaseRepository.countDashboardCalendarDays({
-      startDate: stripStart,
-      endDate: stripEndExclusive,
-      today,
-    });
-    const openDates = releaseRepository.findOpenDays(tomorrow, DASHBOARD_LIMITS.openDays);
-    const missingAssetCount = assetRepository.countMissingInActiveProjects();
-
-    // `list` and `countByStatus` both exclude projects archived by either
-    // archived_at or the legacy status; only the separate archived bucket of
-    // `countByStatus` is dropped here.
-    const { rows: projectRows, total: projectTotal } = projectRepository.list({
-      sortBy: 'updated',
-      order: 'desc',
-      limit: DASHBOARD_LIMITS.projects,
-      includeArchived: false,
-      tieBreakById: true,
-    });
-    const statusCounts = Object.fromEntries(
-      Object.entries(projectRepository.countByStatus())
-        .filter(([status]) => status !== ARCHIVED_PROJECT_STATUS)
-    );
-    const tableProjectIds = projectRows.map((project) => project.id);
-    const releaseRows = [...scheduledRows, ...undatedRows, ...publishedRows, ...retainedRows];
+    const undatedRows = listed.undated ?? [];
+    const publishedRows = listed.published ?? [];
+    const retainedRows = listed.retained ?? [];
     // Every displayed project, table row or release parent, gets the same
     // summary so its title popover reads identically wherever it appears.
-    const enrichmentProjectIds = [...new Set([
-      ...releaseRows.map((release) => release.project_id),
-      ...tableProjectIds,
-    ])];
-    const assetCountsByProjectId = new Map(
-      assetRepository.countByProjectIds(enrichmentProjectIds).map((row) => [row.project_id, row])
-    );
-    const releaseSummaryByProjectId = new Map(
-      releaseRepository.findReleaseScheduleSummaryByProjectIds(enrichmentProjectIds)
-        .map((row) => [row.project_id, row])
-    );
-    const projectEnrichmentById = new Map(
-      attachProjectTags(attachPrimaryImages(enrichmentProjectIds.map((id) => ({ id }))))
-        .map((project) => [project.id, project])
-    );
+    const policyFingerprint = imageFingerprint();
+    const projectEnrichmentById = new Map([...summaries].map(([id, summary]) => (
+      [id, presentProjectEnrichment(id, summary, policyFingerprint)]
+    )));
     const presentProjectSummary = (project) => {
       const enrichment = projectEnrichmentById.get(project.id);
-      const assetCounts = assetCountsByProjectId.get(project.id);
-      const releaseSummary = releaseSummaryByProjectId.get(project.id);
+      const releaseSummary = next.get(project.id);
       return {
         ...project,
         primaryImage: enrichment.primaryImage,
         tags: enrichment.tags,
-        assetCount: assetCounts?.asset_count ?? 0,
-        missingAssetCount: assetCounts?.missing_asset_count ?? 0,
+        assetCount: enrichment.assetCount,
+        missingAssetCount: enrichment.missingAssetCount,
         nextRelease: presentDashboardNextRelease(releaseSummary, today),
         undatedReleaseCount: releaseSummary?.undated_count ?? 0,
         lastPublishedDate: releaseSummary?.last_published_date ?? null,
       };
     };
-    const uniqueReleaseRows = [...new Map(releaseRows.map((release) => [release.id, release])).values()];
-    const socialPreparationByReleaseId = new Map(
-      attachReleaseSocialPreparation(uniqueReleaseRows, { allowActions: false, selectedOnly: true })
-        .map((release) => [release.id, release.socialPreparation])
-    );
 
-    const presentRelease = (release) => {
+    // A release may be in several lists; the settings are read once for them all.
+    const presentedById = new Map(attachReleaseSocialPreparation(
+      Object.values(listed).flat().map(({ group: _group, ...release }) => release), { allowActions: false, selectedOnly: true },
+    ).map((release) => [release.id, release]));
+    const presentRelease = ({ id }) => {
+      const release = presentedById.get(id);
       const enrichment = projectEnrichmentById.get(release.project_id);
       return {
         ...release,
@@ -776,7 +709,6 @@ export function createWorkflowQueryService({
         planned_time: release.planned_time || null,
         primaryImage: enrichment.primaryImage,
         tags: enrichment.tags,
-        socialPreparation: socialPreparationByReleaseId.get(release.id),
         project: presentProjectSummary({
           id: release.project_id,
           title: release.project_title,
@@ -787,21 +719,15 @@ export function createWorkflowQueryService({
       };
     };
 
-    const scheduledItemsByGroup = new Map(DASHBOARD_SCHEDULE_GROUPS.map(({ id }) => [id, []]));
-    for (const release of scheduledRows) {
-      scheduledItemsByGroup.get(release.schedule_group)?.push({
-        ...presentRelease(release),
-        daysLate: release.schedule_group === 'overdue'
-          ? calendarDaysBetween(release.planned_date, today)
-          : null,
-      });
-    }
     const groups = DASHBOARD_SCHEDULE_GROUPS
       .map(({ id, label, viewAllHref }) => ({
         id,
         label,
         total: scheduleSummary[id],
-        items: scheduledItemsByGroup.get(id),
+        items: (listed[id] ?? []).map((release) => ({
+          ...presentRelease(release),
+          daysLate: id === 'overdue' ? calendarDaysBetween(release.planned_date, today) : null,
+        })),
         viewAllHref,
       }))
       .filter((group) => group.total > 0 || group.items.length > 0);
@@ -918,50 +844,37 @@ export function createWorkflowQueryService({
    *   },
    * }}
    */
-  function getProjectWorkspace(projectId, options = {}) {
-    const project = projectRepository.findById(projectId);
-    if (!project) return null;
+  async function getProjectWorkspace(projectId, options = {}) {
+    const workspace = await catalogueReads.projects.workspace(projectId);
+    if (!workspace) return null;
+    const { project, navigation: assetCounts, summary } = workspace;
 
     const limits = mergeLimits(options);
     const isArchived = isProjectArchived(project);
 
-    // Archived projects: skip the active-release query entirely. Historical
-    // and recently updated releases are still surfaced through `recent`.
-    let activeReleases = isArchived
-      ? []
-      : releaseRepository.findActiveByProjectId(projectId, limits.activeReleases);
-    let recentReleases = attachReleaseThumbnails(
-      releaseRepository.findRecentByProjectId(projectId, limits.recentReleases)
-    );
-    const enrichedReleases = attachReleaseSocialPreparation(
-      [...activeReleases, ...recentReleases],
-      { allowActions: !isArchived },
-    );
-    recentReleases = enrichedReleases.slice(activeReleases.length);
-    activeReleases = enrichedReleases.slice(0, activeReleases.length);
-    const releaseCount = releaseRepository.countFiltered({
-      projectId,
-      includeArchived: true,
+    // Historical and recently updated releases of an archived project are
+    // still surfaced through `recent`.
+    const releases = await catalogueReads.releases.ofProject(projectId, {
+      active: isArchived ? 0 : limits.activeReleases, recent: limits.recentReleases,
     });
+    const socialPreparation = { allowActions: !isArchived };
+    const activeReleases = attachReleaseSocialPreparation(releases.active, socialPreparation);
+    const recentReleases = attachReleaseSocialPreparation(
+      attachReleaseThumbnails(releases.recent, releases.assets), socialPreparation,
+    );
 
-    // One bounded GROUP BY aggregate (shared with the asset browser's
-    // category navigation) supplies every whole-project asset metric:
-    // total and uncategorized include missing assets, and categories in use
-    // counts only non-null categories holding at least one indexed asset.
-    const assetCounts = assetRepository.getProjectAssetNavigationCounts(projectId);
-    const assetMissingByReleases = releaseRepository.countMissingAssetsReferencedByProjectId(projectId);
-
-    // Attach the retained primary image using the same helper the project list
-    // uses, so the detail hero renders identical `available`/`unavailable`/`none`
-    // states without any new query paths.
-    const [projectWithImage] = attachPrimaryImages([project]);
+    // The asset browser's navigation counts supply every whole-project asset
+    // metric: total and uncategorized include missing assets, and categories
+    // in use counts only non-null categories holding an indexed asset.
 
     return {
-      project: projectWithImage,
+      // The same presentation the project list uses, so the detail hero
+      // renders identical `available`/`unavailable`/`none` states.
+      project: { ...project, primaryImage: presentProjectEnrichment(projectId, summary).primaryImage },
       releaseSummary: {
         active: activeReleases,
         recent: recentReleases,
-        hasAnyReleases: releaseCount > 0,
+        hasAnyReleases: releases.total > 0,
       },
       assetHealth: {
         total: assetCounts.total,
@@ -969,7 +882,7 @@ export function createWorkflowQueryService({
         missing: assetCounts.missing,
         uncategorized: assetCounts.uncategorized,
         categoriesInUse: Object.keys(assetCounts.byCategoryId).length,
-        missingByReleases: assetMissingByReleases,
+        missingByReleases: releases.missingAssets,
       },
     };
   }
@@ -982,188 +895,52 @@ export function createWorkflowQueryService({
     return buildPrimaryImageModelForAsset(projectSelection, ownedAsset, policyFingerprint);
   }
 
-  function attachPrimaryImages(projects) {
-    if (!Array.isArray(projects) || projects.length === 0) return [];
-
-    const projectIds = projects.map((project) => project.id);
-    const selections = primaryImageRepository.findByProjectIds(projectIds);
-    const selectionByProjectId = new Map(
-      selections.map((selection) => [selection.project_id, selection])
-    );
-    const selectedAssetIds = [...new Set(
-      selections.map((selection) => selection.asset_id).filter((assetId) => assetId != null)
-    )];
-    const selectedAssets = selectedAssetIds.length > 0
-      ? assetRepository.findByIds(selectedAssetIds)
-      : [];
-    const assetById = new Map(selectedAssets.map((asset) => [asset.id, asset]));
-    const policyFingerprint = imageFingerprint();
-
-    return projects.map((project) => {
-      const selection = selectionByProjectId.get(project.id);
-      return {
-        ...project,
-        primaryImage: buildPrimaryImageModel(
-          project.id,
-          selection,
-          selection ? assetById.get(selection.asset_id) : null,
-          policyFingerprint,
-        ),
-      };
-    });
-  }
-
-  /**
-   * Attach tags only to the already-paged project rows. The repository returns
-   * one ordered batch, which is indexed here before projecting display names.
-   *
-   * @param {Array} projects
-   * @returns {Array}
-   */
-  function attachProjectTags(projects) {
-    if (!Array.isArray(projects) || projects.length === 0) return [];
-
-    const projectIds = projects.map((project) => project.id);
-    const tagRows = tagRepository.listForProjectIds(projectIds);
-    const tagsByProjectId = new Map();
-
-    for (const tag of tagRows) {
-      if (!tagsByProjectId.has(tag.project_id)) {
-        tagsByProjectId.set(tag.project_id, []);
-      }
-      tagsByProjectId.get(tag.project_id).push({ displayName: tag.display_name });
-    }
-
-    return projects.map((project) => ({
-      ...project,
-      tags: tagsByProjectId.get(project.id) || [],
-    }));
-  }
-
-  /**
-   * Attach tags only to the already-selected asset rows. The repository
-   * returns one ordered batch, which is indexed here before projecting display
-   * names for the browser templates.
-   *
-   * @param {Array} assets
-   * @returns {Array}
-   */
-  function attachAssetTags(assets) {
-    if (!Array.isArray(assets) || assets.length === 0) return [];
-
-    const assetIds = assets.map((asset) => asset.id);
-    const tagRows = tagRepository.listForAssetIds(assetIds);
-    const tagsByAssetId = new Map();
-
-    for (const tag of tagRows) {
-      if (!tagsByAssetId.has(tag.asset_id)) {
-        tagsByAssetId.set(tag.asset_id, []);
-      }
-      tagsByAssetId.get(tag.asset_id).push({ displayName: tag.display_name });
-    }
-
-    return assets.map((asset) => ({
-      ...asset,
-      tags: tagsByAssetId.get(asset.id) || [],
-    }));
-  }
-
-  /**
-   * Attach every valid release title to the already-selected asset rows.
-   * Release lookup is intentionally one cross-project batch for the current
-   * page; assets without release usage receive an empty array.
-   *
-   * @param {Array} assets
-   * @returns {Array}
-   */
-  function attachAssetLibraryReleaseTitles(assets) {
-    if (!Array.isArray(assets) || assets.length === 0) return [];
-
-    const assetIds = assets.map((asset) => asset.id);
-    const releaseRows = releaseRepository.findReleaseTitlesForAssetIds(assetIds);
-    const releaseTitlesByAssetId = new Map();
-
-    for (const release of releaseRows) {
-      if (!releaseTitlesByAssetId.has(release.asset_id)) {
-        releaseTitlesByAssetId.set(release.asset_id, []);
-      }
-      releaseTitlesByAssetId.get(release.asset_id).push({
-        id: release.release_id,
-        title: release.title,
-      });
-    }
-
-    return assets.map((asset) => ({
-      ...asset,
-      release_titles: releaseTitlesByAssetId.get(asset.id) || [],
-    }));
-  }
-
-  function attachAssetLibraryTags(assets, tagCatalog) {
-    if (!Array.isArray(assets) || assets.length === 0) return [];
-
-    const assetIds = assets.map((asset) => asset.id);
-    const projectIds = [...new Set(assets.map((asset) => asset.project_id))];
-    const directTagRows = tagRepository.listForAssetIds(assetIds);
-    const inheritedTagRows = tagRepository.listForProjectIds(projectIds);
-    const tagOrderById = new Map(tagCatalog.map((tag, index) => [tag.id, index]));
-    const directTagsByAssetId = new Map();
-    const inheritedTagsByProjectId = new Map();
-
-    for (const tag of directTagRows) {
-      if (!directTagsByAssetId.has(tag.asset_id)) {
-        directTagsByAssetId.set(tag.asset_id, []);
-      }
-      directTagsByAssetId.get(tag.asset_id).push(tag);
-    }
-
-    for (const tag of inheritedTagRows) {
-      if (!inheritedTagsByProjectId.has(tag.project_id)) {
-        inheritedTagsByProjectId.set(tag.project_id, []);
-      }
-      inheritedTagsByProjectId.get(tag.project_id).push(tag);
-    }
-
-    const compareTagIds = (leftId, rightId) => {
-      const leftOrder = tagOrderById.get(leftId) ?? Number.MAX_SAFE_INTEGER;
-      const rightOrder = tagOrderById.get(rightId) ?? Number.MAX_SAFE_INTEGER;
-      return leftOrder - rightOrder || leftId - rightId;
+  // A project's summary as its cards and rows present it.
+  function presentProjectEnrichment(projectId, summary, policyFingerprint = imageFingerprint()) {
+    const primary = summary?.primaryImage ?? null;
+    return {
+      primaryImage: buildPrimaryImageModel(projectId, primary?.selection, primary?.asset ?? null, policyFingerprint),
+      tags: summary?.tags ?? [],
+      assetCount: summary?.assetCount ?? 0,
+      missingAssetCount: summary?.missingAssetCount ?? 0,
     };
+  }
 
-    return assets.map((asset) => {
-      const effectiveTagsById = new Map();
+  const releaseTitlesOf = (releases) => releases.map((release) => ({ id: release.release_id, title: release.title }));
 
-      for (const tag of inheritedTagsByProjectId.get(asset.project_id) || []) {
-        effectiveTagsById.set(tag.id, {
-          displayName: tag.display_name,
-          origin: 'inherited',
-        });
-      }
+  const assignedTagsOf = (asset) => asset.tags.map((tag) => ({ displayName: tag.display_name }));
 
-      for (const tag of directTagsByAssetId.get(asset.id) || []) {
-        effectiveTagsById.set(tag.id, {
-          displayName: tag.display_name,
-          origin: 'direct',
-        });
-      }
-
-      const tags = [...effectiveTagsById.entries()]
-        .sort(([leftId], [rightId]) => compareTagIds(leftId, rightId))
-        .map(([, tag]) => tag);
-
-      return { ...asset, tags };
-    });
+  /**
+   * The tags an asset has, its own and those of its project, in the order of
+   * `tagCatalog`; its own origin wins. Answers the function that gives them
+   * for one asset row.
+   */
+  function effectiveTagsFrom(tagCatalog, projectTags) {
+    const orderOf = new Map(tagCatalog.map((tag, index) => [tag.id, index]));
+    const inheritedByProjectId = new Map();
+    for (const { projectId, tagId } of projectTags) {
+      if (!inheritedByProjectId.has(projectId)) inheritedByProjectId.set(projectId, []);
+      inheritedByProjectId.get(projectId).push(tagId);
+    }
+    return (asset) => {
+      const originOf = new Map();
+      for (const id of inheritedByProjectId.get(asset.project_id) ?? []) originOf.set(id, 'inherited');
+      for (const id of asset.tag_ids) originOf.set(id, 'direct');
+      return [...originOf]
+        .sort(([left], [right]) => orderOf.get(left) - orderOf.get(right))
+        .map(([id, origin]) => ({ displayName: tagCatalog[orderOf.get(id)].display_name, origin }));
+    };
   }
 
   /**
    * Return the global tag catalog in the fields required by the Projects
-   * filter. The repository owns deterministic ordering; display projection
+   * filter. The catalogue owns deterministic ordering; display projection
    * keeps normalized names and timestamps out of the page model.
    *
-   * @returns {Array<{value: string, displayName: string}>}
+   * @returns {Promise<Array<{value: string, displayName: string}>>}
    */
-  function getProjectTagFilterOptions() {
-    return tagRepository.list().map((tag) => ({
+  async function getProjectTagFilterOptions() {
+    return (await catalogueReads.tags.list()).map((tag) => ({
       value: String(tag.id),
       displayName: tag.display_name,
     }));
@@ -1171,47 +948,33 @@ export function createWorkflowQueryService({
 
   /**
    * Return the active-project option source for the Projects filter.
-   * Mirrors listActiveAssetFilterOptions projection and title ordering
-   * so both cross-project surfaces share the same semantics. Options are
-   * independent of any current filter selection so the dropdown stays
-   * stable even when the list is narrowed to one project.
+   * Options are independent of any current filter selection so the dropdown
+   * stays stable even when the list is narrowed to one project.
    *
-   * @returns {Array<{ id: number, title: string }>}
+   * @returns {Promise<Array<{ id: number, title: string }>>}
    */
-  function getProjectsPageFilterOptions(selectedProjectIds = null) {
-    const projectOptions = projectRepository
-      .listActiveAssetFilterOptions()
-      .map((project) => ({ id: project.id, title: project.title }));
+  async function getProjectsPageFilterOptions(selectedProjectIds = null) {
     // Each selected historical (e.g. archived) Project that still exists is
-    // appended so a selection never disappears just because it is outside the
+    // included so a selection never disappears just because it is outside the
     // active subset. Unknown or deleted IDs are not invented as options.
-    for (const selectedProjectId of toQueryValueList(selectedProjectIds)) {
-      if (projectOptions.some((project) => project.id === selectedProjectId)) continue;
-      const selectedProject = projectRepository.findById(selectedProjectId);
-      if (selectedProject) projectOptions.push({ id: selectedProject.id, title: selectedProject.title });
-    }
-
+    const projectOptions = await catalogueReads.projects.options(toQueryValueList(selectedProjectIds));
     return projectOptions.sort(compareProjectOptions);
   }
 
   /**
-   * Attach the bounded information needed only by Projects grid cards.
-   * Both repositories receive the already-paged Project IDs in one batch.
+   * Attach the recent releases needed only by Projects grid cards, in one
+   * batch for the already-paged projects.
    *
    * @param {Array} projects
-   * @returns {Array}
+   * @returns {Promise<Array>}
    */
-  function attachProjectGridInformation(projects) {
+  async function attachRecentReleases(projects) {
     if (!Array.isArray(projects) || projects.length === 0) return [];
 
     const projectIds = projects.map((project) => project.id);
-    const assetCountsByProjectId = new Map(
-      assetRepository.countByProjectIds(projectIds)
-        .map((row) => [row.project_id, row])
-    );
     const recentReleasesByProjectId = new Map();
 
-    for (const release of releaseRepository.findRecentByProjectIds(projectIds)) {
+    for (const release of await catalogueReads.releases.recentOf(projectIds)) {
       if (!recentReleasesByProjectId.has(release.project_id)) {
         recentReleasesByProjectId.set(release.project_id, []);
       }
@@ -1220,30 +983,31 @@ export function createWorkflowQueryService({
 
     return projects.map((project) => ({
       ...project,
-      assetCount: assetCountsByProjectId.get(project.id)?.asset_count ?? 0,
-      missingAssetCount: assetCountsByProjectId.get(project.id)?.missing_asset_count ?? 0,
       recentReleases: recentReleasesByProjectId.get(project.id) ?? [],
     }));
   }
 
   /**
-   * Project-list read model foundation. Repository pagination and filtering
-   * happen first; only the returned page rows receive primary-image and tag data.
+   * Project-list read model foundation. Only the returned page rows receive
+   * primary-image and tag data, from the read that answered them.
    * Reads retain unavailable selections and never mutate primary-image state.
    *
    * @param {object} [options] - project repository list options
    * @param {boolean} [options.includeGridInformation=false] - attach batched
    *   asset and missing-asset totals and recent releases to the already-paged rows
-   * @returns {{ rows: Array, total: number }}
+   * @returns {Promise<{ rows: Array, total: number }>}
    */
-  function getProjectList(options = {}) {
+  async function getProjectList(options = {}) {
     const { includeGridInformation = false, ...listOptions } = options;
-    const result = projectRepository.list(listOptions);
-    const rows = attachProjectTags(attachPrimaryImages(result.rows));
-    return {
-      ...result,
-      rows: includeGridInformation ? attachProjectGridInformation(rows) : rows,
-    };
+    const { rows: listed, total, summaries } = await catalogueReads.projects.list({ ...listOptions, summaries: true });
+    const policyFingerprint = imageFingerprint();
+    const rows = listed.map((project) => {
+      const {
+        primaryImage, tags, assetCount, missingAssetCount,
+      } = presentProjectEnrichment(project.id, summaries.get(project.id), policyFingerprint);
+      return { ...project, primaryImage, tags, ...(includeGridInformation ? { assetCount, missingAssetCount } : {}) };
+    });
+    return { rows: includeGridInformation ? await attachRecentReleases(rows) : rows, total };
   }
 
   /**
@@ -1303,10 +1067,10 @@ export function createWorkflowQueryService({
    * Unlike getAssetLibraryPage(), this deliberately does not apply a project
    * filter or compose a page model.
    *
-   * @returns {string[]}
+   * @returns {Promise<string[]>}
    */
   function getAssetLibraryExtensions() {
-    return assetRepository.listAllAssetExtensions();
+    return catalogueReads.library.extensions();
   }
 
   /**
@@ -1314,20 +1078,20 @@ export function createWorkflowQueryService({
    * is available for archived projects too, so this source deliberately spans
    * every project rather than the active-only Asset Viewer population.
    *
-   * @returns {string[]}
+   * @returns {Promise<string[]>}
    */
   function getProjectAssetsDefaultExtensions() {
-    return assetRepository.listAllAssetExtensions({ includeArchived: true });
+    return catalogueReads.library.extensions({ includeArchived: true });
   }
 
-  function getAssetLibraryPage(input = {}, options = {}) {
+  async function getAssetLibraryPage(input = {}, options = {}) {
     const projectOptionPresentation = options.projectOptionPresentation
-      ?? buildAssetLibraryProjectOptionPresentation();
+      ?? await buildAssetLibraryProjectOptionPresentation();
     const projectIds = normalizeAssetLibraryProjectSelection(readAssetLibraryProjectSelection(input));
     // Legacy scalar alias, populated only for an exact single selection.
     const projectId = projectIds.length === 1 ? projectIds[0] : null;
     // Project Types are validated against the live, request-scoped catalogue
-    // (getProjectTypeCatalogue). Stale or unknown values are dropped like
+    // of Project Types. Stale or unknown values are dropped like
     // other catalogue-backed Asset Library selections.
     const projectTypeCatalogue = projectOptionPresentation?.projectTypeByValue instanceof Map
       ? projectOptionPresentation.projectTypeByValue
@@ -1336,17 +1100,18 @@ export function createWorkflowQueryService({
       readAssetLibrarySelection(input, 'projectTypes', 'projectType'),
       new Set(projectTypeCatalogue.keys()),
     );
-    const tagCatalog = tagRepository.list();
-    const categoryDefaults = assetCategoryRepository.listDefaults();
+    // Extension choices span the complete Project/Type-scoped active asset
+    // universe (never the current page), matching the previous project scope.
+    const {
+      hasAnyAssets, categoryDefaults, extensions: scopedExtensions, projects: activeProjects, tags: tagCatalog,
+    } = await catalogueReads.library.context({ projectIds, projectTypes });
     const availableCategoryValues = new Set([
       'uncategorized',
       ...categoryDefaults
         .filter((categoryOption) => categoryOption.enabled === 1 || categoryOption.enabled === true)
         .map((categoryOption) => categoryOption.directory_slug),
     ]);
-    // Extension choices span the complete Project/Type-scoped active asset
-    // universe (never the current page), matching the previous project scope.
-    const availableExtensions = new Set(assetRepository.listAllAssetExtensions({ projectIds, projectTypes }));
+    const availableExtensions = new Set(scopedExtensions);
     const tags = normalizeAssetLibraryTagSelection(
       readAssetLibrarySelection(input, 'tags', 'tag'),
       tagCatalog,
@@ -1397,26 +1162,19 @@ export function createWorkflowQueryService({
       order,
     };
 
-    const hasAnyAssets = assetRepository.countAllAssets() > 0;
-    const total = assetRepository.countAllAssets(repositoryFilters);
+    const result = await catalogueReads.library.page({ ...repositoryFilters, page: requestedPage, pageSize });
+    const { total, page, pageCount } = result;
     const policyFingerprint = imageFingerprint();
-    const slideshowSequence = buildSlideshowSequence(
-      assetRepository.findAllAssetsSlideshowSequence(repositoryFilters),
-      policyFingerprint,
-    );
-    const showAll = pageSize === 'all';
-    const pageCount = showAll ? 1 : Math.max(1, Math.ceil(total / pageSize));
-    const page = showAll ? 1 : Math.min(requestedPage, pageCount);
-    const offset = showAll ? 0 : (page - 1) * pageSize;
+    const slideshowSequence = buildSlideshowSequence(result.slideshow, policyFingerprint);
+    const effectiveTagsOf = effectiveTagsFrom(result.tags, result.projectTags);
     const assets = attachAssetInformationPresentation(
-      attachAssetLibraryReleaseTitles(attachAssetLibraryTags(assetRepository.findAllAssets({
-        ...repositoryFilters,
-        limit: showAll ? null : pageSize,
-        ...(showAll ? {} : { offset }),
-      }).map((asset) => {
+      result.rows.map(({ tag_ids: tagIds, releases, ...asset }) => {
         const preview = presentAssetPreview(asset, policyFingerprint);
         return {
           ...asset,
+          tags: effectiveTagsOf({ tag_ids: tagIds, project_id: asset.project_id }),
+          release_usage_count: releases.length,
+          release_titles: releaseTitlesOf(releases),
           preview,
           preview_state: preview.state,
           preview_revision: preview.revision,
@@ -1426,15 +1184,14 @@ export function createWorkflowQueryService({
           isPreviewable: preview.previewable,
           hasThumbnail: Boolean(preview.urls.thumbnail),
         };
-      }), tagCatalog)),
+      }),
       projectOptionPresentation,
       options.clockFormat,
     );
 
     // This is intentionally an unpaged project-option query: it is the
     // filter control's complete source, not the current asset page.
-    const projectOptions = projectRepository
-      .listActiveAssetFilterOptions()
+    const projectOptions = activeProjects
       .map((project) => ({ id: project.id, title: project.title, selected: projectIds.includes(project.id) }))
       .sort(compareProjectOptions);
     // Complete live Project Type catalogue in catalogue order; label/color
@@ -1496,15 +1253,16 @@ export function createWorkflowQueryService({
    * deduplicated and sorted for deterministic serialization. Shared by the
    * Releases list (WP11) and Calendar (WP13).
    * @param {unknown} value
-   * @returns {string[]}
+   * @returns {Promise<string[]>}
    */
-  function normalizeProjectTypeSelection(value) {
+  async function normalizeProjectTypeSelection(value) {
     const candidates = toQueryValueList(value).filter((candidate) => typeof candidate === 'string' && candidate !== '');
     if (candidates.length === 0) return [];
-    if (typeof projectOptionCatalogueService?.getProjectTypeCatalogue !== 'function') {
+    if (typeof projectOptionCatalogueService?.getCatalogues !== 'function') {
       throw new Error('Project Type filtering requires a projectOptionCatalogueService dependency.');
     }
-    const available = new Set(projectOptionCatalogueService.getProjectTypeCatalogue().map((entry) => entry.value));
+    const { projectType } = await projectOptionCatalogueService.getCatalogues();
+    const available = new Set(projectType.map((entry) => entry.value));
     return [...new Set(candidates.filter((candidate) => available.has(candidate)))]
       .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   }
@@ -1520,9 +1278,9 @@ export function createWorkflowQueryService({
    * keeps "+2", leading/trailing whitespace, and other URL-encoded garbage
    * out of the numeric pipeline.
    * @param {Object} raw
-   * @returns {Object} normalized filters
+   * @returns {Promise<Object>} normalized filters
    */
-  function normalizeListFilters(raw) {
+  async function normalizeListFilters(raw) {
     // Strict positive-integer validation: rejects malformed strings before conversion.
     // parseStrictInt is defined in releases.js and imported at route level; here we
     // use the same regex approach inline to avoid a cross-module call in the service.
@@ -1558,7 +1316,7 @@ export function createWorkflowQueryService({
     // catalogue's stable `value`; stale or unknown values are dropped like the
     // Asset Library's catalogue-backed Type selection. The catalogue is read
     // only when a Type was actually supplied.
-    const projectTypes = normalizeProjectTypeSelection(raw.type);
+    const projectTypes = await normalizeProjectTypeSelection(raw.type);
     // Optional exact-asset scope. Unlike `project`, a supplied-but-malformed
     // asset value must not fall back to the unscoped list: it is flagged so
     // getReleaseList returns an empty result instead of silently broadening.
@@ -1601,72 +1359,47 @@ export function createWorkflowQueryService({
    * @param {string} [options.today] - ISO date YYYY-MM-DD override
    * @returns {{ releases: Array, total: number, page: number, pageSize: number, pageCount: number, today: string }}
    */
-  function getReleaseList(rawFilters, options = {}) {
+  async function getReleaseList(rawFilters, options = {}) {
     // A caller that already normalized this exact query (the Releases route)
     // passes the result through so the catalogue-backed Type selection is
     // normalized once per request.
     const { assetFilterInvalid = false, ...filters } = options.normalizedFilters
-      ?? normalizeListFilters(rawFilters);
+      ?? await normalizeListFilters(rawFilters);
     const today = options.today || defaultToday();
 
     // List view always excludes archived-parent releases per Phase 6C:
     // "Archived parent projects make releases hidden from active workflow views"
     // — except for an asset-scoped list, which mirrors the asset viewer's
     // release usage and so must reach releases of a historical (archived)
-    // parent project. Schedule filters still force active parents in the
-    // repository regardless of this flag.
-    const activeScheduleFilter = filters.assetId == null;
-
-    // A malformed asset scope matches nothing rather than broadening to the
-    // unscoped list.
-    const total = assetFilterInvalid ? 0 : releaseRepository.countFiltered({
-      ...filters,
-      today,
-      activeScheduleFilter,
+    // parent project. Schedule filters always force active parents.
+    //
+    // `any` tells "no releases exist at all" from "releases exist but the
+    // current filters return zero". A malformed asset scope matches nothing
+    // rather than broadening to the unscoped list: only `any` is taken of
+    // what is read then.
+    const listed = await catalogueReads.releases.list({
+      ...filters, today, activeProjects: filters.assetId == null, ...(assetFilterInvalid ? { page: 1, pageSize: 1 } : {}),
     });
+    const { rows, total, page, pageCount } = assetFilterInvalid ? { rows: [], total: 0, page: 1, pageCount: 1 } : listed;
 
-    // Existence check independent of filters: counts every release (including
-    // archived ones) so the list view can distinguish "no releases exist at
-    // all" from "releases exist but the current filters return zero".
-    // One fixed COUNT(*) query — does not vary with pagination or per-row work.
-    // Mirrors the project list's hasAnyProjects pattern.
-    const hasAnyReleases = releaseRepository.countFiltered({ includeArchived: true }) > 0;
-
-    const pageCount = Math.max(1, Math.ceil(total / filters.pageSize));
-    const page = Math.min(filters.page, pageCount);
-    const offset = (page - 1) * filters.pageSize;
-
-    const releases = assetFilterInvalid ? [] : releaseRepository.findPage({
-      ...filters,
-      today,
-      activeScheduleFilter,
-      limit: filters.pageSize,
-      offset,
-    });
-
-    return { releases: attachReleaseSocialPreparation(releases, { selectedOnly: true, allowActions: false }), total, page, pageSize: filters.pageSize, pageCount, today, hasAnyReleases };
+    return {
+      releases: attachReleaseSocialPreparation(rows, { selectedOnly: true, allowActions: false }),
+      total, page, pageSize: filters.pageSize, pageCount, today, hasAnyReleases: listed.any,
+    };
   }
 
-  // One saved-target batch and one current Settings snapshot per displayed union.
-  // Keep each occurrence's existing fields (including recent-only thumbnails).
+  // Releases with where their platforms stand (as they were read with them)
+  // presented under the settings the request was given.
   function attachReleaseSocialPreparation(releases, { allowActions: allowReleaseActions = true, selectedOnly = false } = {}) {
     if (releases.length === 0) return [];
-    const ids = [...new Set(releases.map((release) => release.id))];
-    const rowsByReleaseId = new Map(ids.map((id) => [id, []]));
-    for (const row of socialPrepRepository.listPlatformsByReleaseIds(ids)) {
-      if (!selectedOnly || row.is_selected === 1) rowsByReleaseId.get(row.release_id)?.push(row);
-    }
     const settings = socialPrepSettingsService.getSettings();
-    const releasesById = new Map(releases.map((release) => [release.id, release]));
-    const presentationById = new Map(ids.map((id) => {
-      const release = releasesById.get(id);
-      const allowActions = allowReleaseActions && release?.published_date != null && release?.archived_at == null
-        && release?.project_status !== 'archived';
-      return [id, buildReleaseSocialPrepPresentation(rowsByReleaseId.get(id), settings, { allowActions })];
-    }));
-    return releases.map((release) => ({ ...release, socialPreparation: presentationById.get(release.id) }));
+    return releases.map(({ platforms, ...release }) => {
+      const allowActions = allowReleaseActions && release.published_date != null && release.archived_at == null
+        && release.project_status !== 'archived';
+      const shown = selectedOnly ? platforms.filter((row) => row.is_selected === 1) : platforms;
+      return { ...release, socialPreparation: buildReleaseSocialPrepPresentation(shown, settings, { allowActions }) };
+    });
   }
-
 
   /**
    * Validate and parse a YYYY-MM month string.
@@ -1767,11 +1500,11 @@ export function createWorkflowQueryService({
    * WP13: the complete Calendar Project Type options (stable catalogue
    * values, never labels), independent of the current calendar results.
    * @param {string[]} [selectedProjectTypes]
-   * @returns {Array<{ value: string, label: string, selected: boolean }>}
+   * @returns {Promise<Array<{ value: string, label: string, selected: boolean }>>}
    */
-  function getProjectTypeFilterOptions(selectedProjectTypes = []) {
-    const catalogue = typeof projectOptionCatalogueService?.getProjectTypeCatalogue === 'function'
-      ? projectOptionCatalogueService.getProjectTypeCatalogue()
+  async function getProjectTypeFilterOptions(selectedProjectTypes = []) {
+    const catalogue = typeof projectOptionCatalogueService?.getCatalogues === 'function'
+      ? (await projectOptionCatalogueService.getCatalogues()).projectType
       : [];
     const selected = new Set(toQueryValueList(selectedProjectTypes));
     return catalogue
@@ -1779,7 +1512,7 @@ export function createWorkflowQueryService({
       .map((entry) => ({ value: entry.value, label: entry.label ?? entry.value, selected: selected.has(entry.value) }));
   }
 
-  function getReleaseCalendar(month, options = {}) {
+  async function getReleaseCalendar(month, options = {}) {
     const today = options.today || defaultToday();
     const validated = parseMonth(month);
 
@@ -1799,13 +1532,15 @@ export function createWorkflowQueryService({
     }
     const endDate = `${endYear}-${String(endMonth).padStart(2, '0')}-01`;
 
-    const rows = attachReleaseSocialPreparation(releaseRepository.findCalendarRange(
-      startDate, endDate, normalizeCalendarRangeSelection(options)
-    ), { selectedOnly: true, allowActions: false });
-    const projectsById = new Map(attachPrimaryImages(
-      [...new Map(rows.map((row) => [row.project_id, { id: row.project_id }])).values()]
-    ).map((project) => [project.id, project]));
-    const entries = rows.map((row) => ({
+    const calendar = await catalogueReads.releases.calendar({
+      from: startDate, until: endDate, ...normalizeCalendarRangeSelection(options),
+    });
+    const policyFingerprint = imageFingerprint();
+    const imagesByProjectId = new Map([...new Set(calendar.rows.map((row) => row.project_id))].map((id) => {
+      const cover = calendar.covers.get(id);
+      return [id, buildPrimaryImageModel(id, cover?.selection, cover?.asset ?? null, policyFingerprint)];
+    }));
+    const entries = attachReleaseSocialPreparation(calendar.rows, { selectedOnly: true, allowActions: false }).map((row) => ({
       id: row.id,
       project_id: row.project_id,
       project_title: row.project_title,
@@ -1819,7 +1554,7 @@ export function createWorkflowQueryService({
       canEdit: row.published_date == null && row.archived_at == null
         && !isProjectArchived({ status: row.project_status, archived_at: row.project_archived_at }),
       platforms: row.socialPreparation.targets.map((target) => target.platformName),
-      primaryImage: projectsById.get(row.project_id).primaryImage,
+      primaryImage: imagesByProjectId.get(row.project_id),
     }));
     const byDate = new Map();
 
@@ -2050,53 +1785,35 @@ function normalizeAssetBrowserQuery(
     return allowMultiple ? normalized : (normalized[0] || null);
   }
 
-  function getProjectAssetBrowserExtensionChoices(projectId, rawQuery) {
-    const projectExtensions = assetRepository.listProjectAssetExtensions(projectId);
-    const requestedValues = Array.isArray(rawQuery?.extension)
-      ? rawQuery.extension
-      : [rawQuery?.extension];
-    const requested = [...new Set(requestedValues
-      .filter((value) => typeof value === 'string')
-      .map((value) => value.trim().replace(/^\./, '').toLowerCase())
-      .filter((value) => value !== ''))]
-      .sort();
-    const missing = requested.filter((extension) => !projectExtensions.includes(extension));
-    if (missing.length === 0) return projectExtensions;
+  // A project's own extensions, with those asked for that only the assets of
+  // other projects have (a global default may name one).
+  function assetBrowserExtensionChoices({ extensions, otherExtensions }) {
+    return otherExtensions.length > 0 ? [...extensions, ...otherExtensions].sort() : extensions;
+  }
 
-    const defaultExtensions = getProjectAssetsDefaultExtensions();
-    const additional = missing.filter((extension) => defaultExtensions.includes(extension));
-
-    return additional.length > 0
-      ? [...projectExtensions, ...additional].sort()
-      : projectExtensions;
+  function readProjectAssetContext(projectId, rawQuery) {
+    return catalogueReads.assets.context(projectId, { extensions: rawQuery?.extension });
   }
 
   /**
    * Attach every selected asset that can produce a revisioned thumbnail, or
    * that the canonical preview model presents as a playable video, to each
-   * release. The repository query preserves release-asset order; this
-   * projection only groups those rows and never deduplicates them.
+   * release, in the release's own order.
    *
    * @param {Array} releases
+   * @param {Map<number, Array>} assetsByReleaseId
    * @returns {Array}
    */
-  function attachReleaseThumbnails(releases) {
-    if (!Array.isArray(releases) || releases.length === 0) return [];
-
-    const releaseIds = releases.map((release) => release.id);
+  function attachReleaseThumbnails(releases, assetsByReleaseId) {
     const thumbnailsByReleaseId = new Map(
       releases.map((release) => [release.id, []])
     );
-    const selectedAssetRows = releaseRepository.findReleaseAssetsByReleaseIds(releaseIds);
     const policyFingerprint = imageFingerprint();
 
-    for (const row of selectedAssetRows) {
-      if (!thumbnailsByReleaseId.has(row.release_id)) continue;
-      if (row.asset_id == null || row.asset_project_id !== row.release_project_id) continue;
-
+    for (const row of [...assetsByReleaseId.values()].flat()) {
       const previewModel = presentAssetPreview({
         id: row.asset_id,
-        project_id: row.asset_project_id,
+        project_id: row.project_id,
         relative_path: row.relative_path,
         extension: row.extension,
         mime_type: row.mime_type,
@@ -2122,16 +1839,16 @@ function normalizeAssetBrowserQuery(
         filename,
         extension: row.extension,
         thumbnailUrl: previewModel.urls.thumbnail,
-        viewerUrl: buildProjectAssetViewerUrl(row.asset_project_id, row.asset_id),
+        viewerUrl: buildProjectAssetViewerUrl(row.project_id, row.asset_id),
         preview: previewModel,
         // Unified viewer descriptor (Milestone B, B7c): the server-built
         // preview URL, opaque revision and, only when inline-eligible, the
         // original URL of an image thumbnail. Null for videos.
-        projectId: row.asset_project_id,
+        projectId: row.project_id,
         previewUrl: hasThumbnail ? previewModel.urls.preview : null,
         originalUrl: hasThumbnail ? buildAssetOriginalUrl({
           id: row.asset_id,
-          project_id: row.asset_project_id,
+          project_id: row.project_id,
           extension: row.extension,
           mime_type: row.mime_type,
           is_present: row.is_present,
@@ -2158,22 +1875,20 @@ function normalizeAssetBrowserQuery(
    *
    * @param {number} projectId
    * @param {number[]} assetIds
-   * @returns {Map<number, object>}
+   * @returns {Promise<Map<number, object>>}
    */
-  function presentProjectRelatedNoteAssets(projectId, assetIds) {
+  async function presentProjectRelatedNoteAssets(projectId, assetIds) {
     const uniqueIds = [...new Set(Array.isArray(assetIds) ? assetIds : [])]
       .filter((assetId) => Number.isSafeInteger(assetId) && assetId > 0);
     if (uniqueIds.length === 0) return new Map();
 
-    const rows = assetRepository.findByIds(uniqueIds)
+    const rows = (await catalogueReads.assets.named(uniqueIds))
       .filter((asset) => asset.project_id === projectId);
     if (rows.length === 0) return new Map();
 
-    const tagsByAssetId = new Map();
-    for (const tag of tagRepository.listForAssetIds(rows.map((asset) => asset.id))) {
-      if (!tagsByAssetId.has(tag.asset_id)) tagsByAssetId.set(tag.asset_id, []);
-      tagsByAssetId.get(tag.asset_id).push({ displayName: tag.display_name, normalizedName: tag.normalized_name });
-    }
+    const { byAssetId } = await catalogueReads.tags.assigned({ assetIds: rows.map((asset) => asset.id) });
+    const tagsOf = (assetId) => (byAssetId.get(assetId) ?? [])
+      .map((tag) => ({ displayName: tag.display_name, normalizedName: tag.normalized_name }));
     const policyFingerprint = imageFingerprint();
 
     return new Map(rows.map((asset) => {
@@ -2192,7 +1907,7 @@ function normalizeAssetBrowserQuery(
         preview_url: preview.urls.preview,
         // WP7.4: the unified viewer's Original, when inline-eligible.
         original_url: buildAssetOriginalUrl(asset),
-        tags: tagsByAssetId.get(asset.id) || [],
+        tags: tagsOf(asset.id),
         ...buildAssetRowPresentation({ ...asset, category: null, release_usage: [] }),
         // Note cards identify an asset by filename only.
         locationLabel: '',
@@ -2518,25 +2233,18 @@ function normalizeAssetBrowserQuery(
     return result;
   }
 
-  function getProjectAssetBrowser(projectId, rawQuery = {}, { renderAllMatches = false } = {}) {
-    const project = projectRepository.findById(projectId);
-    if (!project) return null;
-
-    const projectCategories = assetCategoryRepository.listProjectCategories(projectId);
-    const extensions = getProjectAssetBrowserExtensionChoices(projectId, rawQuery);
-    const navCounts = assetRepository.getProjectAssetNavigationCounts(projectId);
-    const tagCatalog = tagRepository.list();
+  async function getProjectAssetBrowser(projectId, rawQuery = {}, { renderAllMatches = false } = {}) {
+    const browsed = await readProjectAssetContext(projectId, rawQuery);
+    if (!browsed) return null;
+    const {
+      project, categories: projectCategories, navigation: navCounts, tags: tagCatalog,
+    } = browsed;
+    const extensions = assetBrowserExtensionChoices(browsed);
 
     // Archived projects are read-only — bulk release-association targets are
     // never rendered there, so skip the (otherwise bounded) query entirely.
     const isArchived = isProjectArchived(project);
-    const releaseTargets = isArchived
-      ? []
-      : releaseRepository.findEligibleAssetSelectionTargets(projectId).map((release) => ({
-        id: release.id,
-        title: release.title,
-        project_status: release.project_status,
-      }));
+    const releaseTargets = isArchived ? [] : await catalogueReads.releases.targets(projectId);
 
     const filters = normalizeAssetBrowserQuery(
       rawQuery,
@@ -2559,41 +2267,18 @@ function normalizeAssetBrowserQuery(
       : null;
     const activeCategoryDirectorySlug = activeCategory ? activeCategory.directory_slug : null;
 
-    const total = assetRepository.countProjectAssets(projectId, filters);
-
-    const policyFingerprint = imageFingerprint();
-    const slideshowSequence = buildSlideshowSequence(
-      assetRepository.findProjectAssetSlideshowSequence(projectId, filters),
-      policyFingerprint,
-    );
-
     // renderAllMatches renders every match on one page while keeping the
     // requested pageSize in the context, so links keep the user's page size.
-    const showAll = renderAllMatches || filters.pageSize === 'all';
-    const pageCount = showAll ? 1 : Math.max(1, Math.ceil(total / filters.pageSize));
-    const page = showAll ? 1 : Math.min(filters.page, pageCount);
-
-    const pageResult = assetRepository.findProjectAssetPage(projectId, {
+    const result = await catalogueReads.assets.page(project, {
       ...filters,
-      page,
-      pageSize: showAll ? 'all' : filters.pageSize,
+      pageSize: renderAllMatches ? 'all' : filters.pageSize,
     });
-    const pageAssets = attachAssetTags(pageResult);
+    const { total, page, pageCount } = result;
+    const policyFingerprint = imageFingerprint();
+    const slideshowSequence = buildSlideshowSequence(result.slideshow, policyFingerprint);
+    const effectiveTagsOf = effectiveTagsFrom(result.tags, result.projectTags);
 
-    // Attach release usage details for assets on the current page
-    const assetIds = pageAssets.map((a) => a.id);
-    const usageDetails = releaseRepository.findReleaseUsageForAssetIds(projectId, assetIds);
-
-    // Index usage details by asset_id for O(1) lookup during attachment
-    const usageByAssetId = new Map();
-    for (const detail of usageDetails) {
-      if (!usageByAssetId.has(detail.asset_id)) {
-        usageByAssetId.set(detail.asset_id, []);
-      }
-      usageByAssetId.get(detail.asset_id).push(detail);
-    }
-
-    const assets = pageAssets.map((asset) => ({
+    const assets = result.rows.map((asset) => ({
       id: asset.id,
       project_id: asset.project_id,
       relative_path: asset.relative_path,
@@ -2610,8 +2295,9 @@ function normalizeAssetBrowserQuery(
       last_seen_at: asset.last_seen_at,
       missing_since: asset.missing_since,
       release_usage_count: asset.release_usage_count,
-      release_usage: usageByAssetId.get(asset.id) || [],
-      tags: asset.tags,
+      release_usage: asset.release_usage,
+      tags: assignedTagsOf(asset),
+      effectiveTags: effectiveTagsOf(asset),
       preview: presentAssetPreview(asset, policyFingerprint),
     })).map((asset) => ({
       ...asset,
@@ -2685,7 +2371,8 @@ function normalizeAssetBrowserQuery(
     };
   }
 
-  function buildAutoRenameCategoryAssetModel(projectId, categoryId, view, asset, releaseUsage, policyFingerprint) {
+  function buildAutoRenameCategoryAssetModel(projectId, categoryId, view, asset, effectiveTags, policyFingerprint) {
+    const releaseUsage = asset.release_usage;
     const category = buildAutoRenameAssetCategoryModel(asset);
     const preview = presentAssetPreview(asset, policyFingerprint);
     const base = {
@@ -2713,7 +2400,8 @@ function normalizeAssetBrowserQuery(
       updated_at: asset.updated_at,
       release_usage_count: asset.release_usage_count ?? releaseUsage.length,
       release_usage: releaseUsage,
-      tags: asset.tags,
+      tags: assignedTagsOf(asset),
+      effectiveTags,
       preview,
     };
 
@@ -2766,8 +2454,8 @@ function normalizeAssetBrowserQuery(
    *   autoRenameUnavailableReason?: string,
    * }}
    */
-  function getProjectAutoRenameCategory(projectId, rawQuery = {}, ordering = {}) {
-    const project = projectRepository.findById(projectId);
+  async function getProjectAutoRenameCategory(projectId, rawQuery = {}, ordering = {}) {
+    const project = await catalogueReads.projects.find(projectId);
     if (!project) return null;
     const safeOrdering = ordering && typeof ordering === 'object' ? ordering : {};
     const sort = ASSET_BROWSER_SORT_VALUES.includes(safeOrdering.sort) ? safeOrdering.sort : 'filename';
@@ -2776,10 +2464,10 @@ function normalizeAssetBrowserQuery(
     const safeRawQuery = rawQuery && typeof rawQuery === 'object' ? rawQuery : {};
     const view = normalizeAssetBrowserView(safeRawQuery.view);
     const resolution = Object.prototype.hasOwnProperty.call(safeRawQuery, 'category')
-      ? assetBrowserPreferenceService.resolveEffectiveCategory(projectId, {
+      ? await assetBrowserPreferenceService.resolveEffectiveCategory(projectId, {
         explicitCategory: safeRawQuery.category,
       })
-      : assetBrowserPreferenceService.resolveEffectiveCategory(projectId);
+      : await assetBrowserPreferenceService.resolveEffectiveCategory(projectId);
 
     if (
       resolution?.autoRenameAvailable === false
@@ -2798,7 +2486,8 @@ function normalizeAssetBrowserQuery(
       directorySlug: category.directory_slug,
       enabled: Boolean(category.enabled),
     };
-    const rows = assetRepository.findProjectAssetsByCategoryInBrowserOrder(projectId, category.id, { sort, order });
+    const complete = await catalogueReads.assets.category(project, category.id, { sort, order });
+    const { rows } = complete;
     if (rows.length === 0) {
       return {
         effectiveCategory,
@@ -2810,24 +2499,14 @@ function normalizeAssetBrowserQuery(
         autoRenameUnavailableReason: AUTO_RENAME_UNAVAILABLE_REASONS.EMPTY,
       };
     }
-    const taggedRows = attachAssetTags(rows);
-    const assetIds = taggedRows.map((asset) => asset.id);
-    const usageDetails = assetIds.length > 0
-      ? releaseRepository.findReleaseUsageForAssetIds(projectId, assetIds)
-      : [];
-    const usageByAssetId = new Map();
-    for (const detail of usageDetails) {
-      if (!usageByAssetId.has(detail.asset_id)) usageByAssetId.set(detail.asset_id, []);
-      usageByAssetId.get(detail.asset_id).push(detail);
-    }
-
     const policyFingerprint = imageFingerprint();
-    const assets = taggedRows.map((asset) => buildAutoRenameCategoryAssetModel(
+    const effectiveTagsOf = effectiveTagsFrom(complete.tags, complete.projectTags);
+    const assets = rows.map((asset) => buildAutoRenameCategoryAssetModel(
       projectId,
       category.id,
       view,
       asset,
-      usageByAssetId.get(asset.id) || [],
+      effectiveTagsOf(asset),
       policyFingerprint,
     ));
 
@@ -2845,28 +2524,21 @@ function normalizeAssetBrowserQuery(
    * Lightweight canonical-context normalizer for the asset browser. Used by
    * routes that need to rebuild a normalized `/projects/:id/assets` URL
    * (manual-scan redirects, the bulk release-association PRG redirect)
-   * without paying for the full asset page/count/release-usage queries that
-   * `getProjectAssetBrowser` performs. Bounded: one project lookup, one
-   * category list, one extension list.
+   * without paying for the asset page that `getProjectAssetBrowser` reads.
    *
    * @param {number} projectId
    * @param {Object} [rawQuery] - raw query/body fields (same shape as getProjectAssetBrowser)
    * @returns {null | { filters: object }}
    */
-  function getProjectAssetBrowserContext(projectId, rawQuery = {}) {
-    const project = projectRepository.findById(projectId);
-    if (!project) return null;
+  async function getProjectAssetBrowserContext(projectId, rawQuery = {}) {
+    const browsed = await readProjectAssetContext(projectId, rawQuery);
+    if (!browsed) return null;
 
-    const projectCategories = assetCategoryRepository.listProjectCategories(projectId);
-    const extensions = getProjectAssetBrowserExtensionChoices(projectId, rawQuery);
-    const tagCatalog = Object.prototype.hasOwnProperty.call(rawQuery || {}, 'tag')
-      ? tagRepository.list()
-      : [];
     const context = normalizeAssetBrowserQuery(
       rawQuery,
-      extensions,
-      projectCategories,
-      tagCatalog,
+      assetBrowserExtensionChoices(browsed),
+      browsed.categories,
+      browsed.tags,
       { allowMultipleExtensions: true },
     );
 
@@ -2907,25 +2579,27 @@ function normalizeAssetBrowserQuery(
    *   releaseNavigation: { mode: 'single'|'multiple', releaseCount: number, href: string }|null,
    * }}
    */
-  function getProjectAssetViewer(projectId, assetId, rawQuery = {}) {
+  async function getProjectAssetViewer(projectId, assetId, rawQuery = {}) {
     const normalizedAssetId = parseStrictPositiveInt(assetId);
     if (normalizedAssetId === null) return null;
 
-    const project = projectRepository.findById(projectId);
-    if (!project) return null;
-
-    const projectCategories = assetCategoryRepository.listProjectCategories(projectId);
-    const extensions = assetRepository.listProjectAssetExtensions(projectId);
-    const context = normalizeAssetBrowserQuery(rawQuery, extensions, projectCategories);
-    const asset = assetRepository.findProjectAssetViewerContext(projectId, normalizedAssetId, context);
-    if (!asset) return null;
+    // The query is normalized against what the project has, so its context
+    // comes first; the asset, its place and the page around it are one read.
+    const browsed = await catalogueReads.assets.context(projectId);
+    if (!browsed) return null;
+    const context = normalizeAssetBrowserQuery(rawQuery, browsed.extensions, browsed.categories);
+    const viewed = await catalogueReads.assets.asset(projectId, normalizedAssetId, { ...context, tag: null });
+    if (!viewed?.asset) return null;
+    const {
+      project, categories: projectCategories, extensions, asset,
+    } = viewed;
 
     const filteredPosition = asset.filtered_position ?? null;
     const filteredTotal = asset.filtered_total ?? 0;
     const filteredOut = filteredPosition === null;
     const currentPage = pageForPosition(filteredPosition, context.pageSize);
 
-    const releaseUsage = releaseRepository.findReleaseUsageForAssetIds(projectId, [asset.id]);
+    const releaseUsage = asset.release_usage;
     const previousAssetLink = filteredOut
       ? null
       : buildAdjacentAssetLink(projectId, asset.previous_asset_id, context, filteredPosition - 1);
@@ -2992,8 +2666,16 @@ function normalizeAssetBrowserQuery(
     getProjectTypeFilterOptions,
     getProjectAssetBrowser,
     getProjectAutoRenameCategory,
+    /** Whether the project has the asset, present or missing. */
+    hasProjectAsset(projectId, assetId) {
+      return catalogueReads.assets.has(projectId, assetId);
+    },
+    /** One asset of whatever project, with its `project_title`, or null. */
+    async findAsset(assetId) {
+      return (await catalogueReads.assets.named([assetId]))[0] ?? null;
+    },
     getProjectAssetIds(projectId) {
-      return assetRepository.findAssetIdsByProjectId(projectId);
+      return catalogueReads.assets.ids(projectId);
     },
     getProjectAssetBrowserContext,
     getProjectAssetViewer,

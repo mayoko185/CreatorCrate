@@ -10,11 +10,11 @@ import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createAssetBrowserPreferenceService } from '../src/services/asset-browser-preference-service.js';
 import {
   createProjectAssetCategoryService,
@@ -27,6 +27,9 @@ import {
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
+import { preferencesOf, storedSettings } from './helpers/saved-settings.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 
 function validProjectInput(overrides = {}) {
   return {
@@ -66,6 +69,7 @@ describe('project asset category service', () => {
       assetBrowserPreferenceRepository,
       projectDirectoryOwnershipRepository,
       projectsRoot,
+      catalogueReads: catalogueReadsOf(db),
       ...overrides,
     });
   }
@@ -129,17 +133,16 @@ describe('project asset category service', () => {
     assetRepository = createAssetRepository(db);
     projectDirectoryOwnershipRepository = createProjectDirectoryOwnershipRepository(db);
     const assetCategoryService = createAssetCategoryService(assetCategoryRepository);
-    assetBrowserPreferenceRepository = createAssetBrowserPreferenceRepository(db);
+    assetBrowserPreferenceRepository = { ...createAssetBrowserPreferenceRepository(db), ...preferencesOf(db) };
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository,
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       projectDirectoryOwnershipRepository,
     });
     assetBrowserPreferenceService = createAssetBrowserPreferenceService({
-      preferenceRepository: assetBrowserPreferenceRepository,
-      projectRepository,
-      assetCategoryRepository,
+      settings: storedSettings(db),
+      reads: catalogueReadsOf(db).projects,
     });
 
     service = makeService();
@@ -316,19 +319,19 @@ describe('project asset category service', () => {
   // ─── list ──────────────────────────────────────────────────────────
 
   describe('list', () => {
-    it('lists enabled and disabled categories in deterministic order', () => {
-      const listed = service.list(project.id);
+    it('lists enabled and disabled categories in deterministic order', async () => {
+      const listed = await service.list(project.id);
       expect(listed.length).toBeGreaterThan(0);
       expect(listed.map((c) => c.display_order)).toEqual(listed.map((_, i) => i));
     });
 
-    it('throws ProjectNotFoundError for an unknown project', () => {
-      expect(() => service.list(999999)).toThrow(ProjectNotFoundError);
+    it('throws ProjectNotFoundError for an unknown project', async () => {
+      await expect(service.list(999999)).rejects.toThrow(ProjectNotFoundError);
     });
 
-    it('allows listing an archived project (read-only)', () => {
-      projectService.archive(project.id);
-      expect(() => service.list(project.id)).not.toThrow();
+    it('allows listing an archived project (read-only)', async () => {
+      archiveProjectRecord(db, project.id);
+      await expect(service.list(project.id)).resolves.toBeDefined();
     });
   });
 
@@ -338,8 +341,8 @@ describe('project asset category service', () => {
     let category;
 
     beforeEach(() => {
-      category = service.list(project.id)[0];
-      projectService.archive(project.id);
+      category = service.listForReorder(project.id)[0];
+      archiveProjectRecord(db, project.id);
     });
 
     it('rejects add on an archived project', () => {
@@ -370,7 +373,7 @@ describe('project asset category service', () => {
   describe('project scoping', () => {
     it('a category owned by another project behaves as not found', () => {
       const other = projectService.create(validProjectInput({ title: 'Other Project' }));
-      const otherCategory = service.list(other.id)[0];
+      const otherCategory = service.listForReorder(other.id)[0];
 
       expect(() => service.editDisplayName(project.id, otherCategory.id, { displayName: 'Hijack' }))
         .toThrow(AssetCategoryNotFoundError);
@@ -406,13 +409,13 @@ describe('project asset category service', () => {
     });
 
     it('appends at the next project-local position', () => {
-      const before = service.list(project.id);
+      const before = service.listForReorder(project.id);
       const added = service.add(project.id, { displayName: 'Raw', directorySlug: 'raw' });
       expect(added.display_order).toBe(before.length);
     });
 
     it('rejects an exact slug conflict with an existing project category', () => {
-      const [existing] = service.list(project.id);
+      const [existing] = service.listForReorder(project.id);
       let caught;
       try {
         service.add(project.id, { displayName: 'Dup', directorySlug: existing.directory_slug });
@@ -424,7 +427,7 @@ describe('project asset category service', () => {
     });
 
     it('rejects a slug conflict that differs only by case from an existing (raw-inserted) category', () => {
-      const [existing] = service.list(project.id);
+      const [existing] = service.listForReorder(project.id);
       // A differently-cased slug can never arrive through validated input,
       // but the conflict check itself must still be case-insensitive —
       // simulate a pre-existing raw-inserted row to prove that.
@@ -471,7 +474,7 @@ describe('project asset category service', () => {
     // A real SQLite commit-time failure happening AFTER the category
     // directory was already created inside the transaction.
     it('rolls back the inserted row and removes the created directory when the transaction fails at commit time', () => {
-      const before = service.list(project.id);
+      const before = service.listForReorder(project.id);
 
       const spy = forceCommitFailureOn(assetCategoryRepository, 'addProjectCategory', 1, project.id);
       let caught;
@@ -489,7 +492,7 @@ describe('project asset category service', () => {
       expect(caught.message).toMatch(/FOREIGN KEY constraint failed/i);
 
       // Inserted row rolled back.
-      expect(service.list(project.id)).toEqual(before);
+      expect(service.listForReorder(project.id)).toEqual(before);
       expectNoManifest();
       // The directory created inside the failed transaction was cleaned up.
       expect(fs.existsSync(path.join(absPath, 'raw'))).toBe(false);
@@ -500,7 +503,7 @@ describe('project asset category service', () => {
 
   describe('editDisplayName', () => {
     it('updates only the display name, with no filesystem change', () => {
-      const [category] = service.list(project.id);
+      const [category] = service.listForReorder(project.id);
 
       const before = fs.readdirSync(absPath).sort();
       const updated = service.editDisplayName(project.id, category.id, { displayName: 'Renamed Display' });
@@ -514,7 +517,7 @@ describe('project asset category service', () => {
     });
 
     it('rejects an invalid display name', () => {
-      const [category] = service.list(project.id);
+      const [category] = service.listForReorder(project.id);
       expect(() => service.editDisplayName(project.id, category.id, { displayName: '' }))
         .toThrow(AssetCategoryValidationError);
     });
@@ -530,7 +533,7 @@ describe('project asset category service', () => {
 
   describe('setEnabled — disable', () => {
     it('preserves the directory and assets when disabling', () => {
-      const [category] = service.list(project.id);
+      const [category] = service.listForReorder(project.id);
       const asset = assetRepository.upsert(project.id, `${category.directory_slug}/a.png`, {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 1, modifiedAt: null, categoryId: category.id,
@@ -619,27 +622,27 @@ describe('project asset category service', () => {
 
   describe('reorder', () => {
     it('persists a full reorder in SQLite and writes no manifest', () => {
-      const categories = service.list(project.id);
+      const categories = service.listForReorder(project.id);
       const reversedIds = categories.map((c) => c.id).reverse();
 
       const reordered = service.reorder(project.id, reversedIds);
 
       expect(reordered.map((c) => c.id)).toEqual(reversedIds);
       expect(reordered.map((c) => c.display_order)).toEqual(reordered.map((_, i) => i));
-      expect(service.list(project.id).map((c) => c.id)).toEqual(reversedIds);
+      expect(service.listForReorder(project.id).map((c) => c.id)).toEqual(reversedIds);
       expectNoManifest();
     });
 
     it('preserves category metadata, asset assignments, browser preference, and directory identities', () => {
-      const disabled = service.list(project.id)[0];
+      const disabled = service.listForReorder(project.id)[0];
       service.setEnabled(project.id, disabled.id, false);
-      const before = service.list(project.id);
+      const before = service.listForReorder(project.id);
       const assigned = before[1];
       const asset = assetRepository.upsert(project.id, `${assigned.directory_slug}/assigned.png`, {
         filename: 'assigned.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 1, modifiedAt: null, categoryId: assigned.id,
       });
-      assetBrowserPreferenceService.setProjectPreference(project.id, `category:${assigned.id}`);
+      assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', assigned.id);
 
       const metadataBefore = before
         .map((category) => ({
@@ -687,7 +690,7 @@ describe('project asset category service', () => {
     });
 
     it('performs no filesystem changes', () => {
-      const categories = service.list(project.id);
+      const categories = service.listForReorder(project.id);
       const before = fs.readdirSync(absPath).sort();
 
       service.reorder(project.id, categories.map((c) => c.id).reverse());
@@ -696,30 +699,30 @@ describe('project asset category service', () => {
     });
 
     it('rejects a partial or unknown ID sequence and mutates nothing', () => {
-      const categories = service.list(project.id);
+      const categories = service.listForReorder(project.id);
       const ids = categories.map((c) => c.id);
       expect(() => service.reorder(project.id, ids.slice(1))).toThrow();
-      expect(service.list(project.id)).toEqual(categories);
+      expect(service.listForReorder(project.id)).toEqual(categories);
     });
 
     it('rejects empty, extra, and wrong-project sequences as validation errors', () => {
-      const categories = service.list(project.id);
+      const categories = service.listForReorder(project.id);
       const ids = categories.map((category) => category.id);
       const otherProject = projectService.create(validProjectInput({ title: 'Other Reorder Project' }));
-      const [otherCategory] = service.list(otherProject.id);
+      const [otherCategory] = service.listForReorder(otherProject.id);
 
       expect(() => service.reorder(project.id, [])).toThrow(AssetCategoryValidationError);
       expect(() => service.reorder(project.id, [...ids.slice(0, -1), 999999])).toThrow(AssetCategoryValidationError);
       expect(() => service.reorder(project.id, [otherCategory.id, ...ids.slice(1)])).toThrow(AssetCategoryValidationError);
-      expect(service.list(project.id)).toEqual(categories);
+      expect(service.listForReorder(project.id)).toEqual(categories);
     });
 
     it('rejects unsafe IDs before touching the project category set', () => {
-      const categories = service.list(project.id);
+      const categories = service.listForReorder(project.id);
       const ids = categories.map((category) => category.id);
 
       expect(() => service.reorder(project.id, [Number.MAX_SAFE_INTEGER + 1, ...ids.slice(1)])).toThrow(AssetCategoryValidationError);
-      expect(service.list(project.id)).toEqual(categories);
+      expect(service.listForReorder(project.id)).toEqual(categories);
     });
 
   });
@@ -728,7 +731,7 @@ describe('project asset category service', () => {
 
   describe('delete', () => {
     it('rejects deletion when a present asset references the category', () => {
-      const [category] = service.list(project.id);
+      const [category] = service.listForReorder(project.id);
       assetRepository.upsert(project.id, `${category.directory_slug}/a.png`, {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 1, modifiedAt: null, categoryId: category.id,
@@ -745,7 +748,7 @@ describe('project asset category service', () => {
     });
 
     it('rejects deletion when a missing asset references the category', () => {
-      const [category] = service.list(project.id);
+      const [category] = service.listForReorder(project.id);
       assetRepository.upsert(project.id, `${category.directory_slug}/a.png`, {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 1, modifiedAt: null, categoryId: category.id,
@@ -756,7 +759,7 @@ describe('project asset category service', () => {
     });
 
     it('rejects deletion of a non-empty directory', () => {
-      const [category] = service.list(project.id);
+      const [category] = service.listForReorder(project.id);
       fs.writeFileSync(path.join(absPath, category.directory_slug, 'leftover.txt'), 'x');
 
       let caught;
@@ -787,66 +790,66 @@ describe('project asset category service', () => {
       expect(assetCategoryRepository.findProjectCategoryById(project.id, category.id)).toBeUndefined();
     });
 
-    it('resets the selected project preference when deleting that category', () => {
-      const [category] = service.list(project.id);
+    it('resets the selected project preference when deleting that category', async () => {
+      const [category] = service.listForReorder(project.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', category.id);
 
       expect(service.delete(project.id, category.id)).toBe(true);
 
       expect(assetCategoryRepository.findProjectCategoryById(project.id, category.id)).toBeUndefined();
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'inherit',
         categoryId: null,
       });
     });
 
-    it('leaves a selected preference unchanged when deleting another category', () => {
-      const [selected, target] = service.list(project.id);
+    it('leaves a selected preference unchanged when deleting another category', async () => {
+      const [selected, target] = service.listForReorder(project.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', selected.id);
 
       expect(service.delete(project.id, target.id)).toBe(true);
 
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: selected.id,
       });
     });
 
-    it.each(['all', 'inherit'])('leaves a %s project preference unchanged when deleting a category', (mode) => {
-      const [category] = service.list(project.id);
+    it.each(['all', 'inherit'])('leaves a %s project preference unchanged when deleting a category', async (mode) => {
+      const [category] = service.listForReorder(project.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, mode, null);
 
       expect(service.delete(project.id, category.id)).toBe(true);
 
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode,
         categoryId: null,
       });
     });
 
-    it('retains a disabled selected category and resolves it again after re-enabling', () => {
-      const [category] = service.list(project.id);
+    it('retains a disabled selected category and resolves it again after re-enabling', async () => {
+      const [category] = service.listForReorder(project.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', category.id);
 
       service.setEnabled(project.id, category.id, false);
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: category.id,
       });
-      expect(assetBrowserPreferenceService.resolveEffectiveCategory(project.id)).toMatchObject({
+      expect(await assetBrowserPreferenceService.resolveEffectiveCategory(project.id)).toMatchObject({
         fallback: true,
         effective: { kind: 'all', category: null },
       });
 
       service.setEnabled(project.id, category.id, true);
-      expect(assetBrowserPreferenceService.resolveEffectiveCategory(project.id)).toMatchObject({
+      expect(await assetBrowserPreferenceService.resolveEffectiveCategory(project.id)).toMatchObject({
         fallback: false,
         effective: { kind: 'category', category: { id: category.id } },
       });
     });
 
-    it('leaves the preference unchanged when deletion is blocked by an asset assignment', () => {
-      const [category] = service.list(project.id);
+    it('leaves the preference unchanged when deletion is blocked by an asset assignment', async () => {
+      const [category] = service.listForReorder(project.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', category.id);
       assetRepository.upsert(project.id, `${category.directory_slug}/a.png`, {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
@@ -854,15 +857,15 @@ describe('project asset category service', () => {
       });
 
       expect(() => service.delete(project.id, category.id)).toThrow(ProjectAssetCategoryError);
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: category.id,
       });
       expect(assetCategoryRepository.findProjectCategoryById(project.id, category.id)).toBeTruthy();
     });
 
-    it('rolls back the category deletion when preference reset fails', () => {
-      const [category] = service.list(project.id);
+    it('rolls back the category deletion when preference reset fails', async () => {
+      const [category] = service.listForReorder(project.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', category.id);
       const originalReset = assetBrowserPreferenceRepository.resetProjectPreferenceIfCategory.bind(
         assetBrowserPreferenceRepository
@@ -880,15 +883,15 @@ describe('project asset category service', () => {
       }
 
       expect(assetCategoryRepository.findProjectCategoryById(project.id, category.id)).toBeTruthy();
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: category.id,
       });
       expect(fs.existsSync(path.join(absPath, category.directory_slug))).toBe(true);
     });
 
-    it('rolls back the preference reset when category deletion fails', () => {
-      const [category] = service.list(project.id);
+    it('rolls back the preference reset when category deletion fails', async () => {
+      const [category] = service.listForReorder(project.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', category.id);
       const originalDelete = assetCategoryRepository.deleteProjectCategoryAndCompact.bind(
         assetCategoryRepository
@@ -906,21 +909,21 @@ describe('project asset category service', () => {
       }
 
       expect(assetCategoryRepository.findProjectCategoryById(project.id, category.id)).toBeTruthy();
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: category.id,
       });
       expect(fs.existsSync(path.join(absPath, category.directory_slug))).toBe(true);
     });
 
-    it('cannot use a category ID from another project to reset this project preference', () => {
-      const [category] = service.list(project.id);
+    it('cannot use a category ID from another project to reset this project preference', async () => {
+      const [category] = service.listForReorder(project.id);
       const otherProject = projectService.create(validProjectInput({ title: 'Other Project' }));
       const [otherCategory] = assetCategoryRepository.listProjectCategories(otherProject.id);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', category.id);
 
       expect(() => service.delete(project.id, otherCategory.id)).toThrow(AssetCategoryNotFoundError);
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: category.id,
       });
@@ -928,7 +931,7 @@ describe('project asset category service', () => {
     });
 
     it('safely quarantines and removes an empty directory, compacting positions', () => {
-      const categoriesBefore = service.list(project.id);
+      const categoriesBefore = service.listForReorder(project.id);
       const target = categoriesBefore[1];
 
       const result = service.delete(project.id, target.id);
@@ -939,7 +942,7 @@ describe('project asset category service', () => {
       const leftover = fs.readdirSync(absPath).filter((name) => name.startsWith('.cc-cat-'));
       expect(leftover).toEqual([]);
 
-      const after = service.list(project.id);
+      const after = service.listForReorder(project.id);
       expect(after.find((c) => c.id === target.id)).toBeUndefined();
       expect(after.map((c) => c.display_order)).toEqual(after.map((_, i) => i));
       expectNoManifest();
@@ -982,8 +985,8 @@ describe('project asset category service', () => {
     // fails, the row survives but its directory is gone —
     // compensation must recreate that empty directory (or, if that isn't
     // safely possible, report the failure without touching the row).
-    it('recreates the empty category directory when the database transaction fails after pre-commit removal', () => {
-      const [category] = service.list(project.id);
+    it('recreates the empty category directory when the database transaction fails after pre-commit removal', async () => {
+      const [category] = service.listForReorder(project.id);
       const slug = category.directory_slug;
       const categoryPath = path.join(absPath, slug);
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', category.id);
@@ -1005,7 +1008,7 @@ describe('project asset category service', () => {
       // Category row remains — the transaction rolled back.
       expect(assetCategoryRepository.findProjectCategoryById(project.id, category.id)).toBeTruthy();
       // The selected-category reset rolled back with the failed transaction.
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: category.id,
       });
@@ -1021,8 +1024,8 @@ describe('project asset category service', () => {
 
     // A real SQLite commit-time failure happening after the category
     // directory was already removed pre-commit.
-    it('restores the category row, order, selected preference, and directory when the transaction fails at commit time', () => {
-      const categoriesBefore = service.list(project.id);
+    it('restores the category row, order, selected preference, and directory when the transaction fails at commit time', async () => {
+      const categoriesBefore = service.listForReorder(project.id);
       const target = categoriesBefore[1];
       assetBrowserPreferenceRepository.upsertProjectPreference(project.id, 'category', target.id);
 
@@ -1053,9 +1056,9 @@ describe('project asset category service', () => {
       expect(caught.message).toMatch(/FOREIGN KEY constraint failed/i);
 
       // Category row and order remain exactly as before.
-      expect(service.list(project.id)).toEqual(categoriesBefore);
+      expect(service.listForReorder(project.id)).toEqual(categoriesBefore);
       // The selected-category reset rolled back with the failed transaction.
-      expect(assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
+      expect(await assetBrowserPreferenceService.getProjectPreference(project.id)).toEqual({
         mode: 'category',
         categoryId: target.id,
       });
@@ -1077,7 +1080,7 @@ describe('project asset category service', () => {
       const testLogger = { error: (msg) => errorLogs.push(msg) };
       const spiedService = makeService({ logger: testLogger });
 
-      const [category] = spiedService.list(project.id);
+      const [category] = spiedService.listForReorder(project.id);
       const slug = category.directory_slug;
       const categoryPath = path.join(absPath, slug);
 
@@ -1123,7 +1126,7 @@ describe('project asset category service', () => {
     // (after the atomic move), not just on the original path beforehand.
     describe('race safety — content appearing around quarantine', () => {
       it('a file created after the preflight check but before/at quarantine prevents deletion', () => {
-        const [category] = service.list(project.id);
+        const [category] = service.listForReorder(project.id);
         const slug = category.directory_slug;
         const categoryDirPath = path.join(absPath, slug);
 
@@ -1166,7 +1169,7 @@ describe('project asset category service', () => {
       });
 
       it('content appearing between the emptiness proof and pre-commit removal prevents deletion', () => {
-        const [category] = service.list(project.id);
+        const [category] = service.listForReorder(project.id);
         const slug = category.directory_slug;
 
         // The authoritative emptiness proof (step 1) and the pre-commit
@@ -1223,7 +1226,7 @@ describe('project asset category service', () => {
       const testLogger = { error: (msg) => errorLogs.push(msg) };
       const spiedService = makeService({ logger: testLogger });
 
-      const [category] = spiedService.list(project.id);
+      const [category] = spiedService.listForReorder(project.id);
       const slug = category.directory_slug;
 
       // First quarantine readdirSync call is the service's own authoritative
@@ -1275,16 +1278,16 @@ describe('project asset category service', () => {
 
   describe('legacy project.json independence', () => {
     it('metadata-only mutations are database-only and need no project directory', () => {
-      const [first, second] = service.list(project.id);
+      const [first, second] = service.listForReorder(project.id);
       fs.rmSync(absPath, { recursive: true, force: true });
       projectRepository.setProjectDir(project.id, null);
 
       service.editDisplayName(project.id, first.id, { displayName: 'No Dir Name' });
       service.setEnabled(project.id, second.id, false);
-      const ids = service.list(project.id).map((c) => c.id).reverse();
+      const ids = service.listForReorder(project.id).map((c) => c.id).reverse();
       service.reorder(project.id, ids);
 
-      const after = service.list(project.id);
+      const after = service.listForReorder(project.id);
       expect(after.map((c) => c.id)).toEqual(ids);
       expect(after.find((c) => c.id === first.id).display_name).toBe('No Dir Name');
       expect(after.find((c) => c.id === second.id).enabled).toBe(0);
@@ -1298,18 +1301,18 @@ describe('project asset category service', () => {
       ]) {
         const manifestPath = path.join(absPath, MANIFEST_FILENAME);
         fs.writeFileSync(manifestPath, legacyBytes, 'utf8');
-        const idsBefore = service.list(project.id).map((c) => c.id);
+        const idsBefore = service.listForReorder(project.id).map((c) => c.id);
 
         const added = service.add(project.id, { displayName: 'Legacy Raw', directorySlug: 'legacy-raw' });
         service.editDisplayName(project.id, added.id, { displayName: 'Legacy Raw Renamed' });
         service.setEnabled(project.id, added.id, false);
         service.setEnabled(project.id, added.id, true);
-        service.reorder(project.id, service.list(project.id).map((c) => c.id).reverse());
+        service.reorder(project.id, service.listForReorder(project.id).map((c) => c.id).reverse());
         service.delete(project.id, added.id);
 
         expect(fs.readFileSync(manifestPath, 'utf8')).toBe(legacyBytes);
         // SQLite category identities are unchanged by the round trip.
-        expect(service.list(project.id).map((c) => c.id).sort((a, b) => a - b))
+        expect(service.listForReorder(project.id).map((c) => c.id).sort((a, b) => a - b))
           .toEqual([...idsBefore].sort((a, b) => a - b));
         expect(fs.existsSync(path.join(absPath, 'legacy-raw'))).toBe(false);
       }
@@ -1325,7 +1328,7 @@ describe('project asset category service', () => {
     service.editDisplayName(project.id, added.id, { displayName: 'Renamed' });
     service.setEnabled(project.id, added.id, false);
     service.setEnabled(project.id, added.id, true);
-    service.reorder(project.id, service.list(project.id).map((c) => c.id).reverse());
+    service.reorder(project.id, service.listForReorder(project.id).map((c) => c.id).reverse());
     service.delete(project.id, added.id);
 
     expect(assetCategoryRepository.listDefaults()).toEqual(defaultsBefore);

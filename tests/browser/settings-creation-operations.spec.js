@@ -7,6 +7,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // ID-07.2b — Settings → Tags "Create a tag" and Settings → Asset Categories
 // "Add" through the shared creation controller. Each keyed submission creates
@@ -59,7 +60,7 @@ async function withApp(run) {
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot, authentication, creationOperationIntegrationRouter: responseDropper(control),
     });
-    app.locals.tagService.createTag({ name: 'Existing' });
+    catalogueRecords(db).createTag({ name: 'Existing' });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     await run({ origin: `http://127.0.0.1:${server.address().port}`, app, db, control });

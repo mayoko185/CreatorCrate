@@ -5,28 +5,23 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
-import { createWatermarkScaleMapRepository } from '../src/data/watermark-scale-map-repository.js';
-import { createWatermarkRepository } from '../src/data/watermark-repository.js';
-import { createProcessingPresetRepository } from '../src/data/processing-preset-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
 import { createAssetProcessingPlanner as createAssetProcessingPlannerRaw } from '../src/services/asset-processing-planner.js';
 import { createAssetActionService } from '../src/services/asset-action-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
-import { createWatermarkScaleMapService } from '../src/services/watermark-scale-map-service.js';
-import { createWatermarkService } from '../src/services/watermark-service.js';
-import { createProcessingPresetService } from '../src/services/processing-preset-service.js';
 import { createPngChunk, PNG_SIGNATURE } from '../src/services/workflow-prompt-editor.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingServicesOf } from './helpers/processing-configuration.js';
 
 function createAssetProcessingPlanner(dependencies) {
   const planner = createAssetProcessingPlannerRaw(dependencies);
@@ -179,7 +174,7 @@ describe('asset processing planner', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create(projectInput());
     projectDir = resolveProjectDir(projectsRoot, project.project_dir);
@@ -610,17 +605,10 @@ describe('asset processing planner', () => {
 
   it('accepts all seeded Workflow presets through the planner execution entry point', async () => {
     const source = writeAsset('Final/preset-workflow.png', promptPng('workflow', comfyWorkflow()));
-    const scaleMapService = createWatermarkScaleMapService({
-      repository: createWatermarkScaleMapRepository(db),
-    });
-    const presetService = createProcessingPresetService({
-      repository: createProcessingPresetRepository(db),
-      scaleMapService,
-    });
-    presetService.seedReferencePresets();
+    const presetService = processingServicesOf(db).presets;
 
-    const plans = await Promise.all(presetService.listPresets({ operationType: 'workflow-prompt' }).map(async (preset) => {
-      const resolved = presetService.resolvePresetForExecution(preset.id);
+    const plans = await Promise.all((await presetService.listPresets({ operationType: 'workflow-prompt' })).map(async (preset) => {
+      const resolved = await presetService.resolvePresetForExecution(preset.id);
       return planner.planWorkflowPromptEdit(project.id, { type: 'selected', assetIds: [source.id] }, resolved.options);
     }));
     const benji = plans.find((plan) => plan.items[0].afterNegative === 'extra abs, blurry');
@@ -639,17 +627,18 @@ describe('asset processing planner', () => {
   // it is now for native processing, so a valid PNG replaced since the last Scan needs no rescan.
   it('plans a seeded Watermark preset with a valid PNG replaced since the last Scan', async () => {
     const source = writeAsset('Final/preset-watermark.png', await imageBuffer('png', 100, 60));
-    const watermarkService = createWatermarkService({ repository: createWatermarkRepository(db), projectsRoot });
+    const services = processingServicesOf(db);
+    const watermarkService = services.watermarks({ projectsRoot });
     watermarkService.ensureRoot();
     const watermarkFile = path.join(projectsRoot, 'watermarks', 'badge.png');
     fs.writeFileSync(watermarkFile, fs.readFileSync(watermarkPath));
     await watermarkService.scanWatermarks();
-    const [{ id: watermarkId }] = watermarkService.listWatermarks();
-    const presetService = createProcessingPresetService({ repository: createProcessingPresetRepository(db) });
-    presetService.seedReferencePresets();
-    const patreon = presetService.listPresets({ operationType: 'watermark' })
+    const [{ id: watermarkId }] = await watermarkService.listWatermarks();
+    const presetService = services.presets;
+    const patreon = (await presetService.listPresets({ operationType: 'watermark' }))
       .find(({ systemKey }) => systemKey === 'watermark-patreon');
-    const presetOptions = () => presetService.resolvePresetForExecution(patreon.id, { watermarkId }).options;
+    const { options: resolvedOptions } = await presetService.resolvePresetForExecution(patreon.id, { watermarkId });
+    const presetOptions = () => structuredClone(resolvedOptions);
     const scope = { type: 'selected', assetIds: [source.id] };
     const nativePlanner = createAssetProcessingPlanner({ ...plannerDependencies, nativeWatermark: true, watermarkService });
     const legacyPlanner = createAssetProcessingPlanner({ ...plannerDependencies, watermarkService });
@@ -1185,12 +1174,11 @@ describe('asset processing planner', () => {
 
   it('uses the canonical scale map for plan geometry and ignores a historical request ID', async () => {
     const source = writeAsset('Final/managed-scale.png', await imageBuffer('png', 100, 60));
-    const scaleMapRepository = createWatermarkScaleMapRepository(db);
-    const scaleMapService = createWatermarkScaleMapService({ repository: scaleMapRepository });
-    const canonicalId = Number(db.prepare(`
-      INSERT INTO watermark_scale_maps (display_name, system_key, definition_json)
-      VALUES ('Reference', 'reference-watermark-scale-map', '{"100x60":0.35,"default":0.1}')
-    `).run().lastInsertRowid);
+    const scaleMapService = processingServicesOf(db).scaleMaps;
+    const canonicalId = db.prepare(`
+      UPDATE watermark_scale_maps SET definition_json = '{"100x60":0.35,"default":0.1}'
+      WHERE system_key = 'reference-watermark-scale-map' RETURNING id
+    `).pluck().get();
     const historicalId = Number(db.prepare(`
       INSERT INTO watermark_scale_maps (display_name, definition_json)
       VALUES ('Historical map', '{"100x60":0.9,"default":0.1}')
@@ -1213,7 +1201,7 @@ describe('asset processing planner', () => {
     expect(canonicalRequest).not.toHaveProperty('scaleMap');
     expect(canonicalRequest.items[0].geometry.watermark.scale).toBe(0.35);
     expect(historicalRequest.items[0].geometry.watermark.scale).toBe(0.35);
-    expect(scaleMapRepository.findById(historicalId).definition_json).toBe('{"100x60":0.9,"default":0.1}');
+    expect(db.prepare('SELECT definition_json FROM watermark_scale_maps WHERE id = ?').pluck().get(historicalId)).toBe('{"100x60":0.9,"default":0.1}');
     expect(snapshotTree(projectDir)).toEqual(beforeTree);
     expect(snapshotDatabase(db)).toEqual(beforeDatabase);
   });

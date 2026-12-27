@@ -9,10 +9,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createSocialPrepCreationIdentityRecorder,
-  createSocialPrepCreationResultReader,
-} from '../src/data/social-prep-creation-identity.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -71,21 +67,17 @@ describe('migration 060 — Social Preparation attempt identity', () => {
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('constrains, freezes and cascades identity rows; the reader trusts only the pairing', () => {
+  it('constrains, freezes and cascades identity rows', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const releaseId = seed(db);
-    const recorder = createSocialPrepCreationIdentityRecorder(db);
-    const reader = createSocialPrepCreationResultReader(db);
-    const id = recorder.record(S1, OP_A, ['bluesky', 'x']);
+    const record = db.prepare('INSERT INTO social_prep_creation_operations (session_id, operation_id, platforms) VALUES (?, ?, ?)');
+    record.run(S1, OP_A, 'bluesky,x');
     expect(rows()).toEqual([{ session_id: S1, operation_id: OP_A, platforms: 'bluesky,x' }]);
-    expect(reader.findAttempt(id, OP_A)).toEqual({ sessionId: S1, platforms: ['bluesky', 'x'] });
-    expect(reader.findAttempt(id, OP_B)).toBeUndefined();
     // One row per session and per operation.
-    expect(() => recorder.record(S1, OP_B, ['x'])).toThrow(/UNIQUE/);
-    expect(() => recorder.record(S2, OP_A, ['x'])).toThrow(/UNIQUE/);
-    // Shapes are checked in both layers.
-    expect(() => recorder.record(S2, 'nope', ['x'])).toThrow(TypeError);
-    expect(() => recorder.record(S2, OP_B, [])).toThrow(TypeError);
+    expect(() => record.run(S1, OP_B, 'x')).toThrow(/UNIQUE/);
+    expect(() => record.run(S2, OP_A, 'x')).toThrow(/UNIQUE/);
+    expect(() => record.run(S2, 'nope', 'x')).toThrow(/CHECK/);
+    expect(() => record.run(S2, OP_B, '')).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO social_prep_creation_operations (session_id, operation_id, platforms) VALUES (?, ?, ?)').run(S2, 'X'.repeat(32), 'x'))
       .toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO social_prep_creation_operations (session_id, operation_id, platforms) VALUES (?, ?, ?)').run('missing', OP_B, 'x'))
@@ -94,6 +86,5 @@ describe('migration 060 — Social Preparation attempt identity', () => {
     // The row follows its session: deleting the Release cascades both away.
     db.prepare('DELETE FROM releases WHERE id = ?').run(releaseId);
     expect(rows()).toEqual([]);
-    expect(reader.findAttempt(id, OP_A)).toBeUndefined();
   });
 });

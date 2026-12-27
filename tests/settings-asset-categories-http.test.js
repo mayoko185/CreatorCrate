@@ -139,14 +139,14 @@ describe('settings — asset category defaults HTTP', () => {
   // ─── Dependency injection ────────────────────────────────────────────────
 
   describe('dependency injection', () => {
-    it('createSettingsRouter uses the explicitly injected asset-category service', async () => {
+    it('createSettingsRouter uses the explicitly injected service of the defaults', async () => {
       ctx = setupTmp();
       const fake = makeFakeCategoryService([
         { id: 1, display_name: 'Final', directory_slug: 'final', display_order: 0, enabled: 1 },
       ]);
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
+        { assetCategoryDefaultService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent } = await authenticate(app);
 
@@ -155,7 +155,7 @@ describe('settings — asset category defaults HTTP', () => {
       expect(res.text).toContain('Final');
     });
 
-    it('the same injected service instance backs both project creation and Settings', async () => {
+    it('a project copies the defaults through the physical category service, which Settings does not read', async () => {
       ctx = setupTmp();
       const fake = makeFakeCategoryService();
       const app = createApp(
@@ -167,8 +167,9 @@ describe('settings — asset category defaults HTTP', () => {
       await createProject(agent, csrfToken, 'DI Probe');
       expect(fake.copyDefaultsForProject).toHaveBeenCalled();
 
-      await agent.get('/settings/asset-categories').expect(200);
-      expect(fake.listDefaults).toHaveBeenCalled();
+      const page = await agent.get('/settings/asset-categories').expect(200);
+      expect(fake.listDefaults).not.toHaveBeenCalled();
+      expect(page.text).toContain('Final');
     });
 
     it('existing Settings routes (backups) still receive their prior dependencies when the category service is injected', async () => {
@@ -194,7 +195,7 @@ describe('settings — asset category defaults HTTP', () => {
       const fake = makeFakeCategoryService([seed]);
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
+        { assetCategoryDefaultService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent, csrfToken } = await authenticate(app);
 
@@ -208,8 +209,7 @@ describe('settings — asset category defaults HTTP', () => {
         7,
         expect.objectContaining({ displayName: 'Storyboards', directorySlug: 'storyboards' })
       );
-      // Adding is a keyed creation over the transaction-scoped database
-      // handle, never the injected service.
+      // Adding is a keyed creation of CreatorCrate Core, never the injected service.
       expect(fake.addDefault).not.toHaveBeenCalled();
     });
   });
@@ -1212,7 +1212,7 @@ describe('settings — asset category defaults HTTP', () => {
       ]);
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
+        { assetCategoryDefaultService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent, csrfToken } = await authenticate(app);
 
@@ -1232,7 +1232,7 @@ describe('settings — asset category defaults HTTP', () => {
       });
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
+        { assetCategoryDefaultService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
       );
       const { agent, csrfToken } = await authenticate(app);
 
@@ -1478,26 +1478,19 @@ describe('settings — asset category defaults HTTP', () => {
       expect(rowById(s0.id)).toMatchObject({ display_name: s0.display_name, directory_slug: 'FINAL' });
     });
 
-    it('H4 compares and writes in one locked statement: no write can land between them', async () => {
+    // Core compares and writes in the one transaction it waits for
+    // (native changes/tests.rs), so no write can land between the two.
+    it('H4 refuses the old details once another connection committed newer ones', async () => {
       const { agent, csrfToken } = await start();
       const s0 = bySlug('final');
-      ctx.db.pragma('busy_timeout = 50');
       const other = openDatabase(ctx.databasePath);
       try {
-        // Another connection is mid-write (its change not yet committed).
-        other.exec('BEGIN IMMEDIATE');
         other.prepare('UPDATE asset_category_defaults SET display_name = ? WHERE id = ?').run('Other Writer', s0.id);
-        const blocked = await save(agent, csrfToken, s0.id, { displayName: 'Old Draft', directorySlug: 'final', ...reviewed(s0) });
-        expect(blocked.status).toBe(500);
-        other.exec('COMMIT');
-        expect(rowById(s0.id).display_name).toBe('Other Writer');
-        // Once that commits, the same old request is refused, not written.
-        await save(agent, csrfToken, s0.id, { displayName: 'Old Draft', directorySlug: 'final', ...reviewed(s0) }).expect(409);
-        expect(rowById(s0.id).display_name).toBe('Other Writer');
       } finally {
-        if (other.inTransaction) other.exec('ROLLBACK');
         closeDatabase(other);
       }
+      await save(agent, csrfToken, s0.id, { displayName: 'Old Draft', directorySlug: 'final', ...reviewed(s0) }).expect(409);
+      expect(rowById(s0.id).display_name).toBe('Other Writer');
     });
 
     it('H5 never reverts the field it was not changing', async () => {

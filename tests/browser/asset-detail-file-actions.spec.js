@@ -11,6 +11,8 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { assetReviewToken } from '../../src/services/asset-delete-review.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
+import { primaryImagesOf } from '../helpers/project-primary-images.js';
 
 // WP10A3-A: Edit Asset's Rename and Move run in place on the Asset detail page,
 // in real Chromium against the compiled client, real routes, templates, the
@@ -153,7 +155,7 @@ async function createFixture({ subject = '02-subject.png' } = {}) {
   fixtureCount += 1;
   const project = app.locals.projectService.create({ title: `File Actions ${fixtureCount}`, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  const ensure = (displayName, directorySlug) => categories.list(project.id).find((c) => c.directory_slug === directorySlug)
+  const ensure = (displayName, directorySlug) => categories.listForReorder(project.id).find((c) => c.directory_slug === directorySlug)
     || categories.add(project.id, { displayName, directorySlug });
   const wip = ensure('WIP', 'wip');
   const renders = ensure('Renders', 'renders');
@@ -169,7 +171,7 @@ async function createFixture({ subject = '02-subject.png' } = {}) {
   const assetId = (filename) => db.prepare('SELECT id FROM assets WHERE project_id = ? AND filename = ?')
     .get(project.id, filename).id;
   const id = assetId(subject);
-  const tag = app.locals.tagService.createTag({ name: `File Tag ${fixtureCount}` });
+  const tag = catalogueRecords(db).createTag({ name: `File Tag ${fixtureCount}` });
   return {
     projectId: project.id,
     assetId: id,
@@ -181,7 +183,7 @@ async function createFixture({ subject = '02-subject.png' } = {}) {
     row: () => db.prepare('SELECT * FROM assets WHERE id = ?').get(id),
     onDisk: (relative) => fs.existsSync(path.join(directory, ...relative.split('/'))),
     savedTagIds: () => db.prepare('SELECT tag_id FROM asset_tags WHERE asset_id = ?').all(id).map((row) => row.tag_id),
-    projectPrimary: () => app.locals.projectPrimaryImageService.getPrimaryImage(project.id)?.id ?? null,
+    projectPrimary: async () => (await primaryImagesOf(db).getPrimaryImage(project.id))?.id ?? null,
   };
 }
 
@@ -538,7 +540,7 @@ test('H: a pending primary-image change blocks Rename without losing the draft; 
   await renameButton(page).click();
   await expect(status(page)).toHaveText('The file was renamed to “02-blocked.png”.');
   expect(filePosts(net)).toHaveLength(1);
-  expect(fixture.projectPrimary()).toBe(fixture.assetId);
+  expect(await fixture.projectPrimary()).toBe(fixture.assetId);
   expect(fixture.savedTagIds()).toEqual([fixture.tag.id]);
   await expect(page.locator('.asset-primary-image-status')).toHaveText('Currently set as the primary image.');
   await expect(page.locator('[data-asset-viewer-region="tags"] .tag-chip')).toHaveCount(1);
@@ -935,7 +937,7 @@ test('F2-B7: with an unresolved Rename, Tag Save, primary image, Delete, Rename 
   expect(mutationPosts(net)).toEqual([`/projects/${fixture.projectId}/assets/${fixture.assetId}/rename`]);
   await expect(status(page)).toHaveText(`${warning} ${HELD_RENAME}`);
   expect(fixture.savedTagIds()).toEqual([]);
-  expect(fixture.projectPrimary()).toBeNull();
+  expect(await fixture.projectPrimary()).toBeNull();
 
   held.release();
   await expect.poll(() => upstream.renameCalls).toBe(before.renameCalls + 1);

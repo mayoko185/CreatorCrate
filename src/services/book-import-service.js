@@ -15,6 +15,7 @@ import {
   validateManagedImageBuffer,
 } from './managed-image-service.js';
 import { NOTE_TITLE_MAX } from './note-service.js';
+import { wellFormed } from '../native/catalogue-changes.js';
 
 const SQLITE_TIMESTAMP = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -549,6 +550,12 @@ function truncateWithoutSplittingSurrogate(value, maxLength) {
   let truncated = value.slice(0, maxLength);
   if (truncated.length > 0 && /[\uD800-\uDBFF]/.test(truncated.at(-1))) truncated = truncated.slice(0, -1);
   return truncated;
+}
+
+/** The title Core gave an imported Book, by the number it told (0 for none). */
+export function importedBookTitle(sourceTitle, suffix) {
+  const ending = suffix === 0 ? '' : `-${suffix}`;
+  return `${truncateWithoutSplittingSurrogate(wellFormed(sourceTitle).trim(), BOOK_TITLE_MAX - ending.length)}${ending}`;
 }
 
 export function planBookImportTitles(incomingBooks, existingTitles) {

@@ -1,61 +1,33 @@
 /**
- * ID-07.2a — production Release signature creation adapter for the shared
- * idempotent creation foundation (creation-operation-orchestrator.js,
- * ID-01..ID-03).
+ * Production Release signature creation adapter for the shared idempotent
+ * creation foundation (creation-operation-orchestrator.js).
  *
- *   releases.signature.create   POST /settings/release-signatures — the Add
+ *   releases.signature.create   POST /settings/release-signatures: the Add
  *                               signature form of the Manage Signatures
  *                               dialog, on every page that renders it (JSON).
  *                               Scope: `release-signatures`, the one
  *                               installation-wide catalogue.
  *
- * Key enforcement stays `optional`: an unkeyed JSON POST keeps the existing
- * route code (and its full-catalogue response) unchanged.
+ * Key enforcement is `optional`: an unkeyed JSON POST keeps its own route
+ * code and its full-catalogue response.
  *
- * Canonical intent (fingerprint, ID-01 typed encoding): the exact submitted
- * `name` and `body` strings. As for Books and Chapters, the name identity is
- * the submitted string (no trim): the domain's trim applies to what it
- * stores, so `" A "` and `"A"` are two submissions. Refused before admission
- * (`input-invalid`, ticket unused): anything but a JSON object of exactly
- * `name` and `body` text values, and ill-formed UTF-16. Excluded: transport
- * (CSRF, ticket). Identical content in two separate operations is two
- * intentional signatures (two tickets), never deduplicated.
+ * Canonical intent (fingerprint): the exact submitted name and body strings.
+ * Refused before admission (`input-invalid`, ticket unused): anything but a
+ * JSON object of exactly `name` and `body` text values, and ill-formed
+ * UTF-16. Excluded: transport (CSRF, ticket). Identical content in two
+ * separate operations is two intentional signatures (two tickets), never
+ * deduplicated.
  *
- * Execution: `create` builds the existing Release signature settings service
- * and app metadata repository over the transaction-scoped write handle of
- * that one call (never the app-graph service), so the catalogue document
- * (the new entry appended with a fresh random UUID, exactly as `add` always
- * does), its stable result identity (release_signature_creation_operations)
- * and the committed receipt commit in the orchestrator's completion
- * transaction together. Name/body validation is the existing `add`
- * validation; its refusal becomes a definitive rejected receipt with nothing
- * written. A stored catalogue that fails integrity validation is not a
- * refusal: the transaction rolls back and the operation stays retryable.
- *
- * Trust boundary (ARCHITECTURE.md, "Transaction-scoped adapter access"): no
- * hook in this module captures or reaches an unrestricted connection,
- * repository or service.
+ * The signature is added by CreatorCrate Core (`completion` and `ledger`
+ * 'native'): the catalogue document with the new entry, its stable result
+ * identity and the committed receipt are one transaction. A name or body it
+ * does not accept is a definitive rejected receipt with nothing written; a
+ * stored catalogue that is itself invalid is no refusal, and the operation
+ * stays retryable.
  */
-import { createAppMetaRepository } from '../data/app-meta-repository.js';
-import {
-  createReleaseSignatureCreationIdentityRecorder,
-  createReleaseSignatureCreationResultReader,
-} from '../data/release-signature-creation-identity.js';
-import {
-  createReleaseSignatureSettingsService,
-  parseReleaseSignatureDocument,
-  ReleaseSignatureValidationError,
-  RELEASE_SIGNATURES_KEY,
-} from './release-signature-settings-service.js';
-import {
-  CreationInputError,
-  CreationRefusal,
-  defineCreationAdapter,
-} from './creation-operation-orchestrator.js';
+import { CreationInputError, defineCreationAdapter } from './creation-operation-orchestrator.js';
 
 export const RELEASE_SIGNATURE_CREATE_OPERATION = 'releases.signature.create';
-/** Result reference kind: `{ kind, id: identity row id, key: operation id }`. */
-export const RELEASE_SIGNATURE_RESULT_KIND = 'release_signature';
 /** The one catalogue every signature belongs to. */
 export const RELEASE_SIGNATURE_CREATION_SCOPE = 'release-signatures';
 
@@ -91,47 +63,6 @@ function canonicalizeSignature(input) {
   };
 }
 
-// ─── Execution over the transaction-scoped handle ──────────────────────────
-
-function createSignature({ db, intent, operationId }) {
-  const service = createReleaseSignatureSettingsService({ db, appMetaRepository: createAppMetaRepository(db) });
-  const existing = new Set(service.getConfiguration().entries.map((entry) => entry.id));
-  let document;
-  try {
-    document = service.add({ name: intent.name, body: intent.body });
-  } catch (error) {
-    if (error instanceof ReleaseSignatureValidationError) {
-      const fields = error.errors && typeof error.errors === 'object' ? { ...error.errors } : {};
-      throw new CreationRefusal('SIGNATURE_INVALID', {
-        fields, message: Object.values(fields).join(' ') || RELEASE_SIGNATURE_CREATION_REFUSALS.SIGNATURE_INVALID,
-      });
-    }
-    // Anything else (including a stored catalogue failing integrity
-    // validation) rolls the whole transaction back; the operation stays
-    // retryable.
-    throw error;
-  }
-  const added = document.entries.filter((entry) => !existing.has(entry.id));
-  if (added.length !== 1) throw new Error('Release signature addition did not produce exactly one signature.');
-  const id = createReleaseSignatureCreationIdentityRecorder(db).record(added[0].id, operationId);
-  return { resultRefs: [{ kind: RELEASE_SIGNATURE_RESULT_KIND, id, key: operationId }] };
-}
-
-// A committed receipt resolves to its signature only while the identity row
-// pairs the referenced id with the receipt's own operation id and the
-// catalogue still holds that signature UUID. Signatures have no per-resource
-// visibility beyond the owner the ledger already enforces.
-function resolveSignatureResult({ db, resultRefs: refs }) {
-  const ref = Array.isArray(refs) ? refs.find((candidate) => candidate?.kind === RELEASE_SIGNATURE_RESULT_KIND) : null;
-  if (!ref || !Number.isSafeInteger(ref.id) || typeof ref.key !== 'string') return { state: 'unauthorized' };
-  const signatureId = createReleaseSignatureCreationResultReader(db).findCreatedSignatureId(ref.id, ref.key);
-  if (!signatureId) return { state: 'deleted' };
-  const stored = db.prepare('SELECT value FROM app_meta WHERE key = ?').get(RELEASE_SIGNATURES_KEY)?.value;
-  const signature = parseReleaseSignatureDocument(stored).entries.find((entry) => entry.id === signatureId);
-  if (!signature) return { state: 'deleted' };
-  return { state: 'available', result: { id: signature.id, name: signature.name, body: signature.body } };
-}
-
 /** The production Release signature creation adapter. */
 export function createReleaseSignatureCreationAdapters() {
   return [defineCreationAdapter({
@@ -147,8 +78,9 @@ export function createReleaseSignatureCreationAdapters() {
       return scope === RELEASE_SIGNATURE_CREATION_SCOPE;
     },
     canonicalize: canonicalizeSignature,
-    create: createSignature,
-    resolveResult: resolveSignatureResult,
+    completion: 'native',
+    ledger: 'native',
+    presentNativeResult: ({ entity }) => ({ id: entity.id, name: entity.name, body: entity.body }),
     describeRefusal(code) {
       return RELEASE_SIGNATURE_CREATION_REFUSALS[code] ? { message: RELEASE_SIGNATURE_CREATION_REFUSALS[code] } : null;
     },

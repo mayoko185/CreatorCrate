@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { build } from 'vite';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
@@ -21,9 +21,9 @@ test('shared Projects toolbar tooltips stay inside the document on Book detail a
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const project = app.locals.projectService.create({ title: 'Toolbar project', status: 'tbd' });
-    const book = app.locals.bookService.createBook({ title: 'Toolbar regression' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'First', content: 'First Page' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'Second', content: 'Second Page' });
+    const book = shelfOf(app).createBook({ title: 'Toolbar regression' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'First', content: 'First Page' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'Second', content: 'Second Page' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -166,19 +166,19 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
       { appName: 'CreatorCrate', db, projectsRoot },
       { appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetManifest },
     );
-    const emptyBook = app.locals.bookService.createBook({ title: 'Empty Preview Book' });
-    const singleBook = app.locals.bookService.createBook({ title: 'Single Preview Book' });
-    const singlePage = app.locals.noteService.createNote({
+    const emptyBook = shelfOf(app).createBook({ title: 'Empty Preview Book' });
+    const singleBook = shelfOf(app).createBook({ title: 'Single Preview Book' });
+    const singlePage = pagesOf(app).createNote({
       bookId: singleBook.id,
       title: 'Only Page',
       content: 'The only Page remains eligible on Book detail.',
     });
-    const book = app.locals.bookService.createBook({ title: 'Preview Layout Book' });
-    const chapter = app.locals.chapterService.createChapter({
+    const book = shelfOf(app).createBook({ title: 'Preview Layout Book' });
+    const chapter = shelfOf(app).createChapter({
       bookId: book.id,
       title: 'Chapter with a long contextual title that must wrap safely',
     });
-    const first = app.locals.noteService.createNote({
+    const first = pagesOf(app).createNote({
       bookId: book.id,
       title: 'First Book Page',
       content: [
@@ -188,7 +188,7 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
         '![hidden image](https://example.com/preview.png)',
       ].join('\n'),
     });
-    const longDirect = app.locals.noteService.createNote({
+    const longDirect = pagesOf(app).createNote({
       bookId: book.id,
       title: 'A very long direct Page preview title that wraps instead of widening the flexible Book-detail content column',
       content: [
@@ -199,23 +199,23 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
         'OMITTED-LONG-DOCUMENT-TAIL',
       ].join('\n'),
     });
-    const nested = app.locals.noteService.createNote({
+    const nested = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Nested Preview Destination',
       content: 'Nested **preview content**.\n\n> A nested quote.',
     });
-    const codeFirst = app.locals.noteService.createNote({
+    const codeFirst = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Code-first Preview',
       content: ['```text', 'one', 'two', 'three', 'four', 'five', 'six', '```'].join('\n'),
     });
-    const tableFirst = app.locals.noteService.createNote({
+    const tableFirst = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Table-first Preview',
       content: ['| Name | Value |', '| --- | --- |', '| one | 1 |', '| two | 2 |'].join('\n'),
     });
     db.prepare("UPDATE notes SET updated_at = '2026-09-07 10:11:12' WHERE id = ?").run(nested.id);
-    app.locals.bookService.reorderBookContents(book.id, [
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: first.id },
       { type: 'chapter', id: chapter.id },
       { type: 'page', id: longDirect.id },
@@ -251,7 +251,7 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
     await expect(page.locator('.notes-page-preview-item')).toHaveCount(1);
     await expect(page.locator(`a.notes-page-preview-title[href="/notes/${singlePage.id}"]`)).toHaveText(singlePage.title);
 
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'random', randomCount: 1, selectedPageIds: [],
     });
     const originalRandom = Math.random;
@@ -270,17 +270,17 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
     expect(firstRandomTitle).toBe(first.title);
     expect(secondRandomTitle).toBe(tableFirst.title);
 
-    const emptyStructure = app.locals.noteService.createNote({
+    const emptyStructure = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Empty-structure Preview',
       content: '-\n'.repeat(100),
     });
-    const oversizedTable = app.locals.noteService.createNote({
+    const oversizedTable = pagesOf(app).createNote({
       bookId: book.id,
       title: 'Oversized-table Preview',
       content: [`| ${'h'.repeat(481)} |`, '| --- |', '| body |'].join('\n'),
     });
-    app.locals.bookService.reorderBookContents(book.id, [
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: first.id },
       { type: 'chapter', id: chapter.id },
       { type: 'page', id: longDirect.id },
@@ -290,7 +290,7 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
       { type: 'page', id: oversizedTable.id },
     ]);
 
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5,
       selectedPageIds: [longDirect.id, nested.id, first.id, codeFirst.id, tableFirst.id],
     });
@@ -392,15 +392,15 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
       await expect(page.locator('.notes-detail-content')).toContainText('OMITTED-LONG-DOCUMENT-TAIL');
       await expect(page.locator('.notes-page-preview-truncated')).toHaveCount(0);
       // This destination has no associations; preview relocation must not invent empty sections.
-      expect(app.locals.noteService.getNote(longDirect.id).projectIds).toEqual([]);
-      expect(app.locals.noteService.getNote(longDirect.id).assetIds).toEqual([]);
+      expect(pagesOf(app).getNote(longDirect.id).projectIds).toEqual([]);
+      expect(pagesOf(app).getNote(longDirect.id).assetIds).toEqual([]);
       await expect(page.locator('.notes-detail-projects')).toHaveCount(0);
       await expect(page.locator('.notes-detail-assets')).toHaveCount(0);
       await page.locator('[data-dialog-open="note-edit-dialog"]').click();
       await expect(page.locator('#note-edit-dialog[open] #content')).toHaveValue(longDirect.content);
     }
 
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5, selectedPageIds: [emptyStructure.id, oversizedTable.id],
     });
     await page.setViewportSize({ width: 390, height: 844 });
@@ -414,7 +414,7 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
     await expect(oversizedTableItem.locator('.notes-page-preview-truncated')).toHaveAccessibleName('Preview truncated');
     await expect(oversizedTableItem.locator('.book-page-preview-content')).toHaveCount(0);
 
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+    shelfOf(app).setPreviews(book.id, {
       mode: 'selected', randomCount: 5, selectedPageIds: [],
     });
     await checkEmptyPreview(book.id, 'No selected Pages are available.');
@@ -425,7 +425,7 @@ test('Book detail hosts Random and Selected Page previews without restoring the 
       (project_id, relative_path, filename, extension, mime_type, size_bytes, is_present, last_seen_at)
       VALUES (?, 'associated.png', 'associated.png', 'png', 'image/png', 1, 0, datetime('now'))
       RETURNING id`).get(project.id);
-    const associated = app.locals.noteService.createNote({
+    const associated = pagesOf(app).createNote({
       bookId: singleBook.id, title: 'Associated Page', content: 'Associated Page contents.',
       projectIds: [project.id], assetIds: [asset.id],
     });

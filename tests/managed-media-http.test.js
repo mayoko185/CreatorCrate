@@ -4,12 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { buildBookPrimaryImageModel, resolveBookPrimaryImageMedia } from '../src/services/primary-image-presenter.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { openTestDatabase } from './helpers/database.js';
+import { createBookPrimaryImageService } from '../src/services/book-primary-image-service.js';
+import { coverCoreOf } from './helpers/book-covers.js';
 
 function captureChapterDetailLocals(app) {
   const renders = [];
@@ -36,7 +38,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
     const bytes = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer();
     ({ record } = await app.locals.managedImageService.createCommittedImage({ bytes }));
     sourceFile = path.join(tmp, 'assets', record.storage_key);
-    book = app.locals.bookService.createBook({ title: 'Managed cover' });
+    book = shelfOf(app).createBook({ title: 'Managed cover' });
     app.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
   });
   afterEach(() => {
@@ -46,7 +48,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
   });
   const url = (id, kind = 'thumbnail') => `/managed-assets/${id}/${kind}`;
   function selected() {
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id))
+    expect(shelfOf(app).coverOf(book.id))
       .toEqual({ kind: 'managed_asset', id: record.id });
   }
   it.each(['thumbnail', 'preview'])('serves authenticated %s bytes with media headers; anonymous requests cannot generate media', async (kind) => {
@@ -90,7 +92,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
       expect(res.headers['x-content-type-options']).toBe('nosniff');
     }
     const [presented] = await resolveBookPrimaryImageMedia(
-      app.locals.bookPrimaryImageService.attachPrimaryImages([book]), app.locals.managedMediaService);
+      await createBookPrimaryImageService({ ...coverCoreOf(db), db }).attachPrimaryImages([book]), app.locals.managedMediaService);
     expect(presented.primaryImage).toMatchObject({ state: 'unavailable', unavailableReason: 'source_unavailable',
       selectedAssetId: null, selectedSource: { kind: 'managed_asset', id: record.id }, thumbnailUrl: null, previewUrl: null });
     for (const route of ['/notes', `/notes/books/${book.id}`, `/notes/books/${book.id}/edit`]) {
@@ -147,8 +149,8 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
     expect(assetLookup).not.toHaveBeenCalled();
   });
   it.each(['available', 'unavailable'])('renders a %s managed selection on Chapter and Page detail without adding it to navigation', async (state) => {
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
-    const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter' });
+    const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page' });
     if (state === 'unavailable') fs.unlinkSync(sourceFile);
     const capture = captureChapterDetailLocals(app);
     try {
@@ -202,7 +204,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
       { asset_id: 7, source: { kind: 'project_asset', id: 7 } },
       { id: 7, project_id: 9, is_present: 1, extension: 'png', mime_type: 'image/png', relative_path: 'cover.png', size_bytes: 100, modified_at: '2026-09-06 12:00:00' }) };
     const none = { id: 43, primaryImage: buildBookPrimaryImageModel(null, null) };
-    const managed = app.locals.bookPrimaryImageService.attachPrimaryImages([book])[0];
+    const [managed] = await createBookPrimaryImageService({ ...coverCoreOf(db), db }).attachPrimaryImages([book]);
     const result = await resolveBookPrimaryImageMedia([none, project, managed], app.locals.managedMediaService);
     expect(result[0]).toBe(none);
     expect(result[1]).toBe(project);

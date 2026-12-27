@@ -22,7 +22,7 @@ describe('Note revision settings service', () => {
   function openService() {
     db = openDatabase(databasePath);
     repository = createAppMetaRepository(db);
-    service = createNoteRevisionSettingsService({ appMetaRepository: repository });
+    service = createNoteRevisionSettingsService({ settings: repository });
   }
 
   beforeEach(() => {
@@ -38,51 +38,26 @@ describe('Note revision settings service', () => {
   });
 
   it('returns the unsaved fallback and exposes that it is the default', () => {
-    expect(service.getRevisionRetention()).toBe(DEFAULT_NOTE_REVISION_RETENTION);
-    expect(service.getRevisionRetentionSetting()).toEqual({ value: 10, isDefault: true });
+    expect(service.getRevisionRetentionSetting()).toEqual({ value: DEFAULT_NOTE_REVISION_RETENTION, isDefault: true });
     expect(repository.getValue(NOTE_REVISION_RETENTION_KEY)).toBeUndefined();
   });
 
-  it('stores a canonical positive integer and survives service and database reconstruction', () => {
-    expect(service.setRevisionRetention('24')).toBe(24);
-    expect(repository.getValue(NOTE_REVISION_RETENTION_KEY)).toBe('24');
-    expect(createNoteRevisionSettingsService({ appMetaRepository: repository })
-      .getRevisionRetentionSetting()).toEqual({ value: 24, isDefault: false });
-
+  it('reads a stored value, also after service and database reconstruction', () => {
+    repository.setValue(NOTE_REVISION_RETENTION_KEY, '24');
+    expect(service.getRevisionRetentionSetting()).toEqual({ value: 24, isDefault: false });
     closeDatabase(db);
     openService();
-    expect(service.getRevisionRetention()).toBe(24);
-  });
-
-  it.each([
-    0,
-    -1,
-    1.5,
-    Number.MAX_SAFE_INTEGER + 1,
-    '',
-    ' ',
-    '0',
-    '-1',
-    '1.5',
-    'abc',
-    String(Number.MAX_SAFE_INTEGER + 1),
-    [],
-    {},
-  ])('rejects invalid retention %j without overwriting a prior valid value', (value) => {
-    service.setRevisionRetention(7);
-    expect(() => service.setRevisionRetention(value)).toThrow(NoteRevisionSettingsValidationError);
-    expect(repository.getValue(NOTE_REVISION_RETENTION_KEY)).toBe('7');
-    expect(service.getRevisionRetention()).toBe(7);
+    expect(service.getRevisionRetentionSetting().value).toBe(24);
   });
 
   it('rejects a malformed persisted value rather than silently treating it as the default', () => {
     repository.setValue(NOTE_REVISION_RETENTION_KEY, 'broken');
-    expect(() => service.getRevisionRetention()).toThrow(NoteRevisionSettingsValidationError);
+    expect(() => service.getRevisionRetentionSetting()).toThrow(NoteRevisionSettingsValidationError);
   });
 
-  it('requires the app_meta repository contract', () => {
+  it('requires settings to read', () => {
     expect(() => createNoteRevisionSettingsService()).toThrow(
-      'createNoteRevisionSettingsService requires an appMetaRepository dependency.',
+      'createNoteRevisionSettingsService requires a settings dependency.',
     );
   });
 });

@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -18,21 +18,21 @@ for (const kind of ['books', 'contents', 'pages']) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
-    const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
-    const chapterPageA = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page Alpha' });
-    const chapterPageB = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page Beta' });
-    const chapterB = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Beta' });
-    const chapterBPage = app.locals.noteService.createNote({ chapterId: chapterB.id, title: 'Page Gamma' });
-    const emptyChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Empty Chapter' });
-    const directPageB = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page Two' });
-    const directPageC = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page Three' });
+    const book = shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Alpha' });
+    const directPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page' });
+    const chapterPageA = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page Alpha' });
+    const chapterPageB = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page Beta' });
+    const chapterB = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Beta' });
+    const chapterBPage = pagesOf(app).createNote({ chapterId: chapterB.id, title: 'Page Gamma' });
+    const emptyChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Empty Chapter' });
+    const directPageB = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page Two' });
+    const directPageC = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page Three' });
     const config = {
-      books: { host: '/notes', direct: '/notes/books/order', id: 'books-order-dialog', input: 'orderedBookIds', handle: 'data-book-reorder-handle', item: 'data-book-reorder-item', read: () => app.locals.bookService.listBooks().map(x => String(x.id)), peers: ['New Book'], redirect: '/notes?notice=book_reordered' },
-      contents: { host: `/notes/books/${book.id}`, direct: `/notes/books/${book.id}/order`, id: 'book-order-dialog', input: 'hierarchy', read: () => app.locals.noteService.getBookHierarchy(book.id), peers: ['Edit Book', 'New Chapter'] },
-      pages: { host: `/notes/chapters/${chapter.id}`, direct: `/notes/chapters/${chapter.id}/notes/order`, id: 'chapter-order-dialog', input: 'orderedNoteIds', handle: 'data-chapter-page-reorder-handle', item: 'data-chapter-page-reorder-item', read: () => app.locals.noteService.listNotesForChapter(chapter.id).map(x => String(x.id)), peers: ['Edit Chapter'] },
+      books: { host: '/notes', direct: '/notes/books/order', id: 'books-order-dialog', input: 'orderedBookIds', handle: 'data-book-reorder-handle', item: 'data-book-reorder-item', read: () => shelfOf(app).listBooks().map(x => String(x.id)), peers: ['New Book'], redirect: '/notes?notice=book_reordered' },
+      contents: { host: `/notes/books/${book.id}`, direct: `/notes/books/${book.id}/order`, id: 'book-order-dialog', input: 'hierarchy', read: () => pagesOf(app).getBookHierarchy(book.id), peers: ['Edit Book', 'New Chapter'] },
+      pages: { host: `/notes/chapters/${chapter.id}`, direct: `/notes/chapters/${chapter.id}/notes/order`, id: 'chapter-order-dialog', input: 'orderedNoteIds', handle: 'data-chapter-page-reorder-handle', item: 'data-chapter-page-reorder-item', read: () => pagesOf(app).listNotesForChapter(chapter.id).map(x => String(x.id)), peers: ['Edit Chapter'] },
     }[kind];
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
@@ -337,7 +337,7 @@ for (const kind of ['books', 'contents', 'pages']) {
       expect(new URLSearchParams(lastPost.postData()).has('orderedNoteIds')).toBe(false);
       expect(new URLSearchParams(lastPost.postData()).get('_csrf')).toBeTruthy();
 
-      const concurrentPage = app.locals.noteService.createNote({
+      const concurrentPage = pagesOf(app).createNote({
         bookId: book.id,
         title: 'Concurrent hierarchy Page',
         content: '',
@@ -352,7 +352,7 @@ for (const kind of ['books', 'contents', 'pages']) {
       expect(new URL((await reconciliationRequest).url()).pathname).toBe(`/notes/books/${book.id}/order`);
       await expect(dialog.locator(`[data-content-key="page:${concurrentPage.id}"]`)).toHaveCount(1);
       await expect(status).toContainText('current hierarchy has been refreshed');
-      const reconciled = app.locals.noteService.getBookHierarchy(book.id);
+      const reconciled = pagesOf(app).getBookHierarchy(book.id);
       expect(JSON.parse(await hierarchyInput.inputValue())).toEqual({
         version: 1,
         expected: reconciled,
@@ -608,8 +608,8 @@ test('books: changed membership installs one fresh shelf and reorder controller'
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -626,7 +626,7 @@ test('books: changed membership installs one fresh shelf and reorder controller'
       if (concurrentBook) return route.continue();
       const response = await route.fetch();
       expect(response.status()).toBe(200);
-      concurrentBook = app.locals.bookService.createBook({ title: 'Concurrent Book' });
+      concurrentBook = shelfOf(app).createBook({ title: 'Concurrent Book' });
       await route.abort('failed');
     });
     await page.route('**/notes', async (route) => {
@@ -638,13 +638,13 @@ test('books: changed membership installs one fresh shelf and reorder controller'
     await page.getByRole('link', { name: 'Change book order', exact: true }).click();
     const dialog = page.locator('#books-order-dialog');
     const retiredList = await dialog.locator('[data-book-reorder-list]').elementHandle();
-    const initialIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const initialIds = shelfOf(app).listBooks().map(book => String(book.id));
     const reconciliation = page.waitForResponse(response => response.request().method() === 'GET'
       && new URL(response.url()).pathname === '/notes');
     await dialog.locator('[data-book-reorder-handle]').first().press('End');
     expect((await reconciliation).status()).toBe(200);
 
-    const canonicalIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const canonicalIds = shelfOf(app).listBooks().map(book => String(book.id));
     expect(canonicalIds).toContain(String(concurrentBook.id));
     await expect(dialog.locator('[data-book-reorder-item]')).toHaveCount(canonicalIds.length);
     await expect(dialog.locator('[name="orderedBookIds"]')).toHaveValue(canonicalIds.join(','));
@@ -675,7 +675,7 @@ test('books: changed membership installs one fresh shelf and reorder controller'
     const deliberateOrder = new URLSearchParams(posts[1].postData()).get('orderedBookIds').split(',');
     expect(deliberateOrder).toContain(String(concurrentBook.id));
     expect(deliberateOrder).not.toEqual(initialIds);
-    expect(app.locals.bookService.listBooks().map(book => String(book.id))).toEqual(deliberateOrder);
+    expect(shelfOf(app).listBooks().map(book => String(book.id))).toEqual(deliberateOrder);
     await expect(dialog.locator('[data-book-reorder-status]')).toHaveText('Book order saved.');
   } finally {
     if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
@@ -694,8 +694,8 @@ test('books: failed membership recovery keeps Retry through close and reopen, th
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -715,7 +715,7 @@ test('books: failed membership recovery keeps Retry through close and reopen, th
       const response = await route.fetch();
       expect(response.status()).toBe(200);
       if (!concurrentBookCreated) {
-        app.locals.bookService.createBook({ title: 'Concurrent Book' });
+        shelfOf(app).createBook({ title: 'Concurrent Book' });
         concurrentBookCreated = true;
       }
       await route.abort('failed');
@@ -755,7 +755,7 @@ test('books: failed membership recovery keeps Retry through close and reopen, th
 
     failRecovery = false;
     await retry.click();
-    const canonicalIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const canonicalIds = shelfOf(app).listBooks().map(book => String(book.id));
     await expect(dialog.locator('[data-book-reorder-item]')).toHaveCount(canonicalIds.length);
     await expect(dialog.locator('[name="orderedBookIds"]')).toHaveValue(canonicalIds.join(','));
     await expect(dialog.locator('[data-book-reorder-handle]').first()).toBeFocused();
@@ -784,8 +784,8 @@ test('books: successful save publishes one complete snapshot after concurrent me
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -798,7 +798,7 @@ test('books: successful save publishes one complete snapshot after concurrent me
     await page.route('**/notes/books/reorder', async (route) => {
       if (concurrentBook) return route.continue();
       const response = await route.fetch();
-      concurrentBook = app.locals.bookService.createBook({ title: 'Concurrent Book' });
+      concurrentBook = shelfOf(app).createBook({ title: 'Concurrent Book' });
       await route.fulfill({ response });
     });
     await page.route('**/notes', async (route) => {
@@ -816,7 +816,7 @@ test('books: successful save publishes one complete snapshot after concurrent me
     await dialog.locator('[data-book-reorder-handle]').first().press('End');
     expect((await synchronized).status()).toBe(200);
 
-    const canonicalIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const canonicalIds = shelfOf(app).listBooks().map(book => String(book.id));
     expect(canonicalIds).toContain(String(concurrentBook.id));
     expect(notesGets).toBe(1);
     expect(await page.locator('[data-notes-books-live-region] .notes-book-card-title a').evaluateAll(links => (
@@ -851,12 +851,12 @@ test('books: controlled rejection publishes one complete snapshot after concurre
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
-    const initialIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const initialIds = shelfOf(app).listBooks().map(book => String(book.id));
     let concurrentBook;
     let notesGets = 0;
     const posts = [];
@@ -865,7 +865,7 @@ test('books: controlled rejection publishes one complete snapshot after concurre
     });
     await page.route('**/notes/books/reorder', async (route) => {
       if (concurrentBook) return route.continue();
-      concurrentBook = app.locals.bookService.createBook({ title: 'Concurrent Book' });
+      concurrentBook = shelfOf(app).createBook({ title: 'Concurrent Book' });
       await route.fulfill({
         status: 422,
         contentType: 'application/json',
@@ -890,7 +890,7 @@ test('books: controlled rejection publishes one complete snapshot after concurre
     await dialog.locator('[data-book-reorder-handle]').first().press('End');
     expect((await synchronized).status()).toBe(200);
 
-    const canonicalIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const canonicalIds = shelfOf(app).listBooks().map(book => String(book.id));
     expect(notesGets).toBe(1);
     expect(posts).toHaveLength(1);
     expect(await page.locator('[data-notes-books-live-region] .notes-book-card-title a').evaluateAll(links => (
@@ -917,13 +917,13 @@ test('books: controlled rejection canonicalizes before queued intent while close
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
-    app.locals.bookService.createBook({ title: 'Book Gamma' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Gamma' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
-    const initialIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const initialIds = shelfOf(app).listBooks().map(book => String(book.id));
 
     await page.goto(`${base}/notes`);
     const opener = page.getByRole('link', { name: 'Change book order', exact: true });
@@ -1021,7 +1021,7 @@ test('books: controlled rejection canonicalizes before queued intent while close
     expect(await dialog.locator('[data-book-reorder-item]').evaluateAll(items => items.map(item => item.dataset.bookId)))
       .toEqual(queuedOrder);
     await expect(dialog.locator('[name="orderedBookIds"]')).toHaveValue(queuedOrder.join(','));
-    expect(app.locals.bookService.listBooks().map(book => String(book.id))).toEqual(queuedOrder);
+    expect(shelfOf(app).listBooks().map(book => String(book.id))).toEqual(queuedOrder);
     expect(posts).toHaveLength(2);
   } finally {
     if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
@@ -1040,8 +1040,8 @@ test('books: post-save synchronization failure publishes neither region and Retr
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1054,7 +1054,7 @@ test('books: post-save synchronization failure publishes neither region and Retr
     });
     await page.route('**/notes/books/reorder', async (route) => {
       const response = await route.fetch();
-      if (!concurrentBook) concurrentBook = app.locals.bookService.createBook({ title: 'Concurrent Book' });
+      if (!concurrentBook) concurrentBook = shelfOf(app).createBook({ title: 'Concurrent Book' });
       await route.fulfill({ response });
     });
     await page.route('**/notes', async (route) => {
@@ -1088,7 +1088,7 @@ test('books: post-save synchronization failure publishes neither region and Retr
 
     malformed = false;
     await retry.click();
-    const canonicalIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const canonicalIds = shelfOf(app).listBooks().map(book => String(book.id));
     await expect(dialog.locator('[data-book-reorder-item]')).toHaveCount(canonicalIds.length);
     await expect(dialog.locator('[name="orderedBookIds"]')).toHaveValue(canonicalIds.join(','));
     expect(posts).toHaveLength(1);
@@ -1110,8 +1110,8 @@ test('books: successful save reconciles atomically to empty authority', async ({
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1121,7 +1121,7 @@ test('books: successful save reconciles atomically to empty authority', async ({
     });
     await page.route('**/notes/books/reorder', async (route) => {
       const response = await route.fetch();
-      for (const book of app.locals.bookService.listBooks()) app.locals.bookService.deleteBook(book.id);
+      for (const book of shelfOf(app).listBooks()) shelfOf(app).deleteBook(book.id);
       await route.fulfill({ response });
     });
 
@@ -1158,8 +1158,8 @@ test('books: a save completed after dialog close synchronizes hosted editor auth
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1174,7 +1174,7 @@ test('books: a save completed after dialog close synchronizes hosted editor auth
       reorderRequests += 1;
       const response = await route.fetch();
       if (reorderRequests === 1) {
-        app.locals.bookService.createBook({ title: 'Concurrent Book' });
+        shelfOf(app).createBook({ title: 'Concurrent Book' });
         await new Promise(resolve => { releaseResponse = resolve; });
       }
       await route.fulfill({ response });
@@ -1202,7 +1202,7 @@ test('books: a save completed after dialog close synchronizes hosted editor auth
     });
     releaseResponse();
 
-    const canonicalIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const canonicalIds = shelfOf(app).listBooks().map(book => String(book.id));
     await expect(page.locator('[data-notes-books-live-region] .notes-book-card-title a')).toHaveCount(canonicalIds.length);
     expect(await page.locator('[data-notes-books-live-region] .notes-book-card-title a').evaluateAll(links => (
       links.map(link => link.getAttribute('href').split('/').pop())
@@ -1254,8 +1254,8 @@ test('books: a save completed after dialog close installs empty hosted authority
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1266,7 +1266,7 @@ test('books: a save completed after dialog close installs empty hosted authority
     });
     await page.route('**/notes/books/reorder', async (route) => {
       const response = await route.fetch();
-      for (const book of app.locals.bookService.listBooks()) app.locals.bookService.deleteBook(book.id);
+      for (const book of shelfOf(app).listBooks()) shelfOf(app).deleteBook(book.id);
       await new Promise(resolve => { releaseResponse = resolve; });
       await route.fulfill({ response });
     });
@@ -1322,8 +1322,8 @@ test('books: closed post-save synchronization failure blocks stale authority unt
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1336,7 +1336,7 @@ test('books: closed post-save synchronization failure blocks stale authority unt
     });
     await page.route('**/notes/books/reorder', async (route) => {
       const response = await route.fetch();
-      app.locals.bookService.createBook({ title: 'Concurrent Book' });
+      shelfOf(app).createBook({ title: 'Concurrent Book' });
       await new Promise(resolve => { releaseResponse = resolve; });
       await route.fulfill({ response });
     });
@@ -1388,7 +1388,7 @@ test('books: closed post-save synchronization failure blocks stale authority unt
     await expect(dialog.locator('[data-book-reorder-form]')).toHaveAttribute('aria-busy', 'true');
     malformed = false;
     await retry.click();
-    const canonicalIds = app.locals.bookService.listBooks().map(book => String(book.id));
+    const canonicalIds = shelfOf(app).listBooks().map(book => String(book.id));
     await expect(dialog.locator('[data-book-reorder-item]')).toHaveCount(canonicalIds.length);
     expect(await dialog.locator('[data-book-reorder-item]').evaluateAll(items => items.map(item => item.dataset.bookId)))
       .toEqual(canonicalIds);
@@ -1413,8 +1413,8 @@ test('books: empty membership is canonical, while missing non-empty editor still
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
+    shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1439,7 +1439,7 @@ test('books: empty membership is canonical, while missing non-empty editor still
     await page.getByRole('link', { name: 'Change book order', exact: true }).click();
     let dialog = page.locator('#books-order-dialog');
     const retiredList = await dialog.locator('[data-book-reorder-list]').elementHandle();
-    for (const book of app.locals.bookService.listBooks()) app.locals.bookService.deleteBook(book.id);
+    for (const book of shelfOf(app).listBooks()) shelfOf(app).deleteBook(book.id);
     const emptyRecovery = page.waitForResponse(response => response.request().method() === 'GET'
       && new URL(response.url()).pathname === '/notes');
     await dialog.locator('[data-book-reorder-handle]').first().press('End');
@@ -1469,8 +1469,8 @@ test('books: empty membership is canonical, while missing non-empty editor still
     await dialog.getByRole('button', { name: 'Close Change book order', exact: true }).click();
     await expect(dialog).not.toBeVisible();
 
-    app.locals.bookService.createBook({ title: 'Book Gamma' });
-    app.locals.bookService.createBook({ title: 'Book Delta' });
+    shelfOf(app).createBook({ title: 'Book Gamma' });
+    shelfOf(app).createBook({ title: 'Book Delta' });
     await page.goto(`${base}/notes`);
     let malformRecovery = true;
     await page.route('**/notes', async (route) => {
@@ -1484,14 +1484,14 @@ test('books: empty membership is canonical, while missing non-empty editor still
     });
     await page.getByRole('link', { name: 'Change book order', exact: true }).click();
     dialog = page.locator('#books-order-dialog');
-    app.locals.bookService.createBook({ title: 'Concurrent Book' });
+    shelfOf(app).createBook({ title: 'Concurrent Book' });
     await dialog.locator('[data-book-reorder-handle]').first().press('End');
     const retry = dialog.getByRole('button', { name: 'Retry reconciliation', exact: true });
     await expect(retry).toBeVisible();
     await expect(retry).toBeFocused();
 
     malformRecovery = false;
-    for (const book of app.locals.bookService.listBooks()) app.locals.bookService.deleteBook(book.id);
+    for (const book of shelfOf(app).listBooks()) shelfOf(app).deleteBook(book.id);
     await retry.click();
     await expect(dialog.locator('[data-notes-book-order-page] .empty-state-heading')).toHaveText('No books yet');
     await expect(dialog.getByRole('button', { name: 'Retry reconciliation', exact: true })).toHaveCount(0);
@@ -1514,9 +1514,9 @@ test('contents: empty hierarchy is canonical, while missing non-empty editor sti
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
-    let chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
-    let pageItem = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
+    const book = shelfOf(app).createBook({ title: 'Book Alpha' });
+    let chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Alpha' });
+    let pageItem = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1530,8 +1530,8 @@ test('contents: empty hierarchy is canonical, while missing non-empty editor sti
     await page.getByRole('link', { name: 'Reorder book contents', exact: true }).click();
     let dialog = page.locator('#book-order-dialog');
     const retiredEditor = await dialog.locator('[data-book-hierarchy-editor]').elementHandle();
-    app.locals.noteService.deleteNote(pageItem.id);
-    app.locals.chapterService.deleteChapter(chapter.id);
+    pagesOf(app).deleteNote(pageItem.id);
+    shelfOf(app).deleteChapter(chapter.id);
     const emptyRecovery = page.waitForResponse(response => response.request().method() === 'GET'
       && new URL(response.url()).pathname === `/notes/books/${book.id}/order`);
     await dialog.locator('[data-book-hierarchy-handle]').first().press('End');
@@ -1564,8 +1564,8 @@ test('contents: empty hierarchy is canonical, while missing non-empty editor sti
     });
     await expect.poll(() => posts.length).toBe(1);
 
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Beta' });
-    pageItem = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page Two' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Beta' });
+    pageItem = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page Two' });
     await page.goto(`${base}/notes/books/${book.id}`);
     let malformRecovery = true;
     await page.route(`**/notes/books/${book.id}/order`, async (route) => {
@@ -1576,16 +1576,16 @@ test('contents: empty hierarchy is canonical, while missing non-empty editor sti
     });
     await page.getByRole('link', { name: 'Reorder book contents', exact: true }).click();
     dialog = page.locator('#book-order-dialog');
-    const concurrentPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Concurrent Page' });
+    const concurrentPage = pagesOf(app).createNote({ bookId: book.id, title: 'Concurrent Page' });
     await dialog.locator('[data-book-hierarchy-handle]').first().press('End');
     const retry = dialog.getByRole('button', { name: 'Retry reconciliation', exact: true });
     await expect(retry).toBeVisible();
     await expect(retry).toBeFocused();
 
     malformRecovery = false;
-    app.locals.noteService.deleteNote(pageItem.id);
-    app.locals.noteService.deleteNote(concurrentPage.id);
-    app.locals.chapterService.deleteChapter(chapter.id);
+    pagesOf(app).deleteNote(pageItem.id);
+    pagesOf(app).deleteNote(concurrentPage.id);
+    shelfOf(app).deleteChapter(chapter.id);
     await retry.click();
     await expect(dialog.getByText('This Book has no Chapters or Pages to order yet.', { exact: true })).toBeVisible();
     await expect(dialog.locator('[data-book-hierarchy-input]')).toHaveValue(JSON.stringify({ version: 1, expected: [], target: [] }));
@@ -1609,10 +1609,10 @@ test('contents: successful reorder synchronizes concurrent membership before ano
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
-    app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Chapter Page' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
+    const book = shelfOf(app).createBook({ title: 'Book Alpha' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Alpha' });
+    pagesOf(app).createNote({ chapterId: chapter.id, title: 'Chapter Page' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1650,7 +1650,7 @@ test('contents: successful reorder synchronizes concurrent membership before ano
     await snapshotStarted;
 
     await expect(dialog.locator('[data-book-hierarchy-form]')).toHaveAttribute('aria-busy', 'true');
-    const concurrentPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Concurrent Page' });
+    const concurrentPage = pagesOf(app).createNote({ bookId: book.id, title: 'Concurrent Page' });
     releaseSnapshot();
     expect((await snapshotResponse).status()).toBe(200);
 
@@ -1689,10 +1689,10 @@ test('contents: controlled rejection installs one canonical snapshot after concu
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
-    app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Chapter Page' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
+    const book = shelfOf(app).createBook({ title: 'Book Alpha' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Alpha' });
+    pagesOf(app).createNote({ chapterId: chapter.id, title: 'Chapter Page' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1767,7 +1767,7 @@ test('contents: controlled rejection installs one canonical snapshot after concu
       document.body.appendChild(focusGuard);
       focusGuard.focus();
     });
-    const concurrentPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Concurrent Page' });
+    const concurrentPage = pagesOf(app).createNote({ bookId: book.id, title: 'Concurrent Page' });
     releaseSnapshot();
 
     await expect(page.locator('[data-book-detail-live-region] .notes-book-nav-page-link', { hasText: 'Concurrent Page' })).toHaveCount(1);
@@ -1810,9 +1810,9 @@ test('contents: closed dialog installs canonical empty authority after a success
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
-    const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
+    const book = shelfOf(app).createBook({ title: 'Book Alpha' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Alpha' });
+    const directPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -1848,8 +1848,8 @@ test('contents: closed dialog installs canonical empty authority after a success
     await expect(dialog).not.toBeVisible();
     await expect(opener).toBeFocused();
 
-    app.locals.noteService.deleteNote(directPage.id);
-    app.locals.chapterService.deleteChapter(chapter.id);
+    pagesOf(app).deleteNote(directPage.id);
+    shelfOf(app).deleteChapter(chapter.id);
     releaseSnapshot();
     expect((await snapshotResponse).status()).toBe(200);
     await expect(opener).toBeFocused();

@@ -5,13 +5,17 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createBookRepository } from '../src/data/book-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
 import { createBookPrimaryImageService } from '../src/services/book-primary-image-service.js';
 import { createBookService } from '../src/services/book-service.js';
 import { createManagedImageService } from '../src/services/managed-image-service.js';
+import { coverCoreOf } from './helpers/book-covers.js';
+import { bookRecords } from './helpers/book-records.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { openTestDatabase } from './helpers/database.js';
 
 describe('Book dual-source domain', () => {
@@ -26,10 +30,10 @@ describe('Book dual-source domain', () => {
     selections = createBookPrimaryImageRepository(db);
     logs = [];
     const applicationLogger = { info: (entry) => logs.push({ ...entry, inTransaction: db.inTransaction }) };
-    covers = createBookPrimaryImageService({ db, bookRepository: books, assetRepository: assets,
+    covers = createBookPrimaryImageService({ ...coverCoreOf(db), db, bookRepository: books, assetRepository: assets,
       managedAssetRepository: managed, bookPrimaryImageRepository: selections, applicationLogger });
-    service = createBookService({ bookRepository: books, bookContentRepository: {},
-      chapterRepository: {}, noteRepository: {}, bookPrimaryImageService: covers, applicationLogger });
+    service = createBookService({ reads: catalogueReadsOf(db).books, changes: catalogueChangesOf(db),
+      bookRepository: books, bookPrimaryImageService: covers, applicationLogger });
     book = books.create({ title: 'Original' });
     const project = createProjectRepository(db).create({ title: 'Images', slug: 'images',
       description: '', notes: '', status: 'tbd', priority: 'normal', plannedDate: null,
@@ -55,47 +59,47 @@ describe('Book dual-source domain', () => {
   }
 
   it.each(['project-managed', 'managed-project', 'managed-managed', 'project-project'])(
-    'switches %s, rejects stale clears/replacements, and clears the correct source', (transition) => {
+    'switches %s, rejects stale clears/replacements, and clears the correct source', async (transition) => {
       const [from, to] = transition.split('-');
       const first = from === 'project' ? projectSource(projectAssets[0].id) : managedSource(records[0].id);
       const second = to === 'project' ? projectSource(projectAssets[1].id) : managedSource(records[1].id);
-      select(first);
+      await select(first);
       covers.assertExpectedPrimaryImageSource(book.id, first);
-      select(second);
+      await select(second);
       stored(second);
-      expect(covers.getPrimaryImageSource(book.id)).toEqual(second);
-      expect(() => covers.clearPrimaryImageSource(book.id, first)).toThrow(expect.objectContaining({ code: 'STALE_CLEAR' }));
+      expect(await covers.getPrimaryImageSource(book.id)).toEqual(second);
+      await expect(covers.clearPrimaryImageSource(book.id, first)).rejects.toEqual(expect.objectContaining({ code: 'STALE_CLEAR' }));
       expect(() => covers.assertExpectedPrimaryImageSource(book.id, first)).toThrow(expect.objectContaining({ code: 'STALE_SOURCE' }));
       expect(() => covers.setManagedPrimaryImage(book.id, records[0].id, { expectedSource: first }))
         .toThrow(expect.objectContaining({ code: 'STALE_SOURCE' }));
-      if (from === 'project') expect(() => covers.clearPrimaryImage(book.id, first.id))
-        .toThrow(expect.objectContaining({ code: 'STALE_CLEAR' }));
+      if (from === 'project') await expect(covers.clearPrimaryImage(book.id, first.id))
+        .rejects.toEqual(expect.objectContaining({ code: 'STALE_CLEAR' }));
       stored(second);
-      expect(covers.clearPrimaryImageSource(book.id, second)).toBe(true);
-      expect(covers.getPrimaryImageSource(book.id)).toBeNull();
+      expect(await covers.clearPrimaryImageSource(book.id, second)).toBe(true);
+      expect(await covers.getPrimaryImageSource(book.id)).toBeNull();
       covers.assertExpectedPrimaryImageSource(book.id, null);
       expect(managed.findById(records[0].id)).toBeDefined();
       expect(managed.findById(records[1].id)).toBeDefined();
     },
   );
 
-  it('compares source kinds even when IDs refer to the same numeric value', () => {
+  it('compares source kinds even when IDs refer to the same numeric value', async () => {
     covers.setManagedPrimaryImage(book.id, String(projectAssets[0].id));
     expect(() => covers.assertExpectedPrimaryImageSource(book.id, projectSource(projectAssets[0].id)))
       .toThrow(expect.objectContaining({ code: 'STALE_SOURCE' }));
-    expect(() => covers.clearPrimaryImage(book.id, projectAssets[0].id))
-      .toThrow(expect.objectContaining({ code: 'STALE_CLEAR' }));
+    await expect(covers.clearPrimaryImage(book.id, projectAssets[0].id))
+      .rejects.toEqual(expect.objectContaining({ code: 'STALE_CLEAR' }));
     expect(() => covers.assertExpectedPrimaryImageSource(book.id, { kind: 'project_asset', id: '1' }))
       .toThrow(expect.objectContaining({ code: 'INVALID_ID' }));
   });
 
-  it.each(['image/png', 'image/jpeg', 'image/webp'])('accepts WP7A verified %s metadata', (mime) => {
+  it.each(['image/png', 'image/jpeg', 'image/webp'])('accepts WP7A verified %s metadata', async (mime) => {
     db.prepare('UPDATE managed_assets SET mime_type = ? WHERE id = ?').run(mime, records[0].id);
     covers.setManagedPrimaryImage(book.id, records[0].id);
     stored(managedSource(records[0].id));
   });
 
-  it.each(['missing', 'namespace', 'mime'])('rejects invalid managed eligibility: %s', (invalid) => {
+  it.each(['missing', 'namespace', 'mime'])('rejects invalid managed eligibility: %s', async (invalid) => {
     const record = invalid === 'missing' ? undefined : { ...records[0],
       ...(invalid === 'namespace' ? { namespace: 'other' } : { mime_type: 'image/svg+xml' }) };
     vi.spyOn(managed, 'findById').mockReturnValue(record);
@@ -105,17 +109,17 @@ describe('Book dual-source domain', () => {
     expect(selections.findByBookId(book.id)).toBeUndefined();
   });
 
-  it('attaches mixed sources without passing managed IDs to Project lookups', () => {
+  it('attaches mixed sources without passing managed IDs to Project lookups', async () => {
     const projectBook = books.create({ title: 'Project' });
     const emptyBook = books.create({ title: 'Empty' });
-    covers.setPrimaryImage(projectBook.id, projectAssets[0].id);
+    await covers.setPrimaryImage(projectBook.id, projectAssets[0].id);
     const single = vi.spyOn(assets, 'findById');
     const batch = vi.spyOn(assets, 'findByIds');
     covers.setManagedPrimaryImage(book.id, records[0].id);
-    expect(covers.getPrimaryImage(book.id)).toBeUndefined();
-    const attached = covers.attachPrimaryImages([book, projectBook, emptyBook]);
+    expect(await covers.getPrimaryImage(book.id)).toBeUndefined();
+    const attached = await covers.attachPrimaryImages([book, projectBook, emptyBook]);
     expect(single).not.toHaveBeenCalled();
-    expect(batch).toHaveBeenCalledExactlyOnceWith([projectAssets[0].id]);
+    expect(batch).not.toHaveBeenCalled();
     expect(attached[0].primaryImage).toMatchObject({ selectedSource: managedSource(records[0].id),
       selectedAssetId: null, state: 'unavailable', unavailableReason: 'source_unavailable',
       previewUrl: null, thumbnailUrl: null });
@@ -123,10 +127,10 @@ describe('Book dual-source domain', () => {
       selectedAssetId: projectAssets[0].id, state: 'available' });
     expect(attached[2].primaryImage).toMatchObject({ selectedSource: null, state: 'none' });
     vi.spyOn(managed, 'findById').mockReturnValue(undefined);
-    expect(covers.attachPrimaryImages([book])[0].primaryImage.unavailableReason).toBe('source_unavailable');
+    expect((await covers.attachPrimaryImages([book]))[0].primaryImage.unavailableReason).toBe('source_unavailable');
   });
 
-  it('commits New and Edit Book saves together and logs only after commit', () => {
+  it('commits New and Edit Book saves together and logs only after commit', async () => {
     const create = books.create;
     const update = books.update;
     vi.spyOn(books, 'create').mockImplementation((...args) => {
@@ -140,11 +144,11 @@ describe('Book dual-source domain', () => {
     const created = service.createBookWithManagedPrimaryImage({ title: ' New ' }, records[0].id);
     expect(created).not.toHaveProperty('then');
     expect(created.title).toBe('New');
-    expect(covers.getPrimaryImageSource(created.id)).toEqual(managedSource(records[0].id));
+    expect(await covers.getPrimaryImageSource(created.id)).toEqual(managedSource(records[0].id));
     const updated = service.updateBookWithManagedPrimaryImage(created.id, { title: 'Edited' }, records[1].id,
       { expectedSource: managedSource(records[0].id) });
     expect(books.findById(updated.id).title).toBe('Edited');
-    expect(covers.getPrimaryImageSource(updated.id)).toEqual(managedSource(records[1].id));
+    expect(await covers.getPrimaryImageSource(updated.id)).toEqual(managedSource(records[1].id));
     expect(logs.map((entry) => entry.event)).toEqual([
       'book.primary_image.set', 'book.created', 'book.primary_image.set', 'book.updated',
     ]);
@@ -153,8 +157,8 @@ describe('Book dual-source domain', () => {
     expect(logs).toHaveLength(4);
   });
 
-  it.each(['create', 'update'])('rolls back %s after a cover DB failure without success logs', (operation) => {
-    covers.setPrimaryImage(book.id, projectAssets[0].id);
+  it.each(['create', 'update'])('rolls back %s after a cover DB failure without success logs', async (operation) => {
+    await covers.setPrimaryImage(book.id, projectAssets[0].id);
     logs.length = 0;
     // Fail after the real selection write, exercising rollback of both mutations.
     const original = selections.setManagedPrimaryImageWithOutcome;
@@ -165,34 +169,34 @@ describe('Book dual-source domain', () => {
     expect(() => operation === 'create'
       ? service.createBookWithManagedPrimaryImage({ title: 'New' }, records[0].id)
       : service.updateBookWithManagedPrimaryImage(book.id, { title: 'Changed' }, records[0].id)).toThrow('database failure');
-    expect(books.list()).toHaveLength(1);
+    expect(bookRecords(db).listBooks()).toHaveLength(1);
     expect(books.findById(book.id).title).toBe('Original');
     stored(projectSource(projectAssets[0].id));
     expect(logs).toEqual([]);
     expect(managed.rollbackCommitted(records[0])).toBe(true);
   });
 
-  it('rejects validation and stale Edit saves without partial changes', () => {
+  it('rejects validation and stale Edit saves without partial changes', async () => {
     covers.setManagedPrimaryImage(book.id, records[0].id);
     logs.length = 0;
     expect(() => service.createBookWithManagedPrimaryImage({ title: '' }, records[1].id)).toThrow('validation');
     expect(() => service.updateBookWithManagedPrimaryImage(book.id, { title: '' }, records[1].id)).toThrow('validation');
     expect(() => service.updateBookWithManagedPrimaryImage(book.id, { title: 'Changed' }, records[1].id,
       { expectedSource: null })).toThrow(expect.objectContaining({ code: 'STALE_SOURCE' }));
-    expect(books.list()).toHaveLength(1);
+    expect(bookRecords(db).listBooks()).toHaveLength(1);
     expect(books.findById(book.id).title).toBe('Original');
     stored(managedSource(records[0].id));
     expect(logs).toEqual([]);
   });
 
-  it('refuses nested compound operations before mutation or logging', () => {
+  it('refuses nested compound operations before mutation or logging', async () => {
     expect(() => db.transaction(() => service.createBookWithManagedPrimaryImage({ title: 'New' }, records[0].id))())
       .toThrow('outer database transaction');
-    expect(books.list()).toHaveLength(1);
+    expect(bookRecords(db).listBooks()).toHaveLength(1);
     expect(logs).toEqual([]);
   });
 
-  it('rolls back both writes and emits no success when the outer COMMIT itself fails', () => {
+  it('rolls back both writes and emits no success when the outer COMMIT itself fails', async () => {
     db.exec(`CREATE TABLE deferred_cover_check (
       book_id INTEGER REFERENCES books(id) DEFERRABLE INITIALLY DEFERRED
     )`);
@@ -203,28 +207,24 @@ describe('Book dual-source domain', () => {
       return result;
     });
     expect(() => service.createBookWithManagedPrimaryImage({ title: 'New' }, records[0].id)).toThrow();
-    expect(books.list()).toHaveLength(1);
-    expect(selections.findByBookIds(books.list().map((row) => row.id))).toEqual([]);
+    expect(bookRecords(db).listBooks()).toHaveLength(1);
+    expect(db.prepare('SELECT * FROM book_primary_images').all()).toEqual([]);
     expect(db.prepare('SELECT * FROM deferred_cover_check').all()).toEqual([]);
     expect(logs).toEqual([]);
     expect(managed.rollbackCommitted(records[0])).toBe(true);
   });
 
-  it('repository managed operations compose and compare only the explicitly named source', () => {
+  it('repository managed operations compose and compare only the explicitly named source', async () => {
     const source = managedSource(records[0].id);
     const first = selections.setManagedPrimaryImageWithOutcome(book.id, source.id);
     expect(first.changed).toBe(true);
     expect(first.selection.source).toEqual(source);
     expect(selections.setManagedPrimaryImageWithOutcome(book.id, source.id).changed).toBe(false);
-    expect(selections.findByAssetId(projectAssets[0].id)).toEqual([]);
-    expect(selections.clearPrimaryImageSourceIfMatches(book.id, projectSource(projectAssets[0].id))).toBe(false);
-    expect(selections.clearPrimaryImageSourceIfMatches(book.id, managedSource(records[1].id))).toBe(false);
     expect(() => db.transaction(() => {
       selections.setPrimaryImage(book.id, projectAssets[0].id);
       throw new Error('rollback');
     })()).toThrow('rollback');
     stored(source);
-    expect(selections.clearPrimaryImageSourceIfMatches(book.id, source)).toBe(true);
   });
 
   it('supports real WP7A rollback then guarded file compensation after a failed save', async () => {
@@ -239,7 +239,7 @@ describe('Book dual-source domain', () => {
       vi.spyOn(selections, 'setManagedPrimaryImageWithOutcome').mockImplementation(() => { throw new Error('save failed'); });
       expect(() => service.createBookWithManagedPrimaryImage({ title: 'New' }, record.id)).toThrow('save failed');
       expect(db.inTransaction).toBe(false);
-      expect(books.list()).toHaveLength(1);
+      expect(bookRecords(db).listBooks()).toHaveLength(1);
       ingestion.rollbackCommitted(ownershipToken);
       expect(managed.findById(record.id)).toBeUndefined();
       expect(fs.existsSync(file)).toBe(true);

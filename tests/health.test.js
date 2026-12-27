@@ -7,10 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { createHealthRouter } from '../src/routes/health.js';
+import { createHealthProbe } from '../src/native/health-client.js';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { AUTH_CONFIG } from './helpers/auth.js';
-import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { installationAuthentication, issuingConnection } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
 function createSessionProbe({ throwing = false } = {}) {
@@ -21,7 +22,7 @@ function createSessionProbe({ throwing = false } = {}) {
   });
   const session = authentication.issueSession('admin');
   for (let i = 0; i < 4; i += 1) authentication.answerNext('lookup', getSession);
-  return { getSession, authentication };
+  return { getSession, authentication, token: session.token };
 }
 
 describe('HTTP routes', () => {
@@ -164,9 +165,12 @@ describe('HTTP routes', () => {
       const session = createSessionProbe();
       const normalApp = createApp(
         { appName: 'CreatorCrate', db },
-        { maintenanceState, authConfig: AUTH_CONFIG, authentication: session.authentication },
+        {
+          maintenanceState, authConfig: AUTH_CONFIG, authentication: session.authentication,
+          nativeConnection: issuingConnection(session.authentication, { database: () => db }),
+        },
       );
-      const cookie = 'cc_session=normal-probe';
+      const cookie = `cc_session=${session.token}`;
 
       const health = await request(normalApp).get('/health').set('Cookie', cookie).expect(200);
       expect(health.body).toEqual({ status: 'ok', database: 'ok' });
@@ -249,16 +253,47 @@ describe('HTTP routes', () => {
     expect(res.text).not.toContain('assetActionService');
   });
 
-  it('health endpoint returns error when the database is unreadable', async () => {
-    const closedDb = {
-      prepare: () => {
-        throw new Error('database is closed');
-      },
-    };
-    const healthApp = express();
-    healthApp.use('/health', createHealthRouter({ db: closedDb }));
-    const res = await request(healthApp).get('/health').expect(503);
-    expect(res.body).toEqual({ status: 'error', database: 'error' });
+  describe('health endpoint', () => {
+    const serve = (options) => express().use('/health', createHealthRouter(options));
+
+    it.each([
+      ['maintenance', { maintenanceState: { active: true } }, true, 503, { status: 'maintenance', database: 'unavailable' }],
+      ['a refusing application whose database answers', { unavailable: () => 'blocked' }, true, 503, { status: 'unavailable', database: 'ok' }],
+      ['a refusing application whose database does not', { unavailable: () => 'blocked' }, false, 503, { status: 'unavailable', database: 'error' }],
+      ['a database that answers', {}, true, 200, { status: 'ok', database: 'ok' }],
+      ['a database that does not', {}, false, 503, { status: 'error', database: 'error' }],
+    ])('answers for %s', async (_name, options, answers, status, body) => {
+      const probe = vi.fn(async () => answers);
+      const res = await request(serve({ probe, ...options })).get('/health').expect(status);
+      expect(res.body).toEqual(body);
+      // A database being replaced is not asked for.
+      expect(probe).toHaveBeenCalledTimes(options.maintenanceState ? 0 : 1);
+    });
+
+    it('never answers for a database whose replacement began, or was over, while it was asked for', async () => {
+      const maintenance = { status: 'maintenance', database: 'unavailable' };
+      const maintenanceState = { active: false };
+      const during = serve({ maintenanceState, probe: async () => { maintenanceState.active = true; return true; } });
+      expect((await request(during).get('/health').expect(503)).body).toEqual(maintenance);
+
+      let replaced = false;
+      const after = serve({ maintenanceState: { active: false }, superseded: () => replaced, probe: async () => { replaced = true; return true; } });
+      expect((await request(after).get('/health').expect(503)).body).toEqual(maintenance);
+    });
+
+    it('passes a failure of its own on to the error handler', async () => {
+      const failing = serve({ probe: async () => { throw new Error('private detail'); } });
+      failing.use((_err, _req, res, _next) => res.status(500).json({ handled: true }));
+      expect((await request(failing).get('/health').expect(500)).body).toEqual({ handled: true });
+    });
+
+    it('is answered by Core for anyone, with nothing but that the database answers', async () => {
+      const served = createApp({ appName: 'CreatorCrate', db }, { authConfig: AUTH_CONFIG, observations: true });
+      const res = await request(served).get('/health').expect(200);
+      expect(res.body).toEqual({ status: 'ok', database: 'ok' });
+      const connection = { state: 'closed', jobRequest: async () => { throw new Error('the connection is closed'); } };
+      expect(await createHealthProbe(connection)()).toBe(false);
+    });
   });
 
   it('unknown routes return 404 without a stack trace', async () => {

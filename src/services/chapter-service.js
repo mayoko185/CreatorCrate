@@ -1,15 +1,14 @@
+/**
+ * The Chapters of a Book as the Notes pages use them: read, retitled, ordered
+ * and deleted. CreatorCrate Core reads and changes them and alone decides
+ * (native/creatorcrate-native/src/persistence/books.rs); this service words
+ * its answers and refusals as the Notes routes always have. A Chapter is
+ * created by a keyed operation (chapter-creation-operations.js).
+ */
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import { BookNotFoundError } from './book-service.js';
-import { ChapterError } from '../data/chapter-repository.js';
 
 export const CHAPTER_TITLE_MAX = 200;
-
-const REORDER_VALIDATION_CODES = new Set([
-  'INVALID_INPUT',
-  'INVALID_SEQUENCE_LENGTH',
-  'DUPLICATE_ID',
-  'UNKNOWN_ID',
-  'INVALID_ID',
-]);
 
 export class ChapterValidationError extends Error {
   constructor(errors) {
@@ -36,21 +35,6 @@ export class ChapterNotEmptyError extends Error {
   }
 }
 
-export class ChapterOperationError extends Error {
-  constructor(message, { cause } = {}) {
-    super(message, cause === undefined ? undefined : { cause });
-    this.name = 'ChapterOperationError';
-    this.status = 500;
-    this.code = 'CHAPTER_OPERATION_FAILED';
-  }
-}
-
-function assertPlainObject(value, fieldLabel) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new ChapterValidationError({ [fieldLabel]: 'Input must be an object.' });
-  }
-}
-
 function assertPositiveIntegerId(value, fieldLabel = 'id') {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
     throw new ChapterValidationError({
@@ -59,111 +43,15 @@ function assertPositiveIntegerId(value, fieldLabel = 'id') {
   }
 }
 
-function normalizeTitle(value, errors, fallback = undefined) {
-  if (value === undefined && fallback !== undefined) {
-    return fallback;
-  }
-  if (typeof value !== 'string') {
-    errors.title = 'Title must be a string.';
-    return '';
-  }
-
-  const title = value.trim();
-  if (title.length === 0) {
-    errors.title = 'Title is required.';
-  } else if (title.length > CHAPTER_TITLE_MAX) {
-    errors.title = `Title must be ${CHAPTER_TITLE_MAX} characters or fewer.`;
-  }
-  return title;
-}
-
-function throwValidationIfNeeded(errors) {
-  if (Object.keys(errors).length > 0) {
-    throw new ChapterValidationError(errors);
-  }
-}
-
-function isChapterRepositoryError(error) {
-  return error instanceof ChapterError;
-}
-
 /**
  * @param {object} deps
- * @param {import('better-sqlite3').Database} deps.db
- * @param {object} deps.chapterRepository
- * @param {object} deps.bookRepository
- * @param {object} deps.bookContentRepository
+ * @param {object} deps.reads - Core's Book reads (catalogue-client.js)
+ * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
  * @param {object} [deps.applicationLogger]
  */
-export function createChapterService({
-  db,
-  chapterRepository,
-  bookRepository,
-  bookContentRepository,
-  applicationLogger = null,
-} = {}) {
-  if (!chapterRepository) {
-    throw new Error('createChapterService requires a chapterRepository dependency.');
-  }
-  if (!bookRepository) {
-    throw new Error('createChapterService requires a bookRepository dependency.');
-  }
-  if (!bookContentRepository) {
-    throw new Error('createChapterService requires a bookContentRepository dependency.');
-  }
-  if (!db || typeof db.transaction !== 'function') {
-    throw new Error('createChapterService requires a db dependency.');
-  }
-
-  function requireBook(id) {
-    assertPositiveIntegerId(id, 'bookId');
-    const book = bookRepository.findById(id);
-    if (!book) {
-      throw new BookNotFoundError(id);
-    }
-    return book;
-  }
-
-  function requireChapter(id) {
-    assertPositiveIntegerId(id);
-    const chapter = chapterRepository.findById(id);
-    if (!chapter) {
-      throw new ChapterNotFoundError(id);
-    }
-    return chapter;
-  }
-
-  function normalizeCreateInput(input) {
-    assertPlainObject(input, 'input');
-    const errors = {};
-    const title = normalizeTitle(input.title, errors);
-    if (typeof input.bookId !== 'number' || !Number.isSafeInteger(input.bookId) || input.bookId <= 0) {
-      errors.bookId = 'bookId must be a positive integer.';
-    }
-    throwValidationIfNeeded(errors);
-    return { bookId: input.bookId, title };
-  }
-
-  function normalizeUpdateInput(input, existingTitle) {
-    assertPlainObject(input, 'input');
-    const errors = {};
-    const title = normalizeTitle(input.title, errors, existingTitle);
-    throwValidationIfNeeded(errors);
-    return { title };
-  }
-
-  function validateReorderInput(orderedIds) {
-    if (!Array.isArray(orderedIds)) {
-      throw new ChapterValidationError({ orderedIds: 'orderedIds must be an array.' });
-    }
-
-    if (orderedIds.some((id) => typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)) {
-      throw new ChapterValidationError({ orderedIds: 'Chapter IDs must be positive integers.' });
-    }
-  }
-
-  function unexpectedRepositoryError(error) {
-    return new ChapterOperationError('Chapter operation could not be completed.', { cause: error });
+export function createChapterService({ reads, changes, applicationLogger = null } = {}) {
+  if (typeof reads?.chapter !== 'function' || typeof changes?.updateChapter !== 'function') {
+    throw new Error('createChapterService requires the Core Book reads and changes.');
   }
 
   function logActivity(event, context) {
@@ -180,105 +68,80 @@ export function createChapterService({
     }
   }
 
-  const createChapterTx = db.transaction((values) => {
-    const chapter = chapterRepository.create(values);
-    bookContentRepository.append(values.bookId, 'chapter', chapter.id);
-    return chapter;
-  });
-
-  const deleteChapterTx = db.transaction((chapter) => {
-    const deleted = chapterRepository.deleteAndCompact(chapter.id);
-    if (!deleted) {
-      throw new ChapterNotFoundError(chapter.id);
+  // What Core decided about the Chapter or the Book `id`, a refusal as this
+  // service's own.
+  async function decided(id, change) {
+    try {
+      return await change;
+    } catch (cause) {
+      if (!(cause instanceof CatalogueChangeRefusal)) throw cause;
+      if (cause.code === 'BOOK_NOT_FOUND') throw new BookNotFoundError(id);
+      if (cause.code === 'CHAPTER_NOT_FOUND') throw new ChapterNotFoundError(id);
+      if (cause.code === 'CHAPTER_NOT_EMPTY') throw new ChapterNotEmptyError(id);
+      throw new ChapterValidationError(cause.fields ?? { general: 'The Chapter was not changed.' });
     }
+  }
 
-    const removed = bookContentRepository.remove(chapter.book_id, 'chapter', chapter.id);
-    if (!removed) {
-      throw new ChapterError(
-        `Chapter ${chapter.id} is missing from Book ${chapter.book_id}.`,
-        { code: 'MEMBERSHIP_NOT_FOUND' }
-      );
-    }
-
-    return deleted;
-  });
+  /** A Chapter with its Book, one snapshot: `{ chapter, book }`. */
+  async function getChapterWithBook(id) {
+    assertPositiveIntegerId(id);
+    const { chapter, book } = await reads.chapter(id);
+    if (!chapter) throw new ChapterNotFoundError(id);
+    if (!book) throw new BookNotFoundError(chapter.book_id);
+    return { chapter, book };
+  }
 
   return {
-    listChapters(bookId) {
-      requireBook(bookId);
-      return chapterRepository.listForBook(bookId);
+    async listChapters(bookId) {
+      assertPositiveIntegerId(bookId, 'bookId');
+      const chapters = await reads.chaptersOf(bookId);
+      if (!chapters) throw new BookNotFoundError(bookId);
+      return chapters;
     },
 
-    getChapter(id) {
-      return requireChapter(id);
+    async getChapter(id) {
+      return (await getChapterWithBook(id)).chapter;
     },
 
-    createChapter(input) {
-      const values = normalizeCreateInput(input);
-      requireBook(values.bookId);
-      const created = createChapterTx(values);
-      logActivity('chapter.created', { bookId: created.book_id, chapterId: created.id });
-      return created;
-    },
+    getChapterWithBook,
 
-    // ID-07.1b: the `chapter.created` activity of a keyed creation, recorded
-    // by the route after the delivery that itself committed.
+    // The `chapter.created` activity of a keyed creation, recorded by the
+    // route after the delivery that itself committed.
     recordChapterCreatedActivity(chapter) {
       logActivity('chapter.created', { bookId: chapter.bookId, chapterId: chapter.id });
     },
 
-    updateChapter(id, input) {
-      const existing = requireChapter(id);
-      const updated = chapterRepository.update(id, normalizeUpdateInput(input, existing.title));
-      if (!updated) {
-        throw new ChapterNotFoundError(id);
+    /** The Chapter as it is saved; without a submitted title it keeps its own. */
+    async updateChapter(id, input) {
+      assertPositiveIntegerId(id);
+      if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+        throw new ChapterValidationError({ input: 'Input must be an object.' });
       }
-      if (updated.title !== existing.title) {
-        logActivity('chapter.updated', { bookId: updated.book_id, chapterId: updated.id });
-      }
-      return updated;
+      const { record, changed } = await decided(id, changes.updateChapter(id, input.title));
+      if (changed) logActivity('chapter.updated', { bookId: record.book_id, chapterId: record.id });
+      return record;
     },
 
-    reorderChapters(bookId, orderedIds) {
-      requireBook(bookId);
-      validateReorderInput(orderedIds);
-      try {
-        const reordered = chapterRepository.reorder(bookId, orderedIds);
-        if (reordered.changed) {
-          logActivity('chapter.reordered', { bookId, affectedCount: reordered.length });
-        }
-        return reordered;
-      } catch (error) {
-        if (isChapterRepositoryError(error) && REORDER_VALIDATION_CODES.has(error.code)) {
-          throw new ChapterValidationError({
-            orderedIds: 'Chapter order must contain every current chapter exactly once.',
-          });
-        }
-        if (isChapterRepositoryError(error)) {
-          throw unexpectedRepositoryError(error);
-        }
-        throw error;
+    /** `{ count, changed }`. */
+    async reorderChapters(bookId, orderedIds) {
+      assertPositiveIntegerId(bookId, 'bookId');
+      if (!Array.isArray(orderedIds)) {
+        throw new ChapterValidationError({ orderedIds: 'orderedIds must be an array.' });
       }
+      if (orderedIds.some((id) => typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)) {
+        throw new ChapterValidationError({ orderedIds: 'Chapter IDs must be positive integers.' });
+      }
+      const ordered = await decided(bookId, changes.reorderChapters(bookId, orderedIds));
+      if (ordered.changed) logActivity('chapter.reordered', { bookId, affectedCount: ordered.count });
+      return ordered;
     },
 
-    deleteChapter(id) {
-      const chapter = requireChapter(id);
-      try {
-        const deleted = deleteChapterTx(chapter);
-        logActivity('chapter.deleted', { bookId: chapter.book_id, chapterId: id });
-        return deleted;
-      } catch (error) {
-        if (error instanceof ChapterNotFoundError) {
-          throw error;
-        }
-        if (isChapterRepositoryError(error) && error.code === 'NOT_EMPTY') {
-          throw new ChapterNotEmptyError(id);
-        }
-        if (isChapterRepositoryError(error)) {
-          throw unexpectedRepositoryError(error);
-        }
-        throw error;
-      }
+    /** The deleted Chapter, as it was. */
+    async deleteChapter(id) {
+      assertPositiveIntegerId(id);
+      const { record } = await decided(id, changes.deleteChapter(id));
+      logActivity('chapter.deleted', { bookId: record.book_id, chapterId: id });
+      return record;
     },
   };
 }

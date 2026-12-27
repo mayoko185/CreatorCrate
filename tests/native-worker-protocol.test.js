@@ -237,6 +237,16 @@ describe('frame decoding', () => {
     }
   });
 
+  it('requires both identifiers of a page of a retained result to be written as non-negative integers', () => {
+    const page = (id, readId) => rawFrame(`{"type":"read_page","id":${id},"read_id":${readId},"offset":0,"next":1,"records":[[1]]}`);
+    for (const spelling of ['9007199254740990.5', '1.0', '1e0', '1E2', '-0', '-1', '0.5']) {
+      expectProtocolError(() => new FrameDecoder().push(page(spelling, '1')), 'malformed_message');
+      expectProtocolError(() => new FrameDecoder().push(page('1', spelling)), 'malformed_message');
+    }
+    const [message] = new FrameDecoder().push(page('4', '9007199254740991'));
+    expect(message).toMatchObject({ type: 'read_page', id: 4, read_id: 9007199254740991 });
+  });
+
   it('ignores an unknown id field on a successful hello, as with any unknown field', () => {
     const worker = JSON.stringify(identity);
     const hellos = [

@@ -7,11 +7,13 @@ import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseBookImportUpload } from '../src/middleware/book-import-multipart.js';
 import { isBookMultipartRequest } from '../src/middleware/book-upload-lifetime.js';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
+import { createBookExportService } from '../src/services/book-export-service.js';
 import { BOOK_TRANSFER_LIMITS } from '../src/services/book-transfer-limits.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -68,7 +70,12 @@ describe('Book import HTTP contract', () => {
   async function exportArchive(configure, opts = {}) {
     const source = createContext(`source-${contexts.length}`, opts);
     const bookIds = await configure(source);
-    const exported = await source.app.locals.bookExportService.createExport(bookIds);
+    const exported = await createBookExportService({
+      reads: catalogueReadsOf(source.db).books,
+      managedMediaService: source.app.locals.managedMediaService,
+      mediaService: opts.mediaService ?? source.app.locals.mediaService,
+      tempRoot: path.join(source.dir, 'exports'),
+    }).createExport(bookIds);
     try {
       return fs.readFileSync(exported.filePath);
     } finally {
@@ -144,7 +151,7 @@ describe('Book import HTTP contract', () => {
   });
 
   it('holds ownership through asynchronous import work after disconnect and releases on success', async () => {
-    const archive = await exportArchive(({ app }) => [app.locals.bookService.createBook({ title: 'Owned import' }).id]);
+    const archive = await exportArchive(({ app }) => [shelfOf(app).createBook({ title: 'Owned import' }).id]);
     const entered = deferred();
     const gate = deferred();
     closeDatabase(destination.db);
@@ -187,7 +194,7 @@ describe('Book import HTTP contract', () => {
 
   it('rejects unauthenticated imports before entering multipart parsing', async () => {
     const archive = await exportArchive(({ app }) => {
-      const book = app.locals.bookService.createBook({ title: 'Authentication boundary' });
+      const book = shelfOf(app).createBook({ title: 'Authentication boundary' });
       return [book.id];
     });
 
@@ -210,8 +217,8 @@ describe('Book import HTTP contract', () => {
 
   it('requires authentication and CSRF, then imports a real WP6 archive through WP7 and WP8', async () => {
     const archive = await exportArchive(({ app }) => {
-      const book = app.locals.bookService.createBook({ title: 'Imported Book' });
-      app.locals.noteService.createNote({
+      const book = shelfOf(app).createBook({ title: 'Imported Book' });
+      pagesOf(app).createNote({
         bookId: book.id, title: 'Imported Page', content: '# Imported body', projectIds: [], assetIds: [],
       });
       return [book.id];
@@ -253,9 +260,9 @@ describe('Book import HTTP contract', () => {
   });
 
   it('reports collision renaming exactly as persisted', async () => {
-    destination.app.locals.bookService.createBook({ title: 'Book' });
+    shelfOf(destination.app).createBook({ title: 'Book' });
     const archive = await exportArchive(({ app }) => {
-      const book = app.locals.bookService.createBook({ title: 'Book' });
+      const book = shelfOf(app).createBook({ title: 'Book' });
       return [book.id];
     });
 
@@ -269,10 +276,10 @@ describe('Book import HTTP contract', () => {
 
   it('succeeds while preserving unresolved association locators and historical counts', async () => {
     const archive = await exportArchive(({ app, db }) => {
-      const book = app.locals.bookService.createBook({ title: 'Portable associations' });
+      const book = shelfOf(app).createBook({ title: 'Portable associations' });
       const projectId = insertProject(db, 'Missing Destination Project', 'missing-destination-project');
       const assetId = insertAsset(db, projectId, 'art/missing.png', 'missing.png');
-      app.locals.noteService.createNote({
+      pagesOf(app).createNote({
         bookId: book.id, title: 'Associated Page', content: '', projectIds: [projectId], assetIds: [assetId],
       });
       return [book.id];
@@ -293,6 +300,72 @@ describe('Book import HTTP contract', () => {
     expect(destination.db.prepare('SELECT title FROM books').pluck().all()).toEqual(['Portable associations']);
   });
 
+  it('leaves every revision of a mixed archive readable and restorable where Projects and Assets are numbered otherwise', async () => {
+    const slugs = ['alpha-art', 'beta-art'];
+    const seed = (db, order) => {
+      const made = {};
+      for (const slug of order) {
+        const project = insertProject(db, `Title of ${slug}`, slug);
+        made[slug] = { project, asset: insertAsset(db, project, `art/${slug}.png`, `${slug}.png`) };
+      }
+      return made;
+    };
+    const archive = await exportArchive(async ({ app, db }) => {
+      const made = seed(db, slugs);
+      const connected = {
+        projectIds: slugs.map((slug) => made[slug].project), assetIds: slugs.map((slug) => made[slug].asset),
+      };
+      const books = ['Covered', 'Coverless'].map((title) => {
+        const book = shelfOf(app).createBook({ title });
+        const page = pagesOf(app).createNote({ bookId: book.id, title: `${title} Page`, content: 'Version 1', ...connected });
+        for (const version of [2, 3]) pagesOf(app).updateNote(page.id, { content: `Version ${version}` });
+        return book.id;
+      });
+      const bytes = await sharp({ create: { width: 12, height: 12, channels: 3, background: 'red' } }).png().toBuffer();
+      const { record } = await app.locals.managedImageService.createCommittedImage({ bytes, namespace: 'book-covers' });
+      app.locals.bookPrimaryImageService.setManagedPrimaryImage(books[0], record.id);
+      return books;
+    });
+    const { db } = destination;
+    const here = seed(db, slugs.toReversed());
+    const projects = [here['beta-art'].project, here['alpha-art'].project];
+    const assets = [here['beta-art'].asset, here['alpha-art'].asset];
+    expect(projects[0]).toBeLessThan(projects[1]);
+    expect(assets[0]).toBeLessThan(assets[1]);
+
+    const imported = await postArchive(archive);
+    expect(imported.body.books.map((book) => book.coverOutcome.kind)).toEqual(['managed', 'none']);
+    expect(imported.body.associations).toMatchObject({
+      resolvedProjectAssociationCount: 12, resolvedAssetAssociationCount: 12, unresolvedProjectLocators: [], unresolvedAssetLocators: [],
+    });
+
+    const { agent, csrfToken } = await authenticate(destination.app);
+    const revisions = db.prepare('SELECT * FROM note_revisions ORDER BY id').all();
+    expect(revisions.map((revision) => revision.content)).toEqual(['Version 1', 'Version 2', 'Version 1', 'Version 2']);
+    for (const revision of revisions) {
+      const { text } = await agent.get(`/notes/${revision.note_id}/revisions/${revision.id}`).expect(200);
+      expect(JSON.parse(revision.project_ids_json)).toEqual(projects);
+      expect(JSON.parse(revision.asset_ids_json)).toEqual(assets);
+      expect(text).toContain(`<p>${revision.content}</p>`);
+      for (const slug of slugs) {
+        expect(text).toContain(`href="/projects/${here[slug].project}">Title of ${slug}</a>`);
+        expect(text).toContain(`href="/projects/${here[slug].project}/assets/${here[slug].asset}">${slug}.png</a>`);
+      }
+    }
+
+    const oldest = revisions.filter((revision) => revision.content === 'Version 1');
+    expect(new Set(oldest.map((revision) => revision.note_id)).size).toBe(2);
+    for (const revision of oldest) {
+      db.prepare('DELETE FROM note_projects WHERE note_id = ?').run(revision.note_id);
+      db.prepare('DELETE FROM note_assets WHERE note_id = ?').run(revision.note_id);
+      await agent.post(`/notes/${revision.note_id}/revisions/${revision.id}/restore`).type('form').send({ _csrf: csrfToken })
+        .expect(302).expect('location', `/notes/${revision.note_id}`);
+      expect(pagesOf(destination.app).getNote(revision.note_id)).toMatchObject({
+        content: 'Version 1', projectIds: projects, assetIds: assets,
+      });
+    }
+  });
+
   it('imports an animated Project-cover fallback under managed authority', async () => {
     const animated = await makeAnimatedWebp(3);
     const mediaService = {
@@ -301,10 +374,10 @@ describe('Book import HTTP contract', () => {
       },
     };
     const archive = await exportArchive(({ app, db }) => {
-      const book = app.locals.bookService.createBook({ title: 'Animated fallback' });
+      const book = shelfOf(app).createBook({ title: 'Animated fallback' });
       const projectId = insertProject(db, 'Absent Cover Project', 'absent-cover-project');
       const assetId = insertAsset(db, projectId, 'covers/animated.png', 'animated.png');
-      app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+      shelfOf(app).selectCover(book.id, assetId);
       return [book.id];
     }, { mediaService });
 
@@ -322,7 +395,7 @@ describe('Book import HTTP contract', () => {
   });
 
   it('returns controlled validation errors without changing existing destination state', async () => {
-    destination.app.locals.bookService.createBook({ title: 'Existing destination' });
+    shelfOf(destination.app).createBook({ title: 'Existing destination' });
     const before = {
       books: destination.db.prepare('SELECT * FROM books').all(),
       managed: destination.db.prepare('SELECT * FROM managed_assets').all(),
@@ -344,7 +417,7 @@ describe('Book import HTTP contract', () => {
     const warningService = { async importValidatedPlan() {} };
     destination = createContext('warning-destination', { bookImportOrchestrationService: warningService });
     warningService.importValidatedPlan = async () => {
-      const book = destination.app.locals.bookService.createBook({ title: 'Activity warning' });
+      const book = shelfOf(destination.app).createBook({ title: 'Activity warning' });
       const associations = {
         resolvedProjectAssociationCount: 0,
         resolvedAssetAssociationCount: 0,
@@ -366,7 +439,7 @@ describe('Book import HTTP contract', () => {
       };
     };
     const archive = await exportArchive(({ app }) => {
-      const book = app.locals.bookService.createBook({ title: 'Activity warning' });
+      const book = shelfOf(app).createBook({ title: 'Activity warning' });
       return [book.id];
     });
     const { agent, csrfToken } = await authenticate(destination.app);
@@ -423,7 +496,7 @@ describe('Book import HTTP contract', () => {
       },
     });
     const archive = await exportArchive(({ app }) => {
-      const book = app.locals.bookService.createBook({ title: 'Runtime failure' });
+      const book = shelfOf(app).createBook({ title: 'Runtime failure' });
       return [book.id];
     });
 

@@ -5,12 +5,14 @@ import path from 'node:path';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
+import { createBookExportService } from '../src/services/book-export-service.js';
 import { closeDatabase } from '../src/db.js';
 import { parseBookImportArchive } from '../src/services/book-import-service.js';
 import { BOOK_TRANSFER_LIMITS } from '../src/services/book-transfer-limits.js';
 import { buildDerivativePipeline, IMAGE_DERIVATIVE_CONFIG } from '../src/services/preview-service.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -121,7 +123,12 @@ describe('Book cover transfer integration', () => {
   });
 
   async function exportArchive(bookId) {
-    const exported = await app.locals.bookExportService.createExport([bookId]);
+    const exported = await createBookExportService({
+      reads: catalogueReadsOf(db).books,
+      managedMediaService: app.locals.managedMediaService,
+      mediaService: app.locals.mediaService,
+      tempRoot: exportTempRoot,
+    }).createExport([bookId]);
     try {
       return fs.readFileSync(exported.filePath);
     } finally {
@@ -139,8 +146,8 @@ describe('Book cover transfer integration', () => {
     app.locals.assetScanner.scanProjectAssets(project.id);
     const asset = app.locals.assetScanner.listProjectAssets(project.id)
       .find((candidate) => candidate.relative_path === filename);
-    const book = app.locals.bookService.createBook({ title: `Book ${filename}` });
-    await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, asset.id);
+    const book = shelfOf(app).createBook({ title: `Book ${filename}` });
+    shelfOf(app).selectCover(book.id, asset.id);
     return { project, asset, book };
   }
 
@@ -229,8 +236,8 @@ describe('Book cover transfer integration', () => {
       .find((candidate) => candidate.relative_path === 'animated-cover.webp');
     expect(asset).toBeTruthy();
 
-    const book = app.locals.bookService.createBook({ title: 'Animated Project Cover' });
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, asset.id);
+    const book = shelfOf(app).createBook({ title: 'Animated Project Cover' });
+    shelfOf(app).selectCover(book.id, asset.id);
 
     const preview = await app.locals.previewService.getPreview(project.id, asset.id);
     const previewBytes = fs.readFileSync(preview.path);
@@ -306,7 +313,7 @@ describe('Book cover transfer integration', () => {
       size_bytes: sourceBytes.length, sha256: sha256(sourceBytes),
     });
 
-    const book = app.locals.bookService.createBook({ title: 'Animated Managed Cover' });
+    const book = shelfOf(app).createBook({ title: 'Animated Managed Cover' });
     app.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
     const archiveBytes = await exportArchive(book.id);
     const entries = await readZipEntries(archiveBytes);

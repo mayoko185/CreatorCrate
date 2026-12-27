@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseService } from '../src/services/release-service.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
@@ -64,11 +63,6 @@ describe('Releases HTTP route', () => {
       .set('Content-Type', 'application/x-www-form-urlencoded')
       .expect(303);
     const releaseId = Number(res.headers.location.replace('/releases/', ''));
-
-    if (status !== 'tbd') {
-      const releaseService = createReleaseService({ db });
-      releaseService.updateRelease(releaseId, { status });
-    }
 
     return { id: releaseId, location: res.headers.location };
   }

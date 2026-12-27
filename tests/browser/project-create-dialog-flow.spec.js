@@ -6,6 +6,8 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 // New Project creates in place from Dashboard and Projects: the host page is
 // never navigated or replaced, and its project content refreshes locally.
@@ -20,8 +22,8 @@ async function withProjectApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    for (const name of ['Alpha', 'Beta']) app.locals.tagService.createTag({ name });
-    app.locals.pageDefaultsService.saveDefault('new_project', 'status', 'ready');
+    for (const name of ['Alpha', 'Beta']) catalogueRecords(db).createTag({ name });
+    pageDefaultsOf(db).saveDefault('new_project', 'status', 'ready');
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     await run(`http://127.0.0.1:${server.address().port}`, app, db);
@@ -100,7 +102,7 @@ test('Dashboard creates a project in place, refreshes its projects, and links to
     expect(row).toMatchObject({ status: 'planned', notes: 'Created from the dashboard' });
     await expect(feedback.getByRole('link', { name: 'View Project' })).toHaveAttribute('href', `/projects/${row.id}`);
     await expect(page.locator('[data-dashboard-projects]')).toContainText('Dashboard Dialog Project');
-    expect(app.locals.projectTagService.listProjectTags(row.id).map((tag) => tag.display_name)).toEqual(['Beta']);
+    expect(catalogueRecords(db).listProjectTags(row.id).map((tag) => tag.display_name)).toEqual(['Beta']);
     expect(countProjects(db, 'Dashboard Dialog Project')).toBe(1);
     expect(requests).toHaveLength(1);
     expect(page.url()).toBe(origin + '/');
@@ -148,7 +150,7 @@ test('Projects creates in place, keeps its list query and scroll, and reopens fr
       .toHaveAttribute('href', `/projects/${row.id}`);
     await expect(page.locator('[data-projects-live-region]')).toContainText('Zulu Projects Dialog');
     await expect(page.locator('[data-projects-live-region]')).not.toHaveAttribute('aria-busy', 'true');
-    expect(app.locals.projectTagService.listProjectTags(row.id).map((tag) => tag.display_name)).toEqual(['Alpha']);
+    expect(catalogueRecords(db).listProjectTags(row.id).map((tag) => tag.display_name)).toEqual(['Alpha']);
     expect(countProjects(db, 'Zulu Projects Dialog')).toBe(1);
     expect(page.url()).toBe(listUrl);
     expect(navigations).toEqual([]);
@@ -194,7 +196,7 @@ test('validation keeps the dialog, the draft, tags and status; the corrected sav
     expect(countProjects(db, 'Validation Draft')).toBe(1);
     const row = db.prepare('SELECT id, status FROM projects WHERE title = ?').get('Validation Draft');
     expect(row.status).toBe('planned');
-    expect(app.locals.projectTagService.listProjectTags(row.id).map((tag) => tag.display_name)).toEqual(['Beta']);
+    expect(catalogueRecords(db).listProjectTags(row.id).map((tag) => tag.display_name)).toEqual(['Beta']);
     expect(navigations).toEqual([]);
     expect(await documentKept(page)).toBe(true);
   });

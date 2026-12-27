@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
@@ -69,11 +69,11 @@ async function withBook(page, run) {
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-
-    const { bookService, chapterService, noteService, bookPagePreviewSettingsService } = app.locals;
-    const book = bookService.createBook({ title: 'Race Book' });
-    const opened = chapterService.createChapter({ bookId: book.id, title: 'Open Chapter' });
-    noteService.createNote({ chapterId: opened.id, title: 'Nested Page' });
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Race Book' });
+    const opened = shelf.createChapter({ bookId: book.id, title: 'Open Chapter' });
+    noteRecords.createNote({ chapterId: opened.id, title: 'Nested Page' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const hostPath = `/notes/books/${book.id}`;
 
@@ -101,11 +101,11 @@ async function withBook(page, run) {
     const pageDialog = page.locator('#note-create-dialog');
     const pageEditor = pageDialog.locator('#content-editor .cm-content');
     const t = {
-      app, book, opened, reads, log, sidebar, hostPath, noteService, chapterService, defaultsDialog, chapterDialog, pageDialog,
+      app, book, opened, reads, log, sidebar, hostPath, noteRecords, shelf, defaultsDialog, chapterDialog, pageDialog,
       chapterTitles: () => sidebar.locator('.notes-book-nav-chapter-title').allTextContents(),
       pageTitles: () => sidebar.locator('a.notes-book-nav-page-link').allTextContents(),
       feedback: page.locator('[data-dialog-feedback]'),
-      savedCount: () => bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id).randomCount,
+      savedCount: () => shelf.previewsOf(book.id).randomCount,
       // Autosaves through the real form, which closes while its refresh is outstanding.
       changeDefaults: async (count, { close = true } = {}) => {
         await page.locator('[data-book-defaults-link]').click();
@@ -114,7 +114,7 @@ async function withBook(page, run) {
           select.value = value;
           select.dispatchEvent(new Event('change', { bubbles: true }));
         }, String(count));
-        await expect.poll(() => bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id).randomCount).toBe(count);
+        await expect.poll(() => shelf.previewsOf(book.id).randomCount).toBe(count);
         if (close) {
           await defaultsDialog.locator('[data-dialog-close]').first().click();
           await expect(defaultsDialog).toBeHidden();
@@ -167,7 +167,7 @@ test('a New Chapter survives an older Book Defaults read, and the defaults still
     await page.waitForFunction(() => document.querySelector('[data-book-detail-live-region]').getAttribute('aria-busy') === null);
     await expect.poll(t.chapterTitles).toEqual(['Open Chapter', 'Fresh Chapter']);
 
-    const created = t.chapterService.listChapters(t.book.id).at(-1);
+    const created = t.shelf.listChapters(t.book.id).at(-1);
     await expect(t.feedback.locator('[data-chapter-view]')).toHaveAttribute('href', `/notes/chapters/${created.id}`);
     await expect(page.locator('#note-create-dialog .notes-book-nav-chapter-title')).toHaveText(['Open Chapter', 'Fresh Chapter']);
     await expect(t.sidebar.locator(`[data-book-nav-chapter="${created.id}"]`)).toHaveCount(1);
@@ -207,7 +207,7 @@ test('a New Page survives an older Book Defaults read', async ({ page }) => {
     await old.delivered;
     await page.waitForFunction(() => document.querySelector('[data-book-detail-live-region]').getAttribute('aria-busy') === null);
 
-    const created = t.noteService.listNotes().find(({ title }) => title === 'Fresh Page');
+    const created = t.noteRecords.listNotes().find(({ title }) => title === 'Fresh Page');
     expect(created).toMatchObject({ book_id: t.book.id, chapter_id: null });
     await expect(t.sidebar.locator(`a[href="/notes/${created.id}"]`)).toHaveText('Fresh Page');
     await expect(t.sidebar.locator('.notes-book-nav-chapter-title')).toHaveText(['Open Chapter']);

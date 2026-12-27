@@ -7,8 +7,10 @@ import { build } from 'vite';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
-import { createAssetCategoryService } from '../../src/services/asset-category-service.js';
+import { requestSettings } from '../../src/native/request-settings.js';
+import { createAssetCategoryDefaultService } from '../../src/services/asset-category-default-service.js';
+import { catalogueChangesOf } from '../helpers/catalogue-changes-core.js';
+import { categoryDefaultsOf } from '../helpers/saved-settings.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
 
@@ -76,8 +78,10 @@ test.beforeAll(async () => {
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
   db = openTestDatabase(path.join(root, 'test.db'));
-  const real = createAssetCategoryService(createAssetCategoryRepository(db));
-  categories = {
+  categories = categoryDefaultsOf(db);
+  // The application's own service, its changes made by CreatorCrate Core.
+  const real = createAssetCategoryDefaultService({ settings: requestSettings, changes: catalogueChangesOf(db) });
+  const counted = {
     ...real,
     deleteDefault: (id) => {
       executions.push(id);
@@ -99,7 +103,7 @@ test.beforeAll(async () => {
   };
   const authentication = installationAuthentication(appDataRoot);
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-    appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetCategoryService: categories,
+    appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetCategoryDefaultService: counted,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });

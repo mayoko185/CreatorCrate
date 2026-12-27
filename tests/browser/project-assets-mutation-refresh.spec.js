@@ -8,8 +8,9 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord } from '../helpers/catalogue-records.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // A post-mutation refresh in real Chromium, triggered through the existing
 // categories-changed caller while the test changes server state directly: the
@@ -61,10 +62,10 @@ async function writeImage(filePath, shade = 90) {
 async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
-  const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+  const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
   fs.mkdirSync(categoryDir, { recursive: true });
   for (const [index, filename] of FILES.entries()) await writeImage(path.join(categoryDir, filename), index * 30);
@@ -248,7 +249,7 @@ test('I: each category keeps its own order through the other category', async ({
   const f = await createProject('Retained I');
   const categories = app.locals.projectAssetCategoryService;
   categories.add(f.id, { displayName: 'Other', directorySlug: 'other' });
-  const other = categories.list(f.id).find((candidate) => candidate.directory_slug === 'other');
+  const other = categories.listForReorder(f.id).find((candidate) => candidate.directory_slug === 'other');
   const project = app.locals.projectService.getById?.(f.id) ?? db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(f.id);
   const otherDir = path.join(projectsRoot, project.project_dir, 'other');
   fs.mkdirSync(otherDir, { recursive: true });
@@ -720,8 +721,8 @@ test('G: counts, cleanup, release options and archived state follow the server',
   await expect(page.locator('[data-selected-count]')).toHaveText(`0 of ${FILES.length - 2} selected`);
 
   // Newly eligible release targets, with the chosen draft kept.
-  const releaseService = createReleaseService({ db });
-  const firstRelease = releaseService.createReleaseWithSelectedAssets(f.id, { title: 'Refresh target one' }, [f.assetId('01-draft.png')]);
+  const releases = releaseRecords(db);
+  const firstRelease = releases.create(f.id, { title: 'Refresh target one' }, [f.assetId('01-draft.png')]);
   await refreshed(page);
   const releaseSelect = page.locator('#releaseId-action-native');
   await expect(releaseSelect.locator(`option[value="${firstRelease.id}"]`)).toHaveCount(1);
@@ -729,7 +730,7 @@ test('G: counts, cleanup, release options and archived state follow the server',
     select.value = value;
     select.dispatchEvent(new Event('change', { bubbles: true }));
   }, String(firstRelease.id));
-  const secondRelease = releaseService.createReleaseWithSelectedAssets(f.id, { title: 'Refresh target two' }, [f.assetId('03-draft.png')]);
+  const secondRelease = releases.create(f.id, { title: 'Refresh target two' }, [f.assetId('03-draft.png')]);
   await refreshed(page);
   await expect(releaseSelect.locator(`option[value="${secondRelease.id}"]`)).toHaveCount(1);
   await expect(releaseSelect).toHaveValue(String(firstRelease.id));
@@ -737,7 +738,7 @@ test('G: counts, cleanup, release options and archived state follow the server',
 
   // Archived is represented only by the server's answer.
   await expect(page.locator('[data-project-assets-archived-notice]')).toHaveCount(0);
-  app.locals.projectService.archive(f.id);
+  archiveProjectRecord(db, f.id);
   await refreshed(page);
   await expect(page.locator('[data-project-assets-archived-notice]')).toBeVisible();
   await expect(page.locator('[data-asset-selection-form]')).toHaveCount(0);

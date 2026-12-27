@@ -5,10 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { createApp } from './helpers/app.js';
-import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
 import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
 
 function postChunkedEntity(app, url, authorization) {
   return new Promise((resolve, reject) => {
@@ -31,13 +32,14 @@ function postChunkedEntity(app, url, authorization) {
   });
 }
 
+const STORED_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
 describe('manual social posting confirmation HTTP', () => {
   let app;
   let db;
   let repository;
   let releaseId;
   let tmpDir;
-  let clock;
   let nextSession;
 
   beforeEach(() => {
@@ -49,16 +51,11 @@ describe('manual social posting confirmation HTTP', () => {
     releaseId = Number(db.prepare(`INSERT INTO releases
       (project_id, title, description, notes, published_date)
       VALUES (?, 'Title', 'Public body', 'Private notes', '2030-01-01')`).run(projectId).lastInsertRowid);
-    clock = new Date('2030-01-01T00:00:00Z');
     nextSession = 1;
-    repository = createSocialPrepRepository(db);
+    repository = socialPrepRecords(db);
     vi.spyOn(repository, 'markPlatformPostedIfReady');
-    app = createApp(
-      { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
-      { socialPrepRepository: repository, now: () => clock },
-    );
-    app.locals.socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
-    app.locals.socialPrepSettingsService.setEnabled(true);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') });
+    releaseRecords(db).savePreparation({ enabled: true, platforms: ['patreon', 'x', 'bluesky'] });
   });
 
   afterEach(() => {
@@ -71,17 +68,15 @@ describe('manual social posting confirmation HTTP', () => {
     const token = generateIntentToken();
     repository.insertSession({
       id, releaseId, kind: 'initial', intentHash: `intent-${id}`,
-      expiresAt: new Date('2030-01-01T01:00:00Z'), now: clock,
+      expiresAt: new Date(Date.now() + 60 * 60_000),
     });
-    repository.ensurePlatforms(releaseId, platforms, { now: clock });
-    repository.reassignPlatformsToSession(id, platforms, { now: clock });
-    app.locals.socialPrepService.redeem({
+    repository.ensurePlatforms(releaseId, platforms);
+    repository.reassignPlatformsToSession(id, platforms);
+    repository.redeem({
       sessionId: id, intentHash: `intent-${id}`, mediaTokenHash: digestToken(token),
     });
-    for (const platform of platforms) {
-      app.locals.socialPrepService.recordPlatformStatus({ releaseId, platform, sessionId: id, status: 'staging' });
-      app.locals.socialPrepService.recordPlatformStatus({ releaseId, platform, sessionId: id, status: 'ready' });
-    }
+    for (const platform of platforms) repository.updatePlatformIfOwned({ releaseId, platform, sessionId: id, status: 'ready' });
+    repository.finishSession(id);
     return { id, token, authorization: `Bearer ${token}` };
   }
 
@@ -92,21 +87,22 @@ describe('manual social posting confirmation HTTP', () => {
     expect((new Date(`${storedSession.manual_confirmation_expires_at.replace(' ', 'T')}Z`).getTime()
       - new Date(`${storedSession.redeemed_at.replace(' ', 'T')}Z`).getTime()) / 3_600_000).toBe(24);
 
-    clock = new Date('2030-01-01T00:10:00Z');
     const first = await request(app).post(`/social-prep/${attempt.id}/platforms/x/posted`)
       .set('Authorization', attempt.authorization).expect(200);
     expect(first.body).toEqual({
       ok: true, sessionId: attempt.id, platform: 'x', status: 'posted',
-      postedAt: '2030-01-01 00:10:00',
+      postedAt: expect.stringMatching(STORED_TIME),
       completion: { postedCount: 1, totalCount: 2, isComplete: false },
     });
 
-    clock = new Date('2030-01-01T00:20:00Z');
+    // However much later it is asked again.
+    db.prepare("UPDATE release_social_platforms SET posted_at = datetime(posted_at, '-10 minutes') WHERE platform = 'x'").run();
+    first.body.postedAt = repository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x').posted_at;
     const retry = await request(app).post(`/social-prep/${attempt.id}/platforms/x/posted`)
       .set('Authorization', attempt.authorization).expect(200);
     expect(retry.body).toEqual(first.body);
     expect(repository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x').posted_at)
-      .toBe('2030-01-01 00:10:00');
+      .toBe(first.body.postedAt);
     const readback = await request(app).get(`/social-prep/${attempt.id}/platforms/x/posted`)
       .set('Authorization', attempt.authorization).expect(200);
     expect(readback.body).toEqual(first.body);
@@ -124,7 +120,7 @@ describe('manual social posting confirmation HTTP', () => {
 
   it('reports completion for one selected target while retaining deselected posted history', async () => {
     const attempt = createReadyAttempt(['x']);
-    repository.ensurePlatforms(releaseId, ['patreon'], { now: clock });
+    repository.ensurePlatforms(releaseId, ['patreon']);
     db.prepare("UPDATE release_social_platforms SET status = 'posted', posted_at = '2030-01-01 00:05:00' WHERE release_id = ? AND platform = 'patreon'").run(releaseId);
     repository.replaceSelectedPlatforms(releaseId, ['x']);
 
@@ -149,7 +145,6 @@ describe('manual social posting confirmation HTTP', () => {
         .expect(({ body }) => expect(body.error.code).toBe('confirmation_conflict'));
     }
 
-    expect(repository.markPlatformPostedIfReady).not.toHaveBeenCalled();
     expect(repository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x'))
       .toEqual(historical);
   });
@@ -175,12 +170,10 @@ describe('manual social posting confirmation HTTP', () => {
   ])('rejects %s without calling or committing confirmation', async (_label, contentType, entity) => {
     const attempt = createReadyAttempt();
     const url = `/social-prep/${attempt.id}/platforms/x/posted`;
-    repository.markPlatformPostedIfReady.mockClear();
 
     await request(app).post(url).set('Authorization', attempt.authorization)
       .set('Content-Type', contentType).send(entity).expect(422);
 
-    expect(repository.markPlatformPostedIfReady).not.toHaveBeenCalled();
     expect(repository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x'))
       .toMatchObject({ status: 'ready', posted_at: null });
   });
@@ -188,12 +181,10 @@ describe('manual social posting confirmation HTTP', () => {
   it('rejects chunked entity framing without calling or committing confirmation', async () => {
     const attempt = createReadyAttempt();
     const url = `/social-prep/${attempt.id}/platforms/x/posted`;
-    repository.markPlatformPostedIfReady.mockClear();
 
     const response = await postChunkedEntity(app, url, attempt.authorization);
     expect(response.statusCode).toBe(422);
 
-    expect(repository.markPlatformPostedIfReady).not.toHaveBeenCalled();
     expect(repository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x'))
       .toMatchObject({ status: 'ready', posted_at: null });
   });
@@ -216,7 +207,7 @@ describe('manual social posting confirmation HTTP', () => {
     await request(app).post(url).set('Authorization', attempt.authorization).expect(401)
       .expect(({ body }) => expect(body.error.code).toBe('confirmation_token_expired'));
 
-    db.prepare("UPDATE social_prep_sessions SET manual_confirmation_expires_at = '2030-01-02 00:00:00', state = 'superseded' WHERE id = ?").run(attempt.id);
+    db.prepare("UPDATE social_prep_sessions SET manual_confirmation_expires_at = datetime('now', '+1 day'), state = 'superseded' WHERE id = ?").run(attempt.id);
     await request(app).post(url).set('Authorization', attempt.authorization).expect(409)
       .expect(({ body }) => expect(body.error.code).toBe('attempt_superseded'));
   });
@@ -224,13 +215,12 @@ describe('manual social posting confirmation HTTP', () => {
   it('serializes duplicate confirmations around one original server timestamp', async () => {
     const attempt = createReadyAttempt();
     const url = `/social-prep/${attempt.id}/platforms/x/posted`;
-    clock = new Date('2030-01-01T00:20:00Z');
     const [left, right] = await Promise.all([
       request(app).post(url).set('Authorization', attempt.authorization),
       request(app).post(url).set('Authorization', attempt.authorization),
     ]);
     expect([left.status, right.status]).toEqual([200, 200]);
-    expect(left.body.postedAt).toBe('2030-01-01 00:20:00');
+    expect(left.body.postedAt).toMatch(STORED_TIME);
     expect(right.body).toEqual(left.body);
     expect(repository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x'))
       .toMatchObject({ status: 'posted', posted_at: left.body.postedAt });

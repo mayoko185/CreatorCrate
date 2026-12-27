@@ -5,9 +5,12 @@ import path from 'node:path';
 import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { releaseServiceOf } from './helpers/release-core.js';
+import { releaseRecords } from './helpers/release-records.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
 
 // WP11B-2: the existing Release Delete route answers the Edit Release
 // dialog's enhanced submission (Accept: application/json) as JSON, with the
@@ -24,6 +27,7 @@ describe('Release Delete — enhanced JSON and native', () => {
   let csrfToken;
   let maintenanceState;
   let releaseService;
+  let releases;
   let activity;
   let fixtureCount = 0;
 
@@ -35,18 +39,17 @@ describe('Release Delete — enhanced JSON and native', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     activity = [];
-    releaseService = createReleaseService({
-      db,
+    releases = releaseRecords(db);
+    releases.savePreparation({ platforms: ['x', 'bluesky'] });
+    releaseService = releaseServiceOf(db, {
       applicationLogger: {
         info: (entry) => activity.push({ event: entry.event, releaseId: entry.context?.releaseId, context: entry.context }),
       },
-      socialPrepSettingsService: { getPlatforms: () => ['x', 'bluesky'] },
     });
     maintenanceState = { active: false };
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
       authConfig: AUTH_CONFIG, maintenanceState, releaseService,
     });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
     ({ agent, csrfToken } = await authenticate(app));
   });
 
@@ -69,7 +72,7 @@ describe('Release Delete — enhanced JSON and native', () => {
 
   function createRelease(projectId, overrides = {}) {
     fixtureCount += 1;
-    return releaseService.createRelease(projectId, {
+    return releases.create(projectId, {
       title: `Release ${fixtureCount}`,
       description: 'Kept description',
       notes: 'Kept notes',
@@ -110,13 +113,13 @@ describe('Release Delete — enhanced JSON and native', () => {
       const project = createProject();
       const release = createRelease(project.id);
       const other = createRelease(project.id, { title: 'Untouched sibling' });
-      releaseService.updateRelease(release.id, { ...release, selectedPlatforms: ['x'] });
-      releaseService.updateRelease(other.id, { ...other, selectedPlatforms: ['bluesky'] });
+      releases.choosePlatforms(release.id, ['x']);
+      releases.choosePlatforms(other.id, ['bluesky']);
       const assetA = insertAsset(project.id, 'a.png');
       const assetB = insertAsset(project.id, 'b.png');
-      releaseService.addAssetToRelease(release.id, assetA, 'attachment', 0);
-      releaseService.addAssetToRelease(release.id, assetB, 'attachment', 1);
-      releaseService.addAssetToRelease(other.id, assetA, 'attachment', 0);
+      releases.addAsset(release.id, assetA, 'attachment', 0);
+      releases.addAsset(release.id, assetB, 'attachment', 1);
+      releases.addAsset(other.id, assetA, 'attachment', 0);
       expect(platformRows(release.id)).toHaveLength(1);
       activity.length = 0;
       const otherBefore = releaseRow(other.id);
@@ -175,7 +178,7 @@ describe('Release Delete — enhanced JSON and native', () => {
     it('deletes a published release, as the service always has', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      releaseService.publishRelease(release.id, '2026-10-01');
+      releases.publish(release.id, '2026-10-01');
       expect(releaseRow(release.id).published_date).toBeTruthy();
       const edit = await agent.get(`/releases/${release.id}/edit`).set('Accept', 'application/json').expect(200);
       expect(edit.body.eligibility.deletable).toBe(true);
@@ -201,7 +204,7 @@ describe('Release Delete — enhanced JSON and native', () => {
     it('never redirects a JSON request and never answers a native refusal with JSON', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      releaseService.archiveRelease(release.id);
+      releases.archive(release.id);
       const json = await postJson(deleteRoute(release.id));
       expect(json.status).toBe(409);
       expect(json.headers['content-type']).toMatch(/application\/json/);
@@ -261,7 +264,7 @@ describe('Release Delete — enhanced JSON and native', () => {
     it('refuses (409 RELEASE_ARCHIVED) as JSON and natively, deleting nothing', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      releaseService.archiveRelease(release.id);
+      releases.archive(release.id);
       const before = releaseRow(release.id);
       const json = await postJson(deleteRoute(release.id));
       expect(json.status).toBe(409);
@@ -284,7 +287,7 @@ describe('Release Delete — enhanced JSON and native', () => {
     it('refuses (409 PROJECT_ARCHIVED) as JSON and natively, deleting nothing', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      app.locals.projectService.archive(project.id);
+      archiveProjectRecord(db, project.id);
       const before = releaseRow(release.id);
       const json = await postJson(deleteRoute(release.id));
       expect(json.status).toBe(409);
@@ -304,13 +307,13 @@ describe('Release Delete — enhanced JSON and native', () => {
     it('re-checks eligibility at execution: a project archived after the opening read still refuses', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      const original = app.locals.projectService.findById.bind(app.locals.projectService);
-      // The route's opening read sees the project active; the service's own
-      // guard (its repository) then sees it archived.
-      vi.spyOn(app.locals.projectService, 'findById').mockImplementationOnce((id) => {
-        const row = original(id);
-        app.locals.projectService.archive(project.id);
-        return row;
+      const original = releaseService.getRelease.bind(releaseService);
+      // The route's opening read sees the project active; the change itself
+      // then sees it archived.
+      vi.spyOn(releaseService, 'getRelease').mockImplementationOnce(async (id) => {
+        const found = await original(id);
+        archiveProjectRecord(db, project.id);
+        return found;
       });
       const response = await postJson(deleteRoute(release.id));
       expect(response.status).toBe(409);
@@ -402,8 +405,8 @@ describe('Release Delete — enhanced JSON and native', () => {
       const project = createProject();
       const release = createRelease(project.id);
       const original = releaseService.deleteRelease.bind(releaseService);
-      vi.spyOn(releaseService, 'deleteRelease').mockImplementation((id) => {
-        original(id);
+      vi.spyOn(releaseService, 'deleteRelease').mockImplementation(async (id) => {
+        await original(id);
         throw new Error(`late failure in ${tmpDir}`);
       });
       const response = await postJson(deleteRoute(release.id));
@@ -419,14 +422,10 @@ describe('Release Delete — enhanced JSON and native', () => {
       expect(releaseRow(release.id)).toBeUndefined();
     });
 
-    it('reports unknown when the failure cannot be followed by a readable check', async () => {
+    it('reports unknown when what the delete did could not be established', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      const find = vi.spyOn(releaseService, 'findRelease');
-      vi.spyOn(releaseService, 'deleteRelease').mockImplementation(() => {
-        find.mockImplementation(() => { throw new Error('read fault'); });
-        throw new Error('delete fault');
-      });
+      vi.spyOn(releaseService, 'deleteRelease').mockRejectedValue(new CatalogueChangeError('uncertain'));
       const response = await postJson(deleteRoute(release.id));
       expect(response.status).toBe(500);
       expect(response.body).toMatchObject({ code: 'RELEASE_DELETE_UNKNOWN', outcome: 'unknown' });
@@ -435,7 +434,7 @@ describe('Release Delete — enhanced JSON and native', () => {
     it('treats a failure of the opening read as a failure before anything was attempted', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      vi.spyOn(releaseService, 'findRelease').mockImplementation(() => { throw new Error('read fault'); });
+      vi.spyOn(releaseService, 'getRelease').mockRejectedValue(new Error('read fault'));
       const remove = vi.spyOn(releaseService, 'deleteRelease');
       const response = await postJson(deleteRoute(release.id));
       expect(response.status).toBe(500);
@@ -445,17 +444,14 @@ describe('Release Delete — enhanced JSON and native', () => {
       expect(releaseRow(release.id)).toBeDefined();
     });
 
-    it('a delete that removed no row is a refusal only when the release is shown gone', async () => {
+    it('a delete of a release that is gone by then is a refusal', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      vi.spyOn(releaseService, 'deleteRelease').mockImplementationOnce(() => false);
-      const present = await postJson(deleteRoute(release.id));
-      expect(present.status).toBe(500);
-      expect(present.body).toMatchObject({ code: 'RELEASE_DELETE_FAILED', outcome: 'failed' });
-      expect(releaseRow(release.id)).toBeDefined();
-      vi.spyOn(releaseService, 'deleteRelease').mockImplementationOnce((id) => {
-        db.prepare('DELETE FROM releases WHERE id = ?').run(id);
-        return false;
+      const original = releaseService.getRelease.bind(releaseService);
+      vi.spyOn(releaseService, 'getRelease').mockImplementationOnce(async (id) => {
+        const found = await original(id);
+        releases.delete(id);
+        return found;
       });
       const gone = await postJson(deleteRoute(release.id));
       expect(gone.status).toBe(404);

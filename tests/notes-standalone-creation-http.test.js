@@ -12,16 +12,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openDatabase, closeDatabase } from '../src/db.js';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { NOTE_PAGE_CREATE_OPERATION as PAGE } from '../src/services/note-creation-operations.js';
 import request from 'supertest';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { ageCreationOperations } from './helpers/native-creation-ledger-double.js';
 
 const PEPPER = '4'.repeat(64);
-const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
+// Longer than any test takes.
+const MARGIN = 10 * 60 * 1000;
 const EVIDENCE_DIR = process.env.NOTES_WP04A4_EVIDENCE_DIR || null;
 
 function recordEvidence(name, data) {
@@ -38,7 +40,6 @@ const unescape = (text) => text.replace(/&#39;/g, "'").replace(/&quot;/g, '"').r
 describe('WP04A-4 standalone Notes forms (native creation identity and source preservation)', () => {
   let tmpDir;
   let db;
-  let clock;
   let app;
   let agent;
   let csrf;
@@ -54,8 +55,8 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
   const identityOf = (noteId) => db.prepare('SELECT operation_id FROM note_creation_operations WHERE note_id = ?').get(noteId)?.operation_id ?? null;
   const activityCount = () => count('application_logs', "event = 'note.created'");
   const revisionCount = (noteId) => count('note_revisions', 'note_id = ?', noteId);
-  const injectFailure = () => db.exec("CREATE TEMP TRIGGER wp04a4_rollback BEFORE INSERT ON note_projects BEGIN SELECT RAISE(ABORT, 'WP04A-4 injected failure'); END");
-  const removeFailure = () => db.exec('DROP TRIGGER temp.wp04a4_rollback');
+  const injectFailure = () => db.exec("CREATE TRIGGER wp04a4_rollback BEFORE INSERT ON note_projects BEGIN SELECT RAISE(ABORT, 'WP04A-4 injected failure'); END");
+  const removeFailure = () => db.exec('DROP TRIGGER wp04a4_rollback');
   async function standaloneForm(query) {
     const response = await agent.get('/notes/new').query(query).expect(200);
     return { response, html: response.text, ticket: ticketOf(response.text)?.[1] ?? null, mode: ticketOf(response.text)?.[2] ?? null };
@@ -69,7 +70,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
   }
 
   // Issues below the application's own exclusive policy.
-  const seeding = () => graphCreation(app, { database: db, installation: PEPPER, now: () => clock }).service;
+  const seeding = () => graphCreation(app, { database: db, installation: PEPPER, now: () => Date.now() }).service;
   const nativePost = (body, { ticket = null } = {}) => agent.post('/notes').type('form')
     .send({ _csrf: csrf, ...(ticket ? { _creationOperation: ticket } : {}), ...body });
 
@@ -80,13 +81,12 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     fs.mkdirSync(path.join(tmpDir, 'projects'));
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    clock = T0;
     app = createApp({
       appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview'),
-    }, { appDataRoot, authentication: installationAuthentication(PEPPER), authConfig: AUTH_CONFIG, creationOperationNow: () => clock });
+    }, { appDataRoot, authentication: installationAuthentication(PEPPER), authConfig: AUTH_CONFIG, creationOperationNow: () => Date.now() });
     ({ agent, csrfToken: csrf } = await authenticate(app));
-    book = app.locals.bookService.createBook({ title: 'Standalone Book' });
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Standalone Chapter' });
+    book = shelfOf(app).createBook({ title: 'Standalone Book' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Standalone Chapter' });
     projectId = Number(db.prepare(
       `INSERT INTO projects (title, slug, description, notes, status, patreon_url, project_type)
        VALUES ('Linked Project', 'linked-project', '', '', 'tbd', NULL, 'images')`,
@@ -173,7 +173,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
   it('A — a first visit without authentication can prepare a usable key for that visitor', async () => {
     const visitorApp = createApp({
       appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview'),
-    }, { appDataRoot: path.join(tmpDir, 'app'), authentication: installationAuthentication(PEPPER), creationOperationNow: () => clock });
+    }, { appDataRoot: path.join(tmpDir, 'app'), authentication: installationAuthentication(PEPPER), creationOperationNow: () => Date.now() });
     const visitor = request.agent(visitorApp);
     const first = await visitor.get('/notes/new').query({ bookId: book.id }).expect(200);
     expect(first.headers['set-cookie'].some((cookie) => cookie.startsWith('cc_csrf_anon='))).toBe(true);
@@ -336,7 +336,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
       // preparation beside it is fenced. It expires unused.
       expect((await preparedForm({ bookId: book.id })).ticket).toBeNull();
       const later = { ticket: ticketOf(closed.text)[1] };
-      clock += 8 * DAY;
+      ageCreationOperations(db, 8 * DAY);
       const expired = await nativePost({ bookId: String(book.id), title: 'Expired', content: 'e' }, { ticket: later.ticket }).expect(410);
       expect(expired.text).toContain('This form expired before it was sent');
       expect(ticketOf(expired.text)[2]).toBe('fresh');
@@ -538,9 +538,9 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
 
     it('expiry: an unused ticket stops fencing at its deadline; an accepted one keeps fencing beyond it', async () => {
       await preparedForm({ bookId: book.id });
-      clock += 7 * DAY - 1;
+      ageCreationOperations(db, 7 * DAY - MARGIN);
       expect((await preparedForm({ bookId: book.id })).ticket).toBeNull();
-      clock += 1;
+      ageCreationOperations(db, MARGIN);
       expect((await preparedForm({ bookId: book.id })).mode).toBe('fresh');
 
       const k = await preparedForm({ chapterId: chapter.id });
@@ -550,7 +550,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
       } finally {
         removeFailure();
       }
-      clock += 30 * DAY;
+      ageCreationOperations(db, 30 * DAY);
       expect(opsFor(`chapter:${chapter.id}`)[0].state).toBe('accepted');
       expect((await preparedForm({ chapterId: chapter.id })).ticket).toBeNull();
     });
@@ -600,7 +600,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
       ['leading blank lines', '\r\n\nTop'],
       ['LF', 'plain\nlf\n'],
     ])('%s: an untouched native resubmission keeps the bytes and adds no revision', async (_label, stored) => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Stored', content: stored });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Stored', content: stored });
       const edit = await agent.get(`/notes/${note.id}/edit`).expect(200);
       // What the textarea holds once parsed, then what the browser sends.
       const parsed = textareaOf(edit.text).replace(/^\n/, '').replace(/\r\n?/g, '\n');
@@ -615,7 +615,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     });
 
     it('an untouched resubmission with nothing else changed writes no revision', async () => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Same', content: 'x\r\ny' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Same', content: 'x\r\ny' });
       await save(note.id, { title: 'Same', content: 'x\r\ny'.replace(/\r\n/g, '\r\n') }).expect(302);
       await save(note.id, { title: 'Same', content: 'x\ny' }).expect(302);
       expect(noteBytes(note.id).content).toBe('x\r\ny');
@@ -623,7 +623,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     });
 
     it('a genuinely changed native body is stored as received, an explicitly empty one included', async () => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Edit', content: 'old\nbody' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Edit', content: 'old\nbody' });
       await save(note.id, { title: 'Edit', content: 'new\r\nbody' }).expect(302);
       expect(noteBytes(note.id).content).toBe('new\r\nbody');
       expect(revisionCount(note.id)).toBe(1);
@@ -652,7 +652,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     const associations = (noteId) => db.prepare('SELECT project_id FROM note_projects WHERE note_id = ? ORDER BY project_id').all(noteId);
 
     it.each(Object.entries(SEEDS))('A4-F3 %s: unchanged, title-only and Connections-only native Saves keep the exact bytes', async (_label, stored) => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Seed', content: stored, projectIds: [projectId] });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Seed', content: stored, projectIds: [projectId] });
       const sent = onWire(parsedBody((await agent.get(`/notes/${note.id}/edit`).expect(200)).text));
       // A: entirely unchanged.
       await save(note.id, { title: 'Seed', content: sent, projectIds: [String(projectId)] }).expect(302);
@@ -682,7 +682,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
       ['H: trailing blank lines removed', 'body\n\n\n', (v) => v.replace(/\n+$/, ''), 'body'],
       ['I: a genuine replacement', '\none\r\ntwo', () => 'replaced\nbody', 'replaced\r\nbody'],
     ])('A4-F3 %s is persisted as the native transport sends it', async (_label, stored, edit, expected) => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Edit', content: stored, projectIds: [projectId] });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Edit', content: stored, projectIds: [projectId] });
       const parsed = parsedBody((await agent.get(`/notes/${note.id}/edit`).expect(200)).text);
       expect(parsed).toBe(stored.replace(/\r\n?/g, '\n'));
       await save(note.id, { title: 'Edit', content: onWire(edit(parsed)), projectIds: [String(projectId)] }).expect(302);
@@ -697,7 +697,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     });
 
     it('A4-F3: an enhanced (JSON) Save that omits an unchanged body, or removes a leading line, is unchanged', async () => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Exact', content: '\r\n\nbody' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Exact', content: '\r\n\nbody' });
       await agent.post(`/notes/${note.id}`).set('Accept', 'application/json').type('form')
         .send({ _csrf: csrf, title: 'Exact renamed' }).expect(200);
       expect(noteBytes(note.id).content).toBe('\r\n\nbody');
@@ -708,7 +708,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     });
 
     it('an enhanced (JSON) save is exact: an LF replacement of a CR LF body is a change', async () => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Exact', content: 'a\r\nb' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Exact', content: 'a\r\nb' });
       await agent.post(`/notes/${note.id}`).set('Accept', 'application/json').type('form')
         .send({ _csrf: csrf, title: 'Exact', content: 'a\nb' }).expect(200);
       expect(noteBytes(note.id).content).toBe('a\nb');
@@ -716,7 +716,7 @@ describe('WP04A-4 standalone Notes forms (native creation identity and source pr
     });
 
     it('the standalone Edit form and its validation render are the saving-in-place CodeMirror form', async () => {
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Form', content: '\nLead' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Form', content: '\nLead' });
       const edit = await agent.get(`/notes/${note.id}/edit`).expect(200);
       expect(formTag(edit.text)).toMatch(/data-dialog-async="true"[^>]*\sdata-notes-standalone[^>]*data-notes-editor-engine="codemirror"/);
       expect(formTag(edit.text)).not.toContain('data-creation-operation');

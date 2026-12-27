@@ -1,124 +1,90 @@
-// ID-04 — matching concurrent Notes deliveries of one operation from
-// independent SQLite connections (worker threads, deterministic barriers):
-// the production adapters create the Page graph exactly once, and a different
-// payload racing the original can never take the operation over.
+// Matching Page deliveries of one operation asked for at once: Core's one write
+// owner creates the Page and everything of it exactly once, and a different
+// payload asked for beside the original can never take the operation over.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Worker } from 'node:worker_threads';
 import { closeDatabase } from '../src/db.js';
-import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
-import {
-  createNoteCreationAdapters, NOTE_PAGE_CREATE_OPERATION, PROJECT_NOTE_CREATE_OPERATION,
-} from '../src/services/note-creation-operations.js';
-import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
+import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { createCatalogueChanges } from '../src/native/catalogue-changes.js';
+import { encodeFingerprintFields } from '../src/services/creation-operation-service.js';
+import { createNoteCreationAdapters } from '../src/services/note-creation-operations.js';
+import { channelOver } from './helpers/catalogue-core.js';
+import { createCatalogueChangeCore } from './helpers/catalogue-changes-core.js';
 import { openTestDatabase } from './helpers/database.js';
 
-const WORKER = new URL('./helpers/note-creation-worker.js', import.meta.url);
-const PEPPER = '5'.repeat(64);
-const T0 = 1_800_000_000_000;
-const AUTH = { enabled: true, authenticated: true, username: 'admin' };
-const EVIDENCE_DIR = process.env.CREATION_ID04_EVIDENCE_DIR || null;
+const OWNER = '7'.repeat(64);
+const DAY = 24 * 60 * 60 * 1000;
+const reads = { notes: { created: () => {} }, books: { chapter: () => {} }, projects: { find: () => {} } };
+const ADAPTERS = new Map(createNoteCreationAdapters({ reads }).map((adapter) => [adapter.operationType, adapter]));
 
-describe('production Notes creation under real contention (ID-04)', () => {
+describe('Page creations asked for at once', () => {
   let tmpDir;
-  let dbPath;
   let db;
-  let orchestrator;
-  let ownerKey;
-  let bookId;
-  let chapterId;
-  let projectId;
+  let changes;
+  let ids;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id04-conc-'));
-    dbPath = path.join(tmpDir, 'creatorcrate.db');
-    db = openTestDatabase(dbPath);
-    bookId = Number(db.prepare("INSERT INTO books (title, sort_order) VALUES ('Book', 0)").run().lastInsertRowid);
-    chapterId = Number(db.prepare('INSERT INTO chapters (book_id, title, sort_order) VALUES (?, ?, 0)').run(bookId, 'Chapter').lastInsertRowid);
-    db.prepare("INSERT INTO book_contents (book_id, item_type, item_id, sort_order) VALUES (?, 'chapter', ?, 0)").run(bookId, chapterId);
-    projectId = Number(db.prepare(`INSERT INTO projects (title, slug, description, notes, status, patreon_url, project_type)
-      VALUES ('Host', 'host', '', '', 'tbd', NULL, 'images')`).run().lastInsertRowid);
-    const repository = createCreationOperationRepository(db);
-    const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => T0 });
-    orchestrator = createIssuingOrchestrator({ db, repository, service, adapters: createNoteCreationAdapters() });
-    ownerKey = orchestrator.resolveOwnerKey({ auth: AUTH });
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-note-contention-'));
+    db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
+    const one = (sql, ...of) => Number(db.prepare(sql).run(...of).lastInsertRowid);
+    const book = one("INSERT INTO books (title, sort_order) VALUES ('Book', 0)");
+    const chapter = one("INSERT INTO chapters (book_id, title, sort_order) VALUES (?, 'Chapter', 0)", book);
+    one("INSERT INTO book_contents (book_id, item_type, item_id, sort_order) VALUES (?, 'chapter', ?, 0)", book, chapter);
+    const project = one(`INSERT INTO projects (title, slug, description, notes, status, project_type)
+      VALUES ('Host', 'host', '', '', 'tbd', 'images')`);
+    ids = { book, chapter, project };
+    const channel = channelOver(createCatalogueChangeCore(() => db));
+    changes = createCatalogueChanges({ channel: () => channel });
   });
 
   afterEach(() => {
-    try { closeDatabase(db); } catch { /* closed */ }
+    closeDatabase(db);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function runWorkers(specs) {
-    const barrier = new SharedArrayBuffer(8);
-    return Promise.all(specs.map((spec) => new Promise((resolve, reject) => {
-      const worker = new Worker(WORKER, {
-        workerData: { dbPath, pepper: PEPPER, now: T0, ownerKey, barrier, parties: specs.length, ...spec },
-      });
-      worker.on('message', (message) => message.done && resolve(message.done));
-      worker.on('error', reject);
-      worker.on('exit', (code) => { if (code !== 0) reject(new Error(`worker exited ${code}`)); });
-    })));
+  function issue(operationType, scope) {
+    const operationId = crypto.randomBytes(16).toString('hex');
+    const at = Date.now();
+    db.prepare(`INSERT INTO creation_operations (operation_id, generation, owner_key, operation_type, target_scope, state, issued_at, admission_deadline, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'issued', ?, ?, ?)`).run(operationId, readCreationGeneration(db), OWNER, operationType, scope, at, at + DAY, at);
+    return { operationId, generation: readCreationGeneration(db), ownerKey: OWNER, operationType, targetScope: scope, admissionDeadline: at + DAY, capability: 'deliver' };
   }
 
-  const snapshot = () => ({
-    notes: db.prepare('SELECT id, book_id, chapter_id, title, content, sort_order FROM notes ORDER BY id').all(),
-    bookContents: db.prepare('SELECT item_type, item_id, sort_order FROM book_contents ORDER BY sort_order').all(),
-    noteProjects: db.prepare('SELECT note_id, project_id FROM note_projects').all(),
-    identities: db.prepare('SELECT note_id, operation_id FROM note_creation_operations').all(),
-  });
+  function deliver(claims, input) {
+    const { intent, fingerprintFields } = ADAPTERS.get(claims.operationType).canonicalize(input, { scope: claims.targetScope });
+    const canonical = encodeFingerprintFields(fingerprintFields);
+    // Only that equal payloads have equal digests matters here.
+    const digest = crypto.createHash('sha256').update(canonical).digest('hex');
+    return changes.create({ claims, fingerprint: { version: 1, digest }, intent, canonical }, { ticket: 'unused' });
+  }
+
+  const count = (table) => db.prepare(`SELECT COUNT(*) FROM ${table}`).pluck().get();
+  const row = ({ operationId }) => db.prepare('SELECT * FROM creation_operations WHERE operation_id = ?').get(operationId);
 
   it.each([
-    ['Book-root Page, all admitted before any executes', NOTE_PAGE_CREATE_OPERATION, 'book', 'admit-barrier-complete'],
-    ['Chapter Page, simultaneous whole deliveries', NOTE_PAGE_CREATE_OPERATION, 'chapter', 'deliver-barrier'],
-    ['Project Note, all admitted before any executes', PROJECT_NOTE_CREATE_OPERATION, 'project', 'admit-barrier-complete'],
-  ])('%s: exactly one graph', async (label, operationType, target, mode) => {
-    const scope = target === 'book' ? `book:${bookId}` : target === 'chapter' ? `chapter:${chapterId}` : `project:${projectId}`;
-    const input = target === 'book'
-      ? { bookId: String(bookId), title: 'Raced', content: 'one\r\ntwo', projectIds: [String(projectId)] }
-      : target === 'chapter'
-        ? { chapterId: String(chapterId), title: 'Raced', content: 'one\r\ntwo' }
-        : { title: 'Raced', content: 'one\r\ntwo', targetContainer: `book:${bookId}` };
-    const issued = orchestrator.issue({ ownerKey, operationType, scope, context: { auth: AUTH } });
-    const parties = 6;
-    const results = await runWorkers(Array.from({ length: parties }, () => ({ mode, operationType, scope, ticket: issued.ticket, input })));
-    expect(results.every((r) => !r.error), JSON.stringify(results)).toBe(true);
-    const completed = results.map((r) => r.completed);
-    expect(completed.every((c) => c.disposition === 'committed')).toBe(true);
-    expect(completed.filter((c) => c.replayed === false)).toHaveLength(1);
-    const ids = new Set(completed.map((c) => c.resultId));
-    expect(ids.size).toBe(1);
-    if (mode === 'admit-barrier-complete') {
-      expect(results.filter((r) => r.admitted.newlyBound === true)).toHaveLength(1);
-    }
-    const graph = snapshot();
-    expect(graph.notes).toHaveLength(1);
-    expect(graph.identities).toEqual([{ note_id: [...ids][0], operation_id: issued.operationId }]);
-    if (target === 'book') {
-      expect(graph.bookContents.filter((row) => row.item_type === 'page')).toEqual([{ item_type: 'page', item_id: [...ids][0], sort_order: 1 }]);
-      expect(graph.noteProjects).toEqual([{ note_id: [...ids][0], project_id: projectId }]);
-    }
-    if (target === 'project') expect(graph.noteProjects).toEqual([{ note_id: [...ids][0], project_id: projectId }]);
-    expect(graph.notes[0].content).toBe('one\r\ntwo');
-    expect(db.prepare('SELECT state FROM creation_operations WHERE operation_id = ?').get(issued.operationId).state).toBe('committed');
-    if (EVIDENCE_DIR) {
-      fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-      fs.writeFileSync(path.join(EVIDENCE_DIR, `contention-${target}-${mode}.json`), `${JSON.stringify({ label, results, graph }, null, 2)}\n`);
-    }
+    ['notes.page.create', () => `book:${ids.book}`, () => ({ bookId: String(ids.book), projectIds: [String(ids.project)] })],
+    ['notes.project-note.create', () => `project:${ids.project}`, () => ({ targetContainer: `chapter:${ids.chapter}` })],
+  ])('%s: equal deliveries create one Page', async (type, scope, input) => {
+    const claims = issue(type, scope());
+    const body = { title: 'Raced', content: '# Once\r\n', ...input() };
+    const outcomes = await Promise.all(Array.from({ length: 4 }, () => deliver(claims, body)));
+    expect(outcomes.map(({ disposition }) => disposition)).toEqual(Array(4).fill('committed'));
+    expect(outcomes.filter(({ replayed }) => !replayed)).toHaveLength(1);
+    expect(new Set(outcomes.map(({ result }) => result.entity.id)).size).toBe(1);
+    expect(['notes', 'note_projects', 'note_creation_operations'].map(count)).toEqual([1, 1, 1]);
+    expect(row(claims).state).toBe('committed');
   });
 
-  it('different payloads racing on one operation: one binds, the others are refused, one graph', async () => {
-    const scope = `book:${bookId}`;
-    const issued = orchestrator.issue({ ownerKey, operationType: NOTE_PAGE_CREATE_OPERATION, scope, context: { auth: AUTH } });
-    const results = await runWorkers(Array.from({ length: 5 }, (_, i) => ({
-      mode: 'deliver-barrier', operationType: NOTE_PAGE_CREATE_OPERATION, scope, ticket: issued.ticket,
-      input: { bookId: String(bookId), title: `Variant ${i}` },
-    })));
-    const completed = results.map((r) => r.completed);
-    expect(completed.filter((c) => c.disposition === 'committed')).toHaveLength(1);
-    expect(completed.filter((c) => c.disposition === 'payload-mismatch')).toHaveLength(4);
-    expect(snapshot().notes).toHaveLength(1);
+  it('a different payload racing the original never takes its operation over', async () => {
+    const claims = issue('notes.page.create', `chapter:${ids.chapter}`);
+    const bodies = ['Original', 'Impostor'].map((title) => ({ chapterId: String(ids.chapter), title }));
+    const outcomes = await Promise.all(bodies.map((body) => deliver(claims, body)));
+    expect(outcomes.map(({ disposition }) => disposition).sort()).toEqual(['committed', 'payload-mismatch']);
+    const winner = bodies[outcomes.findIndex(({ disposition }) => disposition === 'committed')];
+    expect(db.prepare('SELECT title FROM notes').pluck().all()).toEqual([winner.title]);
+    expect(count('note_creation_operations')).toBe(1);
   });
 });

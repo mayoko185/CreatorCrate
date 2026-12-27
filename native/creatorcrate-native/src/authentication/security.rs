@@ -70,6 +70,7 @@ use zeroize::Zeroizing;
 use super::secrets::{self, RandomError, SecretText, pepper};
 use super::service::{AuthenticationAuthority, ResolvedSession};
 use crate::jobs::resources::Reservation;
+pub(crate) use canonical::js_number;
 use canonical::{Decoded, MAX_SAFE_INTEGER, decimal, json_string, lower_hex};
 
 const CSRF_PURPOSE: &[u8] = b"csrf";
@@ -277,8 +278,9 @@ pub(crate) enum PageUndoOwner<'a> {
 }
 
 /// A Page deletion owner key (`deriveNoteDeletionOwnerKey`), only ever
-/// derived.
-#[derive(Clone, PartialEq, Eq)]
+/// derived. A request that names one is served only as the one derived from
+/// its own evidence ([`PageUndoOwnerKey::is`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PageUndoOwnerKey([u8; 32]);
 
 impl PageUndoOwnerKey {
@@ -415,6 +417,12 @@ impl fmt::Debug for IssuanceOwner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("IssuanceOwner(..)")
     }
+}
+
+/// A fixed Page deletion owner for tests outside the authority.
+#[cfg(test)]
+pub(crate) fn tests_page_undo_owner() -> PageUndoOwnerKey {
+    PageUndoOwnerKey([0x22; 32])
 }
 
 /// A fixed issuance owner for tests outside the authority.

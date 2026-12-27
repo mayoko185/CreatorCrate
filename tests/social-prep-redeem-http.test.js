@@ -5,11 +5,12 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import request from 'supertest';
-import { createApp } from './helpers/app.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { createApp, logsOf } from './helpers/app.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
 import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
 import { openTestDatabase } from './helpers/database.js';
+import { savedSettingsOf } from './helpers/saved-settings.js';
 
 const SESSION_ID = '00000000-0000-0000-0000-000000000001';
 
@@ -38,7 +39,6 @@ describe('Social Preparation redemption HTTP', () => {
   let repository;
   let projectId;
   let releaseId;
-  let releaseService;
   let intent;
   let tmpDir;
 
@@ -53,10 +53,9 @@ describe('Social Preparation redemption HTTP', () => {
     releaseId = Number(db.prepare(
       "INSERT INTO releases (project_id, title, description, notes, published_date) VALUES (?, 'Snapshot title', 'Snapshot body', 'Private Notes', '2026-08-01')"
     ).run(projectId).lastInsertRowid);
-    releaseService = createReleaseService({ db });
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { releaseService });
-    repository = app.locals.socialPrepRepository;
-    app.locals.openLocallySettingsService.setWindowsProjectsPath('D:\\Projects');
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot });
+    repository = socialPrepRecords(db);
+    savedSettingsOf(db).setWindowsProjectsPath('D:\\Projects');
     intent = generateIntentToken();
     repository.insertSession({
       id: SESSION_ID, releaseId, kind: 'initial', intentHash: digestToken(intent),
@@ -175,7 +174,7 @@ describe('Social Preparation redemption HTTP', () => {
 
     expect(response.body.platform).toMatchObject({ platform: 'x', status: 'failed', detailCode: 'platform_preparation_failed' });
     expect(JSON.stringify(response.body)).not.toContain('Could not find node with given id');
-    const [stored] = app.locals.applicationLogRepository.findPage({ subsystem: 'social_preparation' });
+    const [stored] = logsOf(app).findPage({ subsystem: 'social_preparation' });
     expect(stored).toMatchObject({ level: 'error', kind: 'diagnostic', event: 'social_preparation.adapter_failed', project_id: projectId });
     const context = JSON.parse(stored.context_json);
     expect(context).toMatchObject({ release_id: releaseId, platform: 'x', attempt: 1 });
@@ -214,7 +213,7 @@ describe('Social Preparation redemption HTTP', () => {
 
     expect(accepted.body.platform).toMatchObject({ platform: 'x', status: 'failed', detailCode: 'platform_preparation_failed' });
     expect(oversized.body.platform).toMatchObject({ platform: 'bluesky', status: 'failed', detailCode: 'platform_preparation_failed' });
-    const logs = app.locals.applicationLogRepository.findPage({ subsystem: 'social_preparation' });
+    const logs = logsOf(app).findPage({ subsystem: 'social_preparation' });
     expect(logs).toEqual([expect.objectContaining({ event: 'social_preparation.adapter_failed' })]);
     expect(JSON.parse(logs[0].context_json)).toMatchObject({ platform: 'x', diagnostic: { platform: 'x' } });
     expect(logs.map(({ context_json }) => context_json).join('\n')).not.toContain('✦');
@@ -251,7 +250,7 @@ describe('Social Preparation redemption HTTP', () => {
       .set('Authorization', `Bearer ${redeemed.body.mediaToken}`)
       .send({ status: 'failed', detailCode: 'platform_preparation_failed', message }).expect(200);
     expect(response.body.platform.status).toBe('failed');
-    return app.locals.applicationLogRepository.findPage({ subsystem: 'social_preparation' });
+    return logsOf(app).findPage({ subsystem: 'social_preparation' });
   }
 
   it('retains the complete fixed manual evidence with primary adapter diagnostic and no private siblings', async () => {
@@ -327,7 +326,7 @@ describe('Social Preparation redemption HTTP', () => {
         ...failureReport('patreon'), create_resolution: createResolution,
         private_sibling: { nodeId: 'private-dom-marker', url: 'https://private.example/token' },
       }) }).expect(200);
-    return app.locals.applicationLogRepository.findPage({ subsystem: 'social_preparation' });
+    return logsOf(app).findPage({ subsystem: 'social_preparation' });
   }
 
   it.each([
@@ -386,13 +385,9 @@ describe('Social Preparation redemption HTTP', () => {
     expect(await retainResolution(evidence)).toEqual([]);
   });
 
-  it('keeps a committed failed status successful when post-commit release enrichment throws', async () => {
+  it('keeps a committed failed status successful when its diagnostic cannot be recorded', async () => {
     const redeemed = await request(app).post('/social-prep/redeem').send({ intent }).expect(200);
-    let releaseLookupCalls = 0;
-    releaseService.repository.findById = () => {
-      releaseLookupCalls += 1;
-      throw new Error('diagnostic release lookup failed');
-    };
+    db.exec("CREATE TRIGGER fail_log BEFORE INSERT ON application_logs BEGIN SELECT RAISE(ABORT, 'log fault'); END");
 
     const response = await request(app)
       .patch(`/social-prep/${SESSION_ID}/platforms/x`)
@@ -401,10 +396,9 @@ describe('Social Preparation redemption HTTP', () => {
       .expect(200);
 
     expect(response.body.platform).toMatchObject({ platform: 'x', status: 'failed', detailCode: 'platform_preparation_failed' });
-    expect(releaseLookupCalls).toBe(1);
     const platform = repository.listPlatformsByReleaseId(releaseId).find((row) => row.platform === 'x');
     expect(platform).toMatchObject({ status: 'failed', attempts: 1 });
-    expect(app.locals.applicationLogRepository.findPage({ subsystem: 'social_preparation' })
+    expect(logsOf(app).findPage({ subsystem: 'social_preparation' })
       .filter((row) => row.event === 'social_preparation.adapter_failed')).toHaveLength(0);
   });
 
@@ -433,7 +427,7 @@ describe('Social Preparation redemption HTTP', () => {
       .send({ status: 'failed', detailCode: 'platform_preparation_failed', message: JSON.stringify(failureReport()) })
       .expect(200);
 
-    const contexts = app.locals.applicationLogRepository.findPage({ subsystem: 'social_preparation' })
+    const contexts = logsOf(app).findPage({ subsystem: 'social_preparation' })
       .filter((row) => row.event === 'social_preparation.adapter_failed')
       .map((row) => JSON.parse(row.context_json));
     expect(contexts).toHaveLength(2);

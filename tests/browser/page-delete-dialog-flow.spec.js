@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
@@ -39,12 +39,13 @@ async function withPage(page, run, { content = 'Saved body', direct = false, ent
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { noteService, chapterService, bookService } = app.locals;
-    const book = bookService.createBook({ title: 'Host Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Host Chapter' });
-    const sibling = noteService.createNote({ chapterId: chapter.id, title: 'Sibling Page', content: '' });
-    const note = noteService.createNote({ ...(direct ? { bookId: book.id } : { chapterId: chapter.id }), title: 'Doomed Page', content });
-    noteService.updateNote(note.id, { title: 'Doomed Page', content: `${content} revised` });
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Host Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Host Chapter' });
+    const sibling = noteRecords.createNote({ chapterId: chapter.id, title: 'Sibling Page', content: '' });
+    const note = noteRecords.createNote({ ...(direct ? { bookId: book.id } : { chapterId: chapter.id }), title: 'Doomed Page', content });
+    noteRecords.updateNote(note.id, { title: 'Doomed Page', content: `${content} revised` });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const hostPath = `/notes/${note.id}`;
     const deletePath = `${hostPath}/delete`;
@@ -72,7 +73,7 @@ async function withPage(page, run, { content = 'Saved body', direct = false, ent
     await dialog.locator('.notes-workspace-disclosure--delete > summary').click();
 
     const t = {
-      app, db, book, chapter, sibling, note, origin, hostPath, deletePath, log, dialog, editor, confirmation, noteService,
+      app, db, book, chapter, sibling, note, origin, hostPath, deletePath, log, dialog, editor, confirmation, noteRecords,
       title: dialog.locator('[name="title"]'),
       save: dialog.getByRole('button', { name: 'Save', exact: true }),
       close: dialog.getByRole('button', { name: 'Close Edit Page' }),
@@ -266,7 +267,7 @@ test('a pending save refuses Delete and any replay of its confirmation', async (
     expect(t.log.deletes).toBe(0);
     held.release();
     await expect(t.dialog).toBeHidden();
-    expect(t.noteService.getNote(t.note.id).title).toBe('Saved Title');
+    expect(t.noteRecords.getNote(t.note.id).title).toBe('Saved Title');
     expect(t.log.deletes).toBe(0);
     await t.kept();
 
@@ -346,7 +347,7 @@ test('an unreadable outcome offers GET-only Check again, and a gone Page is not 
     expect(t.log.deletes).toBe(1);
 
     await page.unroute(`**${t.hostPath}`);
-    t.noteService.deleteNote(t.note.id);
+    t.noteRecords.deleteNote(t.note.id);
     await t.checkAgain.click();
     await t.arrivedAt(`/notes/chapters/${t.chapter.id}`);
     expect(t.log.deletes).toBe(1);
@@ -359,7 +360,7 @@ test('an unreadable outcome offers GET-only Check again, and a gone Page is not 
 
 test('a Page already deleted elsewhere is reported as gone, not as this deletion', async ({ page }) => {
   await withPage(page, async (t) => {
-    t.noteService.deleteNote(t.note.id);
+    t.noteRecords.deleteNote(t.note.id);
     await t.remove.click();
     await t.confirm.click();
     await t.arrivedAt(`/notes/chapters/${t.chapter.id}`);

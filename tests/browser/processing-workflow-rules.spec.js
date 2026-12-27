@@ -9,6 +9,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { processingServicesOf } from '../helpers/processing-configuration.js';
 
 const ID_REFERENCE_ATTRIBUTES = [
   'aria-controls',
@@ -70,7 +71,7 @@ async function createFixture(page) {
 
     return {
       project,
-      app,
+      presets: processingServicesOf(db).presets,
       async close() {
         if (server) {
           server.closeAllConnections();
@@ -296,8 +297,9 @@ test('a reordered preset saves, reloads in its own order, and a drag cut off by 
   const fixture = await createFixture(page);
 
   try {
-    const presets = fixture.app.locals.processingPresetService;
-    const byName = (name) => presets.listPresets({ operationType: 'workflow-prompt' }).find((preset) => preset.displayName === name);
+    const { presets } = fixture;
+    const listed = await presets.listPresets({ operationType: 'workflow-prompt' });
+    const byName = (name) => listed.find((preset) => preset.displayName === name);
     const benji = byName('Benji');
     const oliver = byName('Oliver');
     const rulesOf = (preset) => preset.config.positive.rules ?? preset.config.positive;
@@ -334,7 +336,7 @@ test('a reordered preset saves, reloads in its own order, and a drag cut off by 
     await dialog.getByRole('button', { name: 'Update preset', exact: true }).click();
     await update;
     await expect(modified).toBeHidden();
-    expect(rulesOf(presets.getPreset(benji.id))).toEqual([benjiPositive[1], benjiPositive[0]]);
+    expect(rulesOf(await presets.getPreset(benji.id))).toEqual([benjiPositive[1], benjiPositive[0]]);
 
     await choosePreset('Oliver');
     expect(await ruleSummaries(positiveRows)).toHaveLength(rulesOf(oliver).length);
@@ -359,7 +361,7 @@ test('a reordered preset saves, reloads in its own order, and a drag cut off by 
     await expect.poll(() => ruleSummaries(positiveRows)).toEqual([loaded[0], loaded[1]]);
     await expect(positiveRows.nth(1)).toBeFocused();
     await expect(modified).toBeVisible();
-    expect(rulesOf(presets.getPreset(benji.id))).toEqual([benjiPositive[1], benjiPositive[0]]);
+    expect(rulesOf(await presets.getPreset(benji.id))).toEqual([benjiPositive[1], benjiPositive[0]]);
   } finally {
     await fixture.close();
   }
@@ -516,8 +518,9 @@ test('a late Update answer after switching presets keeps the new preset selected
   const fixture = await createFixture(page);
 
   try {
-    const presets = fixture.app.locals.processingPresetService;
-    const byName = (name) => presets.listPresets({ operationType: 'workflow-prompt' }).find((preset) => preset.displayName === name);
+    const { presets } = fixture;
+    const listed = await presets.listPresets({ operationType: 'workflow-prompt' });
+    const byName = (name) => listed.find((preset) => preset.displayName === name);
     const general = byName('General');
     const benji = byName('Benji');
     const benjiBefore = structuredClone(benji.config);
@@ -564,21 +567,21 @@ test('a late Update answer after switching presets keeps the new preset selected
     await expect(dialog.locator('[data-processing-status]')).toHaveText('Preset updated.');
 
     // General received exactly what was sent while it was selected.
-    expect(firstPositiveText(presets.getPreset(general.id))).toBe('general edited, ');
+    expect(firstPositiveText(await presets.getPreset(general.id))).toBe('general edited, ');
     // Benji still owns the native value, the visible label, and the rows.
     await expect(select).toHaveValue(String(benji.id));
     await expect(visiblePreset).toHaveText('Benji');
     expect(await positiveRows.evaluateAll((rows) => rows.map((row) => row.querySelector('[data-processing-rule-text]')?.value)))
       .toEqual(benjiRuleTexts);
     await expect(modified).toBeHidden();
-    expect(presets.getPreset(benji.id).config).toEqual(benjiBefore);
+    expect((await presets.getPreset(benji.id)).config).toEqual(benjiBefore);
 
     const benjiAnswer = page.waitForResponse((response) => response.url().endsWith(`/processing/presets/${benji.id}/replace`));
     await updateButton.click();
     await benjiAnswer;
     expect(replaceUrls).toEqual([`/processing/presets/${general.id}/replace`, `/processing/presets/${benji.id}/replace`]);
-    expect(firstPositiveText(presets.getPreset(general.id))).toBe('general edited, ');
-    expect(presets.getPreset(benji.id).config).toEqual(benjiBefore);
+    expect(firstPositiveText(await presets.getPreset(general.id))).toBe('general edited, ');
+    expect((await presets.getPreset(benji.id)).config).toEqual(benjiBefore);
     await expect(visiblePreset).toHaveText('Benji');
   } finally {
     await fixture.close();

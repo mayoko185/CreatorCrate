@@ -18,7 +18,7 @@ import { createAssetRepository } from '../src/data/asset-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createNativePendingPaths } from '../src/native/pending-paths.js';
 import {
   NATIVE_CATEGORY_DELETION_LABEL,
@@ -91,7 +91,7 @@ beforeEach(() => {
   const projectService = createProjectService(db, path.join(tmpDir, 'projects'), {
     assetCategoryService: createAssetCategoryService(categories),
     assetBrowserPreferenceRepository: preferences,
-    projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+    projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
   });
   project = projectService.create({

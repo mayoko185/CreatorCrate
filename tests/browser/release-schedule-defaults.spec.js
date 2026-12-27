@@ -5,8 +5,9 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { savedSettingsOf } from '../helpers/saved-settings.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // Auckland is UTC+13 in December, so 10:30Z is 23:30 local on New Year's Eve:
 // the +1 hour default must roll the browser-local date into the next year.
@@ -248,7 +249,7 @@ test('selected-assets New Release dialog rerender keeps its handoff context and 
     await dialog.locator('[data-dialog-submit]').click();
     await expect(page).toHaveURL(/\/releases\/\d+\/assets$/);
     const createdId = Number(new URL(page.url()).pathname.split('/')[2]);
-    expect(createReleaseRepository(db).findById(createdId)).toMatchObject({ planned_date: null, planned_time: null });
+    expect(releaseRecords(db).findById(createdId)).toMatchObject({ planned_date: null, planned_time: null });
     expect(pageErrors).toEqual([]);
   });
 });
@@ -396,9 +397,9 @@ test('standalone New Release supports 12h display with canonical values; Edit Re
   await page.clock.install({ time: new Date('2026-12-30T23:30:00Z') });
 
   await withReleaseApp(async ({ app, db, origin }) => {
-    app.locals.clockFormatSettingsService.setClockFormat('12h');
+    savedSettingsOf(db).setClockFormat('12h');
     const project = app.locals.projectService.create({ title: 'Twelve hour project' });
-    const releases = createReleaseRepository(db);
+    const releases = releaseRecords(db);
     const existing = releases.create({
       projectId: project.id, title: 'Existing', description: '', notes: '', plannedDate: '2026-05-05', plannedTime: '08:00',
     });

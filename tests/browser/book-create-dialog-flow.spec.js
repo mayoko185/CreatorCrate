@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -65,7 +65,7 @@ test('creates in place from the toolbar, updates every Book list and links to th
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await withBooksApp(async (origin, app, db) => {
-    for (let index = 0; index < 8; index += 1) app.locals.bookService.createBook({ title: `Existing ${index}` });
+    for (let index = 0; index < 8; index += 1) shelfOf(app).createBook({ title: `Existing ${index}` });
     await page.setViewportSize({ width: 1000, height: 400 });
     await page.goto(`${origin}/notes`);
     const log = track(page);
@@ -140,7 +140,7 @@ test('empty state opens locally and the first Books bring the order control with
     const reorder = page.waitForResponse((response) => response.url().endsWith('/notes/books/reorder'));
     await page.keyboard.press('ArrowDown');
     expect((await reorder).ok()).toBe(true);
-    await expect.poll(() => app.locals.bookService.listBooks().map((book) => book.title))
+    await expect.poll(() => shelfOf(app).listBooks().map((book) => book.title))
       .toEqual(['Other Book', 'Only Book']);
     expect(log.navigations).toEqual([]);
     expect(await documentKept(page)).toBe(true);
@@ -197,7 +197,7 @@ test('validation stays in the dialog and keeps the title and cover selection', a
 
 test('every dismissal stays on the shelf, clears the draft and restores focus', async ({ page }) => {
   await withBooksApp(async (origin, app) => {
-    app.locals.bookService.createBook({ title: 'Existing' });
+    shelfOf(app).createBook({ title: 'Existing' });
     await page.goto(`${origin}/notes`);
     const log = track(page);
     await markDocument(page);

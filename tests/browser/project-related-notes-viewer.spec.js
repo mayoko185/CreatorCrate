@@ -3,14 +3,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { makeZip } from '../helpers/zip-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // WP7.4: Related Notes assets on Project Detail open CreatorCrate's existing
 // viewers in place of navigating to Asset Details: an eligible image (its
@@ -52,14 +52,16 @@ test.beforeAll(async () => {
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   const pages = [await png(60, 10), await png(60, 90), await png(60, 170)];
-  const { projectService, bookService, chapterService, noteService, assetScanner } = app.locals;
-  const releaseService = createReleaseService({ db });
+  const { projectService, assetScanner } = app.locals;
+  const noteRecords = pagesOf(app);
+  const shelf = shelfOf(app);
+  const releases = releaseRecords(db);
   let count = 0;
 
   fixture = {
     baseURL: `http://127.0.0.1:${server.address().port}`,
     db,
-    noteService,
+    noteRecords,
     // One project: art.png (under Alpha and Beta), b.png (Gamma, and a release
     // strip), book.cbz (3 pages), clip.mp4, notes.txt and gone.png (missing).
     async create() {
@@ -81,10 +83,10 @@ test.beforeAll(async () => {
       const ids = {
         art: id('art.png'), b: id('b.png'), comic: id('book.cbz'), video: id('clip.mp4'), text: id('notes.txt'), gone: id('gone.png'),
       };
-      const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: `Strip ${count}` }, [ids.b]);
-      const book = bookService.createBook({ title: `Lore ${count}` });
-      const chapter = chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
-      const note = (title, assetIds) => noteService.createNote({
+      const release = releases.create(project.id, { title: `Strip ${count}` }, [ids.b]);
+      const book = shelf.createBook({ title: `Lore ${count}` });
+      const chapter = shelf.createChapter({ bookId: book.id, title: 'Chapter' });
+      const note = (title, assetIds) => noteRecords.createNote({
         chapterId: chapter.id, title, content: `${title} body`, projectIds: [project.id], assetIds,
       });
       const notes = {
@@ -426,7 +428,7 @@ test('E/F: refresh reconciles a surviving image, retires a removed one, and keep
   await expect(page.locator(TITLE)).toHaveText('b.png');
   const stripState = await viewerState(page);
   expect(stripState).toMatchObject({ sourceKey: `project-detail:${f.projectId}:release:${f.release.id}`, note: null });
-  fixture.noteService.updateNote(gamma.id, { assetIds: [] });
+  fixture.noteRecords.updateNote(gamma.id, { assetIds: [] });
   await markRegion(page);
   await returnRefresh(page, f);
   expect(await viewerState(page)).toMatchObject({ open: true, session: stripState.session, stripSession: stripState.session });
@@ -434,13 +436,13 @@ test('E/F: refresh reconciles a surviving image, retires a removed one, and keep
   await expect(strip(page, f)).toBeFocused();
 
   // Removing an open image's last association under its note retires it.
-  fixture.noteService.updateNote(gamma.id, { assetIds: [f.ids.b] });
+  fixture.noteRecords.updateNote(gamma.id, { assetIds: [f.ids.b] });
   await markRegion(page);
   await returnRefresh(page, f);
   await filename(page, gamma, f.ids.b).click();
   await expect(page.locator(TITLE)).toHaveText('b.png');
   expect((await viewerState(page)).note).toEqual({ kind: 'image', noteId: String(gamma.id), assetId: String(f.ids.b) });
-  fixture.noteService.updateNote(gamma.id, { assetIds: [] });
+  fixture.noteRecords.updateNote(gamma.id, { assetIds: [] });
   await markRegion(page);
   await returnRefresh(page, f);
   await expect(page.locator(DIALOG)).toBeHidden();
@@ -465,7 +467,7 @@ test('E: an open comic is reconciled with its note and retired with it', async (
   expect(await viewerState(page)).toMatchObject({ open: true, session: opened.session, comic: { state: 'ready' } });
   expect(control.manifests).toHaveLength(1);
   // The comic leaves the note: the reader is retired.
-  fixture.noteService.updateNote(alpha.id, { assetIds: [f.ids.art, f.ids.video, f.ids.text, f.ids.gone] });
+  fixture.noteRecords.updateNote(alpha.id, { assetIds: [f.ids.art, f.ids.video, f.ids.text, f.ids.gone] });
   await markRegion(page);
   await returnRefresh(page, f);
   await expect(page.locator(DIALOG)).toBeHidden();
@@ -474,7 +476,7 @@ test('E: an open comic is reconciled with its note and retired with it', async (
 
   // Project retirement (the host's existing Delete path) closes a note session
   // and withdraws its triggers, leaving the plain Asset Details links.
-  fixture.noteService.updateNote(alpha.id, { assetIds: [f.ids.art, f.ids.comic] });
+  fixture.noteRecords.updateNote(alpha.id, { assetIds: [f.ids.art, f.ids.comic] });
   await markRegion(page);
   await returnRefresh(page, f);
   await media(page, alpha, f.ids.comic).click();
@@ -514,7 +516,7 @@ test('G: the same asset under two notes keeps each note\'s own session and focus
   // Beta drops the asset (it stays a project note): Beta's session closes
   // although Alpha still offers the same asset.
   await media(page, beta, f.ids.art).click();
-  fixture.noteService.updateNote(beta.id, { assetIds: [] });
+  fixture.noteRecords.updateNote(beta.id, { assetIds: [] });
   await markRegion(page);
   await returnRefresh(page, f);
   await expect(page.locator(DIALOG)).toBeHidden();

@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { build } from 'vite';
@@ -25,15 +25,15 @@ test('New and Edit Page primary sections have compact overall padding', async ({
     await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
     const assetManifest = createAssetManifest({ distRoot: viteDistRoot, manifestPath: path.join(viteDistRoot, '.vite/manifest.json') });
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication, useViteAssets: true, viteDistRoot, assetManifest });
-    const book = app.locals.bookService.createBook({ title: 'Padding Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Padding Chapter' });
-    const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Padding Page', content: 'Editor content' });
-    app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested Peer Page' });
-    const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Top-level Peer Page' });
-    const singleBook = app.locals.bookService.createBook({ title: 'Three-action Book' });
-    app.locals.noteService.createNote({ bookId: singleBook.id, title: 'Only Page' });
+    const book = shelfOf(app).createBook({ title: 'Padding Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Padding Chapter' });
+    const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Padding Page', content: 'Editor content' });
+    pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested Peer Page' });
+    const directPage = pagesOf(app).createNote({ bookId: book.id, title: 'Top-level Peer Page' });
+    const singleBook = shelfOf(app).createBook({ title: 'Three-action Book' });
+    pagesOf(app).createNote({ bookId: singleBook.id, title: 'Only Page' });
     for (let index = 1; index <= 12; index += 1) {
-      app.locals.noteService.createNote({ bookId: book.id, title: `Large Book Page ${index}` });
+      pagesOf(app).createNote({ bookId: book.id, title: `Large Book Page ${index}` });
     }
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));

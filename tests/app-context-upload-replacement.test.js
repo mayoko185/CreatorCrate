@@ -5,16 +5,19 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp, createApplicationContext, enableAuthentication } from './helpers/app.js';
+import { createApp, createApplicationContext, enableAuthentication, shelfOf } from './helpers/app.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
 import { managedUploadTracker as tracker } from '../src/services/managed-upload-tracker.js';
 import { parseBookCoverMultipart } from '../src/services/book-cover-multipart.js';
 import { parseBookImportUpload } from '../src/middleware/book-import-multipart.js';
+import { createBookExportService } from '../src/services/book-export-service.js';
 import { createBookImportOrchestrationService } from '../src/services/book-import-orchestration-service.js';
 import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { openTestDatabase } from './helpers/database.js';
 
 vi.mock('../src/services/book-cover-multipart.js', async (original) => {
@@ -96,7 +99,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     });
     const ids = [];
     for (let index = 0; index < count; index++) {
-      const book = sourceApp.locals.bookService.createBook({ title: `Cover import ${index}` });
+      const book = shelfOf(sourceApp).createBook({ title: `Cover import ${index}` });
       const bytes = await sharp({
         create: { width: 12, height: 12, channels: 3, background: index ? 'blue' : 'red' },
       }).png().toBuffer();
@@ -106,7 +109,9 @@ describe('WP7D3B2 replacement and restore ownership', () => {
       sourceApp.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
       ids.push(book.id);
     }
-    const exported = await sourceApp.locals.bookExportService.createExport(ids);
+    const exported = await createBookExportService({
+      reads: catalogueReadsOf(sourceDb).books, managedMediaService: sourceApp.locals.managedMediaService,
+    }).createExport(ids);
     try { return fs.readFileSync(exported.filePath); }
     finally { exported.cleanup(); }
   }
@@ -124,6 +129,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
         ...opts,
         bookImportOrchestrationService: createBookImportOrchestrationService({
           db: deps.db,
+          changes: catalogueChangesOf(deps.db),
           managedImageService: wrapImages(images),
           applicationLogger: opts.applicationLogger,
         }),
@@ -270,7 +276,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
   );
 
   it.each(['/notes/books', '/notes/books/1'])('already-parsing %s refuses restore and direct replacement, then finishes normally', async (route) => {
-    context.app.locals.bookService.createBook({ title: 'Original' });
+    shelfOf(context.app).createBook({ title: 'Original' });
     const entered = deferred();
     const gate = deferred();
     const original = parseBookCoverMultipart.getMockImplementation();

@@ -14,6 +14,8 @@ use crate::filesystem::workspace::tests::Scratch;
 use crate::jobs::{Engine, JobState, Snapshot, Work};
 use crate::persistence::tests::{GENERATION, application_database};
 
+mod verification;
+
 const EFFECTS_SQL: &str = include_str!("../../schema/effects.sql");
 const IDENTITY: &str = "00112233445566778899aabbccddeeff";
 const WAIT: Duration = Duration::from_secs(30);
@@ -106,6 +108,12 @@ impl Fixture {
     }
 }
 
+/// What the read service's reads hold, beside its fixed table.
+fn reads_in_use(ledger: &crate::jobs::Ledger) -> Need {
+    let held = ledger.in_use(Resource::Reads);
+    Need::new(held.count, held.bytes.saturating_sub(crate::jobs::resources::SNAPSHOT_TABLE_BYTES))
+}
+
 fn set_mtime(path: &Path, seconds: i64) {
     let file = fs::File::options().write(true).open(path).unwrap();
     file.set_modified(UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap())).unwrap();
@@ -178,7 +186,7 @@ fn served(fx: &Fixture, kind: &str, request: Value) -> Result<Value, (&'static s
     reads.release(id).unwrap();
     reads.retire();
     assert!(reads.join_by(Instant::now() + WAIT) && reads.closed_cleanly());
-    assert_eq!(ledger.in_use(Resource::Reads), Need::default());
+    assert_eq!(reads_in_use(&ledger), Need::default());
     answer
 }
 
@@ -196,20 +204,6 @@ fn open_beneath(under: &Path) -> usize {
         .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
         .filter(|target| target.starts_with(under))
         .count()
-}
-
-/// A validity answer of a listed Backup without its listing metadata
-/// (`entry`, which follows the file's modification time and size), checked
-/// present.
-fn validity_only(view: crate::reads::View) -> crate::reads::View {
-    match view {
-        crate::reads::View::Completed(mut value) => {
-            let entry = value.as_object_mut().unwrap().remove("entry");
-            assert!(entry.as_ref().is_some_and(Value::is_object), "a listed Backup's metadata: {entry:?}");
-            crate::reads::View::Completed(value)
-        }
-        other => other,
-    }
 }
 
 fn wait_until(what: &str, condition: impl Fn() -> bool) {
@@ -432,8 +426,8 @@ fn validation_accepts_supported_histories_and_refuses_everything_else() {
 /// Listing (a read): only regular managed files (never links, directories,
 /// staging, unrelated names or the live database inside the directory),
 /// newest first by modification time, then numeric suffix, in complete
-/// bounded pages after a cursor; validity one Backup per read, the live
-/// database and vanished names reported absent, never opened.
+/// bounded pages after a cursor; one Backup inspected per read, and nothing
+/// a listing leaves out ever found by one.
 #[test]
 fn listing_is_ordered_complete_paged_and_classified() {
     let fx = Fixture::at("backups/creatorcrate-2020-01-01T000000Z.sqlite", 10);
@@ -477,19 +471,18 @@ fn listing_is_ordered_complete_paged_and_classified() {
     assert_eq!(first["entries"][0]["created_at"], "1970-01-01T00:03:20.000Z");
     assert_eq!(first["entries"][0]["modified_ms"], 200_000);
 
-    let state = |name: &str| served(&fx, "backup_validate", json!({ "filename": name })).unwrap();
-    for name in expected {
-        let validity = state(name);
-        if name == "creatorcrate-2026-01-01T000000Z-2.sqlite" {
-            assert_eq!((validity["state"].as_str(), &validity["errors"]), (Some("invalid"), &json!([message::NEWER])));
-        } else {
-            assert_eq!(validity["state"], "valid", "{validity}");
-        }
+    let inspected = |name: &str| served(&fx, "backup_inspect", json!({ "filename": name })).unwrap();
+    for (at, name) in expected.iter().enumerate() {
+        let answer = inspected(name);
+        assert_eq!((answer["type"].as_str(), answer["filename"].as_str()), (Some("backup_inspect"), Some(*name)));
+        assert_eq!(answer["entry"]["modified_ms"], first["entries"][at]["modified_ms"]);
+        assert_eq!(answer["verification"], json!({ "status": "unverified", "completed_at": null, "errors": [] }));
     }
-    assert_eq!(state("creatorcrate-2020-01-01T000000Z.sqlite")["state"], "absent", "the live database is never opened as a Backup");
-    assert_eq!(state("creatorcrate-2026-05-01T000000Z.sqlite")["state"], "absent");
-    let link = state("creatorcrate-2026-04-01T000000Z.sqlite");
-    assert_eq!((link["state"].as_str(), &link["errors"]), (Some("invalid"), &json!([message::SYMLINK])));
+    // The live database, a vanished name, a symbolic link and a directory.
+    for absent in ["2020-01-01", "2026-05-01", "2026-04-01", "2026-03-01"] {
+        let name = format!("creatorcrate-{absent}T000000Z.sqlite");
+        assert_eq!(inspected(&name), json!({ "type": "backup_inspect", "filename": name, "entry": null, "verification": null }));
+    }
     assert!(fx.entries().iter().all(|name| !name.ends_with("-wal") && !name.ends_with("-shm") && !name.ends_with("-journal")), "{:?}", fx.entries());
 
     for (kind, request) in [
@@ -498,9 +491,9 @@ fn listing_is_ordered_complete_paged_and_classified() {
         ("backup_list", json!({ "limit": 101 })),
         ("backup_list", json!({ "limit": 1, "after": { "name": "x.sqlite", "modified_ms": 1 } })),
         ("backup_list", json!({ "limit": 1, "after": 3 })),
-        ("backup_validate", json!({})),
-        ("backup_validate", json!({ "filename": "../app.db" })),
-        ("backup_validate", json!({ "filename": ".creatorcrate-backup-0011223344556677" })),
+        ("backup_inspect", json!({})),
+        ("backup_inspect", json!({ "filename": "../app.db" })),
+        ("backup_inspect", json!({ "filename": ".creatorcrate-backup-0011223344556677" })),
     ] {
         assert_eq!(served(&fx, kind, request.clone()).map_err(|(code, _)| code), Err("malformed_message"), "{kind} {request}");
     }
@@ -517,10 +510,11 @@ fn listing_never_creates_or_follows_the_directory() {
     let elsewhere = fx.scratch.subdir("elsewhere");
     symlink(&elsewhere, fx.backups()).unwrap();
     assert_eq!(served(&fx, "backup_list", json!({ "limit": 10 })).map_err(|(code, _)| code), Err(READ_FAILED));
-    assert_eq!(served(&fx, "backup_validate", json!({ "filename": "creatorcrate-2026-01-01T000000Z.sqlite" })).map_err(|(code, _)| code), Err(READ_FAILED));
+    assert_eq!(served(&fx, "backup_inspect", json!({ "filename": "creatorcrate-2026-01-01T000000Z.sqlite" })).map_err(|(code, _)| code), Err(READ_FAILED));
 }
 
-/// A full page of the longest managed names fits one read result.
+/// A full page of the longest managed names, each with the longest status it
+/// can carry and every number at its widest, fits one read result.
 #[test]
 fn a_full_page_fits_a_read_result() {
     let fx = Fixture::new(10);
@@ -532,11 +526,36 @@ fn a_full_page_fits_a_read_result() {
     }
     // A page with both cursors: one entry newer, one older.
     let newest = served(&fx, "backup_list", json!({ "limit": 1 })).unwrap()["next"].clone();
-    let page = served(&fx, "backup_list", json!({ "limit": PAGE_LIMIT, "after": newest })).unwrap();
+    let mut page = served(&fx, "backup_list", json!({ "limit": PAGE_LIMIT, "after": newest })).unwrap();
     assert_eq!(page["entries"].as_array().unwrap().len(), PAGE_LIMIT);
     assert!(!page["next"].is_null() && !page["previous"].is_null(), "{}", page["total"]);
+    let widest = 9_007_199_254_740_991u64;
+    let timestamp = crate::authentication::service::iso_timestamp(253_402_300_799_999).unwrap();
+    let longest = Status::ALL
+        .iter()
+        .map(|status| {
+            let completed = matches!(status, Status::Verified | Status::Failed).then_some(253_402_300_799_999);
+            observed_json(Observed { status: *status, completed_at_ms: completed, error_bits: u16::MAX })
+        })
+        .max_by_key(|verification| verification.to_string().len())
+        .unwrap();
+    for entry in page["entries"].as_array_mut().unwrap() {
+        assert_eq!(entry["filename"].as_str().map(str::len), Some(MAX_NAME_BYTES));
+        (entry["created_at"], entry["modified_ms"], entry["size_bytes"]) = (json!(timestamp), json!(widest), json!(widest));
+        entry["verification"] = longest.clone();
+    }
+    for field in ["total", "newer", "older"] {
+        page[field] = json!(widest);
+    }
+    for cursor in ["next", "previous"] {
+        page[cursor]["modified_ms"] = json!(widest);
+    }
+    for (_, count) in page["verification_counts"].as_object_mut().unwrap() {
+        *count = json!(widest);
+    }
     let bytes = serde_json::to_vec(&page).unwrap().len() as u64;
-    assert!(bytes <= crate::jobs::resources::READ_RESULT_BYTES, "{bytes}");
+    eprintln!("MR-D07 largest listing page: {bytes} of {} bytes", crate::jobs::resources::READ_RESULT_BYTES);
+    assert!(bytes <= 47_731 && bytes <= crate::jobs::resources::READ_RESULT_BYTES, "{bytes}");
 }
 
 /// Deletion removes exactly the selected managed Backup; it refuses names
@@ -687,18 +706,25 @@ fn truncate(conn: &Connection) -> i64 {
     busy
 }
 
-/// The integrity-check observations of an uninterrupted validation of
-/// `path`, which must be valid.
-fn observations(fx: &Fixture, path: &Path) -> u64 {
-    let (hold, _held, _release) = held::Hold::new(&fx.backups(), u64::MAX);
-    let observed = Arc::clone(&hold.observed);
-    hold.arm();
-    assert!(validate(path).valid());
-    observed.load(AtomicOrdering::SeqCst)
+/// Holds the next listing of more than one step after its first one: told
+/// once it is held, until the sender is used or dropped.
+fn held_listing(fx: &Fixture) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (reached_tx, reached) = std::sync::mpsc::channel();
+    let (go_tx, go) = std::sync::mpsc::channel();
+    *fx.managed().hold.listing.lock().unwrap() = Some((reached_tx, go));
+    (reached, go_tx)
 }
 
-/// R1-F01: with one Backup validation held inside its integrity check, the
-/// other Backup reads are accepted only up to `BACKUP_READS` and none is
+/// Managed entries enough for a listing of more than one step.
+fn many_entries(fx: &Fixture) {
+    fs::create_dir_all(fx.backups()).unwrap();
+    for second in 0..300 {
+        fs::write(fx.backups().join(published_name(1_700_000_000_000 + second * 1000, 0).unwrap()), b"").unwrap();
+    }
+}
+
+/// R1-F01: with one Backup listing held between its scan steps, the other
+/// Backup reads are accepted only up to `BACKUP_READS` and none is
 /// served (the remaining read thread stays ordinary), while ordinary reads
 /// queued behind them are served at once and keep the rest of the read
 /// capacity. Released, the Backup reads progress one at a time and settle;
@@ -709,20 +735,20 @@ fn backup_reads_never_take_every_read_thread_or_the_read_capacity() {
     use crate::jobs::resources::{READ_RESULT_BYTES, READS};
     use crate::reads::{BACKUP_READ_THREADS, BACKUP_READS, Refused, View};
     let fx = Fixture::new(0);
-    held::large_backup(&fx.backups(), LARGE);
+    many_entries(&fx);
     let (reads, ledger) = read_service(&fx);
-    let (hold, held, release) = held::Hold::new(&fx.backups(), 3);
-    hold.arm();
-    let validate_read = || submit_read(&fx, &reads, "backup_validate", json!({ "filename": LARGE }));
-    let mut backups = vec![validate_read().unwrap()];
-    held.recv_timeout(WAIT).expect("the first validation held inside its integrity check");
+    let (held, release) = held_listing(&fx);
+    let list_read = || submit_read(&fx, &reads, "backup_list", json!({ "limit": 1 }));
+    let mut backups = vec![list_read().unwrap()];
+    held.recv_timeout(WAIT).expect("the first listing held between its steps");
     while backups.len() < BACKUP_READS {
-        backups.push(validate_read().unwrap());
+        backups.push(list_read().unwrap());
     }
-    assert_eq!(validate_read(), Err(Refused::Capacity), "Backup admission stays below the read capacity");
-    assert_eq!(submit_read(&fx, &reads, "backup_list", json!({ "limit": 1 })), Err(Refused::Capacity));
+    assert_eq!(list_read(), Err(Refused::Capacity), "Backup admission stays below the read capacity");
+    let inspection = json!({ "filename": published_name(1_700_000_000_000, 0).unwrap() });
+    assert_eq!(submit_read(&fx, &reads, "backup_inspect", inspection), Err(Refused::Capacity));
     assert_eq!(reads.serving(), (1, BACKUP_READ_THREADS), "no other Backup read is served");
-    assert_eq!(ledger.in_use(Resource::Reads), Need::new(BACKUP_READS, BACKUP_READS as u64 * READ_RESULT_BYTES));
+    assert_eq!(reads_in_use(&ledger), Need::new(BACKUP_READS, BACKUP_READS as u64 * READ_RESULT_BYTES));
 
     // Ordinary reads queued behind the waiting Backup reads are served at
     // once and take the rest of the capacity.
@@ -736,48 +762,44 @@ fn backup_reads_never_take_every_read_thread_or_the_read_capacity() {
     for id in &backups {
         assert_eq!(reads.query(*id).unwrap(), View::Pending, "still held or waiting");
     }
-    assert_eq!(ledger.in_use(Resource::Reads), Need::new(READS, READS as u64 * READ_RESULT_BYTES));
+    assert_eq!(reads_in_use(&ledger), Need::new(READS, READS as u64 * READ_RESULT_BYTES));
     assert_eq!(reads.submit("read_failed", generation_read()).map(|_| ()), Err(Refused::Capacity), "the capacity is whole");
     for id in ordinary {
         reads.release(id).unwrap();
     }
     let again = reads.submit("read_failed", generation_read()).unwrap();
-    assert!(matches!(answered(&reads, again), View::Completed(_)), "ordinary reads go on while the Backup is held");
+    assert!(matches!(answered(&reads, again), View::Completed(_)), "ordinary reads go on while the listing is held");
     reads.release(again).unwrap();
     assert_eq!(reads.serving(), (1, 1));
 
     release.send(()).unwrap();
-    let valid = json!({ "type": "backup_validate", "filename": LARGE, "state": "valid", "errors": [] });
+    let complete = |id: u64| matches!(answered(&reads, id), View::Completed(page) if page["total"] == 300);
     for id in &backups {
-        assert_eq!(validity_only(answered(&reads, *id)), View::Completed(valid.clone()));
+        assert!(complete(*id));
     }
     // Completed results awaiting their release still hold the Backup share.
-    assert_eq!(validate_read(), Err(Refused::Capacity));
+    assert_eq!(list_read(), Err(Refused::Capacity));
     reads.release(backups[0]).unwrap();
-    let next = validate_read().unwrap();
-    assert_eq!(validity_only(answered(&reads, next)), View::Completed(valid));
+    let next = list_read().unwrap();
+    assert!(complete(next));
     reads.release(next).unwrap();
     for id in &backups[1..] {
         reads.release(*id).unwrap();
     }
-    assert_eq!(ledger.in_use(Resource::Reads), Need::default());
+    assert_eq!(reads_in_use(&ledger), Need::default());
     reads.retire();
     assert!(reads.join_by(Instant::now() + WAIT) && reads.closed_cleanly());
 }
 
-/// R1-F02: a Backup validation held inside its integrity check, and a
-/// listing held between its scan steps, hold no read transaction of the
-/// live database (a commit made meanwhile is checkpointed and the WAL
+/// R1-F02: a listing held between its scan steps holds no read transaction of
+/// the live database (a commit made meanwhile is checkpointed and the WAL
 /// truncated), unlike an ordinary read, which keeps its snapshot. A Backup
 /// read failing unexpectedly is answered with the Backup failure code.
 #[test]
 fn backup_reads_hold_no_live_database_read_transaction() {
     use crate::reads::View;
     let fx = Fixture::new(0);
-    held::large_backup(&fx.backups(), LARGE);
-    for second in 0..300 {
-        fs::write(fx.backups().join(published_name(1_700_000_000_000 + second * 1000, 0).unwrap()), b"").unwrap();
-    }
+    many_entries(&fx);
     let (reads, ledger) = read_service(&fx);
     let other = connection(&fx.database);
     // A read thread first serves an ordinary read, so it keeps a reader open.
@@ -785,26 +807,14 @@ fn backup_reads_hold_no_live_database_read_transaction() {
     assert!(matches!(answered(&reads, first), View::Completed(_)));
     reads.release(first).unwrap();
 
-    let (hold, held, release) = held::Hold::new(&fx.backups(), 3);
-    hold.arm();
-    let validation = submit_read(&fx, &reads, "backup_validate", json!({ "filename": LARGE })).unwrap();
-    held.recv_timeout(WAIT).unwrap();
-    other.execute("UPDATE projects SET title = 'during validation' WHERE id = 7", []).unwrap();
-    assert_eq!(truncate(&other), 0, "the held validation keeps no snapshot of the live database");
-    release.send(()).unwrap();
-    assert_eq!(validity_only(answered(&reads, validation)), View::Completed(json!({ "type": "backup_validate", "filename": LARGE, "state": "valid", "errors": [] })));
-    reads.release(validation).unwrap();
-
-    let (reached_tx, reached) = std::sync::mpsc::channel();
-    let (go_tx, go) = std::sync::mpsc::channel();
-    *fx.managed().hold.listing.lock().unwrap() = Some((reached_tx, go));
+    let (reached, go_tx) = held_listing(&fx);
     let listing = submit_read(&fx, &reads, "backup_list", json!({ "limit": PAGE_LIMIT })).unwrap();
     reached.recv_timeout(WAIT).unwrap();
     other.execute("UPDATE projects SET title = 'during listing' WHERE id = 7", []).unwrap();
     assert_eq!(truncate(&other), 0, "the held listing keeps no snapshot of the live database");
     go_tx.send(()).unwrap();
     let View::Completed(page) = answered(&reads, listing) else { panic!("the listing failed") };
-    assert_eq!((page["total"].as_u64(), page["entries"].as_array().map(Vec::len)), (Some(301), Some(PAGE_LIMIT)));
+    assert_eq!((page["total"].as_u64(), page["entries"].as_array().map(Vec::len)), (Some(300), Some(PAGE_LIMIT)));
     assert!(page["next"].is_object());
     reads.release(listing).unwrap();
 
@@ -838,44 +848,10 @@ fn backup_reads_hold_no_live_database_read_transaction() {
     assert!(matches!(answered(&reads, oversized), View::Failed(READ_FAILED, _)));
     reads.release(panicked).unwrap();
     reads.release(oversized).unwrap();
-    assert_eq!(ledger.in_use(Resource::Reads), Need::default());
+    assert_eq!(reads_in_use(&ledger), Need::default());
     drop(other);
     reads.retire();
     assert!(reads.join_by(Instant::now() + WAIT) && reads.closed_cleanly());
-}
-
-/// R1-F03 on the read service: retirement while a validation is inside its
-/// integrity check interrupts it there; its connection is closed, the
-/// thread ends at once, the service closes cleanly, and the read is
-/// answered as unserved, never as an invalid Backup (the file is valid).
-#[test]
-fn retirement_interrupts_a_validation_inside_its_integrity_check() {
-    use crate::reads::View;
-    let fx = Fixture::new(0);
-    let path = held::large_backup(&fx.backups(), LARGE);
-    let total = observations(&fx, &path);
-    assert!(total >= 50, "the integrity check passes many observations: {total}");
-    let (reads, ledger) = read_service(&fx);
-    let (hold, held, _release) = held::Hold::new(&fx.backups(), total / 2);
-    let stopped = Arc::clone(&hold.stopped);
-    hold.arm();
-    let id = submit_read(&fx, &reads, "backup_validate", json!({ "filename": LARGE })).unwrap();
-    held.recv_timeout(WAIT).unwrap();
-    assert!(open_beneath(&fx.backups()) >= 1, "the Backup's connection is open");
-    let began = Instant::now();
-    reads.retire();
-    assert!(reads.join_by(began + WAIT));
-    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
-    assert!(stopped.load(AtomicOrdering::SeqCst), "the integrity check observed the retirement");
-    assert!(reads.closed_cleanly());
-    assert_eq!(open_beneath(&fx.backups()), 0, "its connection is closed");
-    let View::Failed("read_unavailable", _) = reads.query(id).unwrap() else { panic!("not answered as unserved") };
-    reads.release(id).unwrap();
-    assert_eq!(ledger.in_use(Resource::Reads), Need::default());
-    assert!(validate(&path).valid(), "never made or reported invalid");
-    // A stop already set is observed before the file is opened.
-    let stop = StopSignal::new(Arc::new(std::sync::atomic::AtomicBool::new(true)));
-    assert_eq!(check(&path, &stop), Validated { validation: Validation::Interrupted, closed: true });
 }
 
 /// R1-F03: retirement during a listing interrupts it between its scan
@@ -901,7 +877,7 @@ fn retirement_interrupts_a_listing_between_its_steps() {
     assert!(began.elapsed() < Duration::from_secs(5));
     let View::Failed("read_unavailable", _) = reads.query(id).unwrap() else { panic!("a partial listing was answered") };
     reads.release(id).unwrap();
-    assert_eq!(ledger.in_use(Resource::Reads), Need::default());
+    assert_eq!(reads_in_use(&ledger), Need::default());
     assert_eq!(open_beneath(&fx.backups()), 0, "the directory stream is closed");
 }
 
@@ -1464,28 +1440,25 @@ fn a_listing_page_holds_a_bounded_number_of_entries() {
     }
 }
 
-/// L4-WP3-D04: one selected Backup is found by its own validity read, which
+/// L4-WP3-D04: one selected Backup is found by its own inspection, which
 /// carries the listing metadata of an entry a listing presents and nothing
 /// for anything a listing never presents.
 #[test]
-fn a_selected_backup_is_found_by_its_own_validity_read() {
+fn a_selected_backup_is_found_by_its_own_inspection() {
     let fx = Fixture::at("backups/creatorcrate-2020-01-01T000000Z.sqlite", 10);
     fx.historical("creatorcrate-2026-01-01T000000Z.sqlite", &["001_initial.sql"], 100);
     fx.historical("creatorcrate-2026-02-01T000000Z.sqlite", &["001_initial.sql", "999_future.sql"], 200);
     fs::write(fx.backups().join("notes.txt"), b"unrelated").unwrap();
     symlink(fx.backups().join("notes.txt"), fx.backups().join("creatorcrate-2026-04-01T000000Z.sqlite")).unwrap();
     let listing = served(&fx, "backup_list", json!({ "limit": 10 })).unwrap();
-    let state = |name: &str| served(&fx, "backup_validate", json!({ "filename": name })).unwrap();
-    let valid = state("creatorcrate-2026-01-01T000000Z.sqlite");
-    assert_eq!(valid["state"], "valid");
-    assert_eq!(valid["entry"], listing["entries"][1], "the same metadata as its listing entry");
-    let invalid = state("creatorcrate-2026-02-01T000000Z.sqlite");
-    assert_eq!((invalid["state"].as_str(), &invalid["entry"]), (Some("invalid"), &listing["entries"][0]));
-    let link = state("creatorcrate-2026-04-01T000000Z.sqlite");
-    assert_eq!((link["state"].as_str(), &link["entry"]), (Some("invalid"), &Value::Null), "never listed, never found");
-    for absent in ["creatorcrate-2020-01-01T000000Z.sqlite", "creatorcrate-2026-05-01T000000Z.sqlite"] {
-        let answer = state(absent);
-        assert_eq!((answer["state"].as_str(), &answer["entry"]), (Some("absent"), &Value::Null), "{absent}");
+    let inspected = |name: &str| served(&fx, "backup_inspect", json!({ "filename": name })).unwrap()["entry"].take();
+    for (at, name) in ["creatorcrate-2026-02-01T000000Z.sqlite", "creatorcrate-2026-01-01T000000Z.sqlite"].into_iter().enumerate() {
+        let mut listed = listing["entries"][at].clone();
+        listed.as_object_mut().unwrap().remove("verification");
+        assert_eq!(inspected(name), listed, "the same metadata as its listing entry");
+    }
+    for absent in ["creatorcrate-2026-04-01T000000Z.sqlite", "creatorcrate-2020-01-01T000000Z.sqlite", "creatorcrate-2026-05-01T000000Z.sqlite"] {
+        assert_eq!(inspected(absent), Value::Null, "{absent}");
     }
     assert_eq!(fs::read(fx.backups().join("notes.txt")).unwrap(), b"unrelated");
 }

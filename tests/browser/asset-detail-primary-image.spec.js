@@ -4,11 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { build } from 'vite';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord, catalogueRecords } from '../helpers/catalogue-records.js';
+import { primaryImagesOf } from '../helpers/project-primary-images.js';
 
 // WP10A2: Edit Asset's Project and Book primary-image actions run in place on
 // the Asset detail page, in real Chromium against the compiled client, real
@@ -61,7 +63,7 @@ async function createFixture({ books = ['First Book', 'Second Book'] } = {}) {
   fixtureCount += 1;
   const project = app.locals.projectService.create({ title: `Primary Image ${fixtureCount}`, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const directory = path.join(projectsRoot, project.project_dir, 'wip');
@@ -75,8 +77,8 @@ async function createFixture({ books = ['First Book', 'Second Book'] } = {}) {
   const assetId = (filename) => db.prepare('SELECT id FROM assets WHERE project_id = ? AND filename = ?')
     .get(project.id, filename).id;
   const subject = assetId('02-subject.png');
-  const bookRows = books.map((title) => app.locals.bookService.createBook({ title: `${title} ${fixtureCount}` }));
-  const tag = app.locals.tagService.createTag({ name: `Primary Tag ${fixtureCount}` });
+  const bookRows = books.map((title) => shelfOf(app).createBook({ title: `${title} ${fixtureCount}` }));
+  const tag = catalogueRecords(db).createTag({ name: `Primary Tag ${fixtureCount}` });
   return {
     projectId: project.id,
     assetId: subject,
@@ -84,13 +86,13 @@ async function createFixture({ books = ['First Book', 'Second Book'] } = {}) {
     books: bookRows,
     tag,
     url: `/projects/${project.id}/assets/${subject}`,
-    projectPrimary: () => app.locals.projectPrimaryImageService.getPrimaryImage(project.id)?.id ?? null,
-    bookPrimary: (book) => app.locals.bookPrimaryImageService.getPrimaryImage(book.id)?.id ?? null,
-    setProject: (id) => app.locals.projectPrimaryImageService.setPrimaryImage(project.id, id),
-    setBook: (book, id) => app.locals.bookPrimaryImageService.setPrimaryImage(book.id, id),
+    projectPrimary: async () => (await primaryImagesOf(db).getPrimaryImage(project.id))?.id ?? null,
+    bookPrimary: (book) => shelfOf(app).coverOf(book.id)?.id ?? null,
+    setProject: async (id) => await primaryImagesOf(db).setPrimaryImage(project.id, id),
+    setBook: (book, id) => shelfOf(app).selectCover(book.id, id),
     savedTagIds: () => db.prepare('SELECT tag_id FROM asset_tags WHERE asset_id = ?').all(subject).map((row) => row.tag_id),
     assetRow: () => db.prepare('SELECT * FROM assets WHERE id = ?').get(subject),
-    archive: () => app.locals.projectService.archive(project.id),
+    archive: () => archiveProjectRecord(db, project.id),
   };
 }
 
@@ -207,7 +209,7 @@ test('A: sets the Project primary image with one POST, no navigation, and keeps 
   expect(page.url()).toBe(urlBefore);
   expect(await sameDocument(page)).toBe(true);
   await expect(dialog(page)).toHaveJSProperty('open', true);
-  expect(fixture.projectPrimary()).toBe(fixture.assetId);
+  expect(await fixture.projectPrimary()).toBe(fixture.assetId);
   await expect(page.locator('.asset-primary-image-status')).toHaveText('Currently set as the primary image.');
   await expect(projectRemove(page)).toBeVisible();
   await expect(projectSet(page)).toHaveCount(0);
@@ -230,7 +232,7 @@ test('B: removes the Project primary image, then refuses a stale Remove and show
   await projectRemove(page).click();
   await expect(status(page)).toHaveText('The primary image was removed.');
   expect(primaryPosts(net)).toEqual([`/projects/${fixture.projectId}/assets/${fixture.assetId}/primary-image/remove`]);
-  expect(fixture.projectPrimary()).toBeNull();
+  expect(await fixture.projectPrimary()).toBeNull();
   await expect(projectSet(page)).toBeVisible();
   expect(net.navigations).toBe(0);
 
@@ -245,7 +247,7 @@ test('B: removes the Project primary image, then refuses a stale Remove and show
     'The primary image changed before it could be removed. Nothing was changed. The saved primary image is shown.',
   );
   expect(primaryPosts(net)).toHaveLength(1);
-  expect(fixture.projectPrimary()).toBe(fixture.otherAssetId);
+  expect(await fixture.projectPrimary()).toBe(fixture.otherAssetId);
   await expect(projectRemove(stalePage)).toHaveCount(0);
   await expect(projectSet(stalePage)).toBeVisible();
   expect(net.navigations).toBe(0);
@@ -268,7 +270,7 @@ test('C: sets a Book primary image, updates the usage list, and allows an archiv
   await expect(bookRemove(page, first.title)).toBeVisible();
   // The Book choice survives in the kept Set form.
   expect(await page.locator('#book-primary-image-book-native').evaluate((select) => select.value)).toBe(String(first.id));
-  expect(fixture.projectPrimary()).toBeNull();
+  expect(await fixture.projectPrimary()).toBeNull();
   expect(net.navigations).toBe(0);
 
   // Archived: the Project rule removes Project actions; the Book rule does not.
@@ -290,7 +292,7 @@ test('C: sets a Book primary image, updates the usage list, and allows an archiv
     return { status: response.status, body: await response.json() };
   }, fixture.url);
   expect(refused).toEqual({ status: 409, body: expect.objectContaining({ code: 'PROJECT_ARCHIVED', outcome: 'refused' }) });
-  expect(fixture.projectPrimary()).toBeNull();
+  expect(await fixture.projectPrimary()).toBeNull();
   expect(archived.net.navigations).toBe(0);
 });
 
@@ -346,7 +348,7 @@ test('E: an unsaved tag selection, filename and destination survive and nothing 
   expect(net.posts.length).toBe(tagPosts + 1);
   expect(fixture.savedTagIds()).toEqual([]);
   expect(fixture.assetRow().filename).toBe('02-subject.png');
-  expect(fixture.projectPrimary()).toBe(fixture.assetId);
+  expect(await fixture.projectPrimary()).toBe(fixture.assetId);
 });
 
 test('F: a failed refresh keeps the success and Retry refresh sends only a GET', async ({ page }) => {
@@ -357,7 +359,7 @@ test('F: a failed refresh keeps the success and Retry refresh sends only a GET',
 
   await projectSet(page).click();
   await expect(status(page)).toHaveText('The primary image was set. The primary image details shown may be out of date.');
-  expect(fixture.projectPrimary()).toBe(fixture.assetId);
+  expect(await fixture.projectPrimary()).toBe(fixture.assetId);
   await expect(retry(page)).toHaveText('Retry refresh');
   // The stale Set is held, not resubmitted.
   await expect(projectSet(page)).toHaveAttribute('aria-disabled', 'true');
@@ -387,7 +389,7 @@ test('G: a lost response is never resent; the saved state is read and reported t
   );
   expect(primaryPosts(net)).toHaveLength(1);
   expect(net.gets).toHaveLength(1);
-  expect(fixture.projectPrimary()).toBe(fixture.assetId);
+  expect(await fixture.projectPrimary()).toBe(fixture.assetId);
   await expect(projectRemove(page)).toBeVisible();
   await expect(projectRemove(page)).not.toHaveAttribute('aria-disabled', 'true');
   await expectDrafts(page);
@@ -424,10 +426,10 @@ test('I: native submission still works without JavaScript; tag Save stays local;
     await native.goto(`${baseURL}${fixture.url}?edit=1`);
     await native.locator('form.asset-primary-image-set-form button').click();
     await native.waitForURL(/notice=primary-image-set/);
-    expect(fixture.projectPrimary()).toBe(fixture.assetId);
+    expect(await fixture.projectPrimary()).toBe(fixture.assetId);
     await native.locator('form.asset-primary-image-remove-form button').click();
     await native.waitForURL(/notice=primary-image-removed/);
-    expect(fixture.projectPrimary()).toBeNull();
+    expect(await fixture.projectPrimary()).toBeNull();
   } finally {
     await context.close();
   }
@@ -469,7 +471,7 @@ test('keyboard: repeated Enter submits once, focus lands on the section heading,
   await page.keyboard.press('Enter');
   await page.keyboard.press('Enter');
   expect(primaryPosts(net)).toHaveLength(1);
-  expect(fixture.projectPrimary()).toBe(fixture.assetId);
+  expect(await fixture.projectPrimary()).toBe(fixture.assetId);
   await page.keyboard.press('Tab');
   await expect(projectRemove(page)).toBeFocused();
   await page.keyboard.press('Escape');

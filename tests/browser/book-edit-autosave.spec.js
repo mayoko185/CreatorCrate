@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -17,8 +17,8 @@ test('Edit Book persists committed title and cover changes while the dialog rema
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Original title' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'Ordered Page' });
+    const book = shelfOf(app).createBook({ title: 'Original title' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'Ordered Page' });
     const coverExpectations = [];
     const updateBookWithManagedPrimaryImage = app.locals.bookService.updateBookWithManagedPrimaryImage.bind(app.locals.bookService);
     app.locals.bookService.updateBookWithManagedPrimaryImage = (...args) => {
@@ -86,14 +86,14 @@ test('Edit Book persists committed title and cover changes while the dialog rema
     await title.fill('   ');
     await title.press('Tab');
     await expect(dialog.locator('#title-error')).toHaveText('Title is required.');
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Original title');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original title');
     await expect(dialog).toBeVisible();
 
     await title.fill('Older title');
     await title.press('Tab');
     await title.fill('  Immediate title  ');
     await title.press('Tab');
-    await expect.poll(() => app.locals.bookService.getBook(book.id).title).toBe('Immediate title');
+    await expect.poll(() => shelfOf(app).getBook(book.id).title).toBe('Immediate title');
     await expect(page.locator('.app-section-title')).toHaveText('Notes — Immediate title');
     await expect(dialog).toBeVisible();
     expect(posts[0].type).toContain('application/x-www-form-urlencoded');
@@ -117,7 +117,7 @@ test('Edit Book persists committed title and cover changes while the dialog rema
       insideDialog: Boolean(document.querySelector('#book-edit-dialog')?.contains(document.activeElement)),
       tagName: document.activeElement?.tagName,
     }))).toEqual({ connected: true, insideDialog: true, tagName: 'INPUT' });
-    await expect.poll(() => app.locals.bookService.getBook(book.id).title).toBe('Queued after uncertainty');
+    await expect.poll(() => shelfOf(app).getBook(book.id).title).toBe('Queued after uncertainty');
     await expect(page.locator('.app-section-title')).toHaveText('Notes — Queued after uncertainty');
     await expect(dialog).toHaveAttribute('open', '');
     expect(posts.filter(({ body }) => body.includes('title=Uncertain+committed+title'))).toHaveLength(1);
@@ -125,9 +125,9 @@ test('Edit Book persists committed title and cover changes while the dialog rema
 
     await title.fill('Uncommitted cover-time title');
     await cover.setInputFiles(red);
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)?.kind).toBe('managed_asset');
-    const firstSource = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Queued after uncertainty');
+    await expect.poll(() => shelfOf(app).coverOf(book.id)?.kind).toBe('managed_asset');
+    const firstSource = shelfOf(app).coverOf(book.id);
+    expect(shelfOf(app).getBook(book.id).title).toBe('Queued after uncertainty');
     await expect(title).toHaveValue('Uncommitted cover-time title');
     const firstCoverPost = posts.filter(({ type }) => type?.includes('multipart/form-data')).at(-1);
     expect(firstCoverPost.body).toMatch(/name="title"\r\n\r\nQueued after uncertainty\r\n/);
@@ -138,7 +138,7 @@ test('Edit Book persists committed title and cover changes while the dialog rema
     await expect(dialog).toBeVisible();
 
     await title.press('Tab');
-    await expect.poll(() => app.locals.bookService.getBook(book.id).title).toBe('Uncommitted cover-time title');
+    await expect.poll(() => shelfOf(app).getBook(book.id).title).toBe('Uncommitted cover-time title');
 
     await title.evaluate((element) => {
       element.value = '';
@@ -147,10 +147,10 @@ test('Edit Book persists committed title and cover changes while the dialog rema
     await cover.setInputFiles(blue);
     const confirmation = page.getByRole('dialog', { name: 'Replace cover image?' });
     await confirmation.getByRole('button', { name: 'Replace cover', exact: true }).click();
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)?.id).not.toBe(firstSource.id);
-    const blankDraftCoverSource = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    await expect.poll(() => shelfOf(app).coverOf(book.id)?.id).not.toBe(firstSource.id);
+    const blankDraftCoverSource = shelfOf(app).coverOf(book.id);
     const blankDraftVisibleCover = `/managed-assets/${blankDraftCoverSource.id}/preview`;
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Uncommitted cover-time title');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Uncommitted cover-time title');
     await expect(title).toHaveValue('');
     await expect(page.locator('[data-book-detail-live-region] .notes-book-cover-image')).toHaveAttribute('src', blankDraftVisibleCover);
     await expect(dialog.locator('[data-book-current-cover-presentation] .notes-book-cover-image')).toHaveAttribute('src', blankDraftVisibleCover);
@@ -162,19 +162,19 @@ test('Edit Book persists committed title and cover changes while the dialog rema
     await cover.setInputFiles(invalid);
     await confirmation.getByRole('button', { name: 'Replace cover', exact: true }).click();
     await expect(dialog.locator('.error-summary')).toContainText('A valid PNG, JPEG or WebP image, including bounded animated WebP');
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(blankDraftCoverSource);
+    expect(shelfOf(app).coverOf(book.id)).toEqual(blankDraftCoverSource);
     await expect(dialog).toBeVisible();
 
     await cover.setInputFiles(blue);
     await expect(confirmation).toBeVisible();
     await confirmation.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect.poll(() => db.prepare('SELECT count(*) AS n FROM managed_assets').get().n).toBe(2);
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(blankDraftCoverSource);
+    expect(shelfOf(app).coverOf(book.id)).toEqual(blankDraftCoverSource);
 
     await cover.setInputFiles(blue);
     await confirmation.getByRole('button', { name: 'Replace cover', exact: true }).click();
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)?.id).not.toBe(blankDraftCoverSource.id);
-    const secondSource = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    await expect.poll(() => shelfOf(app).coverOf(book.id)?.id).not.toBe(blankDraftCoverSource.id);
+    const secondSource = shelfOf(app).coverOf(book.id);
     const secondVisibleCover = `/managed-assets/${secondSource.id}/preview`;
     await expect(dialog.locator('[name="expectedCoverId"]')).toHaveValue(secondSource.id);
     await expect(page.locator('[data-book-detail-live-region] .notes-book-cover-image')).toHaveAttribute('src', secondVisibleCover);
@@ -184,13 +184,13 @@ test('Edit Book persists committed title and cover changes while the dialog rema
     responseLossDelay = 0;
     await cover.setInputFiles(yellow);
     await confirmation.getByRole('button', { name: 'Replace cover', exact: true }).click();
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)?.id).not.toBe(secondSource.id);
-    const uncertainCoverSource = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    await expect.poll(() => shelfOf(app).coverOf(book.id)?.id).not.toBe(secondSource.id);
+    const uncertainCoverSource = shelfOf(app).coverOf(book.id);
     await expect(dialog.locator('[name="expectedCoverId"]')).toHaveValue(uncertainCoverSource.id);
 
     await cover.setInputFiles(green);
     await confirmation.getByRole('button', { name: 'Replace cover', exact: true }).click();
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)?.id).not.toBe(uncertainCoverSource.id);
+    await expect.poll(() => shelfOf(app).coverOf(book.id)?.id).not.toBe(uncertainCoverSource.id);
     const multipart = posts.filter(({ type }) => type?.includes('multipart/form-data'));
     expect(multipart).toHaveLength(6);
     expect(coverExpectations.at(-1)).toEqual(uncertainCoverSource);
@@ -220,7 +220,7 @@ test('Edit Book retries acknowledged title and cover presentation with GET only'
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Original title' });
+    const book = shelfOf(app).createBook({ title: 'Original title' });
     const coverFile = {
       name: 'retry-cover.png',
       mimeType: 'image/png',
@@ -278,7 +278,7 @@ test('Edit Book retries acknowledged title and cover presentation with GET only'
     failNextGet = true;
     await cover.setInputFiles(coverFile);
     await expect(status).toContainText('The Book was saved, but its detail could not refresh.');
-    const acknowledgedCover = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    const acknowledgedCover = shelfOf(app).coverOf(book.id);
     await expect(dialog.locator('[name="expectedCoverId"]')).toHaveValue(acknowledgedCover.id);
     retry = dialog.getByRole('button', { name: 'Retry refresh', exact: true });
     await expect(retry).toBeVisible();
@@ -311,7 +311,7 @@ test('Edit Book reconciles a controlled stale cover before another replacement',
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Canonical title' });
+    const book = shelfOf(app).createBook({ title: 'Canonical title' });
     const coverExpectations = [];
     const updateBookWithManagedPrimaryImage = app.locals.bookService.updateBookWithManagedPrimaryImage.bind(app.locals.bookService);
     app.locals.bookService.updateBookWithManagedPrimaryImage = (...args) => {
@@ -340,8 +340,8 @@ test('Edit Book reconciles a controlled stale cover before another replacement',
     const confirmation = page.getByRole('dialog', { name: 'Replace cover image?' });
 
     await cover.setInputFiles(coverA);
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)?.kind).toBe('managed_asset');
-    const sourceA = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    await expect.poll(() => shelfOf(app).coverOf(book.id)?.kind).toBe('managed_asset');
+    const sourceA = shelfOf(app).coverOf(book.id);
     const visibleA = `/managed-assets/${sourceA.id}/preview`;
     await page.reload();
     await page.getByRole('link', { name: 'Edit book', exact: true }).click();
@@ -365,7 +365,7 @@ test('Edit Book reconciles a controlled stale cover before another replacement',
       },
     });
     expect(external.status()).toBe(200);
-    const sourceB = app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id);
+    const sourceB = shelfOf(app).coverOf(book.id);
     expect(sourceB.id).not.toBe(sourceA.id);
     const visibleB = `/managed-assets/${sourceB.id}/preview`;
     await expect(page.locator('[data-book-detail-live-region] .notes-book-cover-image')).toHaveAttribute('src', visibleA);
@@ -381,7 +381,7 @@ test('Edit Book reconciles a controlled stale cover before another replacement',
     await stalePost;
     expect((await reconciliationGet).status()).toBe(200);
 
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual(sourceB);
+    expect(shelfOf(app).coverOf(book.id)).toEqual(sourceB);
     await expect(title).toHaveValue('Local uncommitted title');
     await expect(cover).toHaveValue('');
     await expect(page.locator('[data-book-detail-live-region] .notes-book-cover-image')).toHaveAttribute('src', visibleB);
@@ -394,12 +394,12 @@ test('Edit Book reconciles a controlled stale cover before another replacement',
 
     await cover.setInputFiles(deliberateD);
     await confirmation.getByRole('button', { name: 'Replace cover', exact: true }).click();
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)?.id).not.toBe(sourceB.id);
+    await expect.poll(() => shelfOf(app).coverOf(book.id)?.id).not.toBe(sourceB.id);
     expect(coverExpectations.at(-1)).toEqual(sourceB);
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Canonical title');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Canonical title');
 
     await title.evaluate((element) => element.dispatchEvent(new Event('change', { bubbles: true })));
-    await expect.poll(() => app.locals.bookService.getBook(book.id).title).toBe('Local uncommitted title');
+    await expect.poll(() => shelfOf(app).getBook(book.id).title).toBe('Local uncommitted title');
   } finally {
     if (server) {
       server.closeAllConnections();

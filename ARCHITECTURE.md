@@ -44,6 +44,98 @@ committed as `682f4de8` and published to `origin/main`
 *Subsequent standing (MR-0A-CLOSE-01):* Stage 0A, described below, is formally
 accepted: ACCEPTED WITH ASSIGNED RECEIVERS
 ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-0a-close-01--formal-stage-0a-acceptance-and-documentation-closeout)).
+*Subsequent standing (MR-2-WP1; implemented, uncommitted, not accepted):* Core
+also answers the catalogue reads behind the Projects, Project Assets, Asset
+Library, Release Manage Assets and asset picker views
+([§6](#authoritative-catalogue-reads)). Web keeps the other business
+transactions and the reads they need. *(Since formally accepted, with
+MR-2-WP1-C1 and MR-2-WP1-MAN-01; uncommitted.)*
+*Subsequent standing (MR-2-WP2; implemented, uncommitted, not accepted):*
+Settings lists Backups without validating them, and a Backup is verified only
+on request ([§15](#native-backup-owner-connected-composition)). *(Since formally
+accepted; uncommitted.)*
+*Subsequent standing (MR-2-WP3; implemented, uncommitted, not accepted):* Core
+also decides and writes project archiving, tags and Project options
+([§6](#authoritative-catalogue-changes)). *(Since formally accepted, with
+MR-2-WP3-MAN-01; uncommitted.)*
+*Subsequent standing (MR-2-WP4; implemented, uncommitted, not accepted):* Core
+also reads the application's settings for each request and decides and writes
+their changes: saved page defaults, preferences, default asset categories, and
+the image rebuild a changed setting needs
+([§6](#application-settings-of-a-request)). *(Since formally accepted, with
+MR-2-WP4-MAN-01; uncommitted.)*
+*Subsequent standing (MR-2-WP5; implemented, uncommitted, not accepted):* Core
+also reads and changes the processing configuration: presets with their keyed
+creation and import, Watermark scale maps, the default Watermark and the
+Watermark catalogue ([§6](#processing-configuration)). What goes with a
+Watermark's file, and processing itself, stay in Node.
+*(Since formally accepted, with MR-2-WP5-MAN-01 and MR-2-WP5-C1; uncommitted.)*
+*Subsequent standing (MR-2-WP6A; accepted, uncommitted):* Core
+also reads the Books and Chapters of the Notes with what each Book holds, and
+decides and writes their changes: titles, deletion, the three orders, and the
+keyed creation of a Book without a cover and of a Chapter
+([§6](#books-chapters-and-their-contents)). Pages, a Book's preview settings,
+export and import, and a Book saved with an uploaded cover stay in Node.
+*Subsequent standing (MR-2-WP6B; accepted, uncommitted):* Core
+also reads and changes the Pages: saves with their revisions, restoring one,
+moves, every order, deletion with Undo, a project's related notes, and both
+keyed Page creations
+([§6](#pages-revisions-and-deletion-with-undo)). A Book's preview settings,
+export and import, and a Book saved with an uploaded cover stay in Node.
+*Subsequent standing (MR-2-WP6C; accepted, uncommitted):* Core
+also reads and changes what a Book previews, together with the Book Defaults
+form; selects and clears a Book's cover where the database alone decides it;
+reads the Books of an export; and imports an archive that needs no file
+([§6](#previews-covers-and-whole-books)). What reads or stores the file of a
+cover stays in Node.
+
+*Subsequent standing (MR-2-WP7; accepted, uncommitted):* Core
+also reads and changes Releases, their assets, signatures and Social
+Preparation, reads what the Dashboard and the Calendar show of them, and itself
+verifies the capability a Posting Helper presents
+([§6](#releases-signatures-and-social-preparation)). Node keeps the HTTP
+transport of the helper, the delivery of media files, and the notifications.
+
+*Subsequent standing (MR-2-WP8; implemented, uncommitted, not accepted):* Core
+also keeps the preferences of release notifications and decides which notice is
+due, who may send it, whether it still should be sent, and what becomes of it
+([§6](#release-notifications)). Node keeps what reaches the network: the
+transports with their addresses and credentials, the order of sending and the
+timer. *(Since formally accepted, with MR-2-WP8-MAN-01; uncommitted.)*
+
+*Subsequent standing (MR-2-WP8 accepted, uncommitted; MR-2-WP9 implemented,
+uncommitted, not accepted):* Core also keeps the application's log: it checks,
+redacts and stores each record, keeps the retention, clears the log and makes
+the exported file ([§8](#application-logging)). It answers for `/health` whether
+the database does. No route reads or writes the database itself. *(Since formally
+accepted, with MR-2-WP9-MAN-01 and MR-2-WP9-C1; uncommitted.)*
+
+*Subsequent standing (MR-2-WP10-C1; implemented, uncommitted, not accepted):*
+Core also answers the remaining lookups of projects and assets behind the pages,
+and reads, selects and clears a project's primary image where the database alone
+decides it ([§6](#authoritative-catalogue-reads)). What Node still reads or
+writes itself belongs to work with files, or to the category lifecycle. *(Since
+formally accepted, with MR-2-WP10-C2 and MR-2-WP10-C1-MAN-01; uncommitted.)*
+
+*Subsequent standing (MR-2-WP10; reconciled, uncommitted, not yet accepted, nor is
+cumulative Stage 2):* the final audit finds no database work of Stage 2 left in Node.
+No route holds SQL. The 37 files that still do serve the scan (Stage 3), project,
+asset, category and cover files (Stage 4) and processing and generated images
+(Stage 5); `src/db.js` goes with the last of them (Stage 6)
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-2-wp10--final-cumulative-stage-2-reconciliation)).
+
+*Current standing (recorded by MR-2-CLOSE-01; supersedes the unaccepted standing of the
+preceding paragraph):* after the final independent cumulative review MR-2-CUM-R1 (PASS
+WITH ASSIGNED RECEIVERS), the user formally accepted the final MR-2-WP10, with the
+evidence cleanup MR-2-CLEAN-01, and the complete cumulative Stage 2 (MR-D02, MR-D07,
+MR-D13, MS-WP4-D03-R4), each ACCEPTED WITH ASSIGNED RECEIVERS
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-2-close-01--formal-stage-2-acceptance-and-documentation-closeout)).
+This is development acceptance only: neither production activation nor cumulative L1 or
+full NAA-A01 acceptance. The name of the deployment's timezone still comes from Web
+(MS-WP4-D03-R4 with `tzdata`, Stage 6), and every other receiver stays open. The
+development checkpoint is prepared and uncommitted; it awaits the read-only pre-commit
+verification MR-2-CLOSE-01-R1 and then separately authorized commit and push operations.
+Stage 3 has not started and needs its own assignment.
 
 **Composition (MR-0A-Q1).** Every operational start runs through Core. Docker runs
 `creatorcrate-native-worker --serve` directly. On Linux, `pnpm start` and
@@ -2351,14 +2443,13 @@ key in the options object can never shadow it:
   any later permitted rebuild keeps the same process-local job registry (the
   per-project exclusion is current transitional behavior, §11
   Serialization);
-- the **application logger and its active `application-log-repository`**. The
-  logger retains one process-local identity; an auth-only rebuild reuses the
-  repository already bound to the unchanged database, while a database
-  replacement constructs a new repository and rebinds the logger only for that
-  candidate. This preserves per-repository daily prune eligibility across
-  same-database rebuilds without sending retained workers to a closed/restored
-  database. The logger owns redaction and persistence policy, and sink failures
-  remain non-fatal;
+- the **application logger and its binding to a database generation**. The
+  logger retains one process-local identity; an auth-only rebuild keeps the
+  binding of the unchanged database, while a database replacement binds the
+  logger to the generation of the new one, and a candidate that fails gives the
+  earlier binding back. This preserves the daily retention of each database
+  across same-database rebuilds, and no retained worker can record in a
+  database that has been replaced. Failures to record remain non-fatal;
 - the `onDatabaseReplaced` hook and the native security transitions, so a
   Restore or an authentication change triggered by a request always adopts
   back into the same context that served it.
@@ -2458,10 +2549,9 @@ direction the codebase leans, not a wall. Two exceptions are real and
 widespread, and a design that assumes they do not exist will be wrong:
 
 - **Routers do receive repository instances by injection.** `createApp`
-  passes `assetRepository` into the notes and processing routers and
+  passes `assetRepository` into the processing router and
   `appMetaRepository` into the settings router, and those routers call
-  repository methods directly (`notes.js` drives the asset/project pickers
-  through `assetRepository` and `projectService.repository`; `processing.js`
+  repository methods directly (`processing.js`
   resolves scopes through `assetRepository`). The enforced test permits this
   because nothing is imported.
 - **Routers do receive the raw `better-sqlite3` handle.** `createApp` threads
@@ -2472,14 +2562,16 @@ widespread, and a design that assumes they do not exist will be wrong:
   requires the context's refusal standing to be clear), and
   [`settings.js`](src/routes/settings.js) and the shared
   [`page-defaults.js`](src/routes/page-defaults.js) handler wrap a batch of
-  service calls in `db.transaction(...)` (see §8).
+  service calls in `db.transaction(...)` (see §8). *Since MR-2-WP4:* the last
+  two no longer do; Core writes both saves. *Since MR-2-WP9:* neither does the
+  first. Core answers the probe, the health router receives no handle, and no
+  route module prepares a statement or opens a transaction.
 
-The convention is still that new query logic belongs in a repository behind a
-service, and that a router reaching for `db` should be the exception it is
-today — a liveness ping or an atomic wrapper around existing service calls,
-not new SQL. But a contributor should design against the boundary as it is:
-only the import rule is verified, and "routers never see `db`" is not true of
-this codebase.
+The convention is that no router reaches for `db`: a read or a change of the
+catalogue is asked of Core, and what Node still queries belongs in a repository
+behind a service. But a contributor should design against the boundary as it
+is: only the import rule is verified, and some routers still receive the handle
+to forward it.
 
 **Conventions** (consistently followed, not test-enforced):
 
@@ -2516,6 +2608,354 @@ maps the type to an HTTP status. Two consequences worth preserving:
   **Absolute host paths are never leaked to a client**, and the storage and
   service layers are written to preserve that.
 
+### Authoritative catalogue reads
+
+*(MR-2-WP1, and MR-2-WP3 for tags and Project options; accepted,
+uncommitted. Lookups by id, a project's categories and its primary image:
+MR-2-WP10-C1, implemented, not accepted; since
+accepted, uncommitted.)* Core reads the catalogue; Web presents
+it. There is no Node query to fall back to.
+
+- **Client.** [`catalogue-client.js`](src/native/catalogue-client.js) is the one
+  way in: `createApp` builds it over the native connection and injects it as
+  `catalogueReads` into the query, release and project services and, as
+  `assetReads` and `assetPicker`, into the notes router. Every method is asynchronous and
+  answers one whole business question from one database snapshot.
+- **Routes.** Handlers that await a read are wrapped in
+  [`asyncRoute`](src/routes/async-route.js), because Express 4 does not forward
+  a rejected handler to the error middleware. A redirect that names an asset
+  page is itself a read, so it is built outside the `try` of the scan or
+  category change it follows: its failure is never told as theirs.
+- **Authorization.** Each read is a typed `Read` action bound to the web request
+  that needs it and, where it has one, to its project or release.
+- **Size.** Results larger than one protocol frame arrive as pages of one
+  retained snapshot. Web turns each page into rows before it asks for the next,
+  so it never holds the raw result. At most four such reads run at once and 32
+  wait, leaving the other places to small and Backup reads.
+- **Failure.** A result over 32 MiB is refused whole with HTTP 422 and a message
+  that asks for narrower filters. An ordinary page can reach that limit, since
+  it carries the slideshow of everything that matches. An unavailable reader is
+  HTTP 503. A refusal of the request's own authority is not a catalogue failure
+  and passes unchanged.
+- **Lookups.** A route asks `projectService.find` whether a project exists and
+  what it is, and `named` for many projects or assets by id. A lookup only
+  frames the answer: whatever acts on the project decides again for itself. It
+  stands outside the `try` of the action it precedes, so its failure is never
+  told as the action's. `projectService.findById` reads Node's own connection
+  in the caller's turn. It is for the scan and for checking a deletion against
+  the row in the same turn, and for nothing else.
+- **Shape.** View All builds its slideshow from its own rows. Anything told once
+  for a project is not repeated in its rows. Sorting is presentation only: the
+  completeness of a category never depends on it.
+- **Not here.** Reads made by Scan, physical asset, directory and project
+  actions, processing, settings and Release scheduling still use the Node
+  repositories, inside the operations they belong to.
+
+### Authoritative catalogue changes
+
+*(MR-2-WP3, and MR-2-WP4 for settings, saved page defaults and default asset
+categories; accepted, uncommitted. The processing configuration: MR-2-WP5,
+accepted, uncommitted. Books and Chapters: MR-2-WP6A, Pages: MR-2-WP6B, and
+previews, covers and whole Books: MR-2-WP6C, all accepted, uncommitted. Releases,
+signatures and Social Preparation: MR-2-WP7, accepted, uncommitted. The preferences
+of release notifications: MR-2-WP8, accepted, uncommitted. Clearing the application's
+log: MR-2-WP9, accepted, uncommitted. A project's primary image: MR-2-WP10-C1,
+implemented, not accepted; since accepted, uncommitted.)* Core decides and writes
+the changes of the catalogue that concern the database alone: archiving a
+project, tags and their assignments, the Project option catalogues, settings and
+preferences, saved page defaults, default asset categories, the
+[processing configuration](#processing-configuration), the
+[Books and Chapters](#books-chapters-and-their-contents), the
+[Pages](#pages-revisions-and-deletion-with-undo), and the
+[previews, covers and imports](#previews-covers-and-whole-books) of Books. There
+is no Node writer to fall back to.
+
+- **Client.** [`catalogue-changes.js`](src/native/catalogue-changes.js) is the
+  one way in. `createApp` injects it into the project, tag, project tag, asset
+  tag and option services, which only word Core's refusals and record the
+  activity of a confirmed change.
+- **One transaction.** Whatever a change depends on is read in the transaction
+  that writes it: that the project is not archived, that a name is free, that an
+  asset's tags are still the ones reviewed, which projects and saved defaults
+  use an option. A route never decides from an earlier read.
+- **Outcome.** A refusal has a stable code. Every other failure says what it
+  establishes: that nothing was changed, or that the outcome is unknown. A lost
+  answer is never told as a failure, and nothing is asked again automatically.
+- **Routes.** The answer to a committed change is built outside the `try` of the
+  change and needs no further read, so nothing can turn it into a failure.
+- **Archiving** changes the record alone. The project's folder is never looked
+  at, so it works while project storage is unavailable.
+- **A project's primary image** refers to one of its own assets and to no other
+  file, so choosing or clearing one stores and deletes none. Core selects an
+  asset that is recorded as an image, and clears only the one the requester
+  expected. Whether a Krita document can be one is told by its file alone, so
+  Core refuses to decide it and
+  [`project-primary-image-service.js`](src/services/project-primary-image-service.js)
+  probes and selects it. A scan chooses one inside its own transaction.
+- **Not here.** Creating and updating a project writes its folder, record and
+  tags as one operation of `project-service.js`. Its tag statements
+  (`tag-repository.js`) and its check of status and type
+  (`project-option-catalogue-reader.js`) stay in that transaction.
+
+Tests reach the same reads through a real Core worker over a copy of their
+database ([`catalogue-core.js`](tests/helpers/catalogue-core.js)).
+
+### Application settings of a request
+
+*(MR-2-WP4; accepted, uncommitted.)* Core reads the settings; Web presents
+them.
+
+- **One snapshot.** Once authentication has admitted a request, `createApp` has
+  Core read the settings, the default asset categories and, under
+  `/projects/:id`, that project's own page defaults and asset browser
+  preference. [`request-settings.js`](src/native/request-settings.js) carries
+  that snapshot in the request's async context, so the settings services read it
+  synchronously and a page agrees with itself. Health and media routes are
+  mounted before it and need no settings.
+- **After a change** the snapshot is read again. If that fails, the request can
+  read no settings any more: the earlier ones are never shown as the current
+  ones, and the change is not told as failed.
+- **Failure.** A request whose settings cannot be read is answered like any
+  other failed catalogue read (HTTP 503).
+- **Without a request** there is no snapshot. Work that needs a setting then, or
+  inside a transaction of its own, reads it through a service composed over
+  `appMetaRepository` in `createApp`: image generation and the rebuild worker,
+  Scan, project creation, and a redeemed social preparation capability.
+
+**Saved page defaults and stale saves.** The four pages whose defaults are
+Global only (`projects`, `assetViewer`, `releases`, `calendar`) state the
+generation a save or reset was prepared from, and Core refuses one that another
+write overtook. Project Assets defaults are intentionally unfenced: a save of
+them carries no generation and writes every option of the scope in use, and the
+last one wins. An older tab can therefore save over newer values without being
+told.
+
+### Processing configuration
+
+*(MR-2-WP5; accepted, uncommitted.)* Core holds the rules, the records and
+the changes of processing presets, Watermark scale maps, the default Watermark
+and the Watermark catalogue. Node plans and executes processing with what it
+reads of them.
+
+- **Rules.** `native/creatorcrate-native/src/presets.rs` checks and completes a
+  preset's settings as `normalizeConversionOptions`,
+  `normalizePromptEditOptions` and `normalizeWatermarkOptions` normalize the same
+  options for execution. The two must agree: a change of an option's rule is
+  made in both, and the corpus test of `presets/tests.rs` compares them.
+- **System presets** and the reference scale map are established by Core's
+  database initializer, once for each version of them. Web neither makes nor
+  repairs them. After that they are the user's to rename, change or delete.
+- **Web.** [`processing-preset-service.js`](src/services/processing-preset-service.js),
+  [`watermark-scale-map-service.js`](src/services/watermark-scale-map-service.js) and
+  [`watermark-default-service.js`](src/services/watermark-default-service.js) are
+  asynchronous and word Core's refusals. A preset's settings are read after a
+  change; if they cannot be, the change is still told as made.
+- **The scale map of an operation** is read for the request that plans it and
+  travels in the plan's options, so an accepted operation runs with the map its
+  plan was made with. A queued job has no request to read it under.
+- **Watermarks.** The catalogue and a Watermark's name are Core's. The record
+  that goes with a file (scan, thumbnail, Preview, plan, execution, stored
+  images) is still read and written by
+  [`watermark-repository.js`](src/data/watermark-repository.js). A chosen default is
+  offered only while Node finds its file to be a PNG.
+
+### Books, Chapters and their contents
+
+*(MR-2-WP6A; accepted, uncommitted.)* Core reads the shelf, a Book, a
+Chapter and everything a Book holds, and decides and writes every change of
+them that concerns the database alone
+(`native/creatorcrate-native/src/persistence/books.rs`).
+
+- **Web.** [`book-service.js`](src/services/book-service.js) and
+  [`chapter-service.js`](src/services/chapter-service.js) are asynchronous.
+  They word Core's refusals and record the activity of a confirmed change.
+- **One snapshot.** `getBookContents` gives a Book, its Chapters, its Pages and
+  their order together, so Book Detail, its navigator and the hierarchy its
+  order dialog submits agree. Pages come without their texts; the previews ask
+  for the texts of the Pages they show, and a Page gone since is left out.
+- **Three orders.** The shelf, a Book's Chapters among themselves, and its
+  contents (Chapters and direct Pages, mixed) are ordered apart. An order must
+  name everything it orders, once each, as it is in the transaction that writes
+  it. A deletion closes the gaps.
+- **Deletion.** A Book is deleted only while it holds no Chapter and no Page,
+  and a Chapter only without Pages. Either refusal is HTTP 409.
+- **Damage** is told, never repaired: contents that name something missing or
+  foreign, and a Chapter or Page the contents do not list, fail the page.
+- **Not here.** A Book saved together with an uploaded cover stays one compound
+  operation of `book-primary-image-service.js`, which no other process may
+  split; only it still creates and retitles Books in Node, over
+  [`book-repository.js`](src/data/book-repository.js). The whole-hierarchy save,
+  which moves Pages, is described with them below.
+
+### Pages, revisions and deletion with Undo
+
+*(MR-2-WP6B; accepted, uncommitted.)* Core reads the Pages and decides and
+writes every change of them that concerns the database alone
+(`native/creatorcrate-native/src/persistence/notes.rs` and `notes/undo.rs`).
+The contracts of [§8](#page-deletion-recovery) and of the
+[keyed creations](#notes-creation-integration-id-04) are unchanged.
+
+- **Web.** [`note-service.js`](src/services/note-service.js) is asynchronous. It
+  holds no database handle: it asks, words Core's refusals, and records the
+  activity of a confirmed change.
+- **Reading.** `catalogue_notes` gives a Page with its connections, lists of
+  Pages, a Book's hierarchy, a project's related notes, revisions, and the
+  requester's own deletions, each from one snapshot. Texts are sent only where
+  they are shown. A revision list is ids and times; one revision is read whole,
+  with which of its projects and assets are gone.
+- **Saving.** A save that changes something keeps the Page as it was as a
+  revision and prunes to the retention setting, in one transaction. A save that
+  changes nothing writes nothing, not even `updated_at`. Texts stay in SQLite:
+  Core compares, copies and prunes them there, without loading them.
+- **Orders.** An order names everything it orders, once each, or is refused. The
+  whole-hierarchy save and the related-notes order also name the order they were
+  made from, and are refused as stale when it changed.
+- **Deletion with Undo.** The recovery snapshot is made, kept and read back in
+  Core alone. It is measured first; memory for SQLite's own copies (six times
+  its size) is reserved from the ordinary structures allowance before the
+  transaction that writes it. A snapshot that could never fit, about 63 MB of
+  text and history, refuses the deletion with `UNDO_SNAPSHOT_TOO_LARGE` (HTTP
+  422) and leaves the Page as it is. One that only has to wait for other work
+  waits.
+- **Owner.** A deletion or an Undo names its owner, and Core refuses any but the
+  one it derives from the request itself.
+- **Reads never write.** Expired snapshots are filtered out of a read and
+  removed by the next change of any Page.
+
+### Previews, covers and whole Books
+
+*(MR-2-WP6C; accepted, uncommitted.)* Core reads and writes what a Book
+previews, its cover as far as no file decides it, and whole Books
+(`native/creatorcrate-native/src/persistence/previews.rs`, `covers.rs` and
+`transfer.rs`).
+
+- **Book Defaults.** The navigation every Book shows and the Pages one Book
+  previews are one form and one change. Core checks both before it writes
+  either; a Page of another Book, or any failure, leaves both as they were. A
+  Book without settings is told the defaults, and none are stored by reading.
+- **Covers.** Core tells what covers Books have, and selects an asset that is
+  recorded as an image, only from the cover the requester expected where that is
+  told. Clearing compares the exact source, of either kind, and deletes nothing
+  of a managed image.
+- **What needs a file stays in Node.** A Krita document is a cover only if its
+  file holds a merged image, so Core refuses to decide it and
+  [`book-primary-image-service.js`](src/services/book-primary-image-service.js)
+  probes and selects it. A managed image is stored with its Book in one compound
+  operation, which is never divided.
+- **Export.** [`book-export-service.js`](src/services/book-export-service.js) has
+  Core read the selected Books whole, one snapshot, prepares their covers
+  outside any transaction, has Core read them whole again, and refuses the export
+  with HTTP 409 (`EXPORT_CHANGED`) unless both are the same. The read needs no
+  CSRF evidence of its own; the form that asks for an export does. Books too
+  large for a manifest are refused with HTTP 422 (`EXPORT_LIMIT_EXCEEDED`), and
+  those too large for one snapshot with HTTP 422 (`read_snapshot_too_large`).
+- **Import** is by one writer for the archive as a whole. Core imports it when no
+  Book needs a file: none has a cover, or each links an asset that is recorded as
+  an image. As soon as one needs a file prepared, probed or replaced by the
+  archive's own copy, Node imports all of it, in the transaction that attaches
+  those files and can take them back.
+- **An import by Core** creates every Book or none. It keeps the submitted plan
+  as the one text that was delivered and walks it there, finds a free title
+  without holding the shelf's, keeps every revision whatever the retention
+  setting, and reserves what it holds from the ordinary structures allowance
+  first. It answers with the ids it made and one bit for each association, from
+  which [`book-import-database-service.js`](src/services/book-import-database-service.js)
+  makes the same report as before.
+
+### Releases, signatures and Social Preparation
+
+*(MR-2-WP7; accepted, uncommitted.)* Core reads and changes Releases and
+everything of them that the database alone decides
+(`native/creatorcrate-native/src/persistence/releases.rs`,
+`releases/browse.rs`, `signatures.rs` and `social_prep.rs`).
+
+- **Reads.** `catalogue_releases` answers the list, a Release, the Releases of a
+  project, the ones assets may be added to, the Calendar and the Dashboard, each
+  in one paged snapshot. A range of the Calendar is told whole or, beyond the
+  32 MiB of a snapshot, refused; it is never cut.
+- **Changes** are operations of the one catalogue change. The assets of a
+  Release are checked and replaced in one transaction. The Dashboard's schedule
+  and the Release link are compared with what the requester was shown, in the
+  transaction that writes them.
+- **Publication** sets the date, prepares the rows of the chosen platforms and
+  changes the project's status in one transaction. Whatever fails leaves all of
+  them as they were.
+- **Notifications.** A change that ends a Release's notices, or archives its
+  project, cancels what is unsent in its own transaction
+  ([below](#release-notifications)). Web is not told and tells no one.
+- **Signatures** are one document of the settings. Core checks the whole of it
+  on every read and change, and neither shows nor overwrites an invalid one. One
+  is added with or without a creation key.
+- **What a Posting Helper may do.** A helper has no session and no CSRF
+  evidence. Core derives the digest of the intent or the bearer token it
+  presents, and only the session with that digest decides what it is told. The
+  Release is always that session's; no identifier of the request is trusted.
+  This authority is a purpose and a principal of its own, which admits the
+  helper's two actions and nothing else, and no session of an operator admits
+  those.
+- **Redemption and reissue** meet on the database's writer lock. Whichever
+  commits first has the session; the other is refused.
+- **Media.** Core tells whether an asset is in the prepared snapshot and what its
+  record is now. Node then opens and checks the file, and streams it.
+
+### Release notifications
+
+*(MR-2-WP8; accepted, uncommitted.)* Core decides everything about a notice
+but its sending
+(`native/creatorcrate-native/src/persistence/notifications.rs` with
+`settings.rs` and `schedule.rs`; the operations in `src/notifications.rs`).
+Web keeps the network
+([`release-notification-runtime.js`](src/services/release-notification-runtime.js),
+its lanes, its scheduler and `release-notification-transports/`).
+
+- **Two ways in.** What an operator does passes the one admission path: the
+  Settings page is a read of `catalogue_settings`, and saving it or recording a
+  test is an operation of `catalogue_change`, a `Write` with its request's CSRF
+  evidence. What the scheduler does has no request behind it and therefore a
+  class of its own: the request types `notification_read`,
+  `notification_submit` and `notification_proceed`. None of them is an `Action`;
+  `Action::purpose()` names every action, so a new one cannot get a purpose by
+  default. A request without an authority never becomes one of the class, and
+  one of the class that carries an authority is refused. Web's client of it
+  ([`notification-client.js`](src/native/notification-client.js)) is given to
+  the runtime alone and to no route.
+- **Nine operations** are all the class can ask: the configuration (with the
+  payload of a claim), settling the destinations, making the notices that would
+  expire, making those of one page of Releases, claiming for one channel,
+  checking a claim just before it is sent, giving one back, completing one, and
+  recording a channel's latest result. None names a statement, a setting, a
+  Release or a text. The class exists until the sending itself moves to Core
+  (Stage 6).
+- **Generation.** Each operation names the database generation it was learned
+  from, and is refused in another. After a Restore nothing claimed before can
+  settle anything, even where the restored database holds the same delivery and
+  the same claim.
+- **Nothing waits for the network.** An operation is one short gated job, and is
+  over before anything is sent: no transaction, snapshot or worker is held
+  meanwhile. A claim lasts five minutes; what a crash leaves is claimed again
+  after that.
+- **Destinations** are known to Core as digests made by the transports.
+  Addresses, credentials, a provider's answers and the text of a transport's
+  error never leave Web.
+- **Size.** Settings, results, titles and payloads are measured and reserved from
+  the ordinary structures before they are read. A payload too long for a frame
+  is read by its claim in pages. One that could not be read whole, beyond the
+  32 MiB of a snapshot, is neither cut nor dropped nor claimed: it stays, and is
+  counted and logged. Notices that no longer apply are cancelled in batches of 64.
+- **Time.** The zone is the one the environment of Web resolves to, told with
+  each request that needs it (MR-2-Q5, Option C). Core alone decides what a
+  local time in it means. `restore/transform.rs` uses the same module, so a
+  Restore and the running application cannot come to disagree.
+- **Maintenance.** Before a database is replaced the runtime admits nothing more
+  and waits for everything under way, requests to Core and claims being given
+  back included. The synchronous `beginReplacement()` cannot wait and refuses
+  instead.
+- **Shutdown** has the one retirement deadline of everything else. Core admits no
+  new job once it begins, so what becomes of a send that is still under way then
+  cannot be recorded. Its claim ends with its lease and the notice may be sent a
+  second time. Claims nothing was sent for are given back by the next start,
+  without the loss of an attempt.
+
 ### The release-first Dashboard
 
 `GET /` is a read-only composition across these layers. Its regions are five
@@ -2524,12 +2964,13 @@ a two-week calendar strip with open-day quick picks, Needs a release date,
 Scheduled releases (Overdue, Today, Next 7 days, Later), Recently published, and
 a Projects table with status filters.
 
-- **Repositories** own dedicated Dashboard projections in
-  [`release-repository.js`](src/data/release-repository.js) and
-  [`asset-repository.js`](src/data/asset-repository.js): aggregate schedule
+- **Release projections** come from
+  one [catalogue read](#authoritative-catalogue-reads) of Core: aggregate schedule
   totals, the dated/undated/recently-published row lists, per-day strip counts,
-  open days, missing-asset counts, and batched per-project asset and release
-  summaries.
+  open days and batched per-project release summaries. **Project and asset
+  projections** (the Projects table, missing-asset counts, batched per-project
+  asset summaries) are one [catalogue read](#authoritative-catalogue-reads) of
+  Core.
 - **`workflowQueryService.getDashboardData()`** composes them for one `today`.
   It is the only Dashboard read source; the router never queries directly.
 - **[`dashboard-render.js`](src/routes/dashboard-render.js)** turns that model
@@ -2896,13 +3337,17 @@ project primary images,
 per-project and global page defaults, independently persisted per-project/page
 active-default scopes, sessions, and a generic `app_meta` key/value table.
 
-`app_meta` deserves a note: it is the **application-scoped settings store**,
-accessed exclusively through
-[`app-meta-repository.js`](src/data/app-meta-repository.js) and wrapped by
-narrow settings services (preview category, NSFW filter, Open-locally root,
-page defaults, default watermark, automatic-scan timing).
-Adding a new global setting means adding a key and a small service, not a
-migration.
+`app_meta` deserves a note: it is the **application-scoped settings store**.
+Web reads most of it with the request
+([§6](#application-settings-of-a-request)) through narrow settings services
+(clock format, image policy, note revisions, preview category, NSFW filter,
+Open-locally root, page defaults), and Core checks and writes their changes
+(`persistence/settings.rs`, `persistence/defaults.rs`). Settings of the domains
+that have not moved yet are read and written through
+[`app-meta-repository.js`](src/data/app-meta-repository.js): automatic-scan
+timing, release signatures and notifications, social preparation.
+Adding a new global setting means adding a key and its rule in Core and a small
+service that reads it, not a migration.
 
 Project Assets Global defaults are shared through `app_meta`, while Project-only
 values are stored independently in `project_page_defaults`. The active
@@ -2912,8 +3357,8 @@ active scope. Project-only rows may therefore remain dormant while Global is
 active. When Project is active, each missing or invalid Project field falls back
 to its Global value without materializing a Project row.
 
-The Project Assets Defaults POST writes submitted options and the selected active
-scope in one transaction, then resolves the live-refresh destination using that
+The Project Assets Defaults POST has Core write submitted options and the selected
+active scope in one transaction, then resolves the live-refresh destination using that
 persisted scope. Scope toggles use the existing serialized autosave queue and live
 region engine, keeping the dialog open. Reloaded dialogs read persisted scope;
 query parameters do not select a defaults scope. Global saves preserve every
@@ -2923,22 +3368,20 @@ project's stored Project-only values.
 `asset_category_defaults` are templates: project creation copies the enabled
 rows into independent project-owned categories. Editing or deleting a global
 default does not change those copies, their files, assets or release selections.
-`assetCategoryService.deleteDefault()` deletes only that default; it does not
+`assetCategoryDefaultService.deleteDefault()` deletes only that default; it does not
 rewrite saved Browser Default or Preview Category values. Those settings retain
 their stored slug and render as unavailable when it no longer names an enabled
 default. Browser Default then resolves to All Categories for inheriting projects;
 Preview Category retains its unavailable value for display.
 
 Category Details saves from Settings always carry `reviewedDisplayName` and
-`reviewedDirectorySlug`. `assetCategoryService.editDefault(id, { displayName,
-directorySlug, expected })` delegates to
-[`asset-category-repository.js`](src/data/asset-category-repository.js)'s
-`updateDefaultNameSlugIfUnchanged()`: one conditional `UPDATE ... RETURNING`
-compares both saved strings with binary collation. A changed row yields `409`
-without writing; a missing row yields `404`, and missing/malformed review fields
-are refused with `400`. Internal service callers omitting `expected` retain the
-unconditional contract. The client-side ownership of drafts and responses is
-covered in Settings category defaults in §16.
+`reviewedDirectorySlug`. `assetCategoryDefaultService.editDefault(id, { displayName,
+directorySlug, expected })` has Core compare both saved strings, byte for byte, in
+the transaction that writes (`persistence/default_categories.rs`). A changed row
+yields `409` without writing; a missing row yields `404`, and missing/malformed
+review fields are refused with `400`. There is no edit without `expected`. The
+client-side ownership of drafts and responses is covered in Settings category
+defaults in §16.
 
 **Configurable Project options.** Projects retain `status` and `project_type`
 as literal strings. Their configurable metadata lives in separate versioned
@@ -2999,7 +3442,7 @@ Note history stores old-state snapshots in `note_revisions`; each changed
 and asset ID sets before replacing the current Note, then prunes that Note's
 history in the same transaction. Unchanged saves neither snapshot nor prune.
 The retention limit comes from the `notes.revision_retention_count` `app_meta`
-setting (default 10) through the Note revision settings service. Restore runs in
+setting (default 10), read in that transaction. Restore runs in
 an outer SQLite `IMMEDIATE` transaction: it materializes the Note-scoped source
 revision, verifies every historical association still exists, and invokes the
 same save seam exactly once. Missing targets, malformed history, replacement
@@ -3010,6 +3453,20 @@ The Notes router exposes Note-scoped historical GET and restore POST routes,
 projects only revision summaries into current detail, reuses the shared sanitized
 Markdown and confirmation paths, and delegates restoration semantics entirely to
 the Note service.
+
+*Since MR-2-WP6B (accepted, uncommitted):* these rules are Core's. The save,
+the snapshot, the pruning and the restoration are one transaction of
+`persistence/notes.rs`, and the summaries leave Core as summaries
+([§6](#pages-revisions-and-deletion-with-undo)). An unchanged save no longer
+touches `updated_at`.
+
+*Since MR-2-WP6B (accepted, uncommitted):* Core reads the hierarchy, checks its
+integrity, compares `expected`, checks that `target` is complete, plans and
+writes, all in one transaction (`persistence/notes.rs`). Of what the next two
+paragraphs name in Node, only `parseBookHierarchyPayload()`, the errors and their
+codes remain; `buildCurrentBookHierarchy()`, `planBookHierarchy()` and the
+repositories are gone. The rules, refusals and the single
+`book.hierarchy.reordered` record are as described.
 
 Book aggregate hierarchy validation is a read-only contract in
 [`book-hierarchy.js`](src/services/book-hierarchy.js), not a mutation endpoint.
@@ -3099,7 +3556,8 @@ not resurrect it.
 
 Book detail is the preview consumer. `renderBookDetail()` reads these settings
 through the Book-scoped service and resolves them against the same authoritative
-`listBookContents()` hierarchy already used by its navigator and Defaults dialog.
+`getBookContents()` snapshot already used by its navigator and order dialog. The
+texts of the Pages chosen are then read by id.
 The hierarchy is flattened in Book order, including direct and Chapter-contained
 Pages. Random mode samples eligible Pages without replacement on each request and
 restores Book order for presentation; Selected mode filters stored IDs through
@@ -3129,25 +3587,16 @@ when several must succeed together. Repository methods normally avoid opening
 nested transactions, so the caller's transaction can roll the whole unit back
 — `projectService.create` relies on exactly this.
 
-`book-page-preview-settings-repository.replace()` is an intentional exception:
-it owns the atomic replacement of its settings row and complete membership set.
-When Book Defaults calls it inside the outer Defaults transaction,
-better-sqlite3 nests that transaction as a savepoint. The inner replacement is
-therefore savepoint-safe, and any failure still propagates to roll back the
-combined Defaults operation across `app_meta` and both preview tables.
+Book Defaults, which write `app_meta` and both preview tables, are one change of
+Core ([§6](#previews-covers-and-whole-books); since MR-2-WP6C).
 
-That caller is normally a service, and for anything with domain rules it
-should be. It is not always one, though: the page-defaults save paths open
-their transaction in the route layer. The shared
-[`page-defaults.js`](src/routes/page-defaults.js) handler wraps its
-`pageDefaultsService.saveDefault` loop in `db.transaction(save)()` (falling
-back to a plain call when the injected `db` has no `transaction`, which is
-what lets rootless and faked builds reuse the handler), and the Settings
-defaults POST in [`settings.js`](src/routes/settings.js) does the same across
-every page section. Both wrap *existing* service calls to make a multi-row
-save atomic; neither introduces SQL of its own. Treat that as the shape a
-route-level transaction is allowed to take (see §6), not as licence for a
-route to own domain logic.
+No route opens a transaction (since MR-2-WP4): the
+shared [`page-defaults.js`](src/routes/page-defaults.js) handler and the Settings
+defaults POST in [`settings.js`](src/routes/settings.js) submit one change, which
+Core checks and writes whole. The Settings save covers every page section, the
+display, image and note settings, and the image rebuild the new policy needs
+(`images.project_rebuild.v1`), so a changed policy is never stored without it.
+Making the images stays the worker's, outside any transaction.
 
 ### Page deletion recovery
 
@@ -3156,8 +3605,8 @@ kept as a soft delete. What makes Undo possible is a durable recovery snapshot,
 for one Page at a time and for a short window. There is no trash and no way to
 browse older deletions. Migration
 [`046_add_note_deletion_snapshots.sql`](migrations/046_add_note_deletion_snapshots.sql)
-adds `note_deletion_snapshots`, reached through
-[`note-deletion-snapshot-repository.js`](src/data/note-deletion-snapshot-repository.js).
+adds `note_deletion_snapshots`, which only Core reads and writes
+(`persistence/notes/undo.rs`, [§6](#pages-revisions-and-deletion-with-undo)).
 It deliberately has no foreign keys to live records, because the Page is gone by
 definition and its parent may go too; restoration re-validates every dependency.
 
@@ -3185,9 +3634,9 @@ the row together, so there is never a deletion without its snapshot or the rever
 revision IDs and timestamps, reinstates the ordering and any preview selection,
 compares the result with the snapshot, and consumes the opportunity
 (`markRestored` clears the payload). No revision is created, `updated_at` does not
-move, and AUTOINCREMENT high-water marks are untouched, so later IDs stay new. The
-repository's graph and sort-order writes are savepoint-safe nested transactions
-under that outer one. Any throw rolls back everything, including the consumption,
+move, and AUTOINCREMENT high-water marks are untouched, so later IDs stay new.
+A Page's rank among a project's related notes is not in the snapshot and does not
+come back. Any failure rolls back everything, including the consumption,
 so a refused or failed attempt keeps the opportunity, and a consumed one cannot be
 restored twice. Activity (`note.deleted`, `note.deletion_undone`) is logged only
 after commit.
@@ -3213,13 +3662,13 @@ container: a later deletion in the same Chapter or the same direct Book scope
 changes it, so after several deletions there Undo proceeds newest-first, and an
 older one answers `UNDO_ORDER_CHANGED` until the newer ones are undone.
 
-**Expiry and cleanup.** The window is ten minutes
-(`NOTE_DELETION_UNDO_WINDOW_MS`). Expiry is decided inside the restore transaction,
+**Expiry and cleanup.** The window is ten minutes. Expiry is decided inside the restore transaction,
 from a clock read once the write lock is held, so a cleanup failure can never make
 an expired Undo valid. Being in SQLite and keyed by the persistent secret (§14),
-an opportunity survives a normal application restart. Cleanup is opportunistic:
-service construction, deletion and recovery calls run it at most once a minute, and its
-failure is swallowed so it cannot alter the operation that triggered it. It clears
+an opportunity survives a normal application restart. Cleanup is opportunistic and
+part of a change: every change of a Page runs it in its own savepoint, so its
+failure cannot alter that change. Reading a deletion, or starting the application,
+removes nothing (MR-2-WP6-G1). It clears
 expired payloads and removes receipts 24 hours after their `expires_at`, after which
 a locator simply answers `UNDO_UNAVAILABLE`. Clearing a payload is a logical
 removal only: old content may physically remain in free SQLite pages, the WAL and
@@ -3577,7 +4026,7 @@ handle exposes only `prepare`, `transaction`, `inTransaction`, `access` and
 end, escape or reconfigure the transaction. `handle.transaction(fn)` (and its
 `.deferred`/`.immediate`/`.exclusive` aliases) runs nested as a SAVEPOINT and
 refuses a thenable result, so existing repositories constructed over the
-handle (`createTagRepository(handle)`, etc.) work unchanged inside the
+handle (`createBookRepository(handle)`, etc.) work unchanged inside the
 execution and die with it. A refused thenable's eventual settlement is
 logged as `creation.adapter.deferred_settled` (hook, settlement, error
 name/code): it is observed, never executed or treated as an outcome.
@@ -3730,7 +4179,7 @@ operations, intent, persistence, outcome model, default recovery renderer);
 an opt-in integration in `src/static/client/app-dialogs.js`; server additions
 in `creation-operation-service.js` (`reconstructTicket`),
 `creation-operation-repository.js` (`findOwnedOperationById`,
-`listOwnerScopeUnresolved`), `creation-operation-orchestrator.js` (`recover`,
+`listOwnerScopeUnresolved`, since removed), `creation-operation-orchestrator.js` (`recover`,
 `closeById`, unresolved-first listing, presentation hooks) and
 `routes/creation-operations.js` (`POST /recover`, the native recovery page,
 `prepareNativeCreationForm`, the 410 correction);
@@ -3998,7 +4447,8 @@ carry only the cursor; an invalid cursor is 400.
 page's cursor only) runs the ordinary atomic Close and redirects 303 back to
 the same page with the disposition name; the page re-reads the ledger.
 Tickets never appear in the page or any URL. Optional adapter presentation
-hooks: `label`, `describeScope`, `nativeFormLocation({ scope, operationId })`.
+hooks: `label`, `describeScope` (of a `ledger: 'native'` type without a database,
+and possibly a promise), `nativeFormLocation({ scope, operationId })`.
 `prepareNativeCreationForm(...)` is the hook for future native create forms:
 it issues a deliver-capable ticket while the page renders (before anything
 can be dispatched) for the hidden `_creationOperation` field, or, with
@@ -4053,6 +4503,15 @@ migrated the Book/Chapter New Page and Project Create Note dialogs; see
 "Notes creation dialogs (ID-05)". Both route families have since become
 `required` (WP04A-3, WP04A-4); the current boundary is "Creation enforcement
 inventory (ID-12.2)".*
+
+*Since MR-2-WP6B (accepted, uncommitted):* both types are `completion` and
+`ledger: 'native'`. Core admits and completes them, resolves their results and
+answers their owner's status, listing and Close; an operation an earlier release
+accepted is completed by Core too. The Node adapters canonicalize the submission,
+word the refusals and read a receipt's connections. The scoped execution, the
+service methods and the repository functions described below are gone, and Core
+creates no Page without a key, which no route accepts. Types, scopes, intents,
+refusals, receipts and answers are unchanged.
 
 **Pieces.** `src/services/note-creation-operations.js` (the two production
 adapters, canonicalization, scoped execution, result resolution);
@@ -5048,6 +5507,11 @@ lost (see "Milestone IV creation acceptance (ID-06, ID-07)").
 
 ### Standard Release creation (ID-06.1)
 
+*Since MR-2-WP7 (accepted, uncommitted):* the type is `completion` and
+`ledger: 'native'`. Core admits and completes it, resolves its result and
+answers its owner; Web keeps the canonicalization, the wording and the delivery
+boundary. Where this section names a Node transaction, it is Core's.
+
 ID-06.1 connects standard Release creation to the shared foundation (ID-01–
 ID-03): the New Release dialogs of the Dashboard and Releases pages and the
 standalone New Release form (`/releases/new`, opened from Project Detail's
@@ -5057,8 +5521,8 @@ type and route family, which requires a key (see "Category Release creation
 (ID-06.3)").
 
 **Pieces.** `src/services/release-creation-operations.js` (the adapter);
-`src/data/release-creation-identity.js` (identity recorder and read-only
-result reader); migration `051_add_release_creation_operations.sql`;
+`native/creatorcrate-native/src/persistence/creation.rs` (identity, receipt and
+result) and `releases.rs`; migration `051_add_release_creation_operations.sql`;
 `releaseService.recordReleaseCreatedActivity`; the keyed branch of
 `POST /releases` (`deliverStandardReleaseCreation`, presentation
 `keyedReleaseCreationPresentation`); `createApp` registers
@@ -5094,11 +5558,10 @@ than `1`. (A keyed body carrying a selected-asset flow field —
 which a standard ticket cannot verify for; the standard canonicalization still
 refuses those fields.)
 
-**Execution.** `create` re-reads the Project through the write handle
+**Execution.** Core reads the Project again within the transaction
 (`PROJECT_NOT_FOUND`, `PROJECT_ARCHIVED` refusals with the existing field
-messages), then runs the existing `createRelease` on a Release service built
-over that handle (configured platforms read through the same handle, no
-logger), and records the identity row. Release row, platform selection,
+messages), checks and creates the Release with the platforms configured then,
+and records the identity row. Release row, platform selection,
 identity and committed receipt commit in one transaction; `ReleaseValidationError`
 is `RELEASE_INVALID` with the first response's field messages; anything else
 rolls back and leaves the operation `accepted` for an exact retry.
@@ -5134,6 +5597,11 @@ separate route family; see "Category Release creation (ID-06.3)".
 
 ### Selected-asset Release creation (ID-06.2)
 
+*Since MR-2-WP7 (accepted, uncommitted):* the type is `completion` and
+`ledger: 'native'`. Core admits and completes it, resolves its result and
+answers its owner; Web keeps the canonicalization, the wording and the delivery
+boundary. Where this section names a Node transaction, it is Core's.
+
 ID-06.2 connects Release creation from selected Project Assets: the in-place
 New Release dialog of Project Assets and the Releases handoff dialog that the
 307 preparation opens (`POST /projects/:id/assets/create-release` validates
@@ -5147,7 +5615,7 @@ no ticket and write nothing.
 
 **Pieces.** The second adapter in `release-creation-operations.js`
 (`RELEASE_SELECTED_ASSETS_CREATE_OPERATION`, `releaseSelectedAssetsCreationScope`);
-`countReleaseAssets` on the identity result reader; the selected-asset keyed
+the selected-asset keyed
 branch of `POST /releases` (`deliverSelectedAssetsReleaseCreation`,
 `keyedSelectedAssetsReleaseCreationPresentation`), dispatched for a keyed body
 of selected-asset shape before the standard branch;
@@ -5176,9 +5644,9 @@ different identity (`payload-mismatch` under the original ticket); `[a, b, a]`
 and `[a, b]` are the same. Refused before admission: a flow other than
 `selected-assets`, a parser-built object, a non-string or a non-canonical id.
 
-**Execution.** `create` re-reads the Project (`PROJECT_NOT_FOUND`,
-`PROJECT_ARCHIVED`) and runs the existing `createReleaseWithSelectedAssets`
-over the write handle, so every asset check (exists, belongs to the Project,
+**Execution.** Core reads the Project again (`PROJECT_NOT_FOUND`,
+`PROJECT_ARCHIVED`) and creates the Release with its selected assets in the
+same transaction, so every asset check (exists, belongs to the Project,
 present) runs inside the completion transaction; a refused selection is
 `ASSET_SELECTION_INVALID` with the route's field messages, other validation
 `RELEASE_INVALID`. Release row, ordered attachment rows, platform selection,
@@ -5223,6 +5691,11 @@ and reopening the dialog from `/releases` does not overwrite it (ID-06-F2). With
 
 ### Category Release creation (ID-06.3)
 
+*Since MR-2-WP7 (accepted, uncommitted):* the type is `completion` and
+`ledger: 'native'`. Core admits and completes it, resolves its result and
+answers its owner; Web keeps the canonicalization, the wording and the delivery
+boundary. Where this section names a Node transaction, it is Core's.
+
 | Type | Route | Scope | Key |
 |---|---|---|---|
 | `releases.category-release.create` | `POST /projects/:projectId/asset-categories/:categoryId/create-release` | `project:<projectId>:category:<categoryId>` | required |
@@ -5238,8 +5711,8 @@ client was added; a future caller issues a ticket for the path's scope.
 **Intent and execution.** Both ids come from the path, so the intent is the
 target alone (the route has always ignored the body; it is not
 fingerprinted). Issuance requires the category to belong to the Project now.
-`create` re-reads the Project (`PROJECT_NOT_FOUND`, `PROJECT_ARCHIVED`) and
-runs the existing `createReleaseFromCategory` over the write handle: title =
+Core reads the Project again (`PROJECT_NOT_FOUND`, `PROJECT_ARCHIVED`) and
+creates the Release: title =
 the category display name, schedule = now (browser-local), attachments = the
 category's present assets in browser order (`CATEGORY_NOT_FOUND` when the
 category is gone). Release row, attachment rows, identity row (migration 051)
@@ -5294,9 +5767,14 @@ native form). The cover-upload branch of the same route is unchanged and
 unkeyed (its durable integration is Milestone V); Chapter creation is not
 integrated.
 
+*MR-2-WP6A:* the type is `completion` and `ledger: 'native'`. Core admits and
+completes it, resolves its result and answers its owner; Web keeps the
+canonicalization, the wording and the delivery boundary. The identity module
+`src/data/book-creation-identity.js` is gone.
+
 **Pieces.** `src/services/book-creation-operations.js` (the adapter);
-`src/data/book-creation-identity.js` (identity recorder and read-only result
-reader); migration `052_add_book_creation_operations.sql`;
+`native/creatorcrate-native/src/persistence/creation.rs` (`Kind::Book`) and
+`books.rs`; migration `052_add_book_creation_operations.sql`;
 `bookService.recordBookCreatedActivity`; the keyed branch of
 `POST /notes/books` (`deliverBookCreation`, presentation
 `keyedBookCreationPresentation`); `createApp` registers
@@ -5319,10 +5797,9 @@ cover-replacement fields the create form shares with Edit
 creation has always ignored. A keyed request that carries a cover file is
 refused before admission (400 `CREATION_INPUT_INVALID`, `errors.cover`).
 
-**Execution and identity.** `create` runs the existing `createBook` on a Book
-service built over the write handle (shelf `sort_order` append, title
-validation → `BOOK_INVALID` with the first response's field messages) and
-records `book_creation_operations (book_id PK → books ON DELETE CASCADE,
+**Execution and identity.** Core's completion transaction adds the Book (shelf
+`sort_order` append, title validation → `BOOK_INVALID` with the first
+response's field messages) and records `book_creation_operations (book_id PK → books ON DELETE CASCADE,
 operation_id UNIQUE)`, immutable; Book row, identity and committed receipt
 commit in one transaction, anything else rolls back and leaves the operation
 `accepted`. `result_refs = [{ kind: 'book', id, key: operationId }]`; a
@@ -5362,13 +5839,18 @@ Chapter dialog and the standalone New Chapter form
 (`/notes/books/:id/chapters/new`, Book Detail with the same dialog rendered
 open). Chapter editing, Page creation and Book creation are unchanged.
 
+*MR-2-WP6A:* completed by Core, as for Books. `src/data/chapter-creation-identity.js`
+is gone.
+
 **Pieces.** `src/services/chapter-creation-operations.js` (the adapter);
-`src/data/chapter-creation-identity.js`; migration
+`native/creatorcrate-native/src/persistence/creation.rs` (`Kind::Chapter`, which
+holds the Book its scope names) and `books.rs`; migration
 `053_add_chapter_creation_operations.sql`;
 `chapterService.recordChapterCreatedActivity`; the keyed branch of
 `POST /notes/books/:bookId/chapters` (`deliverChapterCreation`, presentation
 `keyedChapterCreationPresentation`); `createApp` registers
-`createChapterCreationAdapters()`.
+`createChapterCreationAdapters({ reads })`, whose recovery page names the Book
+through Core.
 
 | Type | Route | Scope | Key |
 |---|---|---|---|
@@ -5376,8 +5858,7 @@ open). Chapter editing, Page creation and Book creation are unchanged.
 
 **Intent, execution and identity.** The exact submitted title string, refused
 before admission when missing, repeated, non-text or ill-formed (as for
-Books). `create` runs the existing `createChapter` on a Chapter service over
-the write handle, so the Chapter row (appended `sort_order`), its
+Books). Core completes the creation, so the Chapter row (appended `sort_order`), its
 `book_contents` entry, `chapter_creation_operations (chapter_id PK → chapters
 ON DELETE CASCADE, operation_id UNIQUE)`, immutable, and the committed receipt
 commit in one transaction. Title validation → `CHAPTER_INVALID`; a parent
@@ -5401,6 +5882,11 @@ standalone form, opens the created Chapter. Without script, or without
 
 ### Release signature creation (ID-07.2a)
 
+*Since MR-2-WP7 (accepted, uncommitted):* the type is `completion` and
+`ledger: 'native'`. Core admits and completes it, resolves its result and
+answers its owner; Web keeps the canonicalization, the wording and the delivery
+boundary. Where this section names a Node transaction, it is Core's.
+
 ID-07.2a connects adding a Release signature to the shared foundation: the Add
 signature form of the Manage Signatures dialog
 (`partials/release-signatures-dialog.njk`, rendered on every page that offers
@@ -5408,7 +5894,7 @@ a Release form). Signature editing, reordering, the default and deletion are
 unchanged.
 
 **Pieces.** `src/services/release-signature-creation-operations.js` (the
-adapter); `src/data/release-signature-creation-identity.js`; migration
+adapter); `native/creatorcrate-native/src/persistence/signatures.rs`; migration
 `054_add_release_signature_creation_operations.sql`;
 `parseReleaseSignatureDocument` (the catalogue parser, now shared by the
 settings service and the adapter's read-only result lookup); the keyed branch
@@ -5456,6 +5942,15 @@ ID-07.2b connects the two Settings creation forms to the shared foundation:
 Create a tag (`settings/tags.njk`) and Add category
 (`settings/asset-categories.njk`). Tag assignment, renaming/editing, deletion,
 reordering and Project-specific category creation are unchanged.
+
+*Since MR-2-WP3:* the tag type is `ledger:
+'native'`. Core admits and completes it, resolves its result and answers its
+status, listing and Close; the Node adapter canonicalizes the submission and
+presents the outcome. Types, routes, scopes, refusals and answers below are
+unchanged. The default category type is still written here. *Since
+MR-2-WP4:* the default category type is `ledger: 'native'`
+too, and `src/data/settings-creation-identity.js` is gone; its tables and
+triggers are not.
 
 **Pieces.** `src/services/settings-creation-operations.js` (both adapters);
 `src/data/settings-creation-identity.js`; migration
@@ -5578,8 +6073,12 @@ one JSON document each in `app_meta` (`project_options.status_catalogue`,
 reordering, deletion (with or without Project reassignment) and Project
 assignment are unchanged.
 
-**Pieces.** `src/services/project-option-creation-operations.js`;
-`src/data/project-option-creation-identity.js`; migration
+*Since MR-2-WP3 (accepted, uncommitted):* Core admits and completes this
+type (`ledger: 'native'`) and writes both catalogues, with the rules below
+unchanged. `src/data/project-option-creation-identity.js` is gone; its table
+and triggers are not.
+
+**Pieces.** `src/services/project-option-creation-operations.js`; migration
 `057_add_project_option_creation_operations.sql`; the keyed branch of
 `POST /settings/defaults/project-options/:catalogue/add`
 (`deliverProjectOptionCreation`, region `withProjectOptionEditorRegion`); the
@@ -5637,6 +6136,15 @@ ID-07.2e connects Save as preset in the Convert, Workflow Prompt and Watermark
 processing dialogs to the shared creation foundation. Preset editing (Rename,
 Update), deletion, application, seeding, bundle import (ID-07.3) and
 processing job execution are unchanged.
+
+*Since MR-2-WP5 (formally accepted, uncommitted):* this type and the import below are
+`ledger: 'native'`. Core admits and completes them, resolves their results and
+answers their status, listing and Close
+([§6](#processing-configuration)). The Node adapter canonicalizes the submission,
+hands Core the exact text the fingerprint is of, and reads the presets of a
+receipt, which holds none (`readNativeResults`). Types, routes, scopes, intents,
+refusals and answers below are unchanged. The two data modules and the Node rules
+named below are gone; the tables and triggers are not.
 
 **Pieces.** `src/services/processing-preset-creation-operations.js`;
 `src/data/processing-preset-creation-identity.js`; migration
@@ -5805,13 +6313,22 @@ section and the consolidated record
 
 ### Social Preparation activation and reissue creation
 
+*Since MR-2-WP7 (accepted, uncommitted):* both types are `completion` and
+`ledger: 'native'`. Core admits and completes it, resolves its result and
+answers its owner; Web keeps the canonicalization, the wording and the delivery
+boundary. Where this section names a Node transaction, it is Core's.
+The launch intent is made anew for every delivery. Core is given only its digest
+and expiry, which are no part of the canonical input, and tells whether this
+delivery is the one that was committed; only then does Web answer with the
+launch.
+
 Social Preparation activation and explicit reissue run only through the
 shared creation foundation, from the server routes to the browser's shared
 companion launcher. Redemption, the capability router, media staging, the
 native companion and posting confirmation are outside it.
 
 **Pieces.** `src/services/social-prep-creation-operations.js` (both
-adapters); `src/data/social-prep-creation-identity.js`; migration
+adapters); `native/creatorcrate-native/src/persistence/social_prep.rs`; migration
 `060_add_social_prep_creation_operations.sql`;
 `createSocialPrepActivationRouter` (`keyedPreparationPresentation`);
 `src/static/client/release-social-prep-auto-launch.js` (the browser host);
@@ -6176,10 +6693,36 @@ ID-12.
 
 Application logging is a process/application-context concern, not a service-local
 one. The context creates one `applicationLogger` and the composition root
-injects that identity into the services and routers that record it. The logger
-owns record shaping, redaction, persistence selection, fallback, and retention;
-callers supply only a bounded, domain-relevant event. Services do not construct
-loggers of their own.
+injects that identity into the services and routers that record it. Callers
+supply only a bounded, domain-relevant event. Services do not construct loggers
+of their own.
+
+*(MR-2-WP9; accepted, uncommitted.)* Core owns the log
+(`native/creatorcrate-native/src/persistence/logs.rs` with `safe.rs` and
+`export.rs`; the operations in `src/observations.rs`). The logger
+([`application-logger.js`](src/services/application-logger.js)) shapes and
+redacts an event, so that nothing sensitive leaves the process, and asks for it
+to be appended; Core checks and redacts it again and decides.
+
+- **Two ways in.** What the application observes has no request behind it and
+  therefore an internal class of its own, apart from that of
+  [release notifications](#release-notifications): `observation_append` and
+  `observation_prune`, which are no `Action` and are refused with an authority.
+  Neither names a statement, a table or a limit, and an event called
+  `logging.cleared` clears nothing. Reading, exporting and clearing the log are
+  an operator's requests like any other.
+- **Bounded and never waiting.** The logger has at most four operations under
+  way and no queue. A fifth, or one Core cannot take, is dropped before it is
+  copied, and counted: the console tells how many and why, one line a reason
+  and minute. A logging call returns at once. `record()` alone tells whether the
+  event was committed, for a Book import's answer.
+- **Generation.** The logger is bound to the generation of the database served.
+  Core refuses an operation that names another inside the transaction that would
+  write. Work that records later than it observes takes the logger
+  `captured()` then.
+- **Health.** `GET /health` asks Core the parameterless `health_read`, without a
+  session. Maintenance is told without asking, and is looked at again after the
+  answer, so that an overlapping Restore is never reported as ready.
 
 A log has a **level** — `debug`, `info`, `warn`, `error`, or `fatal` —
 and a separate **kind**: `activity` for a committed user-visible/domain
@@ -6190,17 +6733,16 @@ configuration accepts `true` and `false` case-insensitively after trimming
 surrounding whitespace; other values are rejected. There is no mutable UI
 logging-level setting.
 
-Migration 026 adds the SQLite `application_logs` table, using the existing
-`better-sqlite3` connection. Its optional project ID deliberately has no
-foreign key, so historical records survive project deletion. Records contain
-bounded structured context and are retrieved deterministically newest first.
-The repository keeps at most 90 days and 50,000 rows. The logger attempts a
-prune when an application graph is built and, after a successfully persisted
-record, no more than once per 24 hours for each active repository identity.
-An auth-only rebuild reuses the same repository and therefore its eligibility;
-a genuine database replacement creates and rebinds a replacement repository.
+Migration 026 adds the SQLite `application_logs` table. Its optional project ID
+deliberately has no foreign key, so historical records survive project deletion.
+Records contain bounded structured context and are retrieved deterministically
+newest first. Core keeps at most 90 days and 50,000 rows, and removes what is
+beyond that in transactions of at most 2,000. The logger asks for this when an
+application graph is built and, after a successfully persisted record, no more
+than once per 24 hours for each binding. An auth-only rebuild keeps the binding
+and therefore its eligibility; a genuine database replacement makes a new one.
 
-Logging is observational: a repository/sink failure must not alter primary
+Logging is observational: a failure to record must not alter primary
 application behavior. Persistence failures use the logger's direct console
 fallback where available; optional context gathering is likewise isolated from
 the operation it describes. Critical dependency-injection boundaries, including
@@ -6208,8 +6750,8 @@ the final unhandled-5xx diagnostic, additionally contain a throwing injected
 logger. Failures that happen before persistent logging exists, such as migration
 startup failures, remain console-visible.
 
-Privacy is an explicit boundary, not a compliance claim. The logger persists
-bounded structured context built from safe numeric IDs, aggregate counts, enums,
+Privacy is an explicit boundary, not a compliance claim. The logger sends and
+Core persists bounded structured context built from safe numeric IDs, aggregate counts, enums,
 and (where useful) sanitized error identity/message. It intentionally excludes
 credentials, authentication/token/CSRF/session/cookie values, request bodies,
 raw processing options, stack traces, absolute local paths, and arbitrary
@@ -6220,19 +6762,29 @@ Settings → Logs **Export logs** is a read-only `GET /settings/logs/export`
 returning one UTF-8 TXT attachment of every entry matching the level, kind,
 subsystem, and time filters, across all pages. Absent filters resolve through
 saved Logs defaults; an explicitly empty filter means unfiltered. Page, page
-size, and auto-refresh never affect the export. The export is built fully in
-memory and refused with a controlled error above 50,000 matching entries or
-20 MiB of output. Text redaction is best-effort, and the file tells readers to
-review it before sharing. The viewer requests it with the current filter
+size, and auto-refresh never affect the export. Core formats and redacts the
+file within one read of the database into one snapshot, and refuses it with a
+controlled error above 50,000 matching entries or 20 MiB of output, before
+anything is sent. Web decodes and sends one part at a time, as fast as the
+client takes them, and never holds the file; at most two exports run at once. A
+snapshot that expires or is lost once the answer has begun ends the download:
+it is never read a second time. Text redaction is best-effort, and the file
+tells readers to review it before sharing. The viewer requests it with the current filter
 controls (empty values included) via fetch, saves only a `text/plain`
 attachment under the server-provided filename, and shows JSON, authentication,
 and network failures as status text without leaving the page.
 
 The same logger identity survives an application-context database replacement.
 It is rebound while a candidate app is built; a failed candidate restores the
-previous repository/state. A restored backup runs migrations before publication,
-and `backup.restored` is recorded only after the restored app and database are
-active, so that record belongs to the restored database.
+previous binding. During a replacement the logger drops ordinary events and
+what was under way ends before the database is closed. A restored backup runs
+migrations before publication, and `backup.restored` is recorded only after the
+restored app and database are active, by the holder of the maintenance before it
+ends, so that record belongs to the restored database.
+
+Clearing deletes every record and leaves one, `logging.cleared`, in the same
+transaction. Appends asked for before it have ended by then, and the logger
+drops events while it runs, so none from before reappears after it.
 
 Instrumentation records committed outcomes rather than endpoint receipt:
 semantic no-ops are normally silent, bulk operations use aggregate committed
@@ -6247,7 +6799,9 @@ entries — queued, started, succeeded, failed, cancelled, and rejected
 cancellation. Recovery and resource events remain separate so they do not
 duplicate the job lifecycle. Runtime diagnostics cover completed migrations,
 the initial Watermark scan outcome, server readiness, requested/completed
-shutdown, and the final unhandled 5xx boundary. The initial Watermark scan is
+shutdown, and the final unhandled 5xx boundary. The two of a shutdown are told on
+the console alone: Core admits no job once its retirement begins, and logging
+has no deadline of its own (RET-01). The initial Watermark scan is
 distinct from user-triggered Watermark processing; migration failures before a
 logger exists remain console-only.
 
@@ -6352,8 +6906,8 @@ failed body rather than resuming an unbounded drain. Existing installations need
 the normal `pnpm install` dependency upgrade; no migrations or native builds
 are introduced by this parser.
 
-**New Book upload orchestration (WP7D2A).** Multipart without a file uses the
-unchanged `bookService.createBook` path. With a cover, the adapter first calls
+**New Book upload orchestration (WP7D2A).** Multipart without a file is a
+keyed coverless creation (`notes.book.create`). With a cover, the adapter first calls
 `bookService.validateCreateBook`, reusing the service's existing normalization
 without mutation. Ordinary validation errors retain the 422 hosted New Book
 dialog, submitted title and errors. No file selection is restored or UI added.
@@ -6545,8 +7099,12 @@ managed originals may remain unreferenced: clearing a selection or deleting a
 Book does not delete them. This is persistent original storage, not a rebuildable
 preview cache; no garbage collection or backup archive redesign is introduced.
 
-**Book cover domain (WP7B).** `book-primary-image-service` remains the single
-selection authority. Repository records include both nullable foreign keys and
+**Book cover domain (WP7B).** *Since MR-2-WP6C (accepted, uncommitted):* Core
+decides every selection and clearing the database alone can decide, under the
+same rules ([§6](#previews-covers-and-whole-books)); this service words its
+answers and keeps the selections that need a file.
+`book-primary-image-service` remains the single
+selection authority of Web. Repository records include both nullable foreign keys and
 an explicit `source: { kind: 'project_asset' | 'managed_asset', id }`; replacing
 a cover always clears the other foreign key. Source-aware expected checks and
 guarded clears compare both kind and ID, including an explicit `null` expectation
@@ -8394,36 +8952,51 @@ removed (MR-0A-WP3). Settings keeps
 its routes, confirmation pages, CSRF, notices and activity logging and talks to
 the owner through [`backup-client.js`](src/native/backup-client.js):
 
-- **Creation and deletion** are one phased native job kind
-  (`database_backup`, fixed grant `database-backup`), submitted and authorized
-  under the request's own session and CSRF evidence. Phased, it takes no
-  project grant and no project coordination, so it neither waits for nor holds
-  up project work.
-- **Listing and validation** are two records-only reads of the worker's read
+- **Creation, deletion and explicit verification** are one phased native job
+  kind (`database_backup`, fixed grant `database-backup`), submitted and
+  authorized under the request's own session and CSRF evidence. Phased, it
+  takes no project grant and no project coordination, so it neither waits for
+  nor holds up project work.
+- **Listing and inspection** are two records-only reads of the worker's read
   service (`backup_list` in complete keyset pages of at most 100, and
-  `backup_validate` one Backup at a time), request-bound reads without CSRF,
-  as the `GET` pages that show them. A listing that cannot be read is shown as
-  unavailable, never as "no backups".
-- **Bounded Settings listing (L4-WP3-D04, DBF-L4-WP3-WP1-C2).** Nothing is
-  listed or validated as a whole inventory, in Rust or Node.js. A
+  `backup_inspect` one Backup at a time), request-bound reads without CSRF,
+  as the `GET` pages that show them. They open no Backup. A listing that
+  cannot be read is shown as unavailable, never as "no backups".
+- **Bounded Settings listing (L4-WP3-D04, MR-2-WP2).** Nothing is
+  held as a whole inventory, in Rust or Node.js. A
   `backup_list` page lies before or after a keyset cursor (modification time,
   numeric suffix, name) and carries the counts of the Backups newer and older
   than it, so every Backup stays reachable and an emptied page still tells
   what exists; the worker's scan holds at most one entry more than the page.
-  The Settings table shows one page of at most 20 Backups
-  (`BACKUP_TABLE_PAGE_SIZE`), validated one read each, with newer/older
-  navigation carried in the URL (`after`/`before` and the cursor's
-  modification time), no server-side cursor history or cache. A selected
-  Backup's confirmation finds it by its own `backup_validate` read, which
-  carries the Backup's listing metadata (null for anything a listing never
-  presents). The overview's counts are aggregated page by page, one
-  validation read at a time, holding only the current page and the counts; a
-  page or validation that cannot be served makes them unavailable, never
-  partial. Navigation is not snapshot-stable: a Backup created or removed
+  The same one pass counts every managed Backup by what is known of its
+  validity, so the counts always add up to the total. The Settings table shows
+  one page of at most 20 Backups (`BACKUP_TABLE_PAGE_SIZE`) and the overview
+  its counts, one listing read each, with newer/older navigation carried in the
+  URL (`after`/`before` and the cursor's modification time) and no cursor
+  history in the server. A selected Backup's confirmation finds it by its own
+  `backup_inspect` read, which carries the Backup's listing metadata (null for
+  anything a listing never presents). A listing that is interrupted or fails
+  part way answers nothing, never a partial count.
+  Navigation is not snapshot-stable: a Backup created or removed
   between requests is reflected by the next page's counts.
+- **What is known of a Backup's validity (MR-2-WP2).** Only a complete
+  validation establishes it, and only on request: Verify in Settings submits a
+  `verify` operation of the job above. Its result is kept in memory for the
+  session (`backup/observation.rs`: at most 512, in one fixed allocation
+  reserved in the ledger before it is made), bound to the filename, the
+  validation contract and the file's device, inode, size, mtime and ctime, and
+  forgotten when any of them differs, when the Backup is deleted, pruned or
+  published over, and when a Restore replaces the database. Statuses are
+  `unverified`, `verifying`, `verified`, `failed` and `unavailable` (the
+  storage does not identify the file). One explicit verification is accepted at
+  a time and another refused at once; it waits for a staged validation holding
+  no worker, keeps the file open across the check and records a result only if
+  the file's identity did not change. A recorded result says nothing about
+  corruption since then. **A Restore never reads it:** `restore.rs` validates
+  its own copy completely, whatever is recorded.
 - **Backup reads within the read service** (DBF-L4-WP3-WP1-C1). They are a
   distinct read kind (`Reads::submit_backup`): given no connection or read
-  transaction of the application database, so a validation never pins its WAL;
+  transaction of the application database, so none ever pins its WAL;
   at most one served at once (`BACKUP_READ_THREADS`, every read thread but
   one) and at most four held at once (`BACKUP_READS`, the same share of the
   read capacity of eight), counted from acceptance until the entry is gone; a
@@ -8452,8 +9025,9 @@ the owner through [`backup-client.js`](src/native/backup-client.js):
   `BACKUP_RETENTION_COUNT` in the host with the frontend's rule.
   *DBF-L4-WP3-WP1-C1:* a validation observes an existing stop through
   SQLite's progress handler (the D1-INT Option A mechanism, reused): the read
-  service's retirement for a validity read, the job's stop for a staged
-  snapshot. It is then interrupted inside its integrity check, its connection
+  service's retirement for a validity read (*since MR-2-WP2, which has no such
+  read:* the job's stop for an explicit verification), the job's stop for a
+  staged snapshot. It is then interrupted inside its integrity check, its connection
   closed, and it is reported neither valid nor invalid: the read is answered
   unserved, the creation ends stopped and unpublished. A listing observes the
   retirement between its scan steps and answers nothing partial. The one
@@ -9072,9 +9646,9 @@ Project Assets hosts the same dialog for its selected assets, fixed to the page'
 project. Each open copies the ids a native submission of `bulk-select-form` would
 send (checked and enabled, in document order, so a pending reorder counts) into
 hidden fields, and each close removes them. `POST /releases` with
-`releaseCreateFlow=selected-assets` and `Accept: application/json` runs
-`createReleaseWithSelectedAssets`, which alone decides ownership, presence and
-atomicity, and answers as above; a refused selection is `422` with its reason as
+`releaseCreateFlow=selected-assets` and `Accept: application/json` is a keyed
+creation of Core, which alone decides ownership, presence and atomicity, and
+answers as above; a refused selection is `422` with its reason as
 the message, and success adds `manageAssetsUrl`. The dialog closes in place and
 the pinned feedback offers View Release and Manage Release Assets. The asset region
 is not replaced, so selections, pending order, filters and scroll stay;
@@ -10083,8 +10657,7 @@ PATCH /social-prep/:sessionId/release-link  { releaseLink, expectedReleaseLink }
 `application/json` object with exactly those two keys, each a string or `null`.
 Anything else is a `422` invalid-input refusal.
 
-**Authority.** `authenticateReleaseLink` reuses the manual-session check behind
-posting confirmation. It takes the same redeemed bearer, compared by digest
+**Authority.** Core makes the same check as for a posting confirmation. It takes the same redeemed bearer, compared by digest
 with the session's media token. The session must be inside its fixed 24-hour
 `manual_confirmation_expires_at` window, which link reads and writes never
 extend, and its state must be `redeemed` or `finished`. Token failures answer
@@ -10096,19 +10669,16 @@ extend, and its state must be `redeemed` or `finished`. Token failures answer
 active inside a non-archived Project (`409` `release_not_editable`, `404`
 `release_not_found`). Publication does not lock the link.
 
-**Concurrency.** `releaseService.updateReleaseLink()` trims `releaseLink`.
+**Concurrency.** Core trims `releaseLink`.
 Blank means clear, which is how the optional link is removed. Any other value
 must be a valid absolute HTTP(S) URL (`422` `validation_failed` with
 `invalid_release_link`). `expectedReleaseLink` is an opaque snapshot compared
 exactly; only an empty string equals no link. If the stored link already equals
 the requested one, the PATCH is an idempotent `changed: false` success whatever
 was expected. Otherwise a mismatch answers `409` `release_link_conflict` with
-`currentReleaseLink`. A match runs
-`releaseRepository.updateReleaseLink()`, one conditional `UPDATE` of
-`patreon_url` and `updated_at` only, guarded by active release and Project and
-`NULLIF(patreon_url, '') IS @expected`. If that affects no row, the service
-re-reads and reports the current conflict or ineligibility. Authentication,
-eligibility, and the compare-and-set run in one `BEGIN IMMEDIATE` transaction.
+`currentReleaseLink`. A match writes `patreon_url` and `updated_at` only, of an
+active release of an active Project. Core verifies the token, the eligibility
+and the expected link, and writes, in one `BEGIN IMMEDIATE` transaction.
 A changed write logs `release.updated`. Posting state, platform rows,
 scheduling, publication, assets, and other release fields are untouched.
 
@@ -10733,7 +11303,7 @@ namespaces, and does not modify the installer.
 | A new page or endpoint | a router in [`src/routes/`](src/routes/) | wire it in `createApp`; guard the mount if it needs a filesystem root |
 | Domain logic or a multi-step operation | a service in [`src/services/`](src/services/) | construct it once in `createApp` with an `opts` override |
 | A new query or table access | a repository in [`src/data/`](src/data/) | never import it from a route (enforced); reach it through a service rather than by taking `db` into a router — see §6 for what routers are handed today |
-| A multi-step save that must be atomic | a service that owns the `db.transaction(...)` | the route-level transactions in `page-defaults.js` and `settings.js` are the existing exceptions (§8), not the pattern to copy |
+| A multi-step save that must be atomic | one typed catalogue change in Core (`changes.rs`, §6); in a domain still in Node.js, a service that owns the `db.transaction(...)` | a route never opens a transaction (§8) |
 | A schema change | a new `NNN_*.sql` in [`migrations/`](migrations/) | write forward-only; add a migration test |
 | Anything that resolves a path or writes a file in an existing Node.js caller | [`src/storage/`](src/storage/) (transitional, §9) | validate independently — do not trust the caller; new core filesystem behavior belongs in the Rust shared operations (§1) |
 | A new global setting | a small service over `app_meta` | no migration needed |

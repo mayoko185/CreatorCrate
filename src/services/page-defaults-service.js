@@ -7,6 +7,7 @@ import {
   ASSET_LIBRARY_DEFAULTS,
   ASSET_LIBRARY_PAGE_SIZE_VALUES,
 } from '../routes/asset-library-query.js';
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import { APPLICATION_LOG_LEVELS } from './application-logger.js';
 
 const PROJECTS = 'projects';
@@ -49,9 +50,9 @@ export const PAGE_DEFAULT_DEFINITIONS = Object.freeze({
     gridStyle: definition('page_defaults.projects.grid_style', ['uncropped', 'cropped'], 'uncropped'),
     sort: definition('page_defaults.projects.sort', ['updated', 'created', 'title'], 'created'),
     order: definition('page_defaults.projects.order', ['asc', 'desc'], 'desc'),
-    // WP2: Status, Project Type and Tag store complete selections. A legacy
-    // scalar resolves as the equivalent one-value selection; nothing is
-    // rewritten on read.
+    // Status, Project Type and Tag store complete selections. A stored scalar
+    // resolves as the equivalent one-value selection; nothing is rewritten on
+    // read.
     status: definition('page_defaults.projects.status', ['all'], 'all', { multi: true }),
     projectType: definition('page_defaults.projects.project_type', ['all'], 'all', { multi: true }),
     tag: definition('page_defaults.projects.tag', ['all'], 'all', { multi: true }),
@@ -133,19 +134,12 @@ export class PageDefaultValidationError extends Error {
   }
 }
 
-// WP9a F6: durable mutation generations, one per page that fences its
-// Save / Reset defaults writes. These protocol records live in app_meta beside
-// (never among) the page's saved default keys, so Reset defaults never deletes
-// its own generation and no generation is ever reported as a saved setting.
+// The stored generation that fences the writes of each page's defaults
+// (native/creatorcrate-native/src/persistence/defaults.rs).
 const PAGE_DEFAULTS_GENERATION_KEYS = Object.freeze({
   [ASSET_VIEWER]: 'page_defaults_generation.asset_viewer',
-  // WP10b: the Projects combined dialog uses the same fenced explicit Save /
-  // Reset defaults protocol.
   [PROJECTS]: 'page_defaults_generation.projects',
-  // WP12: the Releases combined dialog (Sort/Order only, Global defaults).
   [RELEASES]: 'page_defaults_generation.releases',
-  // WP14a: the Calendar explicit Save / Reset defaults transport (View,
-  // Release status, Week start; Global defaults only).
   [CALENDAR]: 'page_defaults_generation.calendar',
 });
 
@@ -179,6 +173,27 @@ function requireDefinition(page, option) {
     invalid({ option: `Option "${option}" is not supported for page "${page}".` });
   }
   return pageDefinition[option];
+}
+
+/** The message of each submitted value of `page` that Core refused, by option, in the page's order. */
+export function unsupportedValues(page, refused, values) {
+  return Object.fromEntries(Object.keys(requirePageDefinition(page))
+    .filter((option) => Object.hasOwn(refused ?? {}, `${page}.${option}`))
+    .map((option) => [option, `Value "${values?.[option]}" is not supported for ${page}.${option}.`]));
+}
+
+/**
+ * Submitted values in the form a saved default is told in: a selection as the
+ * list of its distinct values, or `all`. Whether they are supported is Core's
+ * to decide.
+ */
+export function presentSubmittedPageDefaults(page, values) {
+  return Object.fromEntries(Object.entries(requirePageDefinition(page)).map(([option, definition]) => {
+    const value = values?.[option];
+    if (definition.multi !== true) return [option, value];
+    const selected = [...new Set(Array.isArray(value) ? value : [value])];
+    return [option, selected.length === 1 && selected[0] === 'all' ? 'all' : selected];
+  }));
 }
 
 export function getPageDefaultOptionCatalogue(pageDefinition, optionCatalogue) {
@@ -233,10 +248,6 @@ function deserializeMultiValue(value) {
   }
 }
 
-function serializeMultiValue(value) {
-  return Array.isArray(value) ? JSON.stringify(value) : value;
-}
-
 function normalizeValue(pageDefinition, value, optionCatalogue) {
   if (pageDefinition.multi === true) {
     return normalizeMultiValue(value, pageDefinition, optionCatalogue);
@@ -247,12 +258,6 @@ function normalizeValue(pageDefinition, value, optionCatalogue) {
 function readStoredValue(pageDefinition, value) {
   return pageDefinition.multi === true
     ? deserializeMultiValue(value)
-    : value;
-}
-
-function persistValue(pageDefinition, value) {
-  return pageDefinition.multi === true
-    ? serializeMultiValue(value)
     : value;
 }
 
@@ -269,16 +274,38 @@ function getProjectId(context) {
   return requireProjectId(context);
 }
 
-export function createPageDefaultsService({
-  appMetaRepository,
-  preferenceRepository,
-  projectPageDefaultRepository,
-  projectOptionCatalogueService,
-} = {}) {
-  const repository = appMetaRepository ?? preferenceRepository;
+/**
+ * The page defaults of one web request, over the Project option catalogues
+ * CreatorCrate Core read for it: what pages show and resolve.
+ */
+export async function readRequestPageDefaults(req) {
+  const { pageDefaultsService, projectOptionCatalogueService } = req.app.locals;
+  return pageDefaultsService.withOptionCatalogues(await projectOptionCatalogueService.getCatalogues());
+}
 
-  if (!repository || typeof repository.getValue !== 'function' || typeof repository.setValue !== 'function') {
-    throw new Error('createPageDefaultsService requires an appMetaRepository dependency.');
+function parseGeneration(value, key) {
+  if (value === undefined || value === null) return 0;
+  const parsed = /^(0|[1-9]\d*)$/.test(value) ? Number(value) : Number.NaN;
+  if (!Number.isSafeInteger(parsed)) throw new Error(`The defaults generation "${key}" is not a non-negative integer.`);
+  return parsed;
+}
+
+/**
+ * The saved defaults of the pages: what is stored, which of it is valid and
+ * what is in effect, over `settings`; and their changes, which CreatorCrate
+ * Core alone checks, decides and writes.
+ *
+ * @param {object} deps
+ * @param {{ getValue: Function, getPageOption?: Function, getPageScope?: Function, refresh?: Function }} deps.settings
+ *   the stored settings (src/native/request-settings.js); a project's own are
+ *   read only through the optional ones
+ * @param {object} [deps.changes] - src/native/catalogue-changes.js
+ * @param {object} [deps.projectOptionCatalogueService] - the option
+ *   catalogues, read synchronously
+ */
+export function createPageDefaultsService({ settings, changes = null, projectOptionCatalogueService } = {}) {
+  if (typeof settings?.getValue !== 'function') {
+    throw new Error('createPageDefaultsService requires a settings dependency.');
   }
   if (projectOptionCatalogueService
     && (typeof projectOptionCatalogueService.getStatusCatalogue !== 'function'
@@ -320,23 +347,16 @@ export function createPageDefaultsService({
     );
   }
 
-  function requireProjectRepository() {
-    if (!projectPageDefaultRepository
-      || typeof projectPageDefaultRepository.getOption !== 'function'
-      || typeof projectPageDefaultRepository.setOption !== 'function'
-      || typeof projectPageDefaultRepository.deletePageOptions !== 'function'
-      || typeof projectPageDefaultRepository.getPageScope !== 'function'
-      || typeof projectPageDefaultRepository.setPageScope !== 'function') {
-      throw new Error(
-        'createPageDefaultsService requires a projectPageDefaultRepository for project-scoped defaults.'
-      );
+  function requireProjectSettings() {
+    if (typeof settings.getPageOption !== 'function' || typeof settings.getPageScope !== 'function') {
+      throw new Error('createPageDefaultsService requires settings with the page defaults of projects.');
     }
-    return projectPageDefaultRepository;
+    return settings;
   }
 
   function getSavedDefault(page, option, optionCatalogue) {
     const pageDefinition = requireDefinition(page, option);
-    const storedValue = readStoredValue(pageDefinition, repository.getValue(pageDefinition.key));
+    const storedValue = readStoredValue(pageDefinition, settings.getValue(pageDefinition.key));
     const value = normalizeValue(
       pageDefinition, storedValue, resolveOptionCatalogue(page, option, optionCatalogue),
     );
@@ -349,7 +369,7 @@ export function createPageDefaultsService({
 
   function resolveGlobalDefault(page, option, optionCatalogue) {
     const pageDefinition = requireDefinition(page, option);
-    const savedValue = readStoredValue(pageDefinition, repository.getValue(pageDefinition.key));
+    const savedValue = readStoredValue(pageDefinition, settings.getValue(pageDefinition.key));
     return normalizeValue(
       pageDefinition, savedValue, resolveOptionCatalogue(page, option, optionCatalogue),
     )
@@ -359,10 +379,9 @@ export function createPageDefaultsService({
   function resolveProjectDefault(page, option, optionCatalogue, context) {
     const pageDefinition = requireDefinition(page, option);
     const projectId = requireProjectId(context);
-    const projectRepository = requireProjectRepository();
     const projectValue = readStoredValue(
       pageDefinition,
-      projectRepository.getOption(projectId, page, option),
+      requireProjectSettings().getPageOption(projectId, page, option),
     );
 
     const resolvedCatalogue = resolveOptionCatalogue(page, option, optionCatalogue);
@@ -419,7 +438,6 @@ export function createPageDefaultsService({
   function resolveProjectPageDefaults(page, optionCatalogues = {}, context) {
     const pageDefinition = requirePageDefinition(page);
     requireProjectId(context);
-    requireProjectRepository();
 
     return Object.fromEntries(
       Object.keys(pageDefinition).map((option) => [
@@ -432,115 +450,8 @@ export function createPageDefaultsService({
   function getPageDefaultScope(page, context) {
     requirePageDefinition(page);
     const projectId = requireProjectId(context);
-    const storedScope = requireProjectRepository().getPageScope(projectId, page);
+    const storedScope = requireProjectSettings().getPageScope(projectId, page);
     return PAGE_DEFAULT_SCOPES.includes(storedScope) ? storedScope : 'global';
-  }
-
-  function setPageDefaultScope(page, activeScope, context) {
-    requirePageDefinition(page);
-    const projectId = requireProjectId(context);
-    if (!PAGE_DEFAULT_SCOPES.includes(activeScope)) {
-      invalid({ activeScope: `Scope "${activeScope}" is not supported.` });
-    }
-    return requireProjectRepository().setPageScope(projectId, page, activeScope);
-  }
-
-  /**
-   * WP3 scope activation: makes one project's stored Global or Project-only
-   * defaults active without saving any option value. Option rows (including
-   * dormant project overrides), Global defaults and other projects are never
-   * written. Activating the scope that already resolves as active writes
-   * nothing, so a repeat is a no-op.
-   */
-  function activatePageDefaultScope(page, targetScope, context) {
-    requirePageDefinition(page);
-    const projectId = requireProjectId(context);
-    if (!PAGE_DEFAULT_SCOPES.includes(targetScope)) {
-      invalid({ scope: `Scope "${targetScope}" is not supported.` });
-    }
-    const projectRepository = requireProjectRepository();
-    const storedScope = projectRepository.getPageScope(projectId, page);
-    const previousScope = PAGE_DEFAULT_SCOPES.includes(storedScope) ? storedScope : 'global';
-    const changed = previousScope !== targetScope;
-    const activeScope = changed
-      ? projectRepository.setPageScope(projectId, page, targetScope)
-      : previousScope;
-    return {
-      page,
-      projectId,
-      previousScope,
-      activeScope,
-      changed,
-    };
-  }
-
-  function validatePageDefaults(page, values = {}, optionCatalogues = {}) {
-    const pageDefinition = requirePageDefinition(page);
-    const rawValues = values && typeof values === 'object' && !Array.isArray(values) ? values : {};
-    const errors = {};
-    const normalizedValues = {};
-
-    for (const option of Object.keys(pageDefinition)) {
-      const definition = pageDefinition[option];
-      const value = normalizeValue(
-        definition,
-        rawValues[option],
-        resolveOptionCatalogue(page, option, optionCatalogues?.[option]),
-      );
-      if (value === undefined) {
-        errors[option] = `Value "${rawValues[option]}" is not supported for ${page}.${option}.`;
-      } else {
-        normalizedValues[option] = value;
-      }
-    }
-    if (Object.keys(errors).length > 0) {
-      invalid(errors);
-    }
-
-    return normalizedValues;
-  }
-
-  function saveDefault(page, option, value, optionCatalogue) {
-    const pageDefinition = requireDefinition(page, option);
-    const normalizedValue = normalizeValue(
-      pageDefinition, value, resolveOptionCatalogue(page, option, optionCatalogue),
-    );
-    if (normalizedValue === undefined) {
-      invalid({ value: `Value "${value}" is not supported for ${page}.${option}.` });
-    }
-    repository.setValue(pageDefinition.key, persistValue(pageDefinition, normalizedValue));
-    return normalizedValue;
-  }
-
-  function saveDefaultWithOutcome(page, option, value, optionCatalogue) {
-    const pageDefinition = requireDefinition(page, option);
-    const normalizedValue = normalizeValue(
-      pageDefinition, value, resolveOptionCatalogue(page, option, optionCatalogue),
-    );
-    if (normalizedValue === undefined) {
-      invalid({ value: `Value "${value}" is not supported for ${page}.${option}.` });
-    }
-    return repository.setValueWithOutcome(pageDefinition.key, persistValue(pageDefinition, normalizedValue), {
-      fallbackValue: pageDefinition.fallback,
-    });
-  }
-
-  function saveProjectDefault(page, option, value, optionCatalogue, context) {
-    const pageDefinition = requireDefinition(page, option);
-    const projectId = requireProjectId(context);
-    const normalizedValue = normalizeValue(
-      pageDefinition, value, resolveOptionCatalogue(page, option, optionCatalogue),
-    );
-    if (normalizedValue === undefined) {
-      invalid({ value: `Value "${value}" is not supported for ${page}.${option}.` });
-    }
-    requireProjectRepository().setOption(
-      projectId,
-      page,
-      option,
-      persistValue(pageDefinition, normalizedValue),
-    );
-    return normalizedValue;
   }
 
   function describeStoredOption(pageDefinition, storedValue, optionCatalogue) {
@@ -564,22 +475,20 @@ export function createPageDefaultsService({
   function describeSavedDefaults(page, optionCatalogues = {}, context) {
     const pageDefinition = requirePageDefinition(page);
     const projectId = getProjectId(context);
-    const projectRepository = projectId === undefined ? null : requireProjectRepository();
-    const storedScope = projectRepository ? projectRepository.getPageScope(projectId, page) : undefined;
+    const own = projectId === undefined ? null : requireProjectSettings();
+    const storedScope = own ? own.getPageScope(projectId, page) : undefined;
     const activeScope = PAGE_DEFAULT_SCOPES.includes(storedScope) ? storedScope : 'global';
-    const projectActive = projectRepository !== null && activeScope === 'project';
+    const projectActive = own !== null && activeScope === 'project';
     const options = {};
 
     for (const option of Object.keys(pageDefinition)) {
       const definition = pageDefinition[option];
       const optionCatalogue = resolveOptionCatalogue(page, option, optionCatalogues?.[option]);
       const globalState = describeStoredOption(
-        definition, repository.getValue(definition.key), optionCatalogue,
+        definition, settings.getValue(definition.key), optionCatalogue,
       );
-      const projectState = projectRepository
-        ? describeStoredOption(
-          definition, projectRepository.getOption(projectId, page, option), optionCatalogue,
-        )
+      const projectState = own
+        ? describeStoredOption(definition, own.getPageOption(projectId, page, option), optionCatalogue)
         : null;
       let source = globalState.valid ? 'global' : 'fallback';
       if (projectActive && projectState.valid) source = 'project';
@@ -598,7 +507,7 @@ export function createPageDefaultsService({
       active: !projectActive,
     };
     let projectSummary = null;
-    if (projectRepository) {
+    if (own) {
       const overridden = states.filter((state) => state.source === 'project').length;
       projectSummary = {
         projectId,
@@ -624,120 +533,116 @@ export function createPageDefaultsService({
     };
   }
 
-  /**
-   * Deletes the page's recognized Global default keys only. The key list comes
-   * from PAGE_DEFAULT_DEFINITIONS, never from the caller; project overrides,
-   * project scopes, and every other app_meta key are untouched.
-   */
-  function resetGlobalPageDefaults(page) {
-    const pageDefinition = requirePageDefinition(page);
-    if (typeof repository.deleteValues !== 'function') {
-      throw new Error('createPageDefaultsService requires appMetaRepository.deleteValues to reset defaults.');
+  /** The page's current defaults generation (0 before any write). */
+  function getMutationGeneration(page) {
+    requirePageDefinition(page);
+    const key = PAGE_DEFAULTS_GENERATION_KEYS[page];
+    if (!key) throw new Error(`Page "${page}" has no defaults mutation generation.`);
+    return parseGeneration(settings.getValue(key), key);
+  }
+
+  // Core's refusal of a change to `page`, in this service's terms. What was
+  // read before the change was asked for is outdated by what refused it.
+  async function presented(error, page, values, expectedGeneration) {
+    if (!(error instanceof CatalogueChangeRefusal)) return error;
+    if (error.code === 'PAGE_DEFAULTS_INVALID') return new PageDefaultValidationError(unsupportedValues(page, error.fields, values));
+    if (error.code === 'DEFAULTS_GENERATION_CONFLICT') {
+      await settings.refresh();
+      return new PageDefaultsGenerationConflictError({
+        page,
+        expectedGeneration: Number.isSafeInteger(expectedGeneration) ? expectedGeneration : null,
+        currentGeneration: Number(error.fields.generation),
+      });
     }
-    const optionKeys = Object.keys(pageDefinition);
-    const deletedKeys = new Set(repository.deleteValues(
-      optionKeys.map((option) => pageDefinition[option].key),
-    ));
-    const deletedOptions = optionKeys.filter((option) => deletedKeys.has(pageDefinition[option].key));
+    return error;
+  }
+
+  /**
+   * Saves every option of a page's defaults, one transaction. A page with a
+   * generation is saved only from `expectedGeneration`, else this throws
+   * PageDefaultsGenerationConflictError. With a project context the values are
+   * those of `scope`, whose use by that project begins with the save. Resolves
+   * with `{ generation, changed }` once committed; what is read of the
+   * defaults afterwards is read anew.
+   */
+  async function savePageDefaults(page, values, { expectedGeneration, scope, projectId } = {}) {
+    requirePageDefinition(page);
+    let saved;
+    try {
+      saved = await changes.savePageDefaults(page, values, { expected: expectedGeneration, project: projectId, scope });
+    } catch (error) {
+      throw await presented(error, page, values, expectedGeneration);
+    }
+    await settings.refresh();
+    return saved;
+  }
+
+  /**
+   * Deletes the page's saved Global defaults, only its own recognized keys,
+   * fenced as a save is: `{ generation, reset }`. Project overrides, scopes and
+   * every other setting stay.
+   */
+  async function resetGlobalPageDefaults(page, { expectedGeneration } = {}) {
+    requirePageDefinition(page);
+    let done;
+    try {
+      done = await changes.resetPageDefaults(page, { expected: expectedGeneration });
+    } catch (error) {
+      throw await presented(error, page, {}, expectedGeneration);
+    }
+    await settings.refresh();
     return {
-      page,
-      scope: 'global',
-      changed: deletedOptions.length > 0,
-      deletedOptions,
+      generation: done.generation,
+      reset: { page, scope: 'global', changed: done.changed, deletedOptions: done.deleted },
     };
   }
 
   /**
    * Deletes one project's overrides for the page and restores Global as its
-   * active scope in one repository transaction. Global defaults and other
-   * projects are untouched. This is a reset, not a scope switch.
+   * active scope. Global defaults and other projects are untouched. This is a
+   * reset, not a scope switch.
    */
-  function resetProjectPageDefaults(page, context) {
+  async function resetProjectPageDefaults(page, context) {
     requirePageDefinition(page);
     const projectId = requireProjectId(context);
-    const projectRepository = requireProjectRepository();
-    if (typeof projectRepository.resetPageToGlobal !== 'function') {
-      throw new Error(
-        'createPageDefaultsService requires projectPageDefaultRepository.resetPageToGlobal to reset defaults.'
-      );
-    }
-    const { deletedOptions, previousScope } = projectRepository.resetPageToGlobal(projectId, page);
-    const normalizedPreviousScope = PAGE_DEFAULT_SCOPES.includes(previousScope) ? previousScope : 'global';
-    const scopeChanged = normalizedPreviousScope !== 'global';
+    const done = await changes.resetPageDefaults(page, { project: projectId });
+    await settings.refresh();
     return {
       page,
       scope: 'project',
       projectId,
-      changed: deletedOptions.length > 0 || scopeChanged,
-      deletedOptions,
-      previousScope: normalizedPreviousScope,
+      changed: done.changed,
+      deletedOptions: done.deleted,
+      previousScope: done.previous_scope,
       activeScope: 'global',
-      scopeChanged,
+      scopeChanged: done.previous_scope !== 'global',
     };
   }
 
-  function requireGenerationKey(page) {
-    requirePageDefinition(page);
-    const key = PAGE_DEFAULTS_GENERATION_KEYS[page];
-    if (!key) throw new Error(`Page "${page}" has no defaults mutation generation.`);
-    if (typeof repository.getCounter !== 'function' || typeof repository.compareAndIncrement !== 'function') {
-      throw new Error('createPageDefaultsService requires appMetaRepository counters for mutation generations.');
-    }
-    return key;
-  }
-
-  /** The page's current defaults mutation generation (0 before any write). */
-  function getMutationGeneration(page) {
-    return repository.getCounter(requireGenerationKey(page));
-  }
-
   /**
-   * Fences one defaults mutation: advances the page's generation only when it
-   * still equals `expectedGeneration`, else throws
-   * PageDefaultsGenerationConflictError. Call it inside the same transaction
-   * as the mutation so a rollback also rolls the generation back.
+   * Makes one project's stored Global or Project-only defaults active without
+   * saving any option value; a repeat writes nothing.
    */
-  function advanceMutationGeneration(page, expectedGeneration) {
-    const key = requireGenerationKey(page);
-    const outcome = repository.compareAndIncrement(key, expectedGeneration);
-    if (!outcome.advanced) {
-      throw new PageDefaultsGenerationConflictError({
-        page,
-        expectedGeneration: Number.isSafeInteger(expectedGeneration) ? expectedGeneration : null,
-        currentGeneration: outcome.current,
-      });
-    }
-    return outcome.current;
-  }
-
-  /**
-   * WP14a: records a defaults write made OUTSIDE the fenced explicit protocol
-   * (the legacy Settings `/settings/defaults` writer) by advancing the page's
-   * generation unconditionally, so an explicit Save or Reset defaults prepared
-   * before that write is rejected as stale instead of silently overwriting
-   * it. Call it inside the same transaction as the write. Pages without a
-   * generation are untouched (returns null).
-   */
-  function recordUnfencedMutation(page) {
-    requirePageDefinition(page);
-    if (!Object.hasOwn(PAGE_DEFAULTS_GENERATION_KEYS, page)) return null;
-    const key = requireGenerationKey(page);
-    const outcome = repository.compareAndIncrement(key, repository.getCounter(key));
-    if (!outcome.advanced) {
-      throw new PageDefaultsGenerationConflictError({
-        page, expectedGeneration: null, currentGeneration: outcome.current,
-      });
-    }
-    return outcome.current;
-  }
-
-  function clearProjectPageDefaults(page, context) {
+  async function activatePageDefaultScope(page, targetScope, context) {
     requirePageDefinition(page);
     const projectId = requireProjectId(context);
-    return requireProjectRepository().deletePageOptions(projectId, page);
+    const { previous_scope: previousScope, active_scope: activeScope } = await changes.activatePageScope(page, projectId, targetScope);
+    await settings.refresh();
+    return { page, projectId, previousScope, activeScope, changed: previousScope !== activeScope };
   }
 
   return {
+    /** The same defaults over catalogues already read: `{ status, projectType }`. */
+    withOptionCatalogues(catalogues) {
+      return createPageDefaultsService({
+        settings,
+        changes,
+        projectOptionCatalogueService: {
+          getStatusCatalogue: () => catalogues.status,
+          getProjectTypeCatalogue: () => catalogues.projectType,
+        },
+      });
+    },
     getOptionCatalogue,
     getSavedDefault,
     getFallback,
@@ -746,19 +651,11 @@ export function createPageDefaultsService({
     resolveGlobalPageDefaults,
     resolveProjectPageDefaults,
     getPageDefaultScope,
-    setPageDefaultScope,
-    activatePageDefaultScope,
-    validatePageDefaults,
-    saveDefault,
-    saveDefaultWithOutcome,
-    saveGlobalDefault: saveDefault,
-    saveProjectDefault,
-    clearProjectPageDefaults,
     describeSavedDefaults,
+    getMutationGeneration,
+    savePageDefaults,
     resetGlobalPageDefaults,
     resetProjectPageDefaults,
-    getMutationGeneration,
-    advanceMutationGeneration,
-    recordUnfencedMutation,
+    activatePageDefaultScope,
   };
 }

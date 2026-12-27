@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -23,11 +23,12 @@ async function withChapter(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { noteService, chapterService, bookService } = app.locals;
-    const book = bookService.createBook({ title: 'Order Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Order Chapter' });
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Order Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Order Chapter' });
     const [a, b, c] = ['Page A', 'Page B', 'Page C']
-      .map((title) => noteService.createNote({ chapterId: chapter.id, title }));
+      .map((title) => noteRecords.createNote({ chapterId: chapter.id, title }));
     const hostPath = `/notes/chapters/${chapter.id}`;
     const postPath = `${hostPath}/notes/reorder`;
     const origin = `http://127.0.0.1:${server.address().port}`;
@@ -52,7 +53,7 @@ async function withChapter(page, run) {
       save: dialog.getByRole('button', { name: 'Save', exact: true }),
       summary: dialog.locator('[data-dialog-error]'),
       feedback: page.locator('[data-dialog-feedback]'),
-      saved: () => noteService.listNotesForChapter(chapter.id).map((note) => note.title),
+      saved: () => noteRecords.listNotesForChapter(chapter.id).map((note) => note.title),
       dialogTitles: () => dialog.locator('.notes-chapter-page-title').allTextContents(),
       numbers: () => dialog.locator('.notes-chapter-page-number').allTextContents(),
       mainTitles: () => page.locator('.notes-chapter-pages .notes-page-nav-link').allTextContents(),
@@ -203,13 +204,13 @@ test('Save in flight blocks duplicates, moves and dismissal', async ({ page }) =
 
 test('a stale draft is refused in place, kept, and yields to the current Pages on close', async ({ page }) => {
   await withChapter(page, async (t) => {
-    const { noteService } = t.app.locals;
+    const noteRecords = pagesOf(t.app);
     await t.trigger.click();
     await t.handle(t.a).focus();
     await page.keyboard.press('ArrowDown');
     await expect.poll(() => t.log.gets.length).toBe(1);
 
-    noteService.deleteNote(t.c.id);
+    noteRecords.deleteNote(t.c.id);
     const getsBefore = t.log.gets.length;
     await t.save.click();
     await expect(t.summary).toContainText('have changed, so this order was not saved');
@@ -247,9 +248,9 @@ test('a stale draft is refused in place, kept, and yields to the current Pages o
 
 test('opening picks up Pages changed elsewhere and leaves a started draft alone', async ({ page }) => {
   await withChapter(page, async (t) => {
-    const { noteService } = t.app.locals;
-    noteService.reorderNotes(t.chapter.id, [t.c.id, t.a.id, t.b.id]);
-    const added = noteService.createNote({ chapterId: t.chapter.id, title: 'Page D' });
+    const noteRecords = pagesOf(t.app);
+    noteRecords.reorderNotes(t.chapter.id, [t.c.id, t.a.id, t.b.id]);
+    const added = noteRecords.createNote({ chapterId: t.chapter.id, title: 'Page D' });
     await t.trigger.click();
     await expect.poll(() => t.dialogTitles()).toEqual(['Page C', 'Page A', 'Page B', 'Page D']);
     await expect.poll(() => t.mainTitles()).toEqual(['Page C', 'Page A', 'Page B', 'Page D']);
@@ -269,7 +270,7 @@ test('opening picks up Pages changed elsewhere and leaves a started draft alone'
       await held;
       return route.fulfill({ response });
     });
-    noteService.deleteNote(t.c.id);
+    noteRecords.deleteNote(t.c.id);
     await t.trigger.click();
     await t.handle(added).focus();
     await page.keyboard.press('End');
@@ -338,9 +339,10 @@ test('a deleted Chapter is refused in place', async ({ page }) => {
     await t.handle(t.a).focus();
     await page.keyboard.press('ArrowDown');
     await expect.poll(() => t.log.gets.length).toBe(1);
-    const { noteService, chapterService } = t.app.locals;
-    [t.a, t.b, t.c].forEach((note) => noteService.deleteNote(note.id));
-    chapterService.deleteChapter(t.chapter.id);
+    const noteRecords = pagesOf(t.app);
+    const shelf = shelfOf(t.app);
+    [t.a, t.b, t.c].forEach((note) => noteRecords.deleteNote(note.id));
+    shelf.deleteChapter(t.chapter.id);
     await t.save.click();
     await expect(t.summary).toContainText('This Chapter is no longer available.');
     await expect(t.dialog).toBeVisible();
@@ -372,7 +374,7 @@ test('a failed refresh keeps the confirmed order and retries with GET only', asy
     expect(t.saved()).toEqual(BAC);
 
     fail = false;
-    t.app.locals.noteService.createNote({ chapterId: t.chapter.id, title: 'Page D' });
+    pagesOf(t.app).createNote({ chapterId: t.chapter.id, title: 'Page D' });
     const getsBefore = t.log.gets.length;
     await retry.focus();
     await page.keyboard.press('Enter');
@@ -439,7 +441,7 @@ async function reopenWithFailedRead(page, t) {
   expect(await t.dialogTitles()).toEqual(ABC);
   await page.keyboard.press('Escape');
   await expect(t.dialog).toBeHidden();
-  t.app.locals.noteService.reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
+  pagesOf(t.app).reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
   const failing = { on: true };
   await page.route((url) => url.pathname === t.hostPath, (route) => (
     route.request().method() === 'GET' && failing.on ? route.abort() : route.fallback()
@@ -576,7 +578,7 @@ test('a read from an earlier opening cannot restore its order', async ({ page })
     await page.keyboard.press('Escape');
     await expect(t.dialog).toBeHidden();
 
-    t.app.locals.noteService.reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
+    pagesOf(t.app).reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
     await t.trigger.click();
     await expect.poll(() => t.dialogTitles()).toEqual(CBA);
     await expect(t.save).toBeEnabled();
@@ -607,7 +609,7 @@ test('a late failure from an earlier opening leaves the verified order alone', a
     await page.keyboard.press('Escape');
     await expect(t.dialog).toBeHidden();
 
-    t.app.locals.noteService.reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
+    pagesOf(t.app).reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
     await t.trigger.click();
     await expect.poll(() => t.dialogTitles()).toEqual(CBA);
     await expect(t.save).toBeEnabled();
@@ -663,7 +665,7 @@ test('an uncertain Save keeps its draft when the read finds another sequence of 
     await page.keyboard.press('ArrowDown');
     expect(await t.dialogTitles()).toEqual(BAC);
 
-    t.app.locals.noteService.reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
+    pagesOf(t.app).reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
     await page.route((url) => url.pathname === t.postPath, (route) => route.abort());
     await t.save.click();
     await expect(t.summary).toContainText('Could not confirm whether the Page order was saved');
@@ -729,7 +731,7 @@ test('a draft started during the opening read yields to a changed sequence, not 
 
     // The read finds another sequence: the draft cannot override what it never saw.
     release = await holdRead('fulfill');
-    t.app.locals.noteService.reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
+    pagesOf(t.app).reorderNotes(t.chapter.id, [t.c.id, t.b.id, t.a.id]);
     await t.trigger.click();
     await t.handle(t.a).focus();
     await page.keyboard.press('ArrowDown');
@@ -749,7 +751,7 @@ test('a draft started during the opening read yields to a changed sequence, not 
 test('a Page removed behind a failed read is picked up by Check again', async ({ page }) => {
   await withChapter(page, async (t) => {
     const failing = await reopenWithFailedRead(page, t);
-    t.app.locals.noteService.deleteNote(t.b.id);
+    pagesOf(t.app).deleteNote(t.b.id);
     failing.on = false;
     await recheckOf(t).click();
     await expect.poll(() => t.dialogTitles()).toEqual(['Page C', 'Page A']);

@@ -5,8 +5,11 @@ import path from 'node:path';
 import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetCategoryService } from '../src/services/asset-category-service.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { requestSettings } from '../src/native/request-settings.js';
+import { AssetCategoryNotFoundError, createAssetCategoryDefaultService } from '../src/services/asset-category-default-service.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { categoryDefaultsOf } from './helpers/saved-settings.js';
 import { PREVIEW_CATEGORY_KEY } from '../src/services/preview-category-settings-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -35,17 +38,18 @@ describe('Settings category default Delete — enhanced JSON and native', () => 
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    const real = createAssetCategoryService(createAssetCategoryRepository(db));
-    fault = { deleteDefault: null, listDefaults: null };
-    // The real service, with optional faults injected around its own calls.
-    service = {
+    // The defaults as records, for what each test starts from.
+    service = categoryDefaultsOf(db);
+    const real = createAssetCategoryDefaultService({ settings: requestSettings, changes: catalogueChangesOf(db) });
+    fault = { deleteDefault: null };
+    // The real service, with an optional fault injected around its delete.
+    const faulty = {
       ...real,
-      listDefaults: () => (fault.listDefaults ? fault.listDefaults(real) : real.listDefaults()),
-      deleteDefault: (id) => (fault.deleteDefault ? fault.deleteDefault(real, id) : real.deleteDefault(id)),
+      deleteDefault: async (id) => (fault.deleteDefault ? fault.deleteDefault(real, id) : real.deleteDefault(id)),
     };
     maintenanceState = { active: false };
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-      authConfig: AUTH_CONFIG, maintenanceState, assetCategoryService: service,
+      authConfig: AUTH_CONFIG, maintenanceState, assetCategoryDefaultService: faulty,
     });
     ({ agent, csrfToken } = await authenticate(app));
   });
@@ -282,48 +286,25 @@ describe('Settings category default Delete — enhanced JSON and native', () => 
       expect(defaultRow(target.id)).toBeDefined();
     });
 
-    it('a failure whose result cannot be shown reports unknown, never failed', async () => {
+    it('a delete whose outcome is not known reports unknown, never failed', async () => {
       const target = addDefault('Unknown', 'unknown-delete');
-      fault.deleteDefault = (real, id) => { real.deleteDefault(id); throw new Error('lost after commit'); };
+      fault.deleteDefault = async (real, id) => { await real.deleteDefault(id); throw new CatalogueChangeError('uncertain'); };
       const response = await postJson(route(target.id));
       expect(response.status).toBe(500);
       expect(response.body).toMatchObject({ code: 'ASSET_CATEGORY_DEFAULT_DELETE_UNKNOWN', outcome: 'unknown', categoryId: target.id });
       expectNoLeak(response);
       expect(defaultRow(target.id)).toBeUndefined();
-
-      const other = addDefault('Unreadable', 'unreadable-delete');
-      let reads = 0;
-      fault.deleteDefault = () => { throw new Error('boom'); };
-      fault.listDefaults = (real) => { reads += 1; if (reads > 1) throw new Error('read failed'); return real.listDefaults(); };
-      const unreadable = await postJson(route(other.id));
-      expect(unreadable.body).toMatchObject({ code: 'ASSET_CATEGORY_DEFAULT_DELETE_UNKNOWN', outcome: 'unknown' });
-      expect(defaultRow(other.id)).toBeDefined();
     });
 
-    it('an unreadable default before anything ran is a failure with nothing attempted', async () => {
-      const target = addDefault('No read', 'no-read');
-      let deletes = 0;
-      fault.listDefaults = () => { throw new Error('read failed'); };
-      fault.deleteDefault = () => { deletes += 1; };
-      const response = await postJson(route(target.id));
-      expect(response.status).toBe(500);
-      expect(response.body).toMatchObject({ code: 'ASSET_CATEGORY_DEFAULT_DELETE_FAILED', outcome: 'failed' });
-      expect(deletes).toBe(0);
-      expect(defaultRow(target.id)).toBeDefined();
-    });
-
-    it('no row removed: refused as missing when it is gone, failed when it is still there', async () => {
+    it('one deleted elsewhere since the request was read is refused as missing', async () => {
       const gone = addDefault('Raced', 'raced');
-      fault.deleteDefault = (real, id) => { db.prepare('DELETE FROM asset_category_defaults WHERE id = ?').run(id); return false; };
+      fault.deleteDefault = async (real, id) => {
+        db.prepare('DELETE FROM asset_category_defaults WHERE id = ?').run(id);
+        return expect(real.deleteDefault(id)).rejects.toBeInstanceOf(AssetCategoryNotFoundError).then(() => real.deleteDefault(id));
+      };
       const refused = await postJson(route(gone.id));
       expect(refused.status).toBe(404);
       expect(refused.body).toMatchObject({ code: 'ASSET_CATEGORY_DEFAULT_NOT_FOUND', outcome: 'refused' });
-      const kept = addDefault('Kept', 'kept-delete');
-      fault.deleteDefault = () => false;
-      const failed = await postJson(route(kept.id));
-      expect(failed.status).toBe(500);
-      expect(failed.body).toMatchObject({ code: 'ASSET_CATEGORY_DEFAULT_DELETE_FAILED', outcome: 'failed' });
-      expect(defaultRow(kept.id)).toBeDefined();
     });
   });
 

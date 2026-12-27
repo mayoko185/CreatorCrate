@@ -1,6 +1,8 @@
 import express from 'express';
 import { buildPageUrl } from './releases.js';
-import { buildPageDefaultsDialogModel, handlePageDefaultsPost } from './page-defaults.js';
+import {
+  buildPageDefaultsDialogModel, committedOf, describeChangeFailure, handlePageDefaultsPost,
+} from './page-defaults.js';
 import { getReleasePlatformChoices, getReleaseSignatureConfiguration } from './release-create-form.js';
 import { NSFW_TAG_NAME } from '../services/nsfw-filter-settings-service.js';
 import {
@@ -8,6 +10,7 @@ import {
   PageDefaultsGenerationConflictError,
 } from '../services/page-defaults-service.js';
 import { isSafeRedirectTarget } from '../middleware/auth.js';
+import { asyncRoute } from './async-route.js';
 
 const CALENDAR_DEFAULT_LABELS = Object.freeze({
   fields: { view: 'Desktop view', status: 'Release status', weekStart: 'Week starts on' },
@@ -114,7 +117,7 @@ function calendarDefaultsOperationAcknowledgement(kind, mutation, { result, gene
       id: mutation.operationId,
       kind,
       result,
-      committed: result === 'committed',
+      committed: committedOf(result),
       expectedGeneration: mutation.expectedGeneration,
       generation,
     },
@@ -195,7 +198,7 @@ function serializeCalendarAuthorityJson(authority) {
   return JSON.stringify(authority).replace(/</g, '\\u003c');
 }
 
-export function createCalendarRouter({ appName, db, workflowQueryService, pageDefaultsService, projectService,
+export function createCalendarRouter({ appName, workflowQueryService, pageDefaultsService, projectService,
   projectTagService, nsfwFilterSettingsService }) {
   const router = express.Router();
 
@@ -211,7 +214,7 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
    * GET does) and, when `presentation` is set, the explicit View / status /
    * week start. Repeated values stay repeated, never String(array).
    */
-  function calendarContextUrl(req, rawQuery, { presentation = false } = {}) {
+  async function calendarContextUrl(req, rawQuery, { presentation = false } = {}) {
     const source = rawQuery && typeof rawQuery === 'object' ? rawQuery : {};
     const query = {};
     if (typeof source.month === 'string' && CALENDAR_MONTH_PATTERN.test(source.month)) query.month = source.month;
@@ -223,12 +226,12 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
     const projectIds = normalizeCalendarProjectIds(source.project);
     const projectQuery = toScalarOrRepeated(projectIds.map(String));
     if (projectQuery !== undefined) query.project = projectQuery;
-    const typeQuery = toScalarOrRepeated(workflowQueryService.normalizeProjectTypeSelection(source.type));
+    const typeQuery = toScalarOrRepeated(await workflowQueryService.normalizeProjectTypeSelection(source.type));
     if (typeQuery !== undefined) query.type = typeQuery;
     return buildPageUrl(calendarUrlRequest(req), query)({});
   }
 
-  function renderCalendar(req, res, next, { status: httpStatus = 200, rawQuery = req.query, notice = null } = {}) {
+  async function renderCalendar(req, res, next, { status: httpStatus = 200, rawQuery = req.query, notice = null } = {}) {
     try {
       const source = rawQuery && typeof rawQuery === 'object' ? rawQuery : {};
       const month = source.month || null;
@@ -240,17 +243,17 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
         status,
         weekStart,
       });
-      const projectOptions = projectService.listCalendarFilterOptions();
+      const projectOptions = await projectService.listCalendarFilterOptions();
       const projectIds = normalizeCalendarProjectIds(source.project);
       // Stable catalogue values only; unknown or stale Types are dropped. Types
       // are temporary filters and never saved defaults.
-      const projectTypes = workflowQueryService.normalizeProjectTypeSelection(source.type);
+      const projectTypes = await workflowQueryService.normalizeProjectTypeSelection(source.type);
       const selectedProjects = projectOptions.filter(({ id }) => projectIds.includes(id));
       const resolvedProjectIds = new Set(selectedProjects.map(({ id }) => id));
       const carriedProjectIds = projectIds.filter((id) => !resolvedProjectIds.has(id));
       const projectId = projectIds.length === 1 ? projectIds[0] : null;
       const selectedProject = projectId === null ? null : selectedProjects[0] ?? null;
-      const calendar = workflowQueryService.getReleaseCalendar(month, {
+      const calendar = await workflowQueryService.getReleaseCalendar(month, {
         projectIds,
         projectTypes,
         weekStart: defaults.weekStart,
@@ -262,10 +265,10 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
       }));
       const nsfwProjectIds = new Set();
       if (nsfwFilterSettingsService?.isEnabled()) {
-        const projectIds = new Set(filteredDays.flatMap((day) => day.entries.map((entry) => entry.project_id)));
-        for (const id of projectIds) {
-          if (projectTagService.listProjectTags(id).some((tag) =>
-            [tag.displayName, tag.display_name, tag.normalizedName, tag.normalized_name]
+        const projectIds = [...new Set(filteredDays.flatMap((day) => day.entries.map((entry) => entry.project_id)))];
+        for (const [id, tags] of await projectTagService.listTagsOfProjects(projectIds)) {
+          if (tags.some((tag) =>
+            [tag.display_name, tag.normalized_name]
               .some((name) => typeof name === 'string' && name.trim().toLowerCase() === NSFW_TAG_NAME.toLowerCase()))) {
             nsfwProjectIds.add(id);
           }
@@ -340,7 +343,7 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
         projectIds,
         selectedProjects,
         projectTypes,
-        projectTypeOptions: workflowQueryService.getProjectTypeFilterOptions(projectTypes),
+        projectTypeOptions: await workflowQueryService.getProjectTypeFilterOptions(projectTypes),
         // WP14b: the combined dialog's searchable Projects multi-select. Every
         // Calendar Project option (archived ones included and marked), in the
         // option source's order; selections are the normalized IDs.
@@ -374,11 +377,11 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
   }
 
   // GET /calendar — Monthly release-backed calendar view
-  router.get('/', (req, res, next) => {
-    renderCalendar(req, res, next, {
+  router.get('/', asyncRoute(async (req, res, next) => {
+    await renderCalendar(req, res, next, {
       notice: Object.hasOwn(CALENDAR_NOTICES, String(req.query.notice)) ? CALENDAR_NOTICES[req.query.notice] : null,
     });
-  });
+  }));
 
   // WP14a read-only authority: the current saved-state metadata, for
   // reopening Filters & Defaults or reconciling an uncertain Save / Reset
@@ -397,11 +400,10 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
     }
   });
 
-  // A stale or missing generation: nothing was written (the fence threw inside
-  // the write transaction, which rolled back). JSON clients get a correlated
-  // 409 with the current authority when it can be read; a native post
+  // A stale or missing generation: nothing was written. JSON clients get a
+  // correlated 409 with the current authority when it can be read; a native post
   // re-renders Calendar (its month and temporary filters) with the conflict.
-  function respondCalendarDefaultsConflict(req, res, next, { kind, mutation, err, enhanced }) {
+  async function respondCalendarDefaultsConflict(req, res, next, { kind, mutation, err, enhanced }) {
     if (enhanced) {
       let authority = null;
       try {
@@ -420,7 +422,7 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
       });
       return;
     }
-    renderCalendar(req, res, next, {
+    await renderCalendar(req, res, next, {
       status: 409,
       rawQuery: readCalendarReturnQuery(req) ?? {},
       notice: CALENDAR_DEFAULTS_CONFLICT_MESSAGE,
@@ -430,70 +432,56 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
   // WP14a explicit Save: one transaction writes exactly the three Calendar
   // keys, fenced by the Calendar defaults generation. The displayed month and
   // temporary Projects / Project Types are never saved and never changed.
-  router.post('/defaults', (req, res, next) => {
+  router.post('/defaults', asyncRoute(async (req, res, next) => {
     const mutation = readCalendarDefaultsMutationRequest(req);
-    handlePageDefaultsPost(req, res, next, {
-      db,
+    // The saved values apply to the same month and temporary filters. Known
+    // before anything is saved, so that a save is never answered as failed.
+    const destination = isEnhancedCalendarDefaultsRequest(req)
+      ? null : await calendarContextUrl(req, readCalendarReturnQuery(req));
+    await handlePageDefaultsPost(req, res, next, {
       pageDefaultsService,
       page: CALENDAR_PAGE_DEFAULTS,
       successMessage: CALENDAR_DEFAULTS_SAVED_MESSAGE,
       saveErrorMessage: 'Calendar defaults could not be saved. No changes were made.',
-      validateSubmission: () => ({ generation: null }),
-      // The fence runs inside the same transaction as the three writes; a
-      // stale generation throws before anything is written, and any later
-      // failure rolls the generation back with the writes.
-      saveValidatedValues: ({ validatedValues, submission }) => {
-        submission.generation = pageDefaultsService.advanceMutationGeneration(
-          CALENDAR_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        for (const option of CALENDAR_DEFAULT_FIELDS) {
-          pageDefaultsService.saveDefault(CALENDAR_PAGE_DEFAULTS, option, validatedValues[option]);
-        }
-      },
-      enhancedOperationPayload: ({ outcome, submission }) => calendarDefaultsOperationAcknowledgement('save', mutation, {
+      save: ({ submittedValues }) => pageDefaultsService.savePageDefaults(
+        CALENDAR_PAGE_DEFAULTS, submittedValues, { expectedGeneration: mutation.expectedGeneration },
+      ),
+      enhancedOperationPayload: ({ outcome, saved }) => calendarDefaultsOperationAcknowledgement('save', mutation, {
         result: outcome,
-        generation: outcome === 'committed' ? submission?.generation ?? null : null,
+        generation: saved?.generation ?? null,
       }),
-      handleSaveError: ({ err, enhanced }) => {
+      handleSaveError: async ({ err, enhanced }) => {
         if (!(err instanceof PageDefaultsGenerationConflictError)) return false;
-        respondCalendarDefaultsConflict(req, res, next, { kind: 'save', mutation, err, enhanced });
+        await respondCalendarDefaultsConflict(req, res, next, { kind: 'save', mutation, err, enhanced });
         return true;
       },
       // The JSON acknowledgement carries the post-commit authority so the
       // client updates the saved baseline without a second request.
       enhancedSuccessPayload: () => ({ authority: buildCalendarDefaultsAuthority(pageDefaultsService) }),
-      onValidationError: () => {
-        renderCalendar(req, res, next, {
+      onValidationError: async () => {
+        await renderCalendar(req, res, next, {
           status: 422,
           rawQuery: readCalendarReturnQuery(req) ?? {},
           notice: CALENDAR_DEFAULTS_INVALID_MESSAGE,
         });
       },
       onSuccess: () => {
-        let destination;
-        try {
-          // The saved values apply to the same month and temporary filters.
-          destination = calendarContextUrl(req, readCalendarReturnQuery(req));
-        } catch (err) {
-          next(err);
-          return;
-        }
         const separator = destination.includes('?') ? '&' : '?';
         res.redirect(`${destination}${separator}notice=calendar_defaults_saved`);
       },
     });
-  });
+  }));
 
   // WP14a Reset defaults: deletes only the three Calendar keys (from
   // PAGE_DEFAULT_DEFINITIONS, never the request); every other page's defaults
   // and app settings stay. The refresh destination keeps the displayed month
   // and the temporary Projects / Project Types of `returnTo`, and lets View,
   // status and week start resolve to their application fallbacks.
-  router.post('/defaults/reset', (req, res, next) => {
+  router.post('/defaults/reset', asyncRoute(async (req, res, next) => {
     const enhanced = isEnhancedCalendarDefaultsRequest(req);
     let refreshUrl;
     try {
-      refreshUrl = calendarContextUrl(req, readCalendarReturnQuery(req));
+      refreshUrl = await calendarContextUrl(req, readCalendarReturnQuery(req));
     } catch (err) {
       next(err);
       return;
@@ -503,26 +491,22 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
     let reset;
     let generation = null;
     try {
-      // Fence and deletion in one transaction. A no-op Reset (no saved keys)
-      // still advances the generation, so an older request prepared before it
-      // is rejected as stale.
-      const write = () => {
-        generation = pageDefaultsService.advanceMutationGeneration(
-          CALENDAR_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        return pageDefaultsService.resetGlobalPageDefaults(CALENDAR_PAGE_DEFAULTS);
-      };
-      reset = typeof db?.transaction === 'function' ? db.transaction(write)() : write();
+      // A no-op Reset (no saved keys) still advances the generation, so an
+      // older request prepared before it is rejected as stale.
+      ({ reset, generation } = await pageDefaultsService.resetGlobalPageDefaults(CALENDAR_PAGE_DEFAULTS, {
+        expectedGeneration: mutation.expectedGeneration,
+      }));
     } catch (err) {
       if (err instanceof PageDefaultsGenerationConflictError) {
-        respondCalendarDefaultsConflict(req, res, next, { kind: 'resetDefaults', mutation, err, enhanced });
+        await respondCalendarDefaultsConflict(req, res, next, { kind: 'resetDefaults', mutation, err, enhanced });
         return;
       }
       if (enhanced) {
+        const { result, message } = describeChangeFailure(err, 'Calendar defaults could not be reset. No changes were made.');
         res.status(500).json({
-          ...calendarDefaultsOperationAcknowledgement('resetDefaults', mutation, { result: 'failed' }),
+          ...calendarDefaultsOperationAcknowledgement('resetDefaults', mutation, { result }),
           status: 'error',
-          message: 'Calendar defaults could not be reset. No changes were made.',
+          message,
         });
         return;
       }
@@ -556,7 +540,7 @@ export function createCalendarRouter({ appName, db, workflowQueryService, pageDe
         refreshUrl,
       });
     }
-  });
+  }));
 
   return router;
 }

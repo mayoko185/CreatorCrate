@@ -6,6 +6,7 @@ import {
   NINE, checkedValues, closeDialog, createLibraryFixture, dialog, openDialog, pageAuthority, query, renderedAssetIds,
   settled, totalText, watch,
 } from './asset-library-filters-defaults-fixture.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 /*
  * Milestone 3 F9 — Asset Library: a toolbar Grid/List click while Reset
@@ -73,14 +74,14 @@ async function seed() {
   db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(comic.ids['f3.png']);
   const release = db.prepare("INSERT INTO releases (project_id, title) VALUES (?, 'F9 Release')").run(comic.id).lastInsertRowid;
   db.prepare('INSERT INTO release_assets (release_id, asset_id) VALUES (?, ?)').run(release, comic.ids['f2.png']);
-  const tags = app.locals.tagService;
-  const keep = tags.listTags?.().find((tag) => (tag.display_name ?? tag.displayName) === 'F9 Keep')?.id
+  const tags = catalogueRecords(db);
+  const keep = tags.list().find((tag) => tag.display_name === 'F9 Keep')?.id
     ?? tags.createTag({ name: 'F9 Keep' }).id;
   const tagged = [
     ...['f1.png', 'f2.png', 'f3.png', 'f4.png', 'f5.jpg'].map((name) => comic.ids[name]),
     ...Object.values(images.ids), ...Object.values(animation.ids),
   ];
-  for (const id of tagged) app.locals.assetTagService.replaceAssetTags(id, [keep]);
+  for (const id of tagged) tags.replaceAssetTags(id, [keep]);
   const restored = [comic.ids['f1.png'], comic.ids['f2.png'], images.ids['g1.png'], images.ids['g2.png'],
     animation.ids['h1.png'], animation.ids['h2.png']];
   // filename descending: h2, h1, g2, g1, f2, f1.

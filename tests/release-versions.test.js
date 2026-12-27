@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { servingCatalogue } from './helpers/catalogue-core.js';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import {
@@ -210,11 +211,12 @@ describe('Settings version presentation', () => {
       protocol: 3, name: 'creatorcrate-native-worker', version, target: 'x86_64-unknown-linux-musl', profile: 'release',
     }),
   });
+  const serving = (connection) => servingCatalogue(connection, () => db);
   const selected = Object.freeze({ product: '0.4.0', components: { core: '0.3.0', web: '0.2.0', helper: '1.3.1' }, web: '0.2.0' });
   const running = (text) => /core_running<\/span><span class="kv-value">([^<]*)<\/span>/.exec(text)?.[1];
 
   it('shows the version a ready Core reported beside the selected Core', async () => {
-    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: coreConnection('ready', '0.3.1') }));
+    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: serving(coreConnection('ready', '0.3.1')) }));
     const res = await agent.get('/settings').expect(200);
     expect(running(res.text)).toBe('0.3.1');
     expect(res.text).toContain('core_selected</span><span class="kv-value">0.3.0</span>');
@@ -222,7 +224,7 @@ describe('Settings version presentation', () => {
 
   it('shows a ready Core with the repository manifest as both running and selected', async () => {
     const versions = loadReleaseVersions();
-    const { agent } = await authenticate(build({ nativeConnection: coreConnection('ready', versions.components.core) }));
+    const { agent } = await authenticate(build({ nativeConnection: serving(coreConnection('ready', versions.components.core)) }));
     const res = await agent.get('/settings').expect(200);
     expect(running(res.text)).toBe(versions.components.core);
     expect(res.text).toContain(`core_selected</span><span class="kv-value">${versions.components.core}</span>`);
@@ -230,7 +232,7 @@ describe('Settings version presentation', () => {
 
   it('stops presenting a Core as running once its connection is no longer ready', async () => {
     const connection = coreConnection('ready', '0.3.1');
-    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: connection }));
+    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: serving(connection) }));
     expect(running((await agent.get('/settings').expect(200)).text)).toBe('0.3.1');
     for (const state of ['closing', 'closed', 'failed', 'starting']) {
       connection.state = state;
@@ -242,12 +244,14 @@ describe('Settings version presentation', () => {
   });
 
   it('presents no running Core for a connection without a readiness state', async () => {
-    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: { recovery: true, identity: { version: '0.3.1' } } }));
+    const connection = coreConnection('ready', '0.3.1');
+    const { agent } = await authenticate(build({ releaseVersions: selected, nativeConnection: serving(connection) }));
+    delete connection.state;
     expect(running((await agent.get('/settings').expect(200)).text)).toBe('Not connected');
   });
 
   it('keeps the versions unavailable without a manifest, whatever Core reports', async () => {
-    const { agent } = await authenticate(build({ releaseVersions: null, nativeConnection: coreConnection('ready', '0.3.1') }));
+    const { agent } = await authenticate(build({ releaseVersions: null, nativeConnection: serving(coreConnection('ready', '0.3.1')) }));
     const res = await agent.get('/settings').expect(200);
     expect(res.text).toContain('product</span><span class="kv-value">Unavailable</span>');
     expect(res.text).not.toContain('core_running');

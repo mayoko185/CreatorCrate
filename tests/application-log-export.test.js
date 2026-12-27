@@ -1,293 +1,166 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { closeDatabase } from '../src/db.js';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
+/**
+ * The export of the application's log as it reaches a client: made by a real
+ * worker of CreatorCrate Core and passed on part by part, never read twice
+ * once begun. Its text, redaction and limits are tested in Core
+ * (native/creatorcrate-native/src/persistence/logs/export/tests.rs), against
+ * the files the application made before.
+ */
 import {
-  APPLICATION_LOG_EXPORT_MAX_BYTES,
-  ApplicationLogExportError,
-  buildApplicationLogExport,
-} from '../src/services/application-log-export.js';
+  afterEach, beforeEach, describe, expect, it, vi,
+} from 'vitest';
+import { closeDatabase } from '../src/db.js';
+import { createCatalogueReads } from '../src/native/catalogue-client.js';
+import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
 import { createLogTimestampFormatter, formatLogRecord } from '../src/services/application-log-presentation.js';
 import { openTestDatabase } from './helpers/database.js';
+import { applicationLogsOf } from './helpers/application-logs.js';
+import { catalogueReadsOf, channelOver, closeCatalogueCore, createCatalogueCore } from './helpers/catalogue-core.js';
 
-const NOW = Date.UTC(2026, 9, 8, 12, 0, 0);
-const HOUR_MS = 60 * 60 * 1000;
+const CHUNK = 24 * 1024;
 
 describe('application log TXT export', () => {
   let db;
-  let repository;
-
+  let logs;
   beforeEach(() => {
     db = openTestDatabase();
-    repository = createApplicationLogRepository(db);
+    logs = applicationLogsOf(db);
   });
-
-  afterEach(() => {
+  afterEach(async () => {
+    await closeCatalogueCore(db);
     closeDatabase(db);
-    db = undefined;
   });
 
-  function log(overrides = {}) {
-    return repository.insert({
-      occurredAtMs: NOW - HOUR_MS,
-      level: 'error',
-      kind: 'diagnostic',
-      subsystem: 'processing',
-      event: 'processing.recovery.failed',
-      message: 'Processing recovery failed.',
-      context: {},
-      ...overrides,
+  async function exported(reads = catalogueReadsOf(db), filters = {}, options = {}) {
+    const parts = [];
+    const order = [];
+    let head = null;
+    const refused = await reads.settings.exportLogs(filters, {
+      begin: async (given) => { head = given; order.push('begin'); },
+      write: async (part) => { parts.push(part); order.push('write'); },
+      ...options,
     });
+    return { refused, head, parts, order, text: Buffer.concat(parts).toString('utf8') };
   }
 
-  function exportText(options = {}) {
-    const result = buildApplicationLogExport({ applicationLogRepository: repository, now: NOW, ...options });
-    return { ...result, text: result.content.toString('utf8') };
-  }
-
-  it('writes readable metadata, privacy warning, and newest-first entries', () => {
-    log({ occurredAtMs: NOW - 3 * HOUR_MS, event: 'older.event', message: 'Older entry.' });
-    log({
-      occurredAtMs: NOW - HOUR_MS,
-      correlationId: 'job-42',
-      context: { code: 'ENOENT', attempts: 3 },
-    });
-
-    const { text, entryCount, generatedAt, byteLength } = exportText();
-
-    expect(entryCount).toBe(2);
-    expect(generatedAt).toBe('2026-10-08T12:00:00.000Z');
-    expect(byteLength).toBe(Buffer.byteLength(text, 'utf8'));
+  it('declares its length before it passes on whole parts in order', async () => {
+    for (let index = 0; index < 400; index += 1) {
+      logs.insert({ occurredAtMs: index + 1, event: `event.${index}`, message: 'Rendu terminé ✓ 漢字 🎨'.repeat(8), context: { password: 'hunter2', userEmail: 'a@b.example' } });
+    }
+    const { refused, head, parts, order, text } = await exported();
+    expect(refused).toBe(null);
+    expect(head).toEqual({ bytes: Buffer.byteLength(text), entries: 400, generatedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/) });
+    expect(order).toEqual(['begin', ...parts.map(() => 'write')]);
+    expect(parts.length).toBeGreaterThan(5);
+    expect(parts.slice(0, -1).every((part) => part.length === CHUNK)).toBe(true);
     expect(text.startsWith('CreatorCrate Logs Export\n')).toBe(true);
-    expect(text).toContain('Generated (UTC): 2026-10-08T12:00:00.000Z');
-    expect(text).toContain('  Level: Any level (not filtered)');
-    expect(text).toContain('  Time range: Any time (not filtered)');
-    expect(text).toContain('Entries exported: 2');
-    expect(text).toContain('Timestamp range (UTC): 2026-10-08T09:00:00.000Z to 2026-10-08T11:00:00.000Z');
+    expect(text).toContain(`Generated (UTC): ${head.generatedAt}\n`);
     expect(text).toContain('Review this file before sharing it.');
-    expect(text).toContain([
-      '#1  2026-10-08T11:00:00.000Z  ERROR',
-      'Kind: diagnostic',
-      'Subsystem: processing',
-      'Event: processing.recovery.failed',
-      'Message: Processing recovery failed.',
-    ].join('\n'));
-    expect(text).toMatch(/Entry ID: \d+\nCorrelation ID: job-42\nContext:\n {2}code: ENOENT\n {2}attempts: 3\n/);
-    expect(text.indexOf('#1 ')).toBeLessThan(text.indexOf('#2  2026-10-08T09:00:00.000Z'));
+    expect(text.match(/^Event: event\.\d+$/gm)).toHaveLength(400);
+    expect(text.indexOf('Event: event.399\n')).toBeLessThan(text.indexOf('Event: event.0\n'));
+    expect(text).toContain('  password: [redacted]\n  userEmail: [redacted]\n');
+    expect(text).not.toMatch(/hunter2|a@b\.example|\ufffd/);
     expect(text.endsWith('End of export.\n')).toBe(true);
   });
 
-  it('applies combined filters with one fixed UTC cutoff', () => {
-    log({ occurredAtMs: NOW - 2 * HOUR_MS, event: 'outside.cutoff' });
-    log({ occurredAtMs: NOW - HOUR_MS, event: 'at.cutoff' });
-    log({ occurredAtMs: NOW - 10 * 60 * 1000, event: 'inside.match' });
-    log({ occurredAtMs: NOW - 10 * 60 * 1000, level: 'warn', event: 'wrong.level' });
-    log({ occurredAtMs: NOW - 10 * 60 * 1000, subsystem: 'http', event: 'wrong.subsystem' });
-    const visit = vi.spyOn(repository, 'forEachExportRecord');
-    const dateNow = vi.spyOn(Date, 'now');
-
-    const { text, entryCount } = exportText({
-      filters: { level: 'error', kind: 'diagnostic', subsystem: 'processing', time: 'hour' },
-    });
-
-    expect(visit).toHaveBeenCalledWith(
-      { level: 'error', kind: 'diagnostic', subsystem: 'processing', sinceMs: NOW - HOUR_MS },
-      expect.any(Function)
-    );
-    expect(dateNow).not.toHaveBeenCalled();
-    expect(entryCount).toBe(2);
-    expect(text).toContain([
-      '  Level: error',
-      '  Kind: diagnostic',
-      '  Subsystem: processing',
-      '  Time range: Last hour (entries at or after 2026-10-08T11:00:00.000Z)',
-    ].join('\n'));
-    expect(text).toContain('Event: inside.match');
-    expect(text).toContain('Event: at.cutoff');
-    expect(text).not.toMatch(/outside\.cutoff|wrong\.level|wrong\.subsystem/);
-  });
-
-  it('produces a complete export when no entries match', () => {
-    log({ level: 'info' });
-
-    const { text, entryCount } = exportText({ filters: { level: 'fatal', time: '7d' } });
-
-    expect(entryCount).toBe(0);
-    expect(text).toContain('Entries exported: 0');
-    expect(text).toContain('Timestamp range (UTC): no entries');
-    expect(text).toContain('  Time range: Last 7 days (entries at or after 2026-10-01T12:00:00.000Z)');
-    expect(text).toContain('Review this file before sharing it.');
-    expect(text).toContain('No log entries matched the selected filters.');
-    expect(text).not.toContain('#1');
-  });
-
-  it('keeps Unicode intact and reports the actual UTF-8 byte length', () => {
-    log({ message: 'Rendu terminé ✓ 漢字 🎨', context: { label: 'Ünïcødé' } });
-
-    const { text, content, byteLength } = exportText();
-
-    expect(text).toContain('Message: Rendu terminé ✓ 漢字 🎨');
-    expect(text).toContain('  label: Ünïcødé');
-    expect(byteLength).toBe(content.length);
-    expect(byteLength).toBeGreaterThan(text.length);
-  });
-
-  it('never exposes malformed legacy context', () => {
-    db.prepare(`
-      INSERT INTO application_logs (
-        occurred_at_ms, level, kind, subsystem, event, message, project_id, correlation_id, context_json
-      ) VALUES (?, 'warn', 'diagnostic', 'legacy', 'legacy.event', 'Legacy entry.', NULL, NULL, ?)
-    `).run(NOW - HOUR_MS, '{"password":"hunter2", broken');
-
-    const { text, entryCount } = exportText();
-
-    expect(entryCount).toBe(1);
-    expect(text).toContain('Event: legacy.event');
-    expect(text).not.toContain('hunter2');
-    expect(text).not.toContain('Context:');
-  });
-
-  it('redacts recognizable credentials and credential-bearing URL variants', () => {
-    log({ message: 'Upload to https://bob:hunter2@cdn.example.com/a?X-Amz-Signature=abc123&page=2 failed.' });
-    log({ message: 'Provider rejected key sk-abcdefghijklmnop1234 and ghp_abcdefghijklmnopqrstuvwxyz0123.' });
-    log({ message: 'Callback http://example.com/cb?code=oauth-code&state=ok returned 401.' });
-    log({ message: 'Authorization: Bearer abc.def.ghi' });
-    log({ context: { apiToken: 'plain-token', webhook: 'https://u:p@hooks.example.com/x?sig=t0k' } });
-
-    const { text } = exportText();
-
-    expect(text).toContain('https://[redacted credentials]@cdn.example.com/a?X-Amz-Signature=[redacted]&page=2 failed.');
-    expect(text).toContain('Provider rejected key [redacted credential] and [redacted credential].');
-    expect(text).toContain('http://example.com/cb?code=[redacted]&state=ok returned 401.');
-    expect(text).toContain('Message: [redacted secret]');
-    expect(text).toContain('  apiToken: [redacted]');
-    expect(text).toContain('  webhook: https://[redacted credentials]@hooks.example.com/x?sig=[redacted]');
-    expect(text).not.toMatch(/hunter2|abc123|oauth-code|sk-abcdef|ghp_abc|plain-token|t0k/);
-  });
-
-  it('redacts email addresses, sensitive fields, and filesystem locations', () => {
-    log({
-      message: 'Shared with alice.smith+art@example.co.uk from projects/Commission/sketch.png and ~/art/x.psd',
-      context: {
-        filePath: 'art/a.png',
-        sourceFileName: 'portrait.psd',
-        outputDir: 'renders',
-        userEmail: 'carol@example.com',
-        absolute: 'C:\\Users\\carol\\Art\\a.png',
-        fileUrl: 'file:///home/carol/a.png',
-        stack: 'at render (worker.js:1:1)',
-        mimeType: 'image/png',
-      },
-    });
-    log({ message: 'Error: boom\n    at render (/srv/app/worker.js:1:1)' });
-
-    const { text } = exportText();
-
-    expect(text).toContain('Shared with [redacted email] from [redacted path] and [redacted path]');
-    for (const field of ['filePath', 'sourceFileName', 'outputDir', 'userEmail', 'stack']) {
-      expect(text).toContain(`  ${field}: [redacted]`);
+  it('refuses a filter that is none, and says which, before anything is passed on', async () => {
+    logs.insert();
+    for (const field of ['level', 'kind', 'subsystem', 'time']) {
+      // eslint-disable-next-line no-await-in-loop
+      const { refused, head, parts } = await exported(undefined, { [field]: 'nonsense' });
+      expect([refused, head, parts]).toEqual([{ code: 'INVALID_EXPORT_FILTER', field }, null, []]);
     }
-    expect(text).toContain('  absolute: [redacted path]');
-    expect(text).toContain('  fileUrl: [redacted path]');
-    expect(text).toContain('  mimeType: image/png');
-    expect(text).toContain('Message: [redacted stack trace]');
-    expect(text).not.toMatch(/alice|carol|Commission|sketch|portrait|renders|worker\.js/);
   });
 
-  it('redacts API-key context fields while keeping diagnostic IDs', () => {
-    log({
-      context: {
-        apiKey: 'DEMO_API_KEY_1',
-        api_key: 'DEMO_API_KEY_2',
-        'x-api-key': 'DEMO_API_KEY_3',
-        provider: { accessKey: 'DEMO_API_KEY_4', privateKey: 'DEMO_API_KEY_5' },
-        apiKeyId: 'key-7',
-        requestId: 'req-9',
-      },
-    });
-
-    const { text } = exportText();
-
-    for (const field of ['apiKey', 'api_key', 'x-api-key', 'provider.accessKey', 'provider.privateKey']) {
-      expect(text).toContain(`  ${field}: [redacted]`);
-    }
-    expect(text).toContain('  apiKeyId: key-7');
-    expect(text).toContain('  requestId: req-9');
-    expect(text).not.toContain('DEMO_API_KEY');
-  });
-
-  it('redacts descendants of object- and array-valued API-key context fields', () => {
-    log({
-      correlationId: 'corr-5',
-      context: {
-        provider: {
-          apiKey: { value: 'DEMO_NESTED_APIKEY' },
-          api_key: { primary: { secret_value: 'DEMO_NESTED_2' } },
-          'x-api-key': { value: 'DEMO_NESTED_3' },
-          requestId: 'req-11',
+  // A connection to Core whose requests a test can look at or answer itself.
+  function observed(answer = () => undefined) {
+    const core = createCatalogueCore(() => db);
+    const requests = [];
+    const reads = createCatalogueReads({
+      channel: () => channelOver({
+        async jobRequest(type, fields, options) {
+          requests.push(type);
+          const error = answer(type, fields, requests);
+          if (error) throw error;
+          return core.jobRequest(type, fields, options);
         },
-        apiKeys: [{ value: 'DEMO_NESTED_4' }, 'DEMO_NESTED_5'],
-        keys: [{ api_key: { value: 'DEMO_NESTED_6' }, status: 'revoked' }],
-        apiKey: 'DEMO_SCALAR_7',
-        apiKeyId: 'key-8',
-        recoveryStatus: 'retrying',
-        errorCode: 'PROVIDER_401',
-      },
+      }),
     });
+    const count = (type) => requests.filter((asked) => asked === type).length;
+    return { reads, count };
+  }
+  const many = () => {
+    for (let index = 0; index < 900; index += 1) logs.insert({ occurredAtMs: index + 1, message: 'word '.repeat(300) });
+  };
+  const expired = () => new WorkerErrorResponse({ code: 'read_expired', message: 'the read is no longer retained', id: null });
 
-    const { text } = exportText();
+  it('is asked for again when its result expired before anything was passed on, and never after', async () => {
+    many();
+    let failing = 1;
+    const early = observed((type) => (type === 'read_page' && failing-- > 0 ? expired() : undefined));
+    expect((await exported(early.reads)).refused).toBe(null);
+    expect(early.count('catalogue_settings')).toBe(2);
 
-    for (const field of [
-      'provider.apiKey.value',
-      'provider.api_key.primary.secret_value',
-      'provider.x-api-key.value',
-      'apiKeys[0].value',
-      'apiKeys[1]',
-      'keys[0].api_key.value',
-      'apiKey',
-    ]) {
-      expect(text).toContain(`  ${field}: [redacted]`);
-    }
-    expect(text).toContain('Correlation ID: corr-5');
-    expect(text).toContain('  provider.requestId: req-11');
-    expect(text).toContain('  keys[0].status: revoked');
-    expect(text).toContain('  apiKeyId: key-8');
-    expect(text).toContain('  recoveryStatus: retrying');
-    expect(text).toContain('  errorCode: PROVIDER_401');
-    expect(text).not.toMatch(/DEMO_(NESTED|SCALAR)/);
+    const late = observed((type, _fields, requests) => (type === 'read_page' && requests.filter((asked) => asked === 'read_page').length === 3 ? expired() : undefined));
+    const write = vi.fn(async () => {});
+    const begin = vi.fn(async () => {});
+    await expect(exported(late.reads, {}, { begin, write })).rejects.toMatchObject({ code: 'read_expired' });
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls.length).toBeGreaterThan(0);
+    expect([late.count('catalogue_settings'), late.count('read_release')]).toEqual([1, 1]);
   });
 
-  it('redacts quoted JSON-like credential assignments in messages', () => {
-    log({ message: 'Provider response {"password":"DEMO_PRIVATE_12345"}' });
-    log({ message: `Provider response { "api_key" : "DEMO PRIVATE 2", "client_secret":'DEMO_PRIVATE_3', "token"=DEMO_PRIVATE_4, "status": 401, "tokenCount": 4 }` });
-
-    const { text } = exportText();
-
-    expect(text).toContain('Message: Provider response {"password":[redacted]}');
-    expect(text).toContain('Message: Provider response { "api_key" : [redacted], "client_secret":[redacted], "token"=[redacted], "status": 401, "tokenCount": 4 }');
-    expect(text).not.toContain('DEMO');
+  it('asks for no more than its client takes, and gives the result back once that is gone', async () => {
+    many();
+    const { reads, count } = observed();
+    const gone = new AbortController();
+    let taken;
+    const waiting = new Promise((resolve) => { taken = resolve; });
+    const reading = exported(reads, {}, {
+      signal: gone.signal,
+      write: () => { taken(); return new Promise((_, reject) => { gone.signal.addEventListener('abort', () => reject(gone.signal.reason)); }); },
+    });
+    await waiting;
+    await new Promise((resolve) => { setTimeout(resolve, 50); });
+    expect(count('read_page')).toBe(1);
+    gone.abort(new Error('the client left'));
+    await expect(reading).rejects.toThrow('the client left');
+    expect([count('read_page'), count('read_release')]).toEqual([1, 1]);
   });
 
-  it('redacts whole paths containing spaces while keeping error details', () => {
-    log({ message: 'Failed to read projects/Secret Art/cover.png: ENOENT' });
-    log({ message: String.raw`Failed to read projects\Secret Art\My Cover Photo.png (EACCES)` });
-    log({ message: 'Copied ./projects/Secret Art/cover.png to cache; retry 2 of 3.' });
-    log({ message: 'Opened ~/Secret Art/cover.png: ENOENT' });
-    log({ message: String.raw`Missing C:\Users\carol\Secret Art\cover.png` });
-    log({ message: String.raw`Missing \\nas\share\Secret Art\cover.png` });
-    log({ message: 'Missing /home/carol/Secret Art/cover.png' });
-    log({ context: { reason: 'Could not open uploads/Secret Art/sketch 2.psd (EPERM)' } });
-
-    const { text } = exportText();
-
-    expect(text).toContain('Message: Failed to read [redacted path]: ENOENT');
-    expect(text).toContain('Message: Failed to read [redacted path] (EACCES)');
-    expect(text).toContain('Message: Copied [redacted path] to cache; retry 2 of 3.');
-    expect(text).toContain('Message: Opened [redacted path]: ENOENT');
-    expect(text.match(/Message: \[redacted path\]\n/g)).toHaveLength(3);
-    expect(text).toContain('  reason: Could not open [redacted path] (EPERM)');
-    expect(text).not.toMatch(/Secret|\bArt\b|\bcover\b|Photo|sketch|carol|\bnas\b/);
+  it('gives the result back when its client is gone before it is complete', async () => {
+    many();
+    const { reads, count } = observed();
+    const begin = vi.fn();
+    await expect(exported(reads, {}, { begin, signal: AbortSignal.abort(new Error('left at once')) })).rejects.toThrow('left at once');
+    expect(begin).not.toHaveBeenCalled();
+    expect(count('read_release')).toBe(1);
   });
 
+  it.each([
+    ['a part of another length', [[25, 30_000, 1, 'x'], [26, Buffer.alloc(100).toString('base64')]], 'a part has another length'],
+    ['a part too many', [[25, 3, 1, 'x'], [26, 'YWJj'], [26, 'YWJj']], 'a part has another length'],
+    ['a missing part', [[25, 30_000, 1, 'x'], [26, Buffer.alloc(CHUNK).toString('base64')]], 'it ended early'],
+    ['a part before its head', [[26, 'YWJj']], 'out of place'],
+    ['two heads', [[25, 3, 1, 'x'], [25, 3, 1, 'x']], 'out of place'],
+    ['no head', [], 'it ended early'],
+  ])('never completes with %s', async (_name, records, message) => {
+    const reads = createCatalogueReads({
+      channel: () => ({
+        async readPaged(_type, _fields, begin) {
+          const taker = begin();
+          for (const record of records) taker.record(record);
+          await taker.drained();
+          return taker.end();
+        },
+      }),
+    });
+    const err = await exported(reads).catch((error) => error);
+    expect(err).toBeInstanceOf(Error);
+    expect(`${err.message} ${err.cause?.message}`).toContain(message);
+  });
+});
+
+describe('the log viewer', () => {
   it('formats timestamps identically with a reused formatter', () => {
     const timestamps = [Date.UTC(2024, 0, 1, 0, 5, 9), Date.UTC(2024, 5, 1, 12, 0, 0), Date.UTC(2024, 5, 1, 23, 59, 59)];
     const cases = [
@@ -303,68 +176,5 @@ describe('application log TXT export', () => {
       expect(rows.map((row) => formatLogRecord(row, timezone, clockFormat).timestamp)).toEqual(expected);
       expect(rows.map((row) => formatLogRecord(row, timezone, clockFormat, formatTimestamp).timestamp)).toEqual(expected);
     }
-  });
-
-  it('preserves useful recovery diagnostics', () => {
-    log({
-      event: 'processing.recovery.check_completed',
-      message: 'Recovery check found 2 stale jobs (ENOENT on source); requeued.',
-      correlationId: 'recovery-7f3a9c',
-      projectId: null,
-      context: {
-        recoveryCheck: 'stale-processing-lock',
-        status: 'requeued',
-        errorCode: 'ENOENT',
-        jobId: 'job-123',
-        attempts: 2,
-        retryable: true,
-        failureReason: 'Source asset missing during processing.',
-        profile: 'web',
-      },
-    });
-
-    const { text } = exportText();
-
-    expect(text).toContain('Event: processing.recovery.check_completed');
-    expect(text).toContain('Message: Recovery check found 2 stale jobs (ENOENT on source); requeued.');
-    expect(text).toContain('Correlation ID: recovery-7f3a9c');
-    expect(text).toContain([
-      '  recoveryCheck: stale-processing-lock',
-      '  status: requeued',
-      '  errorCode: ENOENT',
-      '  jobId: job-123',
-      '  attempts: 2',
-      '  retryable: true',
-      '  failureReason: Source asset missing during processing.',
-      '  profile: web',
-    ].join('\n'));
-  });
-
-  it('fails without a partial result when the UTF-8 output exceeds the byte limit', () => {
-    for (let index = 0; index < 20; index += 1) log({ message: `Entry ${index} ✓` });
-    const visited = [];
-    const forEach = repository.forEachExportRecord.bind(repository);
-    vi.spyOn(repository, 'forEachExportRecord').mockImplementation((filters, visit) => (
-      forEach(filters, (row, index) => {
-        visited.push(index);
-        visit(row, index);
-      })
-    ));
-    const fullBytes = exportText().byteLength;
-    visited.length = 0;
-
-    let error;
-    try {
-      exportText({ maxBytes: 2_000 });
-    } catch (err) {
-      error = err;
-    }
-    expect(error).toBeInstanceOf(ApplicationLogExportError);
-    expect(error.code).toBe('EXPORT_TOO_LARGE');
-    expect(visited.length).toBeLessThan(20);
-
-    expect(() => exportText({ maxBytes: fullBytes - 1 })).toThrow(expect.objectContaining({ code: 'EXPORT_TOO_LARGE' }));
-    expect(exportText({ maxBytes: fullBytes }).byteLength).toBe(fullBytes);
-    expect(APPLICATION_LOG_EXPORT_MAX_BYTES).toBe(20 * 1024 * 1024);
   });
 });

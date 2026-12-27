@@ -612,30 +612,11 @@ export function createAssetScanner(
     return { present, missing, total: all.length };
   }
 
-  /**
-   * Get distinct extensions for a project's assets.
-   * @param {number} projectId
-   * @returns {string[]}
-   */
-  function getExtensionList(projectId) {
-    return repository.getExtensions(projectId);
-  }
-
-  /**
-   * Get total asset count across all projects.
-   * @returns {number}
-   */
-  function getTotalAssetCount() {
-    return repository.getTotalCount();
-  }
-
   return {
     repository,
     scanProjectAssets,
     classifyType,
     listProjectAssets,
     getAssetCounts,
-    getExtensionList,
-    getTotalAssetCount,
   };
 }

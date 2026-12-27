@@ -2,10 +2,11 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 async function open(dropdown) {
   if (!await dropdown.evaluate(n => n.open)) await dropdown.locator('summary').click();
@@ -64,13 +65,13 @@ for (const edit of [false, true]) test(`${edit ? 'Edit' : 'New'}: real Projects 
     for (const id of [1, 2, 3]) insertAsset.run(id, `${id}.png`, `${id}.png`);
     for (let i = 0; i < 24; i++) insertAsset.run(2, `beta-${i}.png`, i === 23 ? 'beta-' + 'long-filename-'.repeat(15) + '.png' : `beta-${i}.png`);
     db.prepare("UPDATE assets SET modified_at = '2026-09-01T00:00:00.000Z' WHERE id IN (1, 2)").run();
-    const nsfw = app.locals.tagService.createTag({ name: 'NSFW' });
-    app.locals.assetTagService.replaceAssetTags(1, [nsfw.id]);
-    app.locals.projectTagService.replaceProjectTags(2, [nsfw.id]);
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    const nsfw = catalogueRecords(db).createTag({ name: 'NSFW' });
+    catalogueRecords(db).replaceAssetTags(1, [nsfw.id]);
+    catalogueRecords(db).replaceProjectTags(2, [nsfw.id]);
+    catalogueRecords(db).setNsfwFilter(true);
     db.prepare("INSERT INTO managed_assets (id, storage_key, namespace, mime_type, size_bytes, width, height, sha256) VALUES ('managed-cover', 'private-cover.png', 'book-covers', 'image/png', 1, 1, 1, ?)").run('a'.repeat(64));
-    const book = app.locals.bookService.createBook({ title: 'Connections Book' });
-    const note = app.locals.noteService.createNote({ bookId: book.id, title: 'Connections Page', projectIds: [1], assetIds: [1, 3] });
+    const book = shelfOf(app).createBook({ title: 'Connections Book' });
+    const note = pagesOf(app).createNote({ bookId: book.id, title: 'Connections Page', projectIds: [1], assetIds: [1, 3] });
     db.prepare("UPDATE projects SET archived_at = datetime('now') WHERE id = 3").run();
     db.prepare("UPDATE assets SET is_present = 0 WHERE id = 3").run();
     const snapshot = () => ({ projects: db.prepare('SELECT * FROM note_projects').all(), assets: db.prepare('SELECT * FROM note_assets').all() });
@@ -229,7 +230,7 @@ for (const edit of [false, true]) test(`${edit ? 'Edit' : 'New'}: real Projects 
     expect(await dialog.locator('#note-assets-native').textContent()).not.toMatch(/3\.png — Project: Project 0|private-cover|managed-cover/);
     expect(snapshot()).toEqual(before); // Only submission is allowed to persist.
 
-    app.locals.nsfwFilterSettingsService.setEnabled(false);
+    catalogueRecords(db).setNsfwFilter(false);
     await dialog.locator('[name="title"]').fill('');
     const invalid = page.waitForResponse(r => r.request().method() === 'POST');
     await dialog.getByRole('button', { name: edit ? 'Save' : 'Create', exact: true }).click();

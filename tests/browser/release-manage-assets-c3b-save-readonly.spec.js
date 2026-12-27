@@ -8,9 +8,9 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // Package C3b: Release Manage Assets Save recovery, read-only presentation and
 // the authorization/CSRF boundary in real Chromium. Every test builds its own
@@ -36,7 +36,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 let viteDistRoot;
 let fixtureCount = 0;
 
@@ -57,7 +57,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterEach(async ({ page }) => {
@@ -104,7 +104,7 @@ async function createFixture(title, {
   targetApp.locals.assetScanner.scanProjectAssets(foreign.id);
   const foreignId = targetDb.prepare('SELECT id FROM assets WHERE project_id = ?').get(foreign.id).id;
 
-  const release = createReleaseService({ db: targetDb }).createRelease(project.id, {
+  const release = releaseRecords(targetDb).create(project.id, {
     title: `${title} Release ${fixtureCount}`, description: '', notes: '', plannedDate: null, patreonUrl: null,
   });
   const insert = targetDb.prepare('INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, ?, ?)');

@@ -9,6 +9,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 /*
  * Milestone 3 F10 — a pure Grid/List View change on Project Assets keeps the
@@ -58,16 +59,16 @@ test.afterAll(async () => {
 });
 
 test.beforeEach(() => {
-  app.locals.pageDefaultsService.resetGlobalPageDefaults('projectAssets');
+  pageDefaultsOf(db).resetGlobalPageDefaults('projectAssets');
 });
 
 async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
-  const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+  const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
   fs.mkdirSync(categoryDir, { recursive: true });
   for (const [index, filename] of FILES.entries()) {

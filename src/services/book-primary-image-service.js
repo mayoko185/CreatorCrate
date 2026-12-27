@@ -1,12 +1,23 @@
+/**
+ * The cover of a Book: an asset of any project, a managed image, or none.
+ *
+ * CreatorCrate Core tells what covers Books have, and selects and clears them
+ * as far as the database alone decides it
+ * (native/creatorcrate-native/src/persistence/covers.rs). Two selections need
+ * a file and stay one operation of this process, over its own repositories: a
+ * Krita document, whose merged image only its file tells, and a managed
+ * image, which is stored together with its Book.
+ */
 import { createAssetRepository } from '../data/asset-repository.js';
 import { createBookPrimaryImageRepository } from '../data/book-primary-image-repository.js';
 import { createBookRepository } from '../data/book-repository.js';
 import { createManagedAssetRepository } from '../data/managed-asset-repository.js';
 import { buildBookPrimaryImageModel } from './primary-image-presenter.js';
 import { classifyPreviewable } from './preview-service.js';
-import { createAppMetaRepository } from '../data/app-meta-repository.js';
-import { createProjectImageSettingsService } from './project-image-settings-service.js';
 import { projectImagePresentationPolicy } from './project-image-policy.js';
+import { CatalogueChangeError, CatalogueChangeRefusal } from '../native/catalogue-changes.js';
+import { CatalogueReadError } from '../native/catalogue-client.js';
+import { refusesAuthority } from '../native/request-authority.js';
 
 export const BOOK_PRIMARY_IMAGE_ERROR_CODES = Object.freeze({
   INVALID_ID: 'INVALID_ID',
@@ -79,6 +90,17 @@ export function classifyBookPrimaryImageAssetEligibility(asset, { kritaQuality =
   return { eligible: false, reason: 'asset_unsupported', classification };
 }
 
+// A cover as the pages know its selection.
+function selectionOf(bookId, { assetId, managedAssetId }) {
+  if (assetId === null && managedAssetId === null) return undefined;
+  return {
+    book_id: bookId,
+    asset_id: assetId,
+    managed_asset_id: managedAssetId,
+    source: assetId !== null ? { kind: 'project_asset', id: assetId } : { kind: 'managed_asset', id: managedAssetId },
+  };
+}
+
 /**
  * Book primary-image domain service.
  *
@@ -86,7 +108,9 @@ export function classifyBookPrimaryImageAssetEligibility(asset, { kritaQuality =
  * select any retained asset, including one from an archived project.
  *
  * @param {object} deps
- * @param {import('better-sqlite3').Database} deps.db
+ * @param {object} deps.reads - Core's Book reads (catalogue-client.js)
+ * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
+ * @param {import('better-sqlite3').Database} deps.db - for the selections that need a file, with the repositories
  * @param {ReturnType<typeof createBookRepository>} [deps.bookRepository]
  * @param {ReturnType<typeof createAssetRepository>} [deps.assetRepository]
  * @param {ReturnType<typeof createManagedAssetRepository>} [deps.managedAssetRepository]
@@ -95,6 +119,8 @@ export function classifyBookPrimaryImageAssetEligibility(asset, { kritaQuality =
  * @param {object} [deps.applicationLogger]
  */
 export function createBookPrimaryImageService({
+  reads,
+  changes,
   db,
   bookRepository,
   assetRepository,
@@ -104,6 +130,9 @@ export function createBookPrimaryImageService({
   applicationLogger = null,
   projectImageSettingsService,
 } = {}) {
+  if (typeof reads?.covers !== 'function' || typeof changes?.selectBookCover !== 'function') {
+    throw new Error('createBookPrimaryImageService requires the Core Book reads and changes.');
+  }
   if (!db || typeof db.transaction !== 'function') {
     throw new Error('createBookPrimaryImageService requires a db dependency.');
   }
@@ -112,9 +141,6 @@ export function createBookPrimaryImageService({
   const assets = assetRepository ?? createAssetRepository(db);
   const managedAssets = managedAssetRepository ?? createManagedAssetRepository(db);
   const primaryImages = bookPrimaryImageRepository ?? createBookPrimaryImageRepository(db);
-  const imageSettings = projectImageSettingsService ?? createProjectImageSettingsService({
-    appMetaRepository: createAppMetaRepository(db),
-  });
 
   function requireBook(bookId) {
     const book = books.findById(bookId);
@@ -158,8 +184,11 @@ export function createBookPrimaryImageService({
     return asset;
   }
 
+  // What Core could not answer, or answered about the request itself, keeps
+  // its own meaning.
   function databaseFailure(err) {
-    if (err instanceof BookPrimaryImageError) return err;
+    if (err instanceof BookPrimaryImageError || err instanceof CatalogueReadError
+      || err instanceof CatalogueChangeError || refusesAuthority(err)) return err;
     return new BookPrimaryImageError(
       'Primary image operation failed due to a database error.',
       { code: BOOK_PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR, cause: err },
@@ -191,6 +220,28 @@ export function createBookPrimaryImageService({
     if (!sameSource(currentSource(bookId), expectedSource)) {
       throw new BookPrimaryImageError('Book cover changed since it was read.', { code: 'STALE_SOURCE' });
     }
+  }
+
+  const REFUSALS = {
+    BOOK_NOT_FOUND: (bookId) => `Book ${bookId} not found.`,
+    ASSET_NOT_FOUND: (_, assetId) => `Asset ${assetId} not found.`,
+    ASSET_MISSING: (_, assetId) => `Asset ${assetId} is marked missing and cannot be selected.`,
+    ASSET_UNSUPPORTED: (_, assetId) => `Asset ${assetId} is not supported as a primary image.`,
+    STALE_SOURCE: () => 'Book cover changed since it was read.',
+    STALE_CLEAR: () => 'Book cover no longer matches the expected source.',
+  };
+
+  // Core's refusal of a cover, in this service's terms.
+  function refused(err, bookId, assetId) {
+    if (!(err instanceof CatalogueChangeRefusal) || !Object.hasOwn(REFUSALS, err.code)) return err;
+    return new BookPrimaryImageError(REFUSALS[err.code](bookId, assetId), { code: err.code, cause: err });
+  }
+
+  // The cover of a Book, which must exist.
+  async function coverOf(bookId) {
+    const cover = (await reads.covers([bookId])).get(bookId);
+    if (!cover) throw new BookPrimaryImageError(REFUSALS.BOOK_NOT_FOUND(bookId), { code: 'BOOK_NOT_FOUND' });
+    return cover;
   }
 
   function selectManaged(bookId, managedAssetId, options) {
@@ -227,9 +278,10 @@ export function createBookPrimaryImageService({
     return { book, outcome };
   });
 
-  const setPrimaryImageTx = db.transaction((bookId, assetId, kritaQuality = null) => {
+  const selectKritaTx = db.transaction((bookId, assetId, options) => {
     requireBook(bookId);
-    const asset = requireEligiblePresentAsset(assetId, { kritaQuality });
+    if (Object.hasOwn(options, 'expectedSource')) assertExpectedSource(bookId, options.expectedSource);
+    const asset = requireEligiblePresentAsset(assetId, { kritaQuality: 'merged' });
     const outcome = primaryImages.setPrimaryImageWithOutcome(bookId, asset.id);
     const stored = outcome.selection;
     if (!stored || stored.book_id !== bookId || stored.asset_id !== assetId) {
@@ -242,112 +294,48 @@ export function createBookPrimaryImageService({
     };
   });
 
-  function setPrimaryImage(bookId, assetId) {
-    assertCanonicalPositiveId(bookId, 'bookId');
-    assertCanonicalPositiveId(assetId, 'assetId');
-
-    requireBook(bookId);
-    const asset = requireAsset(assetId);
-    if (asset.is_present !== 1 && asset.is_present !== true) {
-      return setPrimaryImageTx(bookId, assetId);
-    }
-
-    const classification = classifyPreviewable(asset);
-    const isMergedKraCandidate = classification.supported
-      && classification.kind === 'krita'
-      && classification.extension === 'kra';
-    if (!isMergedKraCandidate) return setPrimaryImageTx(bookId, assetId);
+  // The probe reads the document of the asset's own project: a Book may
+  // select an asset of any project, so it cannot supply that context.
+  async function selectKrita(bookId, assetId, options) {
     if (typeof previewProbe !== 'function') throw unsupportedAsset(assetId);
-
-    const acceptMerged = (result) => {
-      if (result?.quality !== 'merged') throw unsupportedAsset(assetId);
-      try {
-        return setPrimaryImageTx(bookId, assetId, 'merged');
-      } catch (err) {
-        throw databaseFailure(err);
-      }
-    };
-    const mapProbeFailure = (err) => {
-      if (err instanceof BookPrimaryImageError) throw err;
-      throw unsupportedAsset(assetId, err);
-    };
-
+    const asset = requireAsset(assetId);
+    let probed;
     try {
-      // The preview service probes the asset's owning project directory. A
-      // Book may select an asset from any project, so the Book cannot supply
-      // that filesystem context.
-      const result = previewProbe(asset.project_id, asset);
-      if (result && typeof result.then === 'function') {
-        return Promise.resolve(result).then(acceptMerged, mapProbeFailure);
-      }
-      return acceptMerged(result);
+      probed = await previewProbe(asset.project_id, asset);
     } catch (err) {
       throw err instanceof BookPrimaryImageError ? err : unsupportedAsset(assetId, err);
     }
+    if (probed?.quality !== 'merged') throw unsupportedAsset(assetId);
+    return selectKritaTx(bookId, assetId, options);
   }
 
-  const clearPrimaryImageTx = db.transaction((bookId, expectedAssetId) => {
-    requireBook(bookId);
-    const removed = primaryImages.clearPrimaryImageIfMatches(bookId, expectedAssetId);
-    if (!removed) {
-      throw new BookPrimaryImageError(
-        `Primary image selection for book ${bookId} no longer matches asset ${expectedAssetId}.`,
-        { code: BOOK_PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR },
-      );
-    }
-    return true;
-  });
-
-  const getPrimaryImageTx = db.transaction((bookId) => {
-    requireBook(bookId);
-    const selection = primaryImages.findByBookId(bookId);
-    if (!selection) return undefined;
-
-    // Compatibility API returns Project Assets only; use getPrimaryImageSource
-    // for the selected identity across both domains.
-    if (selection.source.kind !== 'project_asset') return undefined;
-
-    const asset = assets.findById(selection.asset_id);
-    if (!asset) throw new Error('Primary image selection references an unavailable asset.');
-    return asset;
-  });
-
-  function attachPrimaryImages(bookRows) {
-    if (!Array.isArray(bookRows) || bookRows.length === 0) return [];
-
+  // Core refuses a Krita document, which it cannot read, and nothing else of
+  // what this process could select.
+  async function select(bookId, assetId, options) {
+    const guarded = Object.hasOwn(options, 'expectedSource');
+    if (guarded) assertSource(options.expectedSource, { allowNone: true });
+    let selected;
     try {
-      const selections = primaryImages.findByBookIds(bookRows.map((book) => book.id));
-      const selectionByBookId = new Map(
-        selections.map((selection) => [selection.book_id, selection]),
-      );
-      const assetIds = [...new Set(
-        selections.filter((selection) => selection.source.kind === 'project_asset')
-          .map((selection) => selection.source.id),
-      )];
-      const selectedAssets = assetIds.length > 0 ? assets.findByIds(assetIds) : [];
-      const assetById = new Map(selectedAssets.map((asset) => [asset.id, asset]));
-      const managedById = new Map(selections
-        .filter((selection) => selection.source.kind === 'managed_asset')
-        .map((selection) => [selection.source.id, null]));
-      for (const id of managedById.keys()) {
-        const asset = managedAssets.findById(id);
-        managedById.set(id, eligibleManagedAsset(asset) ? asset : null);
-      }
+      selected = await changes.selectBookCover(bookId, assetId, guarded ? { expected: options.expectedSource } : {});
+    } catch (err) {
+      if (err instanceof CatalogueChangeRefusal && err.code === 'ASSET_NEEDS_PROBE') return selectKrita(bookId, assetId, options);
+      throw refused(err, bookId, assetId);
+    }
+    return {
+      stored: selectionOf(bookId, { assetId, managedAssetId: null }), changed: selected.changed, projectId: selected.project_id,
+    };
+  }
 
-      const fingerprint = imageSettings.getPresentationPolicy?.()
-        ?? projectImagePresentationPolicy(imageSettings.getPolicy());
+  async function attachPrimaryImages(bookRows) {
+    if (!Array.isArray(bookRows) || bookRows.length === 0) return [];
+    try {
+      const covers = await reads.covers(bookRows.map((book) => book.id));
+      const fingerprint = projectImageSettingsService.getPresentationPolicy?.()
+        ?? projectImagePresentationPolicy(projectImageSettingsService.getPolicy());
       return bookRows.map((book) => {
-        const selection = selectionByBookId.get(book.id);
-        return {
-          ...book,
-          primaryImage: buildBookPrimaryImageModel(
-            selection,
-            selection?.source.kind === 'managed_asset'
-              ? managedById.get(selection.source.id)
-              : selection ? assetById.get(selection.asset_id) : null,
-            fingerprint,
-          ),
-        };
+        // A Book deleted since it was read has no cover any more.
+        const cover = covers.get(book.id) ?? { assetId: null, managedAssetId: null, asset: null };
+        return { ...book, primaryImage: buildBookPrimaryImageModel(selectionOf(book.id, cover), cover.asset, fingerprint) };
       });
     } catch (err) {
       throw databaseFailure(err);
@@ -355,9 +343,10 @@ export function createBookPrimaryImageService({
   }
 
   return {
-    getPrimaryImageSource(bookId) {
+    /** `{ kind, id }` of the cover, or null. */
+    async getPrimaryImageSource(bookId) {
       assertCanonicalPositiveId(bookId, 'bookId');
-      try { return currentSource(bookId); } catch (err) { throw databaseFailure(err); }
+      try { return selectionOf(bookId, await coverOf(bookId))?.source ?? null; } catch (err) { throw databaseFailure(err); }
     },
 
     assertExpectedPrimaryImageSource(bookId, expectedSource) {
@@ -384,75 +373,59 @@ export function createBookPrimaryImageService({
       return book;
     },
 
-    clearPrimaryImageSource(bookId, expectedSource) {
+    /** Clears exactly the expected cover; a managed image itself stays. */
+    async clearPrimaryImageSource(bookId, expectedSource) {
       assertCanonicalPositiveId(bookId, 'bookId');
       assertSource(expectedSource);
       try {
-        requireOuterOperation();
-        db.transaction(() => {
-          requireBook(bookId);
-          if (!primaryImages.clearPrimaryImageSourceIfMatches(bookId, expectedSource)) {
-            throw new BookPrimaryImageError('Book cover no longer matches the expected source.', { code: 'STALE_CLEAR' });
-          }
-        })();
-        logActivity('book.primary_image.cleared', { bookId, source: expectedSource });
-        return true;
-      } catch (err) { throw databaseFailure(err); }
+        await changes.clearBookCover(bookId, expectedSource);
+      } catch (err) { throw databaseFailure(refused(err, bookId)); }
+      logActivity('book.primary_image.cleared', { bookId, source: expectedSource });
+      return true;
     },
 
-    getPrimaryImage(bookId) {
+    /** The asset a Book has as its cover; undefined for a managed image or none (see `getPrimaryImageSource`). */
+    async getPrimaryImage(bookId) {
       assertCanonicalPositiveId(bookId, 'bookId');
+      try { return (await coverOf(bookId)).asset ?? undefined; } catch (err) { throw databaseFailure(err); }
+    },
+
+    /** Selects an asset, with `expectedSource` only while the Book has that cover or none. */
+    async setPrimaryImage(bookId, assetId, options = {}) {
+      assertCanonicalPositiveId(bookId, 'bookId');
+      assertCanonicalPositiveId(assetId, 'assetId');
+      let outcome;
       try {
-        return getPrimaryImageTx(bookId);
+        outcome = await select(bookId, assetId, options);
       } catch (err) {
         throw databaseFailure(err);
       }
+      if (outcome.changed) logActivity('book.primary_image.set', { bookId, assetId }, outcome.projectId);
+      return outcome.stored;
     },
 
-    setPrimaryImage(bookId, assetId) {
-      try {
-        const result = setPrimaryImage(bookId, assetId);
-        const logSelection = (outcome) => {
-          if (outcome.changed) {
-            logActivity(
-              'book.primary_image.set',
-              { bookId, assetId: outcome.stored.asset_id },
-              outcome.projectId,
-            );
-          }
-          return outcome.stored;
-        };
-        return result && typeof result.then === 'function'
-          ? result.then(logSelection)
-          : logSelection(result);
-      } catch (err) {
-        throw databaseFailure(err);
-      }
-    },
-
-    clearPrimaryImage(bookId, expectedAssetId) {
+    async clearPrimaryImage(bookId, expectedAssetId) {
       assertCanonicalPositiveId(bookId, 'bookId');
       assertCanonicalPositiveId(expectedAssetId, 'expectedAssetId');
       try {
-        const cleared = clearPrimaryImageTx(bookId, expectedAssetId);
-        logActivity('book.primary_image.cleared', { bookId, assetId: expectedAssetId });
-        return cleared;
+        await changes.clearBookCover(bookId, { kind: 'project_asset', id: expectedAssetId });
       } catch (err) {
-        throw databaseFailure(err);
+        if (err instanceof CatalogueChangeRefusal && err.code === 'STALE_CLEAR') {
+          throw new BookPrimaryImageError(
+            `Primary image selection for book ${bookId} no longer matches asset ${expectedAssetId}.`,
+            { code: BOOK_PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR, cause: err },
+          );
+        }
+        throw databaseFailure(refused(err, bookId));
       }
+      logActivity('book.primary_image.cleared', { bookId, assetId: expectedAssetId });
+      return true;
     },
 
-    listBooksForAsset(assetId) {
+    /** The Books whose cover is the asset, in the shelf's order. */
+    async listBooksForAsset(assetId) {
       assertCanonicalPositiveId(assetId, 'assetId');
-      try {
-        const selectedBookIds = new Set(
-          primaryImages.findByAssetId(assetId).map((selection) => selection.book_id),
-        );
-        if (selectedBookIds.size === 0) return [];
-        return books.list().filter((book) => selectedBookIds.has(book.id));
-      } catch (err) {
-        throw databaseFailure(err);
-      }
+      try { return await reads.coveredBy(assetId); } catch (err) { throw databaseFailure(err); }
     },
 
     attachPrimaryImages,

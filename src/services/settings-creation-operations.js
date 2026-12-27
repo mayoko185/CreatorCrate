@@ -28,52 +28,27 @@
  * value the existing parser does not accept. Excluded: transport (CSRF,
  * ticket).
  *
- * Execution: `create` builds the existing Tag service / asset category
- * service and their repositories over the transaction-scoped write handle of
- * that one call (never the app-graph services), so the entity row, its stable
- * result identity (migration 055) and the committed receipt commit in the
- * orchestrator's completion transaction together. Validation and
- * normalized-name / directory-slug uniqueness are the existing domain rules;
- * their refusal becomes a definitive rejected receipt with nothing written
- * (a genuine naming conflict is `TAG_NAME_TAKEN` / `CATEGORY_SLUG_TAKEN`,
- * distinct from a replayed success). Any other error rolls the whole
- * transaction back and the operation stays retryable. Tag activity logging
- * stays at the route's delivery boundary (first confirmed commit only).
- *
- * Trust boundary (ARCHITECTURE.md, "Transaction-scoped adapter access"): no
- * hook in this module captures or reaches an unrestricted connection,
- * repository or service.
+ * Both are created by CreatorCrate Core (`completion` and `ledger` 'native'):
+ * its admission and completion transactions write the entity, its stable
+ * result identity (migration 055) and the receipt, and it alone reads that
+ * ledger afterwards. Validation and uniqueness are its decisions; a refusal is
+ * a definitive rejected receipt with nothing else written (a genuine naming
+ * conflict is `TAG_NAME_TAKEN` or `CATEGORY_SLUG_TAKEN`, distinct from a
+ * replayed success). This module only recognizes a submission, words a
+ * refusal and presents what Core reports. Tag activity logging stays at the
+ * route's delivery boundary (first confirmed commit only).
  */
-import { createAssetCategoryRepository } from '../data/asset-category-repository.js';
-import {
-  createAssetCategoryDefaultCreationIdentityRecorder,
-  createAssetCategoryDefaultCreationResultReader,
-  createTagCreationIdentityRecorder,
-  createTagCreationResultReader,
-} from '../data/settings-creation-identity.js';
-import { createTagRepository } from '../data/tag-repository.js';
-import { createAssetCategoryService } from './asset-category-service.js';
 import { AssetCategoryValidationError, parseEnabledField } from './asset-category-validation.js';
-import { createTagService, TagValidationError, TAG_NAME_TAKEN_MESSAGE } from './tag-service.js';
 import {
   CreationInputError,
-  CreationRefusal,
   defineCreationAdapter,
 } from './creation-operation-orchestrator.js';
 
 export const TAG_CREATE_OPERATION = 'settings.tag.create';
 export const TAG_CREATION_SCOPE = 'tags';
-/** Result reference kind: `{ kind: 'tag', id: tags.id, key: operation id }`. */
-export const TAG_RESULT_KIND = 'tag';
 
 export const ASSET_CATEGORY_DEFAULT_CREATE_OPERATION = 'settings.asset-category-default.create';
 export const ASSET_CATEGORY_DEFAULT_CREATION_SCOPE = 'asset-category-defaults';
-/** Result reference kind: `{ kind, id: asset_category_defaults.id, key: operation id }`. */
-export const ASSET_CATEGORY_DEFAULT_RESULT_KIND = 'asset_category_default';
-
-/** The existing route's directory-slug conflict message. */
-export const CATEGORY_SLUG_TAKEN_MESSAGE = 'A category with this directory slug already exists.';
-
 /** Versioned by name: a released code never changes meaning. */
 export const TAG_CREATION_REFUSALS = Object.freeze({
   TAG_INVALID: 'The tag was not created because its name was not accepted.',
@@ -139,99 +114,6 @@ function canonicalizeCategoryDefault(input) {
   };
 }
 
-// ─── Execution over the transaction-scoped handle ──────────────────────────
-
-function fieldsOf(error) {
-  return error.errors && typeof error.errors === 'object' ? { ...error.errors } : {};
-}
-
-function createTag({ db, intent, operationId }) {
-  let tag;
-  try {
-    // No logger: activity is recorded at the delivery boundary.
-    tag = createTagService({ tagRepository: createTagRepository(db) }).createTag({ name: intent.name });
-  } catch (error) {
-    if (error instanceof TagValidationError) {
-      const fields = fieldsOf(error);
-      const code = fields.name === TAG_NAME_TAKEN_MESSAGE ? 'TAG_NAME_TAKEN' : 'TAG_INVALID';
-      throw new CreationRefusal(code, { fields, message: Object.values(fields).join(' ') || TAG_CREATION_REFUSALS[code] });
-    }
-    // Anything else is not a definitive refusal: the whole transaction rolls
-    // back and the accepted operation stays retryable.
-    throw error;
-  }
-  createTagCreationIdentityRecorder(db).record(tag.id, operationId);
-  return { resultRefs: [{ kind: TAG_RESULT_KIND, id: tag.id, key: operationId }] };
-}
-
-// The route's own duplicate-slug classification (idx_asset_category_defaults_slug).
-function isDuplicateSlugError(error) {
-  return error?.code === 'SQLITE_CONSTRAINT_UNIQUE'
-    && typeof error.message === 'string'
-    && error.message.includes('asset_category_defaults');
-}
-
-function createCategoryDefault({ db, intent, operationId }) {
-  let category;
-  try {
-    category = createAssetCategoryService(createAssetCategoryRepository(db)).addDefault({
-      displayName: intent.displayName,
-      directorySlug: intent.directorySlug,
-      enabled: intent.enabled,
-    });
-  } catch (error) {
-    if (error instanceof AssetCategoryValidationError) {
-      const fields = fieldsOf(error);
-      throw new CreationRefusal('CATEGORY_INVALID', {
-        fields, message: ASSET_CATEGORY_DEFAULT_CREATION_REFUSALS.CATEGORY_INVALID,
-      });
-    }
-    if (isDuplicateSlugError(error)) {
-      throw new CreationRefusal('CATEGORY_SLUG_TAKEN', {
-        fields: { directorySlug: CATEGORY_SLUG_TAKEN_MESSAGE },
-        message: ASSET_CATEGORY_DEFAULT_CREATION_REFUSALS.CATEGORY_SLUG_TAKEN,
-      });
-    }
-    throw error;
-  }
-  createAssetCategoryDefaultCreationIdentityRecorder(db).record(category.id, operationId);
-  return { resultRefs: [{ kind: ASSET_CATEGORY_DEFAULT_RESULT_KIND, id: category.id, key: operationId }] };
-}
-
-function findRef(refs, kind) {
-  const ref = Array.isArray(refs) ? refs.find((candidate) => candidate?.kind === kind) : null;
-  return ref && Number.isSafeInteger(ref.id) && typeof ref.key === 'string' ? ref : null;
-}
-
-// A committed receipt resolves to its entity only while the identity row
-// pairs the referenced id with the receipt's own operation id. A deleted
-// entity (its row cascaded away), or another one under a reused id or name,
-// is the original result being deleted. Neither has per-resource visibility
-// beyond the owner the ledger already enforces.
-function resolveTagResult({ db, resultRefs }) {
-  const ref = findRef(resultRefs, TAG_RESULT_KIND);
-  if (!ref) return { state: 'unauthorized' };
-  const tag = createTagCreationResultReader(db).findCreatedTag(ref.id, ref.key);
-  if (!tag) return { state: 'deleted' };
-  return { state: 'available', result: { id: tag.id, displayName: tag.display_name } };
-}
-
-function resolveCategoryDefaultResult({ db, resultRefs }) {
-  const ref = findRef(resultRefs, ASSET_CATEGORY_DEFAULT_RESULT_KIND);
-  if (!ref) return { state: 'unauthorized' };
-  const category = createAssetCategoryDefaultCreationResultReader(db).findCreatedCategory(ref.id, ref.key);
-  if (!category) return { state: 'deleted' };
-  return {
-    state: 'available',
-    result: {
-      id: category.id,
-      displayName: category.display_name,
-      directorySlug: category.directory_slug,
-      enabled: category.enabled === 1,
-    },
-  };
-}
-
 function fixedScope(value) {
   return {
     parseScope(raw) {
@@ -255,8 +137,9 @@ export function createSettingsCreationAdapters() {
       refusalCodes: Object.keys(TAG_CREATION_REFUSALS),
       ...fixedScope(TAG_CREATION_SCOPE),
       canonicalize: canonicalizeTag,
-      create: createTag,
-      resolveResult: resolveTagResult,
+      completion: 'native',
+      ledger: 'native',
+      presentNativeResult: ({ entity }) => ({ id: entity.id, displayName: entity.display_name }),
       describeRefusal(code) {
         return TAG_CREATION_REFUSALS[code] ? { message: TAG_CREATION_REFUSALS[code] } : null;
       },
@@ -272,8 +155,11 @@ export function createSettingsCreationAdapters() {
       refusalCodes: Object.keys(ASSET_CATEGORY_DEFAULT_CREATION_REFUSALS),
       ...fixedScope(ASSET_CATEGORY_DEFAULT_CREATION_SCOPE),
       canonicalize: canonicalizeCategoryDefault,
-      create: createCategoryDefault,
-      resolveResult: resolveCategoryDefaultResult,
+      completion: 'native',
+      ledger: 'native',
+      presentNativeResult: ({ entity }) => ({
+        id: entity.id, displayName: entity.display_name, directorySlug: entity.directory_slug, enabled: entity.enabled,
+      }),
       describeRefusal(code) {
         return ASSET_CATEGORY_DEFAULT_CREATION_REFUSALS[code]
           ? { message: ASSET_CATEGORY_DEFAULT_CREATION_REFUSALS[code] } : null;

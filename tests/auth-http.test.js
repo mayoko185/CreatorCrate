@@ -437,8 +437,7 @@ describe('authenticated app — login/logout/CSRF/routes', () => {
     const failingLogger = {
       info() { throw new Error('logger unavailable'); },
       warn() { throw new Error('logger unavailable'); },
-      rebindRepository() {},
-      prune() {},
+      async record() { return false; },
     };
     const isolatedApp = createApp(
       { appName: 'CreatorCrate', db },

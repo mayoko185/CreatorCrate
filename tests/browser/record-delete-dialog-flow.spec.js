@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, pagesOf, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -38,7 +38,7 @@ async function withNotes(page, run) {
       if (watching && frame === page.mainFrame()) navigations.push(frame.url());
     });
     await run({
-      services: app.locals,
+      services: { ...app.locals, shelf: shelfOf(app), noteRecords: pagesOf(app) },
       posts,
       gets,
       visit: async (pathname) => {
@@ -68,8 +68,8 @@ async function withNotes(page, run) {
 const confirmation = (page) => page.locator('#app-confirmation-dialog');
 const confirmDelete = (page) => confirmation(page).locator('[data-app-dialog-confirmation-confirm]').click();
 const deleteError = (dialog) => dialog.locator('[data-dialog-delete-error]');
-const bookGone = (services, id) => { try { services.bookService.getBook(id); return false; } catch { return true; } };
-const chapterGone = (services, id) => { try { services.chapterService.getChapter(id); return false; } catch { return true; } };
+const bookGone = (services, id) => { try { services.shelf.getBook(id); return false; } catch { return true; } };
+const chapterGone = (services, id) => { try { services.shelf.getChapter(id); return false; } catch { return true; } };
 
 async function openShelfBook(page, bookId) {
   await page.locator(`[data-book-edit-open="${bookId}"]`).click();
@@ -95,10 +95,10 @@ async function openChapter(page, t, chapterId) {
 
 test('shelf: a confirmed Delete Book stays on the document and syncs the shelf', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService } = t.services;
-    const first = bookService.createBook({ title: 'First' });
-    const second = bookService.createBook({ title: 'Second' });
-    const third = bookService.createBook({ title: 'Third' });
+    const { shelf } = t.services;
+    const first = shelf.createBook({ title: 'First' });
+    const second = shelf.createBook({ title: 'Second' });
+    const third = shelf.createBook({ title: 'Third' });
     await t.visit('/notes');
     const { dialog, remove } = await openShelfBook(page, second.id);
 
@@ -118,7 +118,7 @@ test('shelf: a confirmed Delete Book stays on the document and syncs the shelf',
     await expect(page.locator('[data-book-export-choice]')).toHaveCount(2);
     expect(await page.locator('.notes-book-card-title a').allTextContents()).toEqual(['First', 'Third']);
     expect(t.posts).toEqual([`/notes/books/${second.id}/delete`]);
-    expect(bookService.listBooks().map((book) => book.id)).toEqual([first.id, third.id]);
+    expect(shelf.listBooks().map((book) => book.id)).toEqual([first.id, third.id]);
     await t.kept('/notes');
     await expect(page.locator(`[data-book-edit-open="${third.id}"]`)).toBeFocused();
 
@@ -136,9 +136,9 @@ test('shelf: a confirmed Delete Book stays on the document and syncs the shelf',
 
 test('shelf: deleting down to one and then no Books renders the empty shelf', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService } = t.services;
-    const first = bookService.createBook({ title: 'First' });
-    const last = bookService.createBook({ title: 'Last' });
+    const { shelf } = t.services;
+    const first = shelf.createBook({ title: 'First' });
+    const last = shelf.createBook({ title: 'Last' });
     await t.visit('/notes');
     const order = page.locator('.page-heading [data-dialog-open="books-order-dialog"]');
     await expect(order).toHaveCount(1);
@@ -168,9 +168,9 @@ test('shelf: deleting down to one and then no Books renders the empty shelf', as
 
 test('shelf: a refused Delete Book keeps the card and dialog', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService, chapterService } = t.services;
-    const book = bookService.createBook({ title: 'Full' });
-    chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
+    const { shelf } = t.services;
+    const book = shelf.createBook({ title: 'Full' });
+    shelf.createChapter({ bookId: book.id, title: 'Chapter' });
     await t.visit('/notes');
     const { dialog, remove } = await openShelfBook(page, book.id);
     await remove.click();
@@ -184,15 +184,15 @@ test('shelf: a refused Delete Book keeps the card and dialog', async ({ page }) 
     await dialog.locator('[name="title"]').fill('Renamed');
     await dialog.locator('[name="title"]').press('Tab');
     await expect(dialog.locator('form[data-book-edit-autosave]')).toHaveAttribute('data-book-edit-save-state', 'saved');
-    expect(bookService.getBook(book.id).title).toBe('Renamed');
+    expect(shelf.getBook(book.id).title).toBe('Renamed');
   });
 });
 
 test('Book Detail: a refusal stays in place and a success returns to the shelf', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService, chapterService } = t.services;
-    const book = bookService.createBook({ title: 'Detail Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Chapter' });
+    const { shelf } = t.services;
+    const book = shelf.createBook({ title: 'Detail Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Chapter' });
     const hostPath = `/notes/books/${book.id}`;
     await t.visit(hostPath);
     const dialog = page.locator('#book-edit-dialog');
@@ -204,7 +204,7 @@ test('Book Detail: a refusal stays in place and a success returns to the shelf',
     await expect(deleteError(dialog)).toContainText('still contains Chapters');
     await t.kept(hostPath);
 
-    chapterService.deleteChapter(chapter.id);
+    shelf.deleteChapter(chapter.id);
     await remove.click();
     await confirmDelete(page);
     await expect(page).toHaveURL(/\/notes$/);
@@ -215,10 +215,10 @@ test('Book Detail: a refusal stays in place and a success returns to the shelf',
 
 test('Chapter Detail: a refusal keeps the document, draft, Pages and focus', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService, chapterService, noteService } = t.services;
-    const book = bookService.createBook({ title: 'Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Saved Title' });
-    noteService.createNote({ chapterId: chapter.id, title: 'Kept Page', content: '' });
+    const { shelf, noteRecords } = t.services;
+    const book = shelf.createBook({ title: 'Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Saved Title' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Kept Page', content: '' });
     const c = await openChapter(page, t, chapter.id);
     await c.title.fill('Unsaved Draft');
     await c.remove.click();
@@ -231,14 +231,14 @@ test('Chapter Detail: a refusal keeps the document, draft, Pages and focus', asy
     await expect(page.locator('.notes-chapter-pages')).toContainText('Kept Page');
     expect(t.posts).toEqual([`${c.hostPath}/delete`]);
     await t.kept(c.hostPath);
-    expect(chapterService.getChapter(chapter.id).title).toBe('Saved Title');
+    expect(shelf.getChapter(chapter.id).title).toBe('Saved Title');
     await expect(c.dialog.locator('form[id="chapter-form"]')).not.toHaveAttribute('aria-busy', 'true');
     await expect(c.title).toBeEditable();
 
     // The draft can still be saved, and dismissal clears the old refusal.
     await c.dialog.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(c.dialog).toBeHidden();
-    expect(chapterService.getChapter(chapter.id).title).toBe('Unsaved Draft');
+    expect(shelf.getChapter(chapter.id).title).toBe('Unsaved Draft');
     await expect(deleteError(c.dialog)).toHaveCount(0);
     await t.kept(c.hostPath);
   });
@@ -246,10 +246,10 @@ test('Chapter Detail: a refusal keeps the document, draft, Pages and focus', asy
 
 test('Chapter Detail: a directly visited edit URL keeps its native Delete', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService, chapterService, noteService } = t.services;
-    const book = bookService.createBook({ title: 'Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Full' });
-    noteService.createNote({ chapterId: chapter.id, title: 'Page', content: '' });
+    const { shelf, noteRecords } = t.services;
+    const book = shelf.createBook({ title: 'Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Full' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Page', content: '' });
     await t.visit(`/notes/chapters/${chapter.id}/edit`);
     const dialog = page.locator('#chapter-edit-dialog');
     await dialog.locator('.notes-workspace-disclosure--delete > summary').click();
@@ -263,9 +263,9 @@ test('Chapter Detail: a directly visited edit URL keeps its native Delete', asyn
 
 test('Chapter Detail: a success goes to the parent Book once it is confirmed', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService, chapterService } = t.services;
-    const book = bookService.createBook({ title: 'Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Empty' });
+    const { shelf } = t.services;
+    const book = shelf.createBook({ title: 'Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Empty' });
     const c = await openChapter(page, t, chapter.id);
     await c.remove.click();
     await confirmation(page).locator('[data-app-dialog-confirmation-cancel]').click();
@@ -295,10 +295,10 @@ test('Chapter Detail: a success goes to the parent Book once it is confirmed', a
 
 test('recovery: a shelf refresh failure after deletion only reads, and leaves nothing to act on', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService } = t.services;
-    const gone = bookService.createBook({ title: 'Gone' });
-    const a = bookService.createBook({ title: 'A' });
-    const b = bookService.createBook({ title: 'B' });
+    const { shelf } = t.services;
+    const gone = shelf.createBook({ title: 'Gone' });
+    const a = shelf.createBook({ title: 'A' });
+    const b = shelf.createBook({ title: 'B' });
     await t.visit('/notes');
     const { dialog, remove } = await openShelfBook(page, gone.id);
     await page.evaluate(() => {
@@ -336,9 +336,9 @@ test('recovery: a shelf refresh failure after deletion only reads, and leaves no
 
 test('recovery: a lost Delete Chapter answer is settled by reading, never by resending', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService, chapterService } = t.services;
-    const book = bookService.createBook({ title: 'Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Saved' });
+    const { shelf } = t.services;
+    const book = shelf.createBook({ title: 'Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Saved' });
     const c = await openChapter(page, t, chapter.id);
     await c.title.fill('Draft');
     let failReads = true;
@@ -372,9 +372,9 @@ test('recovery: a lost Delete Chapter answer is settled by reading, never by res
 
 test('recovery: a lost answer whose delete committed goes to the parent Book', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService, chapterService } = t.services;
-    const book = bookService.createBook({ title: 'Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Empty' });
+    const { shelf } = t.services;
+    const book = shelf.createBook({ title: 'Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Empty' });
     const c = await openChapter(page, t, chapter.id);
     await page.route((url) => url.pathname === `${c.hostPath}/delete`, async (route) => {
       await route.fetch();
@@ -391,9 +391,9 @@ test('recovery: a lost answer whose delete committed goes to the parent Book', a
 
 test('recovery: an unreadable success is not believed, and a lost shelf answer is checked', async ({ page }) => {
   await withNotes(page, async (t) => {
-    const { bookService } = t.services;
-    const book = bookService.createBook({ title: 'Still Here' });
-    const other = bookService.createBook({ title: 'Other' });
+    const { shelf } = t.services;
+    const book = shelf.createBook({ title: 'Still Here' });
+    const other = shelf.createBook({ title: 'Other' });
     await t.visit('/notes');
     const { dialog, remove } = await openShelfBook(page, book.id);
     await page.route((url) => url.pathname === `/notes/books/${book.id}/delete`, (route) => route.fulfill({

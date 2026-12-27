@@ -1,4 +1,4 @@
-import { validateDirectorySlug } from './asset-category-validation.js';
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 
 export const PREVIEW_CATEGORY_KEY = 'preview.default_category';
 // This value is deliberately not a valid directory slug, so it cannot be
@@ -13,32 +13,18 @@ export class PreviewCategoryValidationError extends Error {
   }
 }
 
-function invalid(message) {
-  throw new PreviewCategoryValidationError({ value: message });
-}
-
-function isEnabled(category) {
-  return category?.enabled === 1 || category?.enabled === true;
-}
-
-function categorySlug(category) {
-  return category?.directory_slug ?? category?.directorySlug;
-}
-
 /**
- * Settings service for the global category used by the preview workflow.
+ * The global category a scan takes a project's preview image from. It is
+ * separate from the asset-browser default, and what a scan does with it is
+ * outside this service. CreatorCrate Core checks and stores a change.
  *
- * This setting is intentionally separate from the asset-browser default. It
- * only owns validation and app-meta persistence; scan and preview selection
- * behavior is outside this service.
+ * @param {object} deps
+ * @param {{ getValue: Function, refresh?: Function }} deps.settings - the stored settings
+ * @param {object} [deps.changes] - src/native/catalogue-changes.js
  */
-export function createPreviewCategorySettingsService({ appMetaRepository, assetCategoryService } = {}) {
-  if (!appMetaRepository || typeof appMetaRepository.getValue !== 'function'
-    || typeof appMetaRepository.setValue !== 'function') {
-    throw new Error('createPreviewCategorySettingsService requires an appMetaRepository dependency.');
-  }
-  if (!assetCategoryService || typeof assetCategoryService.listDefaults !== 'function') {
-    throw new Error('createPreviewCategorySettingsService requires an assetCategoryService dependency.');
+export function createPreviewCategorySettingsService({ settings, changes = null } = {}) {
+  if (typeof settings?.getValue !== 'function') {
+    throw new Error('createPreviewCategorySettingsService requires a settings dependency.');
   }
 
   return {
@@ -47,57 +33,20 @@ export function createPreviewCategorySettingsService({ appMetaRepository, assetC
      * missing key is the default disabled state for fresh and existing installs.
      */
     getPreviewCategory() {
-      return appMetaRepository.getValue(PREVIEW_CATEGORY_KEY) ?? PREVIEW_CATEGORY_DISABLED_VALUE;
+      return settings.getValue(PREVIEW_CATEGORY_KEY) ?? PREVIEW_CATEGORY_DISABLED_VALUE;
     },
 
-    /**
-     * Validate and persist Disabled or the stable slug of an enabled global
-     * category default.
-     */
-    setPreviewCategory(value) {
-      if (value === PREVIEW_CATEGORY_DISABLED_VALUE) {
-        return appMetaRepository.setValue(PREVIEW_CATEGORY_KEY, PREVIEW_CATEGORY_DISABLED_VALUE);
+    /** Stores Disabled or the slug of an enabled global category: `{ value, changed }`. */
+    async setPreviewCategory(value) {
+      let changed;
+      try {
+        changed = await changes.setPreviewCategory(value);
+      } catch (error) {
+        if (error instanceof CatalogueChangeRefusal && error.fields) throw new PreviewCategoryValidationError(error.fields);
+        throw error;
       }
-
-      if (typeof value !== 'string' || value.length === 0 || validateDirectorySlug(value) !== null) {
-        invalid('Preview category must be Disabled or an enabled global category slug.');
-      }
-
-      const category = assetCategoryService.listDefaults().find((candidate) => categorySlug(candidate) === value);
-      if (!category) {
-        invalid('Preview category must be Disabled or an enabled global category slug.');
-      }
-      if (!isEnabled(category)) {
-        invalid('The selected preview category is disabled.');
-      }
-
-      return appMetaRepository.setValue(PREVIEW_CATEGORY_KEY, value);
-    },
-
-    setPreviewCategoryWithOutcome(value) {
-      if (value === PREVIEW_CATEGORY_DISABLED_VALUE) {
-        return appMetaRepository.setValueWithOutcome(
-          PREVIEW_CATEGORY_KEY,
-          PREVIEW_CATEGORY_DISABLED_VALUE,
-          { fallbackValue: PREVIEW_CATEGORY_DISABLED_VALUE },
-        );
-      }
-
-      if (typeof value !== 'string' || value.length === 0 || validateDirectorySlug(value) !== null) {
-        invalid('Preview category must be Disabled or an enabled global category slug.');
-      }
-
-      const category = assetCategoryService.listDefaults().find((candidate) => categorySlug(candidate) === value);
-      if (!category) {
-        invalid('Preview category must be Disabled or an enabled global category slug.');
-      }
-      if (!isEnabled(category)) {
-        invalid('The selected preview category is disabled.');
-      }
-
-      return appMetaRepository.setValueWithOutcome(PREVIEW_CATEGORY_KEY, value, {
-        fallbackValue: PREVIEW_CATEGORY_DISABLED_VALUE,
-      });
+      await settings.refresh();
+      return { value, changed };
     },
   };
 }

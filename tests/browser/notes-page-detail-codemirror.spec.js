@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
@@ -94,11 +94,13 @@ async function withPage(page, run) {
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Alpha Project', status: 'tbd' });
     const other = projectService.create({ title: 'Beta Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
     const origin = `http://127.0.0.1:${server.address().port}`;
 
     const errors = [];
@@ -124,7 +126,7 @@ async function withPage(page, run) {
     const dialog = page.locator('#note-edit-dialog');
     const toolbar = dialog.getByRole('toolbar', { name: 'Markdown formatting' });
     const t = {
-      app, db, origin, project, other, book, chapter, noteService, posts, navigations, editorChunks, dialog, toolbar, consoleErrors,
+      app, db, origin, project, other, book, chapter, noteRecords, posts, navigations, editorChunks, dialog, toolbar, consoleErrors,
       editor: dialog.locator('#content-editor .cm-content'),
       tool: (name) => toolbar.getByRole('button', { name, exact: true }),
       title: dialog.locator('[name="title"]'),
@@ -135,8 +137,8 @@ async function withPage(page, run) {
       trigger: page.locator('.page-heading [data-dialog-open="note-edit-dialog"]'),
       projectSummary: dialog.locator('#note-projects-form summary'),
       projectInput: (id) => dialog.locator(`#note-projects-form input[value="${id}"]`),
-      create: (name, content, projectIds = [project.id]) => noteService.createNote({ chapterId: chapter.id, title: name, content, projectIds }),
-      stored: (note) => noteService.getNote(note.id).content,
+      create: (name, content, projectIds = [project.id]) => noteRecords.createNote({ chapterId: chapter.id, title: name, content, projectIds }),
+      stored: (note) => noteRecords.getNote(note.id).content,
       markdown: () => dialog.locator('#note-form').evaluate((form) => form.__creatorCrateNotesEditor.getMarkdown()),
       dirty: () => dialog.locator('#note-form').evaluate((form) => !form.__creatorCrateNotesEditor.bodyUnchanged()),
       notePosts: () => posts.filter((request) => /^\/notes\/\d+$/.test(new URL(request.url()).pathname)),
@@ -386,8 +388,8 @@ test('B: untouched source stays byte-exact through open/close, title-only and co
         await t.saveAndClose();
         expect(t.lastBody()).toMatchObject({ has: false, title: `${note.title} renamed` });
         expect(esc(t.stored(note))).toBe(esc(source));
-        const [revision] = t.noteService.listNoteRevisions(note.id);
-        expect(esc(t.noteService.getNoteRevision(note.id, revision.id).content)).toBe(esc(source));
+        const [revision] = t.noteRecords.listNoteRevisions(note.id);
+        expect(esc(t.noteRecords.getNoteRevision(note.id, revision.id).content)).toBe(esc(source));
 
         // Connections only, through the picker.
         await t.open();
@@ -399,7 +401,7 @@ test('B: untouched source stays byte-exact through open/close, title-only and co
         expect(t.lastBody()).toMatchObject({ has: false });
         expect(t.lastBody().projectIds.sort()).toEqual([String(t.project.id), String(t.other.id)].sort());
         expect(esc(t.stored(note))).toBe(esc(source));
-        expect(t.noteService.getNote(note.id).projectIds.sort()).toEqual([t.project.id, t.other.id].sort());
+        expect(t.noteRecords.getNote(note.id).projectIds.sort()).toEqual([t.project.id, t.other.id].sort());
 
         // Reopened after both saves: the same LF baseline, clean.
         await t.open();
@@ -444,9 +446,9 @@ test('C: intentional edits are dirty, undo back to clean, redo, and save exact L
     await t.saveAndClose();
     expect(t.lastBody()).toMatchObject({ has: true, content: intended });
     expect(esc(t.stored(note))).toBe(esc(intended));
-    const revisions = t.noteService.listNoteRevisions(note.id);
+    const revisions = t.noteRecords.listNoteRevisions(note.id);
     expect(revisions).toHaveLength(1);
-    expect(esc(t.noteService.getNoteRevision(note.id, revisions[0].id).content)).toBe(esc(source));
+    expect(esc(t.noteRecords.getNoteRevision(note.id, revisions[0].id).content)).toBe(esc(source));
     await expect(page.locator('.notes-revision-history a', { hasText: 'View' })).toHaveCount(1);
     await expect(page.locator('.notes-content')).toContainText('added');
 
@@ -459,7 +461,7 @@ test('C: intentional edits are dirty, undo back to clean, redo, and save exact L
     await expect(t.dialog).toBeHidden();
     expect(t.lastBody().has).toBe(false);
     expect(esc(t.stored(note))).toBe(esc(intended));
-    expect(t.noteService.listNoteRevisions(note.id)).toHaveLength(1);
+    expect(t.noteRecords.listNoteRevisions(note.id)).toHaveLength(1);
     await t.kept(note);
   });
 });
@@ -498,7 +500,7 @@ test('D: an explicitly empty body is sent and kept; a refusal keeps the draft, c
     await t.saveAndClose();
     expect(t.lastBody()).toMatchObject({ has: true, content: '' });
     expect(esc(t.stored(note))).toBe(esc(''));
-    expect(t.noteService.getNote(note.id).projectIds.sort()).toEqual([t.project.id, t.other.id].sort());
+    expect(t.noteRecords.getNote(note.id).projectIds.sort()).toEqual([t.project.id, t.other.id].sort());
     await expect(page.locator('.notes-page-detail-content')).toContainText('No content yet.');
 
     // Empty is a saved body like any other: a title-only save leaves it out.
@@ -586,11 +588,11 @@ test('F: connections change through the picker, save with the body, and follow r
     await t.atEnd('more');
     await t.saveAndClose();
     expect(t.lastBody()).toMatchObject({ has: true, content: 'Connected\nmore', projectIds: [String(t.other.id)] });
-    expect(t.noteService.getNote(note.id)).toMatchObject({ content: 'Connected\nmore', projectIds: [t.other.id] });
+    expect(t.noteRecords.getNote(note.id)).toMatchObject({ content: 'Connected\nmore', projectIds: [t.other.id] });
     await expect(page.locator('.notes-detail-projects a')).toHaveText(['Beta Project']);
-    const revisions = t.noteService.listNoteRevisions(note.id);
+    const revisions = t.noteRecords.listNoteRevisions(note.id);
     expect(revisions).toHaveLength(1);
-    const revision = t.noteService.getNoteRevision(note.id, revisions[0].id);
+    const revision = t.noteRecords.getNoteRevision(note.id, revisions[0].id);
     expect(esc(revision.content)).toBe(esc(source));
     expect(revision.projectIds).toEqual([t.project.id]);
     await expect(page.locator('.notes-revision-history a', { hasText: 'View' })).toHaveCount(1);
@@ -702,14 +704,14 @@ test('K: without fetch, Page Detail refuses native submission, keeps the draft, 
     expect(await t.dirty()).toBe(false);
     expect(esc(await t.markdown())).toBe(esc(lf(mixed)));
     expect(esc(t.stored(a))).toBe(esc(mixed));
-    expect(t.noteService.getNote(a.id).title).toBe('Title Page');
+    expect(t.noteRecords.getNote(a.id).title).toBe('Title Page');
     await t.shot('k-a-title-only-refused.png', t.dialog);
     // E (title-only): the retry leaves the untouched body out; byte-exact.
     await restoreFetch();
     await t.saveAndClose();
     expect(t.lastBody()).toMatchObject({ has: false, title: 'Title Page renamed' });
     expect(esc(t.stored(a))).toBe(esc(mixed));
-    expect(t.noteService.getNote(a.id).title).toBe('Title Page renamed');
+    expect(t.noteRecords.getNote(a.id).title).toBe('Title Page renamed');
     await t.kept(a);
 
     // B: an intentionally edited body; history survives the refusal.
@@ -760,7 +762,7 @@ test('K: without fetch, Page Detail refuses native submission, keeps the draft, 
     await expect(t.projectInput(t.project.id)).toBeChecked();
     await expect(t.projectInput(t.other.id)).toBeChecked();
     await expect(t.tool('Undo')).toBeEnabled();
-    expect(t.noteService.getNote(c.id)).toMatchObject({ title: 'Combined Page', content: 'Combined\r\n', projectIds: [t.project.id] });
+    expect(t.noteRecords.getNote(c.id)).toMatchObject({ title: 'Combined Page', content: 'Combined\r\n', projectIds: [t.project.id] });
     await t.shot('k-c-combined-refused.png', t.dialog);
     // Closing still guards the kept draft.
     await t.close.click();
@@ -772,8 +774,8 @@ test('K: without fetch, Page Detail refuses native submission, keeps the draft, 
     await t.saveAndClose();
     expect(t.lastBody()).toMatchObject({ has: true, content: 'Combined\nmore', title: 'Combined renamed' });
     expect(t.lastBody().projectIds.sort()).toEqual([String(t.project.id), String(t.other.id)].sort());
-    expect(t.noteService.getNote(c.id).content).toBe('Combined\nmore');
-    expect(t.noteService.getNote(c.id).projectIds.sort()).toEqual([t.project.id, t.other.id].sort());
+    expect(t.noteRecords.getNote(c.id).content).toBe('Combined\nmore');
+    expect(t.noteRecords.getNote(c.id).projectIds.sort()).toEqual([t.project.id, t.other.id].sort());
 
     // D: an intentionally emptied body is a draft, refused, then sent as ''.
     const d = t.create('Emptied Page', 'Has body\r\n');
@@ -851,7 +853,7 @@ test('I: the Project Detail pilot still mounts CodeMirror, keeps exact source an
     expect(facts.visibleHeight).toBeGreaterThanOrEqual(60);
     await t.shot('i-pilot-320-find-help.png');
     expect(t.notePosts()).toHaveLength(1);
-    expect(t.noteService.getNote(note.id).title).toBe('Pilot renamed');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Pilot renamed');
   });
 });
 

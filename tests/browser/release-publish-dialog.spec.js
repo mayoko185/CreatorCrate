@@ -5,9 +5,8 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 async function withRelease(run, { platforms = [] } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-publish-dialog-'));
@@ -19,22 +18,21 @@ async function withRelease(run, { platforms = [] } = {}) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const { socialPrepSettingsService } = app.locals;
-    const releaseService = createReleaseService({ db, socialPrepSettingsService, projectService: app.locals.projectService });
+    const releases = releaseRecords(db);
     const project = app.locals.projectService.create({ title: 'Publish dialog project' });
     if (platforms.length > 0) {
-      socialPrepSettingsService.setPlatforms(platforms);
-      socialPrepSettingsService.setEnabled(true);
+      releaseRecords(db).savePreparation({ platforms: platforms });
+      releaseRecords(db).savePreparation({ enabled: true });
     }
-    const release = createReleaseRepository(db).create({ projectId: project.id, title: 'Alpha release', description: '', notes: '' });
-    releaseService.updateRelease(release.id, {
+    const release = releaseRecords(db).create({ projectId: project.id, title: 'Alpha release', description: '', notes: '' });
+    releases.save(release.id, {
       title: 'Alpha release', description: 'Alpha description', notes: 'Alpha notes',
       plannedDate: '2031-07-10', plannedTime: '09:30', publishedDate: null,
       patreonUrl: 'https://example.com/alpha', selectedPlatforms: platforms,
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    await run({ origin: `http://127.0.0.1:${server.address().port}`, release, releaseService, project, app, db });
+    await run({ origin: `http://127.0.0.1:${server.address().port}`, release, releases, project, app, db });
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
     closeDatabase(db);
@@ -73,7 +71,7 @@ const feedback = (page) => page.locator('[data-dialog-feedback]');
 const stayedOnPage = (page) => page.evaluate(() => window.__notReloaded === true);
 
 test('Publishes in place, updates Release Detail and keeps page state', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors, navigations, publishes, refreshes } = watchPage(page, release.id);
     await page.setViewportSize({ width: 1280, height: 700 });
     await openDetail(page, origin, release, '?view=list');
@@ -101,7 +99,7 @@ test('Publishes in place, updates Release Detail and keeps page state', async ({
     expect(navigations).toEqual([]);
     expect(publishes).toHaveLength(1);
     expect(refreshes.every((request) => request.method() === 'GET')).toBe(true);
-    expect(releaseService.findRelease(release.id).published_date).toBe('2031-08-03');
+    expect(releases.findById(release.id).published_date).toBe('2031-08-03');
     expect(new URL(page.url()).searchParams.get('view')).toBe('list');
     expect(await page.locator('[data-selected-assets]').getAttribute('data-untouched')).toBe('kept');
     expect(await page.evaluate(() => window.scrollY)).toBe(scrollBefore);
@@ -155,7 +153,7 @@ test('A held publication sends one request and cannot be dismissed', async ({ pa
 });
 
 test('Validation failures keep the dialog, its values and a working date picker', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors, navigations, publishes } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
@@ -194,7 +192,7 @@ test('Validation failures keep the dialog, its values and a working date picker'
     await expect(dialog(page).locator('#release-publish-project-status-error')).toContainText('no longer available');
     await expect(date).toHaveValue('2031-03-04');
     await expect(message).toHaveCount(0);
-    expect(releaseService.findRelease(release.id).published_date).toBeNull();
+    expect(releases.findById(release.id).published_date).toBeNull();
 
     // A dismissal is local and clears the refused state; reopening starts over.
     await page.keyboard.press('Escape');
@@ -241,7 +239,7 @@ test('Cancel, Close and backdrop stay local and restore focus', async ({ page })
 });
 
 test('A failed refresh after a confirmed publication offers a GET-only retry', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes, refreshes, navigations } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
@@ -258,7 +256,7 @@ test('A failed refresh after a confirmed publication offers a GET-only retry', a
     await expect(action(page)).toHaveCount(0);
     const retry = page.locator('[data-release-detail-refresh-retry]');
     await expect(retry).toBeFocused();
-    expect(releaseService.findRelease(release.id).published_date).not.toBeNull();
+    expect(releases.findById(release.id).published_date).not.toBeNull();
 
     await retry.click();
     await expect(feedback(page)).toContainText('could not refresh');
@@ -278,7 +276,7 @@ test('A failed refresh after a confirmed publication offers a GET-only retry', a
 });
 
 test('A lost response reports uncertainty; a GET check settles a committed publication', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes, navigations } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
@@ -297,7 +295,7 @@ test('A lost response reports uncertainty; a GET check settles a committed publi
     await expect(dialog(page).locator('[data-dialog-submit]')).toBeDisabled();
     await expect(dialog(page)).toBeVisible();
     expect(publishes).toHaveLength(1);
-    expect(releaseService.findRelease(release.id).published_date).not.toBeNull();
+    expect(releases.findById(release.id).published_date).not.toBeNull();
 
     await dialog(page).locator('[data-release-publish-check]').click();
     await expect(dialog(page)).toHaveCount(0);
@@ -309,7 +307,7 @@ test('A lost response reports uncertainty; a GET check settles a committed publi
 });
 
 test('A lost request that never committed can be checked and published again', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     let drop = true;
@@ -331,13 +329,13 @@ test('A lost request that never committed can be checked and published again', a
 
     await submit.click();
     await expect(page.locator('.publication-summary-badge')).toHaveText('Published');
-    expect(releaseService.findRelease(release.id).published_date).toBe('2031-05-06');
+    expect(releases.findById(release.id).published_date).toBe('2031-05-06');
     expect(publishes).toHaveLength(2);
   });
 });
 
 test('Publication elsewhere and service failures are reported safely', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes, refreshes } = watchPage(page, release.id);
     await openDetail(page, origin, release);
 
@@ -355,7 +353,7 @@ test('Publication elsewhere and service failures are reported safely', async ({ 
 
     // Another tab publishes first: the server refuses, the date is unchanged,
     // and dismissing refreshes this page with a GET.
-    releaseService.publishRelease(release.id, '2031-01-02');
+    releases.publish(release.id, '2031-01-02');
     await dialog(page).locator('[name="publishedDate"]').fill('2031-09-09');
     await dialog(page).locator('[data-dialog-submit]').click();
     await expect(dialog(page).locator('[data-dialog-error]')).toContainText('This release is already published.');
@@ -366,22 +364,22 @@ test('Publication elsewhere and service failures are reported safely', async ({ 
     await expect(page.locator('[data-release-detail-region="details"]')).toContainText('2031-01-02');
     await expect(feedback(page)).toContainText('This release is already published.');
     await expect(dialog(page)).toHaveCount(0);
-    expect(releaseService.findRelease(release.id).published_date).toBe('2031-01-02');
+    expect(releases.findById(release.id).published_date).toBe('2031-01-02');
     expect(publishes).toHaveLength(2);
     expect(refreshes.every((request) => request.method() === 'GET')).toBe(true);
   });
 });
 
 test('A release archived elsewhere is refused and the page withdraws Publish', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     await action(page).click();
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await dialog(page).locator('[data-dialog-submit]').click();
     await expect(dialog(page).locator('[data-dialog-error]')).toBeVisible();
     await expect(dialog(page).locator('[data-dialog-submit]')).toBeDisabled();
-    expect(releaseService.findRelease(release.id).published_date).toBeNull();
+    expect(releases.findById(release.id).published_date).toBeNull();
     await page.keyboard.press('Escape');
     await expect(action(page)).toHaveCount(0);
     await expect(feedback(page)).toBeVisible();
@@ -390,12 +388,12 @@ test('A release archived elsewhere is refused and the page withdraws Publish', a
 });
 
 test('A refused archived release says why and synchronizes Release Detail in place', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors, publishes, refreshes, navigations } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
     await action(page).click();
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     const submit = dialog(page).locator('[data-dialog-submit]');
     await submit.click();
 
@@ -421,7 +419,7 @@ test('A refused archived release says why and synchronizes Release Detail in pla
     await expect(page.locator('[data-release-detail-region="asset-actions"]')).toHaveCount(0);
     await expect(page.locator('#main-content')).toBeFocused();
 
-    expect(releaseService.findRelease(release.id).published_date).toBeNull();
+    expect(releases.findById(release.id).published_date).toBeNull();
     expect(publishes).toHaveLength(1);
     expect(refreshes).toHaveLength(1);
     expect(refreshes[0].method()).toBe('GET');
@@ -432,7 +430,7 @@ test('A refused archived release says why and synchronizes Release Detail in pla
 });
 
 test('An archived refusal keeps its explanation while a failed refresh retries with GET', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes, refreshes, navigations } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
@@ -442,7 +440,7 @@ test('An archived refusal keeps its explanation while a failed refresh retries w
       else await route.continue();
     });
     await action(page).click();
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await dialog(page).locator('[data-dialog-submit]').click();
     await expect(dialog(page).locator('[data-dialog-submit]')).toBeDisabled();
     await page.keyboard.press('Escape');
@@ -468,7 +466,7 @@ test('An archived refusal keeps its explanation while a failed refresh retries w
 });
 
 test('A status check that finds the release archived says so and does not publish', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     await page.route(`**/releases/${release.id}/publish`, (route) => (
@@ -477,7 +475,7 @@ test('A status check that finds the release archived says so and does not publis
     await dialog(page).locator('[data-dialog-submit]').click();
     await expect(dialog(page).locator('[data-release-publish-check]')).toBeVisible();
 
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await dialog(page).locator('[data-release-publish-check]').click();
     await expect(dialog(page).locator('[data-dialog-error]')).toContainText('is archived, so this release cannot be published.');
     await expect(dialog(page).locator('[data-dialog-submit]')).toBeDisabled();
@@ -487,19 +485,19 @@ test('A status check that finds the release archived says so and does not publis
     await expect(page.locator('[data-release-detail-region="notices"]')).toContainText('This release is archived and read-only.');
     await expect(feedback(page)).toHaveClass(/notice--error/);
     expect(publishes).toHaveLength(1);
-    expect(releaseService.findRelease(release.id).published_date).toBeNull();
+    expect(releases.findById(release.id).published_date).toBeNull();
   });
 });
 
 test('An open Edit Release dialog holds the archived refresh until it closes', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors, navigations } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
     await page.locator('[data-release-edit-id]').click();
     const edit = page.locator('#release-edit-dialog');
     await expect(edit).toBeVisible();
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await page.evaluate((releaseId) => {
       document.dispatchEvent(new CustomEvent('release-publish-settled', { detail: { outcome: 'stale', releaseId: String(releaseId) } }));
     }, release.id);
@@ -553,7 +551,7 @@ async function adoptCurrentRender(page, releaseId) {
 const requestSubmit = (locator) => locator.evaluate((form) => form.requestSubmit());
 
 test('A status answer older than the archived render cannot bring Publish back', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors, publishes, navigations } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
@@ -568,7 +566,7 @@ test('A status answer older than the archived render cannot bring Publish back',
     const status = await holdGetResponse(page, `**/releases/${release.id}/publish`);
     await dialog(page).locator('[data-release-publish-check]').click();
     await status.received;
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await adoptCurrentRender(page, release.id);
     await expect(page.locator('[data-release-detail-region="publish-dialog"]')).toHaveAttribute('data-release-detail-stale', '');
     await expect(submit).toBeDisabled();
@@ -587,7 +585,7 @@ test('A status answer older than the archived render cannot bring Publish back',
     await requestSubmit(dialog(page).locator('form'));
     await submit.evaluate((control) => { control.disabled = false; control.click(); control.disabled = true; });
     expect(publishes).toHaveLength(1);
-    expect(releaseService.findRelease(release.id).published_date).toBeNull();
+    expect(releases.findById(release.id).published_date).toBeNull();
 
     await dialog(page).locator('footer [data-dialog-close]').click();
     await expect(dialog(page)).toHaveCount(0);
@@ -601,7 +599,7 @@ test('A status answer older than the archived render cannot bring Publish back',
 });
 
 test('A status answer for a release that stays active still recovers an unconfirmed publication', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     let drop = true;
@@ -629,12 +627,12 @@ test('A status answer for a release that stays active still recovers an unconfir
     await submit.click();
     await expect(page.locator('.publication-summary-badge')).toHaveText('Published');
     expect(publishes).toHaveLength(2);
-    expect(releaseService.findRelease(release.id).published_date).not.toBeNull();
+    expect(releases.findById(release.id).published_date).not.toBeNull();
   });
 });
 
 test('A publication refused while its dialog went stale does not bring Publish back', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { publishes } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     let answer;
@@ -651,7 +649,7 @@ test('A publication refused while its dialog went stale does not bring Publish b
     const submit = dialog(page).locator('[data-dialog-submit]');
     await submit.click();
     await expect(submit).toBeDisabled();
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await adoptCurrentRender(page, release.id);
 
     answer();
@@ -663,7 +661,7 @@ test('A publication refused while its dialog went stale does not bring Publish b
 });
 
 test('An Edit Release load older than the archived render cannot bring Save back', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors, navigations, mutations, refreshes } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     navigations.length = 0;
@@ -676,7 +674,7 @@ test('An Edit Release load older than the archived render cannot bring Save back
     await load.received;
     await expect(save).toBeDisabled();
 
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await adoptCurrentRender(page, release.id);
     await expect(page.locator('[data-release-detail-editing]').last()).toHaveAttribute('data-release-detail-stale', '');
     const refreshesBeforeLoad = refreshes.length;
@@ -707,7 +705,7 @@ test('An Edit Release load older than the archived render cannot bring Save back
 });
 
 test('A loaded Edit Release draft cannot be saved once archived, and a held save stays locked', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { mutations } = watchPage(page, release.id);
     await openDetail(page, origin, release);
     await page.locator(`[data-release-edit-id="${release.id}"]`).click();
@@ -731,7 +729,7 @@ test('A loaded Edit Release draft cannot be saved once archived, and a held save
     });
     await save.click();
     await expect(save).toBeDisabled();
-    releaseService.archiveRelease(release.id);
+    releases.archive(release.id);
     await adoptCurrentRender(page, release.id);
     answer();
     await expect(edit.locator('[data-dialog-status]')).toContainText('The release was not saved.');
@@ -817,7 +815,7 @@ test('A failed refresh never launches the companion after its retry', async ({ p
 });
 
 test('A page without the dialog can load and publish through the same controller', async ({ page }) => {
-  await withRelease(async ({ origin, release, releaseService }) => {
+  await withRelease(async ({ origin, release, releases }) => {
     const { errors, publishes } = watchPage(page, release.id);
     await page.goto(`${origin}/settings`);
     await page.evaluate(() => { window.__notReloaded = true; });
@@ -844,7 +842,7 @@ test('A page without the dialog can load and publish through the same controller
     expect(page.url()).toBe(startUrl);
     expect(await stayedOnPage(page)).toBe(true);
     expect(publishes).toHaveLength(1);
-    expect(releaseService.findRelease(release.id).published_date).toBe('2031-06-07');
+    expect(releases.findById(release.id).published_date).toBe('2031-06-07');
 
     // A release that left review is reported rather than opened.
     const second = await page.evaluate(async (releaseId) => {

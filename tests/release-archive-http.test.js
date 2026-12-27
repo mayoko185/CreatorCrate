@@ -5,9 +5,11 @@ import path from 'node:path';
 import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseServiceOf } from './helpers/release-core.js';
+import { releaseRecords } from './helpers/release-records.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
 
 // WP11B-1: the existing Release Archive route answers the Edit Release
 // dialog's enhanced submission (Accept: application/json) as JSON, with the
@@ -23,6 +25,7 @@ describe('Release Archive — enhanced JSON and native', () => {
   let csrfToken;
   let maintenanceState;
   let releaseService;
+  let releases;
   let activity;
   let fixtureCount = 0;
 
@@ -34,16 +37,15 @@ describe('Release Archive — enhanced JSON and native', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     activity = [];
-    releaseService = createReleaseService({
-      db,
+    releases = releaseRecords(db);
+    releases.savePreparation({ platforms: ['x', 'bluesky'] });
+    releaseService = releaseServiceOf(db, {
       applicationLogger: { info: (entry) => activity.push({ event: entry.event, releaseId: entry.context?.releaseId }) },
-      socialPrepSettingsService: { getPlatforms: () => ['x', 'bluesky'] },
     });
     maintenanceState = { active: false };
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
       authConfig: AUTH_CONFIG, maintenanceState, releaseService,
     });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
     ({ agent, csrfToken } = await authenticate(app));
   });
 
@@ -66,7 +68,7 @@ describe('Release Archive — enhanced JSON and native', () => {
 
   function createRelease(projectId, overrides = {}) {
     fixtureCount += 1;
-    return releaseService.createRelease(projectId, {
+    return releases.create(projectId, {
       title: `Release ${fixtureCount}`,
       description: 'Kept description',
       notes: 'Kept notes',
@@ -110,11 +112,11 @@ describe('Release Archive — enhanced JSON and native', () => {
       const project = createProject();
       const release = createRelease(project.id);
       const other = createRelease(project.id, { title: 'Untouched sibling' });
-      releaseService.updateRelease(release.id, { ...release, selectedPlatforms: ['x'] });
+      releases.choosePlatforms(release.id, ['x']);
       const assetA = insertAsset(project.id, 'a.png');
       const assetB = insertAsset(project.id, 'b.png');
-      releaseService.addAssetToRelease(release.id, assetA, 'attachment', 0);
-      releaseService.addAssetToRelease(release.id, assetB, 'attachment', 1);
+      releases.addAsset(release.id, assetA, 'attachment', 0);
+      releases.addAsset(release.id, assetB, 'attachment', 1);
       activity.length = 0;
       const before = releaseRow(release.id);
       const beforeAssets = releaseAssetRows(release.id);
@@ -163,7 +165,7 @@ describe('Release Archive — enhanced JSON and native', () => {
     it('archives a published release as the service always has, keeping its publication record', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      releaseService.publishRelease(release.id, '2026-10-01');
+      await releaseService.publishRelease(release.id, '2026-10-01');
       const response = await postJson(archiveRoute(release.id));
       expect(response.status).toBe(200);
       expect(response.body.release).toMatchObject({ archived: true, published: true, publishedDate: '2026-10-01' });
@@ -255,7 +257,7 @@ describe('Release Archive — enhanced JSON and native', () => {
     it('offers Archive only while unpublished; an acknowledged Save that clears the published date offers it at once', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      releaseService.publishRelease(release.id, '2026-10-01');
+      await releaseService.publishRelease(release.id, '2026-10-01');
       const published = await agent.get(`/releases/${release.id}/edit`).set('Accept', 'application/json').expect(200);
       expect(published.body.eligibility.archivable).toBe(false);
       expect(published.body.actions.archive).toBeNull();
@@ -348,7 +350,7 @@ describe('Release Archive — enhanced JSON and native', () => {
     it('refuses (409 PROJECT_ARCHIVED) for a release of an archived project, as JSON and natively', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      app.locals.projectService.archive(project.id);
+      archiveProjectRecord(db, project.id);
       const before = releaseRow(release.id);
       const json = await postJson(archiveRoute(release.id));
       expect(json.status).toBe(409);
@@ -411,8 +413,8 @@ describe('Release Archive — enhanced JSON and native', () => {
       const project = createProject();
       const release = createRelease(project.id);
       const original = releaseService.archiveRelease.bind(releaseService);
-      vi.spyOn(releaseService, 'archiveRelease').mockImplementation((id) => {
-        original(id);
+      vi.spyOn(releaseService, 'archiveRelease').mockImplementation(async (id) => {
+        await original(id);
         throw new Error(`late failure in ${tmpDir}`);
       });
       const response = await postJson(archiveRoute(release.id));
@@ -431,7 +433,7 @@ describe('Release Archive — enhanced JSON and native', () => {
     it('treats a failure of the opening read as a failure before anything was attempted', async () => {
       const project = createProject();
       const release = createRelease(project.id);
-      vi.spyOn(releaseService, 'findRelease').mockImplementation(() => { throw new Error('read fault'); });
+      vi.spyOn(releaseService, 'getRelease').mockRejectedValue(new Error('read fault'));
       const archive = vi.spyOn(releaseService, 'archiveRelease');
       const response = await postJson(archiveRoute(release.id));
       expect(response.status).toBe(500);

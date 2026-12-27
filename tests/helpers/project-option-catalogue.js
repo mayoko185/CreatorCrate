@@ -1,13 +1,15 @@
 import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
-import { createProjectPageDefaultRepository } from '../../src/data/project-page-default-repository.js';
-import { createProjectRepository } from '../../src/data/project-repository.js';
+import { createProjectOptionCatalogueReader } from '../../src/services/project-option-catalogue-reader.js';
 import { createProjectOptionCatalogueService } from '../../src/services/project-option-catalogue-service.js';
+import { catalogueReadsOf } from './catalogue-core.js';
+import { catalogueChangesOf } from './catalogue-changes-core.js';
 
+/** The catalogues as project writes check them. */
+export function createTestProjectOptionCatalogueReader(db) {
+  return createProjectOptionCatalogueReader({ appMetaRepository: createAppMetaRepository(db) });
+}
+
+/** The catalogues as pages read and change them, over real Core workers. */
 export function createTestProjectOptionCatalogueService(db) {
-  return createProjectOptionCatalogueService({
-    db,
-    appMetaRepository: createAppMetaRepository(db),
-    projectRepository: createProjectRepository(db),
-    projectPageDefaultRepository: createProjectPageDefaultRepository(db),
-  });
+  return createProjectOptionCatalogueService({ options: catalogueReadsOf(db).options, changes: catalogueChangesOf(db) });
 }

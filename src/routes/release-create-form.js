@@ -74,7 +74,7 @@ export function omitLegacyStatusField(value) {
   return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'status'));
 }
 
-export function buildCreateReleaseFormModel({
+export async function buildCreateReleaseFormModel({
   appName,
   projectService,
   values = {},
@@ -91,7 +91,7 @@ export function buildCreateReleaseFormModel({
   const formValues = buildNewReleaseFormValues(values, { isFreshCreate });
   const context = fixedProject
     ? { projects: [fixedProject], selectedProjectId: fixedProject.id }
-    : buildReleaseFormProjectContext(formValues.projectId, projectService);
+    : await buildReleaseFormProjectContext(formValues.projectId, projectService);
 
   return {
     appName,
@@ -128,8 +128,8 @@ export function buildCreateReleaseFormModel({
 // The New Release dialog Project Assets hosts for its live asset selection: the
 // project is the page's own, and the selected ids are read from the named
 // selection form each time the dialog opens.
-export function buildProjectAssetsReleaseCreateFormModel(project, selectedAssetsFormId) {
-  return buildCreateReleaseFormModel({
+export async function buildProjectAssetsReleaseCreateFormModel(project, selectedAssetsFormId) {
+  return await buildCreateReleaseFormModel({
     fixedProject: project,
     selectedAssetsFlow: true,
     selectedAssetsFormId,
@@ -169,14 +169,14 @@ export function readSubmittedSocialPlatforms(value) {
  * Shared by GET /releases/new and the POST /releases validation-error
  * re-render so both paths apply identical archive, paging, and lookup rules.
  */
-function buildReleaseFormProjectContext(rawProjectId, projectService) {
-  const { rows: originalProjects } = projectService.list({ includeArchived: false, limit: 100 });
+async function buildReleaseFormProjectContext(rawProjectId, projectService) {
+  const { rows: originalProjects } = await projectService.list({ includeArchived: false, limit: 100 });
   const originalPageWasFull = originalProjects.length === 100;
   const activeProjects = originalProjects.filter((project) => !isProjectArchived(project));
   return resolveReleaseFormContext(rawProjectId, activeProjects, projectService, { originalPageWasFull });
 }
 
-function resolveReleaseFormContext(rawProjectId, projects, projectService, { originalPageWasFull }) {
+async function resolveReleaseFormContext(rawProjectId, projects, projectService, { originalPageWasFull }) {
   const id = parseStrictInt(rawProjectId);
   if (id === null) return { projects, selectedProjectId: null };
 
@@ -187,7 +187,7 @@ function resolveReleaseFormContext(rawProjectId, projects, projectService, { ori
 
   if (!originalPageWasFull) return { projects, selectedProjectId: null };
 
-  const project = projectService.findById(id);
+  const project = await projectService.find(id);
   if (!project || isProjectArchived(project)) {
     return { projects, selectedProjectId: null };
   }

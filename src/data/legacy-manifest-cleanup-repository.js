@@ -152,6 +152,10 @@ export function createLegacyManifestCleanupRepository(db, {
     };
   }
 
+  // Those that read before they write are run as `immediate`: CreatorCrate Core
+  // writes this database from another process, and SQLite refuses a transaction
+  // that began with a read at once (SQLITE_BUSY) where one that takes the write
+  // lock first waits for the busy timeout. `commitRetryTx` begins with a write.
   const initializeTx = db.transaction(() => {
     let record;
     try { record = read(); } catch (error) {
@@ -188,7 +192,7 @@ export function createLegacyManifestCleanupRepository(db, {
     get: read,
 
     /** Return the durable record, starting the one-time pass when none exists. */
-    initialize: () => initializeTx(),
+    initialize: () => initializeTx.immediate(),
 
     /** Next projects of the pass, in stable ID order. */
     page: (cursor, upperBound, limit = 32) => pageStmt.all(cursor, upperBound, limit),
@@ -204,13 +208,13 @@ export function createLegacyManifestCleanupRepository(db, {
      * clears it) and advance the cursor to it, in one transaction. Returns
      * the new record, or null when the pass no longer expects this project.
      */
-    commitStep: (projectId, delta = {}, entry = null) => commitStepTx(projectId, delta, entry),
+    commitStep: (projectId, delta = {}, entry = null) => commitStepTx.immediate(projectId, delta, entry),
 
     /** Record a later run's result for one project outside the pass. */
     commitRetry: (projectId, delta = {}, entry = null) => commitRetryTx(projectId, delta, entry),
 
     /** Mark the pass complete (idempotent). */
-    complete: () => completeTx(),
+    complete: () => completeTx.immediate(),
 
     /** @returns {{ projectId, status, reasons, updatedAt }|null} */
     getEntry(projectId) {

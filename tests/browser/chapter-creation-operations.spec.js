@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -90,7 +90,7 @@ test('Book Detail New Chapter: keyed creation, then a lost answer resolved by Cr
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await withApp(async ({ origin, app, db, control }) => {
-    const book = app.locals.bookService.createBook({ title: 'Keyed Book' });
+    const book = shelfOf(app).createBook({ title: 'Keyed Book' });
     await page.goto(`${origin}/notes/books/${book.id}`);
     await page.waitForFunction(() => {
       const state = document.getElementById('chapter-create-dialog')?.__creatorCrateAppDialogState;
@@ -148,7 +148,7 @@ test('standalone New Chapter: a refusal stays in place; keyed creation opens the
   const pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await withApp(async ({ origin, app, db, control }) => {
-    const book = app.locals.bookService.createBook({ title: 'Standalone Book' });
+    const book = shelfOf(app).createBook({ title: 'Standalone Book' });
     const direct = `${origin}/notes/books/${book.id}/chapters/new`;
     await page.goto(direct);
     await waitForDiscovery(page, book.id);
@@ -202,7 +202,7 @@ test('without fetch, New Chapter sends nothing and keeps the draft', async ({ pa
   page.on('pageerror', (error) => pageErrors.push(error.message));
   await page.addInitScript(() => { window.fetch = undefined; });
   await withApp(async ({ origin, app, db }) => {
-    const book = app.locals.bookService.createBook({ title: 'No Fetch Book' });
+    const book = shelfOf(app).createBook({ title: 'No Fetch Book' });
     const posts = trackChapterPosts(page);
     const dialog = page.locator('#chapter-create-dialog');
     const refusal = 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.';

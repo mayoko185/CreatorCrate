@@ -8,8 +8,8 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // Release Grid style in real Chromium: the inline Grid style dropdown on
 // Release Detail and Release Manage Assets, stored per screen in browser
@@ -28,7 +28,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 
 test.beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-grid-style-browser-'));
@@ -50,7 +50,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterAll(async () => {
@@ -67,7 +67,7 @@ test.afterAll(async () => {
 async function createRelease(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
@@ -82,7 +82,7 @@ async function createRelease(title) {
   app.locals.assetScanner.scanProjectAssets(project.id);
   const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
     .all(project.id).map((row) => [row.filename, String(row.id)]));
-  const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: `${title} Release` },
+  const release = releases.create(project.id, { title: `${title} Release` },
     SELECTED.map((filename) => Number(ids[filename])));
   db.prepare('UPDATE release_assets SET role = ? WHERE release_id = ? AND asset_id = ?')
     .run('primary', release.id, Number(ids['01-image.png']));

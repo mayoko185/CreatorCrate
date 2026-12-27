@@ -24,7 +24,7 @@ import path from 'node:path';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { openAssetFile, closeAssetFile } from '../src/storage/asset-file.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
 import {

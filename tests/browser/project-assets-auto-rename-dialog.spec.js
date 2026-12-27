@@ -60,10 +60,10 @@ async function writeImage(filePath, shade = 90) {
 async function createProject(title, files = FILES) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
-  const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+  const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const projectDir = path.join(projectsRoot, project.project_dir);
   const categoryDir = path.join(projectDir, 'wip');
   fs.mkdirSync(categoryDir, { recursive: true });

@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import { admitBookUpload } from '../src/middleware/book-upload-lifetime.js';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { issueCreationTicket, keyedBookPost } from './helpers/keyed-creation-post.js';
@@ -144,7 +144,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
   // An unkeyed coverless New Book is refused (428) through the same rendered
   // response path as a validation failure.
   it.each(['new', 'edit'].flatMap((mode) => [[mode, false], [mode, true]]))('retains one %s lease through asynchronous refusal rendering and disconnect (invalid cover=%s)', async (mode, invalidCover) => {
-    const book = app.locals.bookService.createBook({ title: 'Existing' });
+    const book = shelfOf(app).createBook({ title: 'Existing' });
     const entered = deferred();
     const gate = deferred();
     const rendered = deferred();
@@ -263,7 +263,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
     const record = source();
     expect(res.headers.location).toBe(`/notes/books/${book.id}`);
     expect(record.namespace).toBe('book-covers');
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id)).toEqual({ kind: 'managed_asset', id: record.id });
+    expect(shelfOf(app).coverOf(book.id)).toEqual({ kind: 'managed_asset', id: record.id });
     expect(fs.readFileSync(path.join(tmp, 'assets', record.storage_key))).toEqual(upload);
     expect(files()).toHaveLength(1);
     expect(db.prepare("SELECT * FROM application_logs WHERE event = 'book.created'").all()).toHaveLength(1);
@@ -281,7 +281,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
     expect(record).toMatchObject({ namespace: 'book-covers', mime_type: 'image/webp',
       size_bytes: upload.length, sha256: expectedSha, width: 7, height: 5 });
     expect(record.storage_key).toBe(`book-covers/${record.id}/source.webp`);
-    expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(book.id))
+    expect(shelfOf(app).coverOf(book.id))
       .toEqual({ kind: 'managed_asset', id: record.id });
     expect(fs.readFileSync(path.join(tmp, 'assets', record.storage_key))).toEqual(upload);
     expect(db.pragma('table_info(managed_assets)').map((column) => column.name))
@@ -430,7 +430,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
     expect(files()).toHaveLength(0);
   });
   it.each(['new', 'edit'])('retains %s tracking through a response write failure without undoing durable state', async (mode) => {
-    const book = mode === 'edit' ? app.locals.bookService.createBook({ title: 'Existing' }) : null;
+    const book = mode === 'edit' ? shelfOf(app).createBook({ title: 'Existing' }) : null;
     vi.spyOn(app.response, 'redirect').mockImplementation(() => {
       expect(app.locals.managedUploadTracker.activeCount).toBe(1);
       throw new Error('response unavailable');
@@ -446,7 +446,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
     ['new', true, failurePath], ['edit', true, failurePath],
     ['new', false, failurePath], ['edit', false, failurePath],
   ]))('terminates %s with cover=%s through %s without undoing commits', async (mode, cover, failurePath) => {
-    const book = mode === 'edit' ? app.locals.bookService.createBook({ title: 'Existing' }) : null;
+    const book = mode === 'edit' ? shelfOf(app).createBook({ title: 'Existing' }) : null;
     // Issued before the response mocks below, which would also intercept issuance.
     const ticket = !book && !cover ? await bookTicket() : null;
     const tracker = app.locals.managedUploadTracker;
@@ -586,7 +586,7 @@ describe('WP7D2A New Book multipart HTTP', () => {
       expect(res.body.book.url).toBe(`/notes/books/${res.body.book.id}`);
       expect(ingestion).toHaveBeenCalledOnce();
       expect(compound).toHaveBeenCalledOnce();
-      expect(app.locals.bookPrimaryImageService.getPrimaryImageSource(res.body.book.id))
+      expect(shelfOf(app).coverOf(res.body.book.id))
         .toEqual({ kind: 'managed_asset', id: source().id });
       counts(1, 1);
     });

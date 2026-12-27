@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -17,12 +17,12 @@ test('Chapter dialogs reuse Book section styling and preserve hosted lifecycle',
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const book = app.locals.bookService.createBook({ title: 'Book Alpha' });
-    app.locals.bookService.createBook({ title: 'Book Beta' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Alpha' });
-    app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page' });
-    app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page Alpha' });
-    app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page Beta' });
+    const book = shelfOf(app).createBook({ title: 'Book Alpha' });
+    shelfOf(app).createBook({ title: 'Book Beta' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Alpha' });
+    pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page' });
+    pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page Alpha' });
+    pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page Beta' });
 
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
@@ -94,7 +94,7 @@ test('Chapter dialogs reuse Book section styling and preserve hosted lifecycle',
       }
       await page.keyboard.press('Escape');
     }
-    const empty = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Delete test Chapter' });
+    const empty = shelfOf(app).createChapter({ bookId: book.id, title: 'Delete test Chapter' });
     await page.goto(`${base}/notes/chapters/${empty.id}/edit`);
     const edit = page.locator('#chapter-edit-dialog');
     await page.mouse.click(5, 5);
@@ -107,7 +107,7 @@ test('Chapter dialogs reuse Book section styling and preserve hosted lifecycle',
     await expect(confirmation).toContainText('Delete this Chapter permanently? This cannot be undone.');
     await confirmation.locator('[data-app-dialog-confirmation-confirm]').click();
     await expect(page).toHaveURL(`${base}/notes/books/${book.id}`);
-    expect(app.locals.chapterService.listChapters(book.id).some(c => c.id === empty.id)).toBe(false);
+    expect(shelfOf(app).listChapters(book.id).some(c => c.id === empty.id)).toBe(false);
   } finally {
     if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
     closeDatabase(db);

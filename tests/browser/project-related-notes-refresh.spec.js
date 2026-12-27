@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { openTestDatabase } from '../helpers/database.js';
 
 // WP7.1: Project Detail refreshes Related Notes when the user returns to it
@@ -42,14 +42,16 @@ async function withProject(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Host Project', status: 'tbd' });
     const other = projectService.create({ title: 'Other Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    const alpha = noteService.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
-    const beta = noteService.createNote({ chapterId: chapter.id, title: 'Beta Page', content: 'Beta body', projectIds: [project.id] });
-    const loose = noteService.createNote({ chapterId: chapter.id, title: 'Loose Page', content: 'Loose body', projectIds: [other.id] });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const alpha = noteRecords.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
+    const beta = noteRecords.createNote({ chapterId: chapter.id, title: 'Beta Page', content: 'Beta body', projectIds: [project.id] });
+    const loose = noteRecords.createNote({ chapterId: chapter.id, title: 'Loose Page', content: 'Loose body', projectIds: [other.id] });
     const art = createAssetRepository(db).upsert(project.id, 'art/cover.png', {
       filename: 'cover.png', extension: 'png', mimeType: 'image/png', sizeBytes: 4096, modifiedAt: '2026-08-06 12:00:00',
     });
@@ -67,7 +69,7 @@ async function withProject(page, run) {
     });
 
     const t = {
-      app, db, origin, project, other, book, chapter, alpha, beta, loose, art, noteService, projectService, log, hostPath,
+      app, db, origin, project, other, book, chapter, alpha, beta, loose, art, noteRecords, projectService, log, hostPath,
       section: page.locator('[data-project-related-notes]'),
       card: (note) => page.locator(`[data-project-related-note="${note.id}"]`),
       cards: page.locator('[data-project-related-note]'),
@@ -153,7 +155,7 @@ test('A: a Notes Page edit shows on Project Detail after Back, and after a back-
 
     // Away on the Notes Page; the Page changes there (its own service path).
     await page.goto(`${t.origin}/notes/${t.alpha.id}`);
-    t.noteService.updateNote(t.alpha.id, { title: 'Alpha Renamed', content: 'Alpha **rewritten**' });
+    t.noteRecords.updateNote(t.alpha.id, { title: 'Alpha Renamed', content: 'Alpha **rewritten**' });
     await page.goBack();
     await expect(page).toHaveURL(t.origin + t.hostPath);
     await expect(t.noteTitle(t.alpha)).toHaveText('Alpha Renamed');
@@ -166,7 +168,7 @@ test('A: a Notes Page edit shows on Project Detail after Back, and after a back-
     // page refreshes itself as the restoration is announced.
     await t.visit();
     const before = t.log.refreshes.length;
-    t.noteService.updateNote(t.alpha.id, { title: 'Alpha Restored', content: 'Restored **body**' });
+    t.noteRecords.updateNote(t.alpha.id, { title: 'Alpha Restored', content: 'Restored **body**' });
     await signal(page, 'pagehide', 'hidden');
     const done = t.refreshed();
     await signal(page, 'pageshow', 'visible', 'focus');
@@ -192,7 +194,7 @@ test('B/D: project and asset associations added or removed while away change mem
 
     // Project association added while away: visibilitychange then focus.
     await leave(page);
-    t.noteService.updateNote(t.loose.id, { projectIds: [t.other.id, t.project.id] });
+    t.noteRecords.updateNote(t.loose.id, { projectIds: [t.other.id, t.project.id] });
     let done = t.refreshed();
     await comeBack(page);
     await done;
@@ -202,7 +204,7 @@ test('B/D: project and asset associations added or removed while away change mem
 
     // Focus first, then visibilitychange: still one GET.
     await leave(page);
-    t.noteService.updateNote(t.loose.id, { projectIds: [t.other.id], assetIds: [t.art.id] });
+    t.noteRecords.updateNote(t.loose.id, { projectIds: [t.other.id], assetIds: [t.art.id] });
     done = t.refreshed();
     await signal(page, 'focus', 'visible');
     await done;
@@ -213,7 +215,7 @@ test('B/D: project and asset associations added or removed while away change mem
 
     // Its final qualifying association removed: the card goes.
     await leave(page);
-    t.noteService.updateNote(t.loose.id, { assetIds: [] });
+    t.noteRecords.updateNote(t.loose.id, { assetIds: [] });
     done = t.refreshed();
     await comeBack(page);
     await done;
@@ -221,8 +223,8 @@ test('B/D: project and asset associations added or removed while away change mem
 
     // Every association gone: the section stays, empty.
     await leave(page);
-    t.noteService.updateNote(t.alpha.id, { projectIds: [] });
-    t.noteService.updateNote(t.beta.id, { projectIds: [] });
+    t.noteRecords.updateNote(t.alpha.id, { projectIds: [] });
+    t.noteRecords.updateNote(t.beta.id, { projectIds: [] });
     done = t.refreshed();
     await comeBack(page);
     await done;
@@ -263,9 +265,9 @@ test('C: a Page edited in another tab shows when this tab is returned to; expans
       && new URL(response.url()).pathname === `/notes/${t.alpha.id}`);
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
     await saved;
-    await expect.poll(() => t.noteService.getNote(t.alpha.id).title).toBe('Alpha From Tab');
+    await expect.poll(() => t.noteRecords.getNote(t.alpha.id).title).toBe('Alpha From Tab');
     // A note newly related while away starts from its stored pin (none).
-    t.noteService.updateNote(t.loose.id, { projectIds: [t.project.id] });
+    t.noteRecords.updateNote(t.loose.id, { projectIds: [t.project.id] });
     await other.close();
 
     await page.bringToFront();
@@ -295,7 +297,7 @@ test('E: a return follows a refresh in flight, and an older answer never overwri
     await page.evaluate((id) => document.dispatchEvent(new CustomEvent('project-edit-saved', { detail: { projectId: id } })), t.project.id);
     await saveRefresh.arrived;
     await leave(page);
-    t.noteService.updateNote(t.alpha.id, { title: 'Alpha While Held' });
+    t.noteRecords.updateNote(t.alpha.id, { title: 'Alpha While Held' });
     await comeBack(page);
     await page.waitForTimeout(300);
     expect(t.log.refreshes).toEqual(['GET']);
@@ -312,7 +314,7 @@ test('E: a return follows a refresh in flight, and an older answer never overwri
     await leave(page);
     await comeBack(page);
     await returnRefresh.arrived;
-    t.noteService.updateNote(t.alpha.id, { title: 'Alpha Newest' });
+    t.noteRecords.updateNote(t.alpha.id, { title: 'Alpha Newest' });
     const newer = t.refreshed();
     await page.evaluate((id) => document.dispatchEvent(new CustomEvent('project-edit-saved', { detail: { projectId: id } })), t.project.id);
     await newer;
@@ -332,7 +334,7 @@ test('F: a failed return refresh keeps the cards, says so neutrally, and a GET-o
     await page.route(failing, (route) => (route.request().resourceType() === 'fetch'
       ? route.fulfill({ status: 500, contentType: 'text/html', body: '<p>Internal detail</p>' })
       : route.fallback()));
-    t.noteService.updateNote(t.loose.id, { projectIds: [t.project.id] });
+    t.noteRecords.updateNote(t.loose.id, { projectIds: [t.project.id] });
     await leave(page);
     await comeBack(page);
     await expect(t.refreshNote).toHaveText('Project Detail could not check for changes, so Related Notes may be out of date.');
@@ -356,9 +358,9 @@ test('F: a failed return refresh keeps the cards, says so neutrally, and a GET-o
     expect(t.log.notePosts).toEqual([]);
 
     // A render whose Notes read failed is not taken as Related Notes refreshed.
-    t.noteService.updateNote(t.alpha.id, { title: 'Alpha Unread' });
-    const original = t.noteService.listRelatedNotesForProject;
-    t.noteService.listRelatedNotesForProject = () => { throw new Error('read failed'); };
+    t.noteRecords.updateNote(t.alpha.id, { title: 'Alpha Unread' });
+    const original = t.app.locals.noteService.listRelatedNotesForProject;
+    t.app.locals.noteService.listRelatedNotesForProject = async () => { throw new Error('read failed'); };
     try {
       await leave(page);
       const failed = t.refreshed();
@@ -368,7 +370,7 @@ test('F: a failed return refresh keeps the cards, says so neutrally, and a GET-o
       await expect(t.noteTitle(t.alpha)).toHaveText('Alpha Page');
       await expect(page.locator('[data-project-related-notes-state="unavailable"]')).toHaveCount(0);
     } finally {
-      t.noteService.listRelatedNotesForProject = original;
+      t.app.locals.noteService.listRelatedNotesForProject = original;
     }
   });
 });
@@ -383,7 +385,7 @@ test('G: a return refresh leaves open Edit, Create and Edit Project dialogs and 
     await editDialog.locator('[name="title"]').fill('Alpha Draft');
     await editDialog.locator('[name="title"]').focus();
     await editDialog.evaluate((dialog) => { dialog.__marker = true; });
-    t.noteService.updateNote(t.beta.id, { title: 'Beta Elsewhere' });
+    t.noteRecords.updateNote(t.beta.id, { title: 'Beta Elsewhere' });
     await leave(page);
     let done = t.refreshed();
     await comeBack(page);
@@ -400,7 +402,7 @@ test('G: a return refresh leaves open Edit, Create and Edit Project dialogs and 
     await confirmation.getByRole('button', { name: /Discard/ }).click();
     await expect(editDialog).toBeHidden();
     await expect(t.edit(t.alpha)).toBeFocused();
-    expect(t.noteService.getNote(t.alpha.id).title).toBe('Alpha Page');
+    expect(t.noteRecords.getNote(t.alpha.id).title).toBe('Alpha Page');
 
     // Create Note with an unsaved draft.
     await page.locator('[data-project-related-note-create]').click();

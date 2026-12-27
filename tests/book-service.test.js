@@ -1,21 +1,24 @@
+// The Book service over CreatorCrate Core itself (catalogue-core.js,
+// catalogue-changes-core.js): what it reads, what it words of Core's
+// refusals, and what it still decides in this process for a cover upload.
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { BookError, createBookRepository } from '../src/data/book-repository.js';
-import { createBookContentRepository } from '../src/data/book-content-repository.js';
-import { createChapterRepository } from '../src/data/chapter-repository.js';
-import { createNoteRepository } from '../src/data/note-repository.js';
+import { createBookRepository } from '../src/data/book-repository.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
 import {
   BOOK_TITLE_MAX,
   BookContentIntegrityError,
   BookNotEmptyError,
   BookNotFoundError,
-  BookOperationError,
   BookValidationError,
   createBookService,
 } from '../src/services/book-service.js';
+import { bookRecords } from './helpers/book-records.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const MISSING_ID = 999999;
@@ -23,522 +26,227 @@ const MISSING_ID = 999999;
 describe('book service', () => {
   let tmpDir;
   let db;
-  let bookRepository;
-  let bookContentRepository;
-  let chapterRepository;
-  let noteRepository;
+  let shelf;
   let service;
+  let info;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-service-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    bookRepository = createBookRepository(db);
-    bookContentRepository = createBookContentRepository(db);
-    chapterRepository = createChapterRepository(db);
-    noteRepository = createNoteRepository(db);
+    shelf = bookRecords(db);
+    info = vi.fn();
     service = createBookService({
-      bookRepository,
-      bookContentRepository,
-      chapterRepository,
-      noteRepository,
+      reads: catalogueReadsOf(db).books,
+      changes: catalogueChangesOf(db),
+      bookRepository: createBookRepository(db),
+      applicationLogger: { info },
     });
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
     closeDatabase(db);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function createChapter(bookId, title) {
-    return chapterRepository.create({ bookId, title });
-  }
+  const events = () => info.mock.calls.map(([{ event, context }]) => [event, context]);
+  const place = (bookId, type, id, order) => db.prepare(
+    'INSERT INTO book_contents (book_id, item_type, item_id, sort_order) VALUES (?, ?, ?, ?)',
+  ).run(bookId, type, id, order);
+  const page = (bookId, title, chapterId = null, order = 0, content = '') => Number(db.prepare(
+    'INSERT INTO notes (book_id, chapter_id, title, content, sort_order) VALUES (?, ?, ?, ?, ?)',
+  ).run(bookId, chapterId, title, content, order).lastInsertRowid);
+  const stored = (bookId) => db.prepare('SELECT item_type, item_id, sort_order FROM book_contents WHERE book_id = ? ORDER BY sort_order')
+    .raw().all(bookId).map(([type, id, order]) => `${type}:${id}:${order}`);
 
-  function createPage(bookId, title, chapterId = null) {
-    return noteRepository.create({
-      bookId,
-      chapterId,
-      title,
-      content: `${title} content`,
+  it('requires the Core reads and changes, and the repository of a cover upload', () => {
+    expect(() => createBookService()).toThrow('requires the Core Book reads and changes');
+    expect(() => createBookService({ reads: catalogueReadsOf(db).books, changes: catalogueChangesOf(db) }))
+      .toThrow('requires a bookRepository dependency');
+  });
+
+  it('lists Books in the shelf order, with their Chapters in theirs, and gets one', async () => {
+    const first = shelf.createBook({ title: 'First' });
+    const second = shelf.createBook({ title: 'Second' });
+    const north = shelf.createChapter({ bookId: first.id, title: 'North' });
+    const south = shelf.createChapter({ bookId: first.id, title: 'South' });
+    shelf.reorderBooks([second.id, first.id]);
+    shelf.reorderChapters(first.id, [south.id, north.id]);
+    expect(await service.listBooks()).toEqual([{ ...second, sort_order: 0 }, { ...first, sort_order: 1 }]);
+    expect(await service.listBooksWithChapters()).toEqual([
+      { book: { ...second, sort_order: 0 }, chapters: [] },
+      { book: { ...first, sort_order: 1 }, chapters: [{ ...south, sort_order: 0 }, { ...north, sort_order: 1 }] },
+    ]);
+    expect(await service.getBook(first.id)).toEqual({ ...first, sort_order: 1 });
+  });
+
+  it('refuses an invalid ID and a missing Book wherever one is named', async () => {
+    const calls = [
+      (id) => service.getBook(id), (id) => service.getBookContents(id), (id) => service.listBookContents(id),
+      (id) => service.updateBook(id, { title: 'A' }), (id) => service.deleteBook(id), (id) => service.reorderBookContents(id, []),
+    ];
+    for (const call of calls) {
+      await expect(call(MISSING_ID)).rejects.toBeInstanceOf(BookNotFoundError);
+      for (const id of [0, -1, 1.5, '1', null, undefined]) await expect(call(id)).rejects.toBeInstanceOf(BookValidationError);
+    }
+    // The Book is looked for before the title is judged.
+    await expect(service.updateBook(MISSING_ID, { title: '' })).rejects.toBeInstanceOf(BookNotFoundError);
+  });
+
+  it('gives everything in a Book in the order of its contents, whatever else is ordered otherwise', async () => {
+    const book = shelf.createBook({ title: 'Interleaved' });
+    const other = shelf.createBook({ title: 'Other' });
+    expect(await service.getBookContents(book.id)).toEqual({ book, contents: [], unplaced: 0 });
+    const pageA = page(book.id, 'Page A', null, 40);
+    place(book.id, 'page', pageA, 0);
+    const chapterX = shelf.createChapter({ bookId: book.id, title: 'Chapter X' });
+    const pageB = page(book.id, 'Page B', null, 2);
+    place(book.id, 'page', pageB, 2);
+    const chapterY = shelf.createChapter({ bookId: book.id, title: 'Chapter Y' });
+    const late = page(book.id, 'Late', chapterX.id, 30, 'text');
+    const early = page(book.id, 'Early', chapterX.id, 10);
+    db.prepare('UPDATE chapters SET sort_order = 50 WHERE id = ?').run(chapterX.id);
+    shelf.createChapter({ bookId: other.id, title: 'Elsewhere' });
+    // The same numeric ID names a Chapter and a Page.
+    expect(chapterX.id).toBe(pageA);
+
+    const before = [stored(book.id), db.prepare('SELECT * FROM chapters').all(), db.prepare('SELECT * FROM notes').all()];
+    const { contents, unplaced } = await service.getBookContents(book.id);
+    expect(contents.map(({ type, id, sortOrder }) => `${type}:${id}:${sortOrder}`)).toEqual([
+      `page:${pageA}:0`, `chapter:${chapterX.id}:1`, `page:${pageB}:2`, `chapter:${chapterY.id}:3`,
+    ]);
+    expect(contents[0].page).toEqual({
+      id: pageA, book_id: book.id, chapter_id: null, title: 'Page A', sort_order: 40,
+      created_at: expect.any(String), updated_at: expect.any(String),
     });
-  }
+    expect(contents[1].chapter).toMatchObject({ id: chapterX.id, book_id: book.id, title: 'Chapter X', sort_order: 50 });
+    expect(contents[1].pages.map(({ id }) => id)).toEqual([early, late]);
+    expect(contents[3].pages).toEqual([]);
+    expect(unplaced).toBe(0);
+    expect(await service.listBookContents(book.id)).toEqual(contents);
+    expect([stored(book.id), db.prepare('SELECT * FROM chapters').all(), db.prepare('SELECT * FROM notes').all()]).toEqual(before);
 
-  function appendContent(bookId, itemType, itemId) {
-    return bookContentRepository.append(bookId, itemType, itemId);
-  }
-
-  it('requires a book repository dependency', () => {
-    expect(() => createBookService()).toThrow(
-      'createBookService requires a bookRepository dependency.'
-    );
+    // Texts are asked for by Page, and only of this Book.
+    const foreign = page(other.id, 'Foreign', null, 0, 'not here');
+    expect(await service.getPageTexts(book.id, [late, pageA, foreign])).toEqual(new Map([[pageA, ''], [late, 'text']]));
+    expect(await service.getPageTexts(book.id, [])).toEqual(new Map());
+    // More than one read asks for.
+    const many = Array.from({ length: 230 }, (_, index) => page(book.id, `P${index}`, chapterY.id, index, `text ${index}`));
+    const texts = await service.getPageTexts(book.id, many);
+    expect([texts.size, texts.get(many[0]), texts.get(many[229])]).toEqual([230, 'text 0', 'text 229']);
   });
 
-  it('requires the repositories needed to read mixed Book contents', () => {
-    expect(() => createBookService({ bookRepository })).toThrow(
-      'createBookService requires a bookContentRepository dependency.'
-    );
-    expect(() => createBookService({ bookRepository, bookContentRepository })).toThrow(
-      'createBookService requires a chapterRepository dependency.'
-    );
-    expect(() => createBookService({ bookRepository, bookContentRepository, chapterRepository })).toThrow(
-      'createBookService requires a noteRepository dependency.'
-    );
-  });
-
-  it('lists books in repository order', () => {
-    const first = service.createBook({ title: 'First' });
-    const second = service.createBook({ title: 'Second' });
-
-    expect(service.listBooks()).toEqual([first, second]);
-  });
-
-  it('gets an existing book', () => {
-    const created = service.createBook({ title: 'Detail' });
-
-    expect(service.getBook(created.id)).toEqual(created);
-  });
-
-  it('validates and requires an existing Book for mixed content reads', () => {
-    expect(() => service.listBookContents(0)).toThrow(BookValidationError);
-    expect(() => service.listBookContents(MISSING_ID)).toThrow(BookNotFoundError);
-  });
-
-  it('returns an empty sequence for an empty Book', () => {
-    const book = service.createBook({ title: 'Empty content' });
-
-    expect(service.listBookContents(book.id)).toEqual([]);
-  });
-
-  it('hydrates a Chapter-only Book', () => {
-    const book = service.createBook({ title: 'Chapter content' });
-    const chapter = createChapter(book.id, 'Chapter One');
-    appendContent(book.id, 'chapter', chapter.id);
-
-    expect(service.listBookContents(book.id)).toEqual([{
-      type: 'chapter',
-      id: chapter.id,
-      sortOrder: 0,
-      chapter,
-      pages: [],
-    }]);
-  });
-
-  it('hydrates one Chapter Page beneath its Chapter item', () => {
-    const book = service.createBook({ title: 'One Chapter Page' });
-    const chapter = createChapter(book.id, 'Chapter One');
-    const page = createPage(book.id, 'Page One', chapter.id);
-    appendContent(book.id, 'chapter', chapter.id);
-
-    const result = service.listBookContents(book.id);
-
-    expect(result).toEqual([{
-      type: 'chapter',
-      id: chapter.id,
-      sortOrder: 0,
-      chapter,
-      pages: [page],
-    }]);
-    expect(result[0].pages.every((nestedPage) => (
-      nestedPage.book_id === book.id && nestedPage.chapter_id === chapter.id
-    ))).toBe(true);
-  });
-
-  it('returns several Chapter Pages in canonical Chapter-local order', () => {
-    const book = service.createBook({ title: 'Several Chapter Pages' });
-    const chapter = createChapter(book.id, 'Chapter One');
-    const first = createPage(book.id, 'First', chapter.id);
-    const second = createPage(book.id, 'Second', chapter.id);
-    const third = createPage(book.id, 'Third', chapter.id);
-    appendContent(book.id, 'chapter', chapter.id);
-
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(20, first.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(0, second.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(10, third.id);
-
-    const result = service.listBookContents(book.id);
-
-    expect(result[0].pages.map(({ id, title, sort_order }) => ({ id, title, sort_order }))).toEqual([
-      { id: second.id, title: 'Second', sort_order: 0 },
-      { id: third.id, title: 'Third', sort_order: 10 },
-      { id: first.id, title: 'First', sort_order: 20 },
-    ]);
-  });
-
-  it('hydrates a direct-Page-only Book', () => {
-    const book = service.createBook({ title: 'Page content' });
-    const page = createPage(book.id, 'Page One');
-    appendContent(book.id, 'page', page.id);
-
-    expect(service.listBookContents(book.id)).toEqual([{
-      type: 'page',
-      id: page.id,
-      sortOrder: 0,
-      page,
-    }]);
-  });
-
-  it('returns an interleaved sequence in book_contents order only', () => {
-    const book = service.createBook({ title: 'Interleaved content' });
-    const chapterX = createChapter(book.id, 'Chapter X');
-    const pageA = createPage(book.id, 'Page A');
-    const chapterY = createChapter(book.id, 'Chapter Y');
-    const pageB = createPage(book.id, 'Page B');
-    const nestedXFirst = createPage(book.id, 'Nested X First', chapterX.id);
-    const nestedXSecond = createPage(book.id, 'Nested X Second', chapterX.id);
-    const nestedYFirst = createPage(book.id, 'Nested Y First', chapterY.id);
-    const nestedYSecond = createPage(book.id, 'Nested Y Second', chapterY.id);
-
-    appendContent(book.id, 'page', pageA.id);
-    appendContent(book.id, 'chapter', chapterX.id);
-    appendContent(book.id, 'page', pageB.id);
-    appendContent(book.id, 'chapter', chapterY.id);
-
-    db.prepare('UPDATE chapters SET sort_order = ? WHERE id = ?').run(50, chapterX.id);
-    db.prepare('UPDATE chapters SET sort_order = ? WHERE id = ?').run(1, chapterY.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(40, pageA.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(2, pageB.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(30, nestedXFirst.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(10, nestedXSecond.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(5, nestedYFirst.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(15, nestedYSecond.id);
-    const bookBefore = bookRepository.findById(book.id);
-    const contentsBefore = bookContentRepository.listForBook(book.id);
-    const chaptersBefore = db.prepare('SELECT * FROM chapters WHERE book_id = ? ORDER BY id').all(book.id);
-    const notesBefore = db.prepare('SELECT * FROM notes WHERE book_id = ? ORDER BY id').all(book.id);
-    const foreignKeysBefore = db.pragma('foreign_key_check');
-
-    const result = service.listBookContents(book.id);
-
-    expect(result.map(({ type, id, sortOrder }) => ({ type, id, sortOrder }))).toEqual([
-      { type: 'page', id: pageA.id, sortOrder: 0 },
-      { type: 'chapter', id: chapterX.id, sortOrder: 1 },
-      { type: 'page', id: pageB.id, sortOrder: 2 },
-      { type: 'chapter', id: chapterY.id, sortOrder: 3 },
-    ]);
-    expect(result[0].page).toMatchObject({ title: 'Page A', sort_order: 40, chapter_id: null });
-    expect(result[1].chapter).toMatchObject({ title: 'Chapter X', sort_order: 50 });
-    expect(result[2].page).toMatchObject({ title: 'Page B', sort_order: 2, chapter_id: null });
-    expect(result[3].chapter).toMatchObject({ title: 'Chapter Y', sort_order: 1 });
-    expect(result[1].pages.map(({ id, title }) => ({ id, title }))).toEqual([
-      { id: nestedXSecond.id, title: 'Nested X Second' },
-      { id: nestedXFirst.id, title: 'Nested X First' },
-    ]);
-    expect(result[3].pages.map(({ id, title }) => ({ id, title }))).toEqual([
-      { id: nestedYFirst.id, title: 'Nested Y First' },
-      { id: nestedYSecond.id, title: 'Nested Y Second' },
-    ]);
-    expect(result.filter((item) => item.type === 'page').map(({ id }) => id)).toEqual([
-      pageA.id,
-      pageB.id,
-    ]);
-    expect(result.flatMap((item) => item.pages ?? []).map(({ id }) => id)).toEqual([
-      nestedXSecond.id,
-      nestedXFirst.id,
-      nestedYFirst.id,
-      nestedYSecond.id,
-    ]);
-    expect(bookRepository.findById(book.id)).toEqual(bookBefore);
-    expect(bookContentRepository.listForBook(book.id)).toEqual(contentsBefore);
-    expect(db.prepare('SELECT * FROM chapters WHERE book_id = ? ORDER BY id').all(book.id)).toEqual(chaptersBefore);
-    expect(db.prepare('SELECT * FROM notes WHERE book_id = ? ORDER BY id').all(book.id)).toEqual(notesBefore);
-    expect(db.pragma('foreign_key_check')).toEqual(foreignKeysBefore);
-  });
-
-  it('hydrates a Chapter and Page with the same numeric ID by type', () => {
-    const book = service.createBook({ title: 'Typed identity' });
-    const chapter = createChapter(book.id, 'Chapter Five');
-    const page = createPage(book.id, 'Page Five');
-
-    expect(chapter.id).toBe(page.id);
-    appendContent(book.id, 'chapter', chapter.id);
-    appendContent(book.id, 'page', page.id);
-
-    const result = service.listBookContents(book.id);
-
-    expect(result).toEqual([
-      expect.objectContaining({
-        type: 'chapter',
-        id: chapter.id,
-        chapter: expect.objectContaining({ title: 'Chapter Five' }),
-        pages: [],
-      }),
-      expect.objectContaining({ type: 'page', id: page.id, page: expect.objectContaining({ title: 'Page Five' }) }),
-    ]);
-  });
-
-  it('excludes memberships belonging to another Book', () => {
-    const book = service.createBook({ title: 'Included Book' });
-    const otherBook = service.createBook({ title: 'Other Book' });
-    const chapter = createChapter(book.id, 'Included Chapter');
-    const otherChapter = createChapter(otherBook.id, 'Other Chapter');
-    const otherPage = createPage(otherBook.id, 'Other Page');
-    appendContent(book.id, 'chapter', chapter.id);
-    appendContent(otherBook.id, 'chapter', otherChapter.id);
-    appendContent(otherBook.id, 'page', otherPage.id);
-
-    expect(service.listBookContents(book.id).map(({ id }) => id)).toEqual([chapter.id]);
-  });
-
-  it('fails coherently for a missing Chapter membership target', () => {
-    const book = service.createBook({ title: 'Missing Chapter target' });
-    const page = createPage(book.id, 'Valid Page');
-    appendContent(book.id, 'page', page.id);
-    appendContent(book.id, 'chapter', MISSING_ID);
-
-    let result = 'not called';
-    let error;
-    try {
-      result = service.listBookContents(book.id);
-    } catch (caught) {
-      error = caught;
+  it('fails for contents that name nothing, another Book’s records or a Page of a Chapter', async () => {
+    const book = shelf.createBook({ title: 'Damaged' });
+    const other = shelf.createBook({ title: 'Other' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Chapter' });
+    const foreignChapter = shelf.createChapter({ bookId: other.id, title: 'Foreign' });
+    const foreignPage = page(other.id, 'Foreign');
+    const nested = page(book.id, 'Nested', chapter.id);
+    for (const [type, id, code] of [
+      ['chapter', MISSING_ID, 'CONTENT_ITEM_NOT_FOUND'], ['page', MISSING_ID, 'CONTENT_ITEM_NOT_FOUND'],
+      ['chapter', foreignChapter.id, 'CONTENT_BOOK_MISMATCH'], ['page', foreignPage, 'CONTENT_BOOK_MISMATCH'],
+      ['page', nested, 'CONTENT_PAGE_NOT_DIRECT'],
+    ]) {
+      place(book.id, type, id, 9);
+      const failure = await service.listBookContents(book.id).catch((error) => error);
+      expect(failure).toBeInstanceOf(BookContentIntegrityError);
+      expect(failure).toMatchObject({ code, status: 500 });
+      db.prepare('DELETE FROM book_contents WHERE book_id = ? AND sort_order = 9').run(book.id);
     }
-
-    expect(result).toBe('not called');
-    expect(error).toBeInstanceOf(BookContentIntegrityError);
-    expect(error.code).toBe('CONTENT_ITEM_NOT_FOUND');
+    // What the contents do not list is told, and hides nothing they do.
+    page(book.id, 'Lost');
+    expect(await service.getBookContents(book.id)).toMatchObject({ unplaced: 1, contents: [{ type: 'chapter', id: chapter.id }] });
   });
 
-  it('validates a Chapter membership before loading its Pages', () => {
-    const book = service.createBook({ title: 'Validate before hydrate' });
-    const listForChapter = vi.spyOn(noteRepository, 'listForChapter');
-    appendContent(book.id, 'chapter', MISSING_ID);
-
-    expect(() => service.listBookContents(book.id)).toThrow(BookContentIntegrityError);
-    expect(listForChapter).not.toHaveBeenCalled();
-  });
-
-  it('fails when a Chapter membership targets another Book', () => {
-    const book = service.createBook({ title: 'Chapter mismatch target' });
-    const otherBook = service.createBook({ title: 'Chapter owner' });
-    const chapter = createChapter(otherBook.id, 'Foreign Chapter');
-    appendContent(book.id, 'chapter', chapter.id);
-
-    expect(() => service.listBookContents(book.id)).toThrow(BookContentIntegrityError);
-    expect(() => service.listBookContents(book.id)).toThrow(
-      expect.objectContaining({ code: 'CONTENT_BOOK_MISMATCH' }),
-    );
-  });
-
-  it('fails for a missing Page membership target', () => {
-    const book = service.createBook({ title: 'Missing Page target' });
-    appendContent(book.id, 'page', MISSING_ID);
-
-    expect(() => service.listBookContents(book.id)).toThrow(
-      expect.objectContaining({
-        code: 'CONTENT_ITEM_NOT_FOUND',
-        name: 'BookContentIntegrityError',
-      }),
-    );
-  });
-
-  it('fails when a Page membership targets another Book', () => {
-    const book = service.createBook({ title: 'Page mismatch target' });
-    const otherBook = service.createBook({ title: 'Page owner' });
-    const page = createPage(otherBook.id, 'Foreign Page');
-    appendContent(book.id, 'page', page.id);
-
-    expect(() => service.listBookContents(book.id)).toThrow(
-      expect.objectContaining({ code: 'CONTENT_BOOK_MISMATCH' }),
-    );
-  });
-
-  it('fails when a Chapter Page is referenced as a direct Page', () => {
-    const book = service.createBook({ title: 'Nested Page target' });
-    const chapter = createChapter(book.id, 'Parent Chapter');
-    const page = createPage(book.id, 'Nested Page', chapter.id);
-    appendContent(book.id, 'page', page.id);
-
-    expect(() => service.listBookContents(book.id)).toThrow(
-      expect.objectContaining({ code: 'CONTENT_PAGE_NOT_DIRECT' }),
-    );
-  });
-
-  it('does not mutate Book content or legacy ordering while reading', () => {
-    const book = service.createBook({ title: 'Read-only content' });
-    const chapter = createChapter(book.id, 'Read-only Chapter');
-    const directPage = createPage(book.id, 'Read-only Page');
-    const chapterPage = createPage(book.id, 'Read-only Chapter Page', chapter.id);
-    appendContent(book.id, 'page', directPage.id);
-    appendContent(book.id, 'chapter', chapter.id);
-    db.prepare('UPDATE chapters SET sort_order = ? WHERE id = ?').run(27, chapter.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(19, directPage.id);
-    db.prepare('UPDATE notes SET sort_order = ? WHERE id = ?').run(23, chapterPage.id);
-
-    const contentsBefore = bookContentRepository.listForBook(book.id);
-    const chapterBefore = chapterRepository.findById(chapter.id);
-    const directPageBefore = noteRepository.findById(directPage.id);
-    const chapterPageBefore = noteRepository.findById(chapterPage.id);
-
-    service.listBookContents(book.id);
-
-    expect(bookContentRepository.listForBook(book.id)).toEqual(contentsBefore);
-    expect(chapterRepository.findById(chapter.id)).toEqual(chapterBefore);
-    expect(noteRepository.findById(directPage.id)).toEqual(directPageBefore);
-    expect(noteRepository.findById(chapterPage.id)).toEqual(chapterPageBefore);
-    expect(db.pragma('foreign_key_check')).toEqual([]);
-  });
-
-  it('reorders mixed Book contents by typed identity and leaves other Books unchanged', () => {
-    const book = service.createBook({ title: 'Mixed reorder' });
-    const pageA = createPage(book.id, 'Page A');
-    const chapterX = createChapter(book.id, 'Chapter X');
-    const pageB = createPage(book.id, 'Page B');
-    const chapterY = createChapter(book.id, 'Chapter Y');
-    appendContent(book.id, 'page', pageA.id);
-    appendContent(book.id, 'chapter', chapterX.id);
-    appendContent(book.id, 'page', pageB.id);
-    appendContent(book.id, 'chapter', chapterY.id);
-
-    const otherBook = service.createBook({ title: 'Other mixed reorder' });
-    const otherChapter = createChapter(otherBook.id, 'Other Chapter');
-    const otherPage = createPage(otherBook.id, 'Other Page');
-    appendContent(otherBook.id, 'chapter', otherChapter.id);
-    appendContent(otherBook.id, 'page', otherPage.id);
-    const otherContentsBefore = bookContentRepository.listForBook(otherBook.id);
-
-    const reordered = service.reorderBookContents(book.id, [
-      { type: 'chapter', id: chapterY.id },
-      { type: 'page', id: pageA.id },
-      { type: 'chapter', id: chapterX.id },
-      { type: 'page', id: pageB.id },
-    ]);
-
-    expect(chapterX.id).toBe(pageA.id);
-    expect(chapterY.id).toBe(pageB.id);
-    expect(reordered.map(({ item_type, item_id, sort_order }) => ({
-      type: item_type,
-      id: item_id,
-      sortOrder: sort_order,
-    }))).toEqual([
-      { type: 'chapter', id: chapterY.id, sortOrder: 0 },
-      { type: 'page', id: pageA.id, sortOrder: 1 },
-      { type: 'chapter', id: chapterX.id, sortOrder: 2 },
-      { type: 'page', id: pageB.id, sortOrder: 3 },
-    ]);
-    expect(bookContentRepository.listForBook(otherBook.id)).toEqual(otherContentsBefore);
-    expect(service.listBookContents(book.id).map(({ type, id }) => ({ type, id }))).toEqual([
-      { type: 'chapter', id: chapterY.id },
-      { type: 'page', id: pageA.id },
-      { type: 'chapter', id: chapterX.id },
-      { type: 'page', id: pageB.id },
-    ]);
-  });
-
-  it('requires an existing Book and translates Book-content reorder validation', () => {
-    const book = service.createBook({ title: 'Reorder validation' });
-
-    expect(() => service.reorderBookContents(MISSING_ID, [])).toThrow(BookNotFoundError);
-    expect(() => service.reorderBookContents(book.id, 'not an array')).toThrow(BookValidationError);
-  });
-
-  it('creates a book with a trimmed title', () => {
-    const created = service.createBook({ title: '  Project plans  ' });
-
-    expect(created).toMatchObject({ title: 'Project plans', sort_order: 0 });
-  });
-
-  it('rejects a blank title', () => {
-    expect(() => service.createBook({ title: '   ' })).toThrow(BookValidationError);
-    expect(service.listBooks()).toEqual([]);
-  });
-
-  it('rejects an overlong title', () => {
-    expect(() => service.createBook({ title: 'x'.repeat(BOOK_TITLE_MAX + 1) }))
-      .toThrow(BookValidationError);
-    expect(service.listBooks()).toEqual([]);
-  });
-
-  it('updates and trims a book title', () => {
-    const created = service.createBook({ title: 'Before' });
-
-    const updated = service.updateBook(created.id, { title: '  After  ' });
-
-    expect(updated).toMatchObject({ id: created.id, title: 'After' });
-  });
-
-  it('throws BookNotFoundError for missing get, update, and delete operations', () => {
-    expect(() => service.getBook(MISSING_ID)).toThrow(BookNotFoundError);
-    expect(() => service.updateBook(MISSING_ID, { title: 'Missing' })).toThrow(BookNotFoundError);
-    expect(() => service.deleteBook(MISSING_ID)).toThrow(BookNotFoundError);
-  });
-
-  it('reorders books through the repository and returns canonical order', () => {
-    const first = service.createBook({ title: 'First' });
-    const second = service.createBook({ title: 'Second' });
-    const third = service.createBook({ title: 'Third' });
-    const orderedIds = [third.id, first.id, second.id];
-
-    const reordered = service.reorderBooks(orderedIds);
-
-    expect(reordered.map((book) => book.id)).toEqual(orderedIds);
-    expect(reordered.map((book) => book.sort_order)).toEqual([0, 1, 2]);
-  });
-
-  it('rejects malformed reorder input', () => {
-    expect(() => service.reorderBooks('not an array')).toThrow(BookValidationError);
-    expect(() => service.reorderBooks([1, '2'])).toThrow(BookValidationError);
-  });
-
-  it('translates repository reorder validation errors', () => {
-    const first = service.createBook({ title: 'First' });
-    const second = service.createBook({ title: 'Second' });
-    vi.spyOn(bookRepository, 'reorder').mockImplementation(() => {
-      throw new BookError('repository detail', { code: 'INVALID_SEQUENCE_LENGTH' });
-    });
-
-    let error;
-    try {
-      service.reorderBooks([second.id, first.id]);
-    } catch (caught) {
-      error = caught;
+  it('orders mixed contents by typed identity, leaving other Books alone', async () => {
+    const book = shelf.createBook({ title: 'Mixed' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Chapter' });
+    const direct = page(book.id, 'Page');
+    place(book.id, 'page', direct, 1);
+    const other = shelf.createBook({ title: 'Other' });
+    shelf.createChapter({ bookId: other.id, title: 'Kept' });
+    const untouched = stored(other.id);
+    const items = [{ type: 'page', id: direct }, { type: 'chapter', id: chapter.id }];
+    expect(await service.reorderBookContents(book.id, items)).toEqual({ count: 2, changed: true });
+    expect(stored(book.id)).toEqual([`page:${direct}:0`, `chapter:${chapter.id}:1`]);
+    expect(await service.reorderBookContents(book.id, items)).toEqual({ count: 2, changed: false });
+    expect(stored(other.id)).toEqual(untouched);
+    const errors = { orderedItems: 'Book content order must contain every current item exactly once.' };
+    for (const wrong of [null, [items[0]], [items[0], items[0]], [...items, { type: 'page', id: 77 }], [items[0], { type: 'note', id: 1 }]]) {
+      await expect(service.reorderBookContents(book.id, wrong)).rejects.toMatchObject({ name: 'BookValidationError', errors });
     }
-
-    expect(error).toBeInstanceOf(BookValidationError);
-    expect(error.errors.orderedIds).toBeTruthy();
-    expect(error.message).not.toContain('repository detail');
+    expect(events()).toEqual([['book.content.reordered', { bookId: book.id, affectedCount: 2 }]]);
   });
 
-  it('translates unexpected repository errors without exposing BookError', () => {
-    const first = service.createBook({ title: 'First' });
-    const second = service.createBook({ title: 'Second' });
-    vi.spyOn(bookRepository, 'reorder').mockImplementation(() => {
-      throw new BookError('repository detail', { code: 'UPDATE_CHANGES_MISMATCH' });
-    });
+  it('validates a new Book’s title for its cover upload', () => {
+    expect(service.validateCreateBook({ title: '  A title  ' })).toEqual({ title: 'A title' });
+    const refused = (input) => {
+      try { service.validateCreateBook(input); } catch (error) { return error.errors; }
+      return null;
+    };
+    expect(refused({ title: '   ' })).toEqual({ title: 'Title is required.' });
+    expect(refused({ title: 'x'.repeat(BOOK_TITLE_MAX + 1) })).toEqual({ title: `Title must be ${BOOK_TITLE_MAX} characters or fewer.` });
+    expect(refused({ title: ['a'] })).toEqual({ title: 'Title must be a string.' });
+    expect(refused(null)).toEqual({ input: 'Input must be an object.' });
+    const book = shelf.createBook({ title: 'Kept' });
+    expect(service.validateUpdateBook(book.id, {})).toEqual({ title: 'Kept' });
+    expect(() => service.validateUpdateBook(MISSING_ID, {})).toThrow(BookNotFoundError);
+  });
 
-    let error;
-    try {
-      service.reorderBooks([second.id, first.id]);
-    } catch (caught) {
-      error = caught;
+  it('gives a Book another title, or keeps its own, and logs only a change', async () => {
+    const book = shelf.createBook({ title: 'Before' });
+    expect(await service.updateBook(book.id, { title: '  After \u00a0' })).toMatchObject({ id: book.id, title: 'After' });
+    expect(await service.updateBook(book.id, {})).toMatchObject({ title: 'After' });
+    expect(await service.updateBook(book.id, { title: 'After' })).toMatchObject({ title: 'After' });
+    for (const [title, message] of [
+      [' ', 'Title is required.'], ['x'.repeat(201), 'Title must be 200 characters or fewer.'],
+      [['a', 'b'], 'Title must be a string.'], [7, 'Title must be a string.'],
+    ]) {
+      await expect(service.updateBook(book.id, { title })).rejects.toMatchObject({ name: 'BookValidationError', errors: { title: message } });
     }
-
-    expect(error).toBeInstanceOf(BookOperationError);
-    expect(error.code).toBe('BOOK_OPERATION_FAILED');
-    expect(error.message).not.toContain('repository detail');
+    await expect(service.updateBook(book.id, null)).rejects.toBeInstanceOf(BookValidationError);
+    expect(shelf.getBook(book.id).title).toBe('After');
+    expect(events()).toEqual([['book.updated', { bookId: book.id }]]);
   });
 
-  it('deletes an empty book', () => {
-    const created = service.createBook({ title: 'Empty' });
-
-    expect(service.deleteBook(created.id)).toBe(true);
-    expect(bookRepository.findById(created.id)).toBeUndefined();
-  });
-
-  it('translates a non-empty delete failure', () => {
-    const created = service.createBook({ title: 'Has chapter' });
-    db.prepare('INSERT INTO chapters (book_id, title, sort_order) VALUES (?, ?, ?)')
-      .run(created.id, 'Chapter', 0);
-
-    let error;
-    try {
-      service.deleteBook(created.id);
-    } catch (caught) {
-      error = caught;
+  it('orders the whole shelf and refuses any other list', async () => {
+    const [a, b, c] = ['A', 'B', 'C'].map((title) => shelf.createBook({ title }).id);
+    expect(await service.reorderBooks([c, a, b])).toEqual({ count: 3, changed: true });
+    expect(await service.reorderBooks([c, a, b])).toEqual({ count: 3, changed: false });
+    expect(shelf.listBooks().map(({ id }) => id)).toEqual([c, a, b]);
+    for (const wrong of [[a, b], [a, a, b], [a, b, c, MISSING_ID], [a, b, MISSING_ID]]) {
+      await expect(service.reorderBooks(wrong)).rejects.toMatchObject({
+        name: 'BookValidationError', errors: { orderedIds: 'Book order must contain every current book exactly once.' },
+      });
     }
+    for (const wrong of [null, 'x', [0], ['1'], [1.5]]) await expect(service.reorderBooks(wrong)).rejects.toBeInstanceOf(BookValidationError);
+    expect(events()).toEqual([['book.reordered', { affectedCount: 3 }]]);
+  });
 
-    expect(error).toBeInstanceOf(BookNotEmptyError);
-    expect(error.status).toBe(409);
-    expect(error.code).toBe('BOOK_NOT_EMPTY');
-    expect(bookRepository.findById(created.id)).toBeDefined();
+  it('deletes only a Book that holds nothing and closes the gap', async () => {
+    const [a, b, c] = ['A', 'B', 'C'].map((title) => shelf.createBook({ title }));
+    const chapter = shelf.createChapter({ bookId: a.id, title: 'Chapter' });
+    place(b.id, 'page', page(b.id, 'Page'), 0);
+    for (const { id } of [a, b]) {
+      await expect(service.deleteBook(id)).rejects.toBeInstanceOf(BookNotEmptyError);
+      await expect(service.deleteBook(id)).rejects.toMatchObject({ status: 409, code: 'BOOK_NOT_EMPTY' });
+    }
+    shelf.deleteChapter(chapter.id);
+    expect(await service.deleteBook(a.id)).toEqual(a);
+    expect(shelf.listBooks().map(({ id, sort_order: order }) => [id, order])).toEqual([[b.id, 0], [c.id, 1]]);
+    expect(events()).toEqual([['book.deleted', { bookId: a.id }]]);
+  });
+
+  it('passes on what could not be done or confirmed and logs nothing of it', async () => {
+    const failure = new CatalogueChangeError('uncertain');
+    const changes = Object.fromEntries(['updateBook', 'reorderBooks', 'deleteBook', 'reorderBookContents'].map((name) => [
+      name, () => Promise.reject(failure),
+    ]));
+    const failing = createBookService({ reads: catalogueReadsOf(db).books, changes, bookRepository: {}, applicationLogger: { info } });
+    for (const call of [
+      () => failing.updateBook(1, { title: 'A' }), () => failing.reorderBooks([1]), () => failing.deleteBook(1),
+      () => failing.reorderBookContents(1, []),
+    ]) await expect(call()).rejects.toBe(failure);
+    expect(info).not.toHaveBeenCalled();
   });
 });

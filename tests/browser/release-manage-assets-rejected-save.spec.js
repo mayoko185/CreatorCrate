@@ -7,8 +7,8 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // B-F2 Manage Assets rejected Save in real Chromium: a legacy role/order Save
 // rejected with 422 renders a retry form that, after the live region has
@@ -24,7 +24,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 
 test.beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-rejected-save-'));
@@ -44,7 +44,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterAll(async () => {
@@ -69,7 +69,7 @@ async function createFixture(title) {
   fs.writeFileSync(path.join(projectsRoot, foreignProject.project_dir, 'foreign-secret.txt'), 'secret');
   app.locals.assetScanner.scanProjectAssets(foreignProject.id);
   const foreignId = db.prepare('SELECT id FROM assets WHERE project_id = ?').get(foreignProject.id).id;
-  const release = releaseService.createRelease(project.id, {
+  const release = releases.create(project.id, {
     title: `${title} Release`, description: '', notes: '', plannedDate: null, patreonUrl: null,
   });
   const insert = db.prepare('INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, ?, ?)');
@@ -259,7 +259,7 @@ test('B-F2R1: a 300-member rejected legacy Save retries through the parser uncha
   const id = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
     .all(project.id).map((row) => [row.filename, row.id]));
   const n = (number) => id[`${String(number).padStart(3, '0')}-large.txt`];
-  const release = releaseService.createRelease(project.id, {
+  const release = releases.create(project.id, {
     title: 'Large Rejected Save Release', description: '', notes: '', plannedDate: null, patreonUrl: null,
   });
   const insert = db.prepare('INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, ?, ?)');

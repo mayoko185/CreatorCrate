@@ -5,9 +5,10 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 /*
  * WP14b — shared isolated fixture for the Calendar Filters & Defaults
@@ -36,7 +37,7 @@ export function createCalendarFixture(label) {
       { appName: 'CreatorCrate', db: state.db, projectsRoot: state.projectsRoot, previewRoot: path.join(state.root, 'previews') },
       { appDataRoot, authentication },
     );
-    state.releases = createReleaseRepository(state.db);
+    state.releases = releaseRecords(state.db);
     state.server = state.app.listen(0, '127.0.0.1');
     await new Promise((resolve) => state.server.once('listening', resolve));
     state.baseURL = `http://127.0.0.1:${state.server.address().port}`;
@@ -113,7 +114,7 @@ export function createCalendarFixture(label) {
   }
 
   function generation() {
-    return state.app.locals.pageDefaultsService.getMutationGeneration('calendar');
+    return pageDefaultsOf(state.db).getMutationGeneration('calendar');
   }
 
   return {

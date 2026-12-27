@@ -10,10 +10,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createProcessingPresetImportBatchReader,
-  createProcessingPresetImportBatchRecorder,
-} from '../src/data/processing-preset-import-batches.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -52,9 +48,9 @@ describe('migration 059 — processing preset import batches', () => {
     expect(files.at(-3)).toBe('058_add_processing_preset_creation_operations.sql');
     db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-059')));
     insertPreset(db, 'Kept');
-    const before = db.prepare('SELECT * FROM processing_presets ORDER BY id').all();
+    const before = db.prepare('SELECT * FROM processing_presets WHERE system_key IS NULL ORDER BY id').all();
     db = migrateDatabase(db);
-    expect(db.prepare('SELECT * FROM processing_presets ORDER BY id').all()).toEqual(before);
+    expect(db.prepare('SELECT * FROM processing_presets WHERE system_key IS NULL ORDER BY id').all()).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) FROM processing_preset_import_batches').pluck().get()).toBe(0);
     expect(members()).toEqual([]);
     expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename >= ? ORDER BY filename').pluck().all(MIGRATION))
@@ -62,32 +58,34 @@ describe('migration 059 — processing preset import batches', () => {
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('records ordered batches, constrains and freezes rows, cascades members, and pairs ids with operations', () => {
+  it('records ordered batches, constrains and freezes rows, and cascades members', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
-    const recorder = createProcessingPresetImportBatchRecorder(db);
-    const reader = createProcessingPresetImportBatchReader(db);
+    const insertBatch = db.prepare(`INSERT INTO processing_preset_import_batches (operation_id, operation_type, imported_count, renamed_count)
+      VALUES (?, ?, ?, ?)`);
+    const insertMember = db.prepare('INSERT INTO processing_preset_import_batch_presets (batch_id, position, preset_id) VALUES (?, ?, ?)');
+    const record = db.transaction((operationId, operationType, presetIds, renamed) => {
+      const id = Number(insertBatch.run(operationId, operationType, presetIds.length, renamed).lastInsertRowid);
+      presetIds.forEach((presetId, position) => insertMember.run(id, position, presetId));
+      return id;
+    });
+    const batch = (id) => db.prepare('SELECT * FROM processing_preset_import_batches WHERE id = ?').get(id);
     const second = insertPreset(db, 'Second');
     const first = insertPreset(db, 'First');
-    const batchId = recorder.record({ operationId: OP_A, operationType: 'convert', presetIds: [first, second], renamed: 1 });
+    const batchId = record(OP_A, 'convert', [first, second], 1);
     expect(members()).toEqual([
       { batch_id: batchId, position: 0, preset_id: first },
       { batch_id: batchId, position: 1, preset_id: second },
     ]);
-    const found = reader.findBatch(batchId, OP_A);
-    expect(found.batch).toMatchObject({ id: batchId, operation_id: OP_A, operation_type: 'convert', imported_count: 2, renamed_count: 1 });
-    expect(found.presets.map((row) => row.display_name)).toEqual(['First', 'Second']);
-    expect(reader.findBatch(batchId, OP_B)).toBeUndefined();
+    expect(batch(batchId)).toMatchObject({ operation_id: OP_A, operation_type: 'convert', imported_count: 2, renamed_count: 1 });
 
     // An empty batch is a batch.
-    const empty = recorder.record({ operationId: OP_B, operationType: 'watermark', presetIds: [], renamed: 0 });
-    expect(reader.findBatch(empty, OP_B)).toMatchObject({ batch: { imported_count: 0 }, presets: [] });
+    expect(batch(record(OP_B, 'watermark', [], 0))).toMatchObject({ imported_count: 0 });
 
     // One batch per operation, one batch per preset, constrained values.
     const third = insertPreset(db, 'Third');
-    expect(() => recorder.record({ operationId: OP_A, operationType: 'convert', presetIds: [third], renamed: 0 })).toThrow(/UNIQUE/);
-    expect(() => recorder.record({ operationId: 'ef'.repeat(16), operationType: 'convert', presetIds: [first], renamed: 0 })).toThrow(/UNIQUE/);
-    expect(() => recorder.record({ operationId: '34'.repeat(16), operationType: 'convert', presetIds: [9999], renamed: 0 })).toThrow(/FOREIGN KEY/);
-    const insertBatch = db.prepare(`INSERT INTO processing_preset_import_batches (operation_id, operation_type, imported_count, renamed_count) VALUES (?, ?, ?, ?)`);
+    expect(() => record(OP_A, 'convert', [third], 0)).toThrow(/UNIQUE/);
+    expect(() => record('ef'.repeat(16), 'convert', [first], 0)).toThrow(/UNIQUE/);
+    expect(() => record('34'.repeat(16), 'convert', [9999], 0)).toThrow(/FOREIGN KEY/);
     expect(() => insertBatch.run('AB'.repeat(16), 'convert', 0, 0)).toThrow(/CHECK/);
     expect(() => insertBatch.run('12'.repeat(16), 'archive', 0, 0)).toThrow(/CHECK/);
     expect(() => insertBatch.run('12'.repeat(16), 'convert', 1, 2)).toThrow(/CHECK/);
@@ -102,7 +100,7 @@ describe('migration 059 — processing preset import batches', () => {
     // batch and its summary remain.
     db.prepare('DELETE FROM processing_presets WHERE id = ?').run(second);
     expect(members().filter((row) => row.batch_id === batchId)).toEqual([{ batch_id: batchId, position: 0, preset_id: first }]);
-    expect(reader.findBatch(batchId, OP_A)).toMatchObject({ batch: { imported_count: 2 }, presets: [{ id: first }] });
+    expect(batch(batchId)).toMatchObject({ imported_count: 2 });
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 });

@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { signatureRecords } from '../helpers/release-records.js';
 
 test('signature manager mutations preserve drafts and stacked confirmation focus', async ({ page }) => {
   page.setDefaultTimeout(10_000);
@@ -24,8 +25,8 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const entry = app.locals.releaseSignatureSettingsService.add({ name: 'Signature', body: 'Body' }).entries[0];
-    app.locals.releaseSignatureSettingsService.setDefault(entry.id);
+    const entry = signatureRecords(db).add({ name: 'Signature', body: 'Body' }).entries[0];
+    signatureRecords(db).setDefault(entry.id);
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     await page.goto(`http://127.0.0.1:${server.address().port}/releases`);
@@ -127,7 +128,7 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
     await expect(manager).toBeVisible();
     await expect(deleteButton).toBeFocused();
     await expect(deleteButton).toBeVisible();
-    expect(app.locals.releaseSignatureSettingsService.getConfiguration().entries).toHaveLength(1);
+    expect(signatureRecords(db).getConfiguration().entries).toHaveLength(1);
 
     const add = manager.locator('[data-release-signature-add-form]');
     await add.locator('[name="name"]').fill('Second');
@@ -147,14 +148,14 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
     await add.locator('[data-release-signature-add]').click();
     await expect(manager.locator('[data-release-signature-item]')).toHaveCount(2);
     await expect(add.locator('[name="name"]')).toHaveValue('');
-    const second = app.locals.releaseSignatureSettingsService.getConfiguration().entries[1];
-    expect(app.locals.releaseSignatureSettingsService.getConfiguration().defaultId).toBe(entry.id);
+    const second = signatureRecords(db).getConfiguration().entries[1];
+    expect(signatureRecords(db).getConfiguration().defaultId).toBe(entry.id);
     const secondCard = manager.locator(`[data-release-signature-item][data-signature-id="${second.id}"]`);
     await expect(secondCard.locator('[name="body"]')).toHaveValue('line one\n<&>"');
 
     await secondCard.locator('[name="name"]').fill('Edited <&>');
     await secondCard.locator('[name="body"]').focus();
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries[1].name).toBe('Edited <&>');
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries[1].name).toBe('Edited <&>');
     await expect(manager.locator('[data-dialog-status]')).toHaveText('Signature saved.');
     await page.route(`**/settings/release-signatures/${second.id}`, route => route.fulfill({
       status: 422, contentType: 'application/json', body: JSON.stringify({ status: 'error', errors: { body: 'Rejected body.' } }),
@@ -165,9 +166,9 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
     await expect(secondCard.locator('[name="body"]')).toHaveValue('updated\nplain <script>');
     await secondCard.locator('[name="body"]').fill('updated\nplain <script>!');
     await secondCard.focus();
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries[1].body).toBe('updated\nplain <script>!');
-    expect(app.locals.releaseSignatureSettingsService.getConfiguration().entries[1].id).toBe(second.id);
-    expect(app.locals.releaseSignatureSettingsService.getConfiguration().entries.map(({ id }) => id)).toEqual([entry.id, second.id]);
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries[1].body).toBe('updated\nplain <script>!');
+    expect(signatureRecords(db).getConfiguration().entries[1].id).toBe(second.id);
+    expect(signatureRecords(db).getConfiguration().entries.map(({ id }) => id)).toEqual([entry.id, second.id]);
     await expect(secondCard.locator('[name="body"]')).toHaveValue('updated\nplain <script>!');
     await expect(manager.locator('[data-dialog-status]')).toHaveText('Signature saved.');
 
@@ -179,13 +180,13 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
       radio.checked = true;
       radio.dispatchEvent(new Event('change', { bubbles: true }));
     }, second.id);
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().defaultId).toBe(second.id);
+    await expect.poll(() => signatureRecords(db).getConfiguration().defaultId).toBe(second.id);
     await expect(firstCard.locator('[name="body"]')).toHaveValue('unsaved first draft');
     await expect(add.locator('[name="name"]')).toHaveValue('unsaved add draft');
     await chooseDefault('');
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().defaultId).toBeNull();
+    await expect.poll(() => signatureRecords(db).getConfiguration().defaultId).toBeNull();
     await chooseDefault(entry.id);
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().defaultId).toBe(entry.id);
+    await expect.poll(() => signatureRecords(db).getConfiguration().defaultId).toBe(entry.id);
     await page.route('**/settings/release-signatures/default', route => route.fulfill({
       status: 422, contentType: 'application/json', body: JSON.stringify({ status: 'error', errors: { id: 'Rejected default.' } }),
     }), { times: 1 });
@@ -195,7 +196,7 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
 
     await secondCard.focus();
     await secondCard.press('ArrowUp');
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries.map(({ id }) => id))
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries.map(({ id }) => id))
       .toEqual([second.id, entry.id]);
     expect(orderBodies).toContainEqual({ orderedIds: [second.id, entry.id] });
     await expect(firstCard.locator('[name="body"]')).toHaveValue('unsaved first draft');
@@ -229,11 +230,11 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
     await page.mouse.move(destinationBounds.x + destinationBounds.width - 4,
       destinationBounds.y + destinationBounds.height - 4, { steps: 8 });
     await page.mouse.up();
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries.map(({ id }) => id))
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries.map(({ id }) => id))
       .toEqual([entry.id, second.id]);
     await secondCard.focus();
     await secondCard.press('ArrowUp');
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries.map(({ id }) => id))
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries.map(({ id }) => id))
       .toEqual([second.id, entry.id]);
     await secondCard.locator('[data-release-signature-delete]').click();
     await confirmation.locator('[data-app-dialog-confirmation-confirm]').click();
@@ -246,17 +247,17 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
     await expect(manager.locator('[data-release-signature-item]')).toHaveCount(0);
     await expect(manager.locator('[data-release-signature-add-form] [name="name"]')).toBeFocused();
     await expect(manager.locator('[data-release-signature-default-form] select')).toHaveValue('');
-    expect(app.locals.releaseSignatureSettingsService.getConfiguration().defaultId).toBeNull();
+    expect(signatureRecords(db).getConfiguration().defaultId).toBeNull();
     expect(await page.evaluate(() => window.defaultNativeChanges)).toBe(0);
     const updates = await page.evaluate(() => window.signatureUpdates);
     expect(updates.length).toBeGreaterThanOrEqual(7);
     expect(updates.at(-1)).toEqual({ version: 1, entries: [], defaultId: null });
     await add.locator('[data-release-signature-add]').click();
     await expect(manager.locator('[data-release-signature-item]')).toHaveCount(1);
-    expect(app.locals.releaseSignatureSettingsService.getConfiguration().defaultId).toBeNull();
+    expect(signatureRecords(db).getConfiguration().defaultId).toBeNull();
     await manager.locator('[data-release-signature-item] [name="name"]').fill('Saved with Enter');
     await manager.locator('[data-release-signature-item] [name="name"]').press('Enter');
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries[0].name)
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries[0].name)
       .toBe('Saved with Enter');
     await expect(manager).toBeVisible();
     await add.locator('[name="name"]').fill('abandoned add');
@@ -266,7 +267,7 @@ test('signature manager mutations preserve drafts and stacked confirmation focus
     await expect(add.locator('[name="name"]')).toHaveValue('');
     await expect(add.locator('[name="body"]')).toHaveValue('');
     await expect(manager.locator('[data-release-signature-item] [name="name"]')).toHaveValue('Saved with Enter');
-    const confirmedBody = app.locals.releaseSignatureSettingsService.getConfiguration().entries[0].body;
+    const confirmedBody = signatureRecords(db).getConfiguration().entries[0].body;
     const savedBody = manager.locator('[data-release-signature-item] [name="body"]');
     await page.route('**/settings/release-signatures/*', route => route.fulfill({
       status: 422, contentType: 'application/json', body: JSON.stringify({ status: 'error', errors: { body: 'Rejected body.' } }),
@@ -294,7 +295,7 @@ test('signature edit reconciliation distinguishes close cleanup from newer input
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const entry = app.locals.releaseSignatureSettingsService.add({ name: 'Signature', body: 'Old' }).entries[0];
+    const entry = signatureRecords(db).add({ name: 'Signature', body: 'Old' }).entries[0];
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     await page.goto(`http://127.0.0.1:${server.address().port}/releases`);
@@ -326,7 +327,7 @@ test('signature edit reconciliation distinguishes close cleanup from newer input
     await expect(body).toHaveValue('Old');
     firstSave.release();
     await expect(body).toHaveValue('New');
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries[0].body).toBe('New');
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries[0].body).toBe('New');
 
     const secondSave = await holdEdit();
     await body.fill('Saved again');
@@ -335,7 +336,7 @@ test('signature edit reconciliation distinguishes close cleanup from newer input
     await body.fill('Newest');
     const newerSave = await holdEdit();
     secondSave.release();
-    await expect.poll(() => app.locals.releaseSignatureSettingsService.getConfiguration().entries[0].body).toBe('Saved again');
+    await expect.poll(() => signatureRecords(db).getConfiguration().entries[0].body).toBe('Saved again');
     await expect(body).toHaveValue('Newest');
     await expect(body).toHaveJSProperty('defaultValue', 'Saved again');
     newerSave.release();

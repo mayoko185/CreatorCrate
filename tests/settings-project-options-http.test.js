@@ -8,11 +8,12 @@ import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
   ProjectOptionCatalogueIntegrityError,
-} from '../src/services/project-option-catalogue-service.js';
+} from '../src/services/project-option-catalogue-reader.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { keyedSettingsPost } from './helpers/keyed-creation-post.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 function readDocument(db, key) {
   return JSON.parse(dbTemplate(db).get(key));
@@ -80,11 +81,11 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('renders ordered Status and Type editors outside the ordinary Defaults form', async () => {
-    app.locals.projectOptionCatalogueService.addOption('status', {
+    catalogueRecords(db).addOption('status', {
       name: 'Awaiting Review',
       color: '#123456',
     });
-    app.locals.projectOptionCatalogueService.addOption('projectType', {
+    catalogueRecords(db).addOption('projectType', {
       name: 'Lightbox Story',
       color: '#F5F5F5',
     });
@@ -104,8 +105,7 @@ describe('settings — Project option catalogues HTTP', () => {
     expect(defaultsForm).not.toContain('projectType');
     expect(dbTemplate(db).get('page_defaults.new_project.project_type')).toBe('images');
 
-    const expectedStatuses = app.locals.projectOptionCatalogueService
-      .getStatusCatalogue()
+    const expectedStatuses = catalogueRecords(db).getStatusCatalogue()
       .map(({ value }) => value);
     const renderedStatuses = [...status.matchAll(/data-project-option-value="([^"]+)"/g)]
       .map((match) => match[1]);
@@ -213,7 +213,7 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('updates only color even when rename and alternate identity fields are forged', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('status', { name: 'Color Target', color: '#123456' });
 
     await agent
@@ -246,7 +246,7 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('accepts only an exact ordered stable-value list', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     const order = service.getStatusCatalogue().map(({ value }) => value).reverse();
     await agent
       .post('/settings/defaults/project-options/status/reorder')
@@ -273,7 +273,7 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('deletes a safe custom option without remapping Projects', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('status', { name: 'Disposable', color: '#123456' });
     const projectsBefore = db.prepare('SELECT id, status, project_type FROM projects ORDER BY id').all();
 
@@ -294,7 +294,7 @@ describe('settings — Project option catalogues HTTP', () => {
   ])('blocks former seeded %s option %s by its configured creation default, then deletes it after the default changes', async (
     routeId, value, defaultKey, replacement,
   ) => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     const blocked = await agent
       .post(`/settings/defaults/project-options/${routeId}/${value}/delete`)
       .type('form')
@@ -316,7 +316,7 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('reassigns every referenced Project and returns the authoritative catalogue region', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('projectType', { name: 'Replace Me', color: '#123456' });
     insertProject(db, { slug: 'active-reference', projectType: 'replace-me' });
     const archivedId = Number(insertProject(db, {
@@ -351,7 +351,7 @@ describe('settings — Project option catalogues HTTP', () => {
     ['an extra force field', { force: 'true' }],
     ['an extra destination field', { replacement: 'tbd', destinationCatalogue: 'status' }],
   ])('rejects delete requests with %s', async (_label, body) => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('status', { name: 'Request Shape', color: '#123456' });
     const res = await agent
       .post('/settings/defaults/project-options/status/request-shape/delete')
@@ -364,7 +364,7 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('returns distinct validation, replacement-required, and saved-default failures', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('status', { name: 'Used Project', color: '#123456' });
     service.addOption('projectType', { name: 'Saved Type', color: '#654321' });
     insertProject(db, { slug: 'used-project', status: 'used-project' });
@@ -393,7 +393,7 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('returns authoritative stale-state errors for unexpected and vanished replacements', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('status', { name: 'Now Unused', color: '#123456' });
     service.addOption('status', { name: 'Still Used', color: '#654321' });
     service.addOption('status', { name: 'Vanished Target', color: '#112233' });
@@ -432,7 +432,7 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('renders the four authoritative deletion interactions without a protected mode', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('status', { name: 'Unused Custom', color: '#111111' });
     service.addOption('status', { name: 'Used Status', color: '#222222' });
     service.addOption('status', { name: 'Hand Crafted', color: '#333333' });
@@ -478,11 +478,8 @@ describe('settings — Project option catalogues HTTP', () => {
     expect(referenced).toContain('autofocus');
     const replacementValues = [...referenced.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)]
       .map(([, value, label]) => ({ value, label }));
-    expect(replacementValues).toEqual(
-      service.getDeletionMetadata('status')
-        .find(entry => entry.value === 'used-status')
-        .deletion.eligibleReplacements,
-    );
+    expect(replacementValues).toEqual(service.getStatusCatalogue()
+      .filter(({ value }) => value !== 'used-status').map(({ value, label }) => ({ value, label })));
     expect(replacementValues).toContainEqual({ value: 'hand-crafted', label: 'Hand Crafted' });
     expect(replacementValues.map(({ value }) => value)).not.toContain('used-status');
     expect(replacementValues.map(({ value }) => value)).not.toContain('archived');
@@ -527,13 +524,10 @@ describe('settings — Project option catalogues HTTP', () => {
   });
 
   it('returns a safe live region for reassignment integrity failures', async () => {
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     service.addOption('status', { name: 'Integrity Source', color: '#123456' });
-    service.deleteOption = () => {
-      throw new ProjectOptionCatalogueIntegrityError('internal detail', {
-        code: 'CATALOGUE_REFERENCE_INTEGRITY',
-      });
-    };
+    vi.spyOn(app.locals.projectOptionCatalogueService, 'deleteOption')
+      .mockRejectedValue(new ProjectOptionCatalogueIntegrityError('internal detail', { code: 'CATALOGUE_REFERENCE_INTEGRITY' }));
 
     const res = await agent
       .post('/settings/defaults/project-options/status/integrity-source/delete')
@@ -557,7 +551,7 @@ describe('settings — Project option catalogues HTTP', () => {
       .type('form')
       .send({ name: 'No CSRF', color: '#123456' })
       .expect(403);
-    app.locals.projectOptionCatalogueService.addOption('status', {
+    catalogueRecords(db).addOption('status', {
       name: 'Delete No CSRF', color: '#123456',
     });
     await agent

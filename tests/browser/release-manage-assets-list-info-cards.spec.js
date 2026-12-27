@@ -8,8 +8,9 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
+import { savedSettingsOf } from '../helpers/saved-settings.js';
 
 // Release Manage Assets List title information cards in real Chromium: the
 // shared Dashboard hover/pin lifecycle beside the membership checkboxes and
@@ -25,7 +26,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 
 test.beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-manage-info-browser-'));
@@ -45,7 +46,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterAll(async () => {
@@ -62,7 +63,7 @@ test.afterAll(async () => {
 async function createRelease(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
@@ -77,7 +78,7 @@ async function createRelease(title) {
   app.locals.assetScanner.scanProjectAssets(project.id);
   const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
     .all(project.id).map((row) => [row.filename, String(row.id)]));
-  const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: `${title} Release` },
+  const release = releases.create(project.id, { title: `${title} Release` },
     SELECTED.map((filename) => Number(ids[filename])));
   db.prepare('UPDATE release_assets SET role = ? WHERE release_id = ? AND asset_id = ?')
     .run('primary', release.id, Number(ids['01-image.png']));
@@ -447,7 +448,7 @@ test('Manage Assets List Modified column matches the card under 12h and 24h', as
   const undated = f.ids['06-image.png'];
   db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2026-10-15T13:17:01.910Z', Number(dated));
   db.prepare('UPDATE assets SET modified_at = NULL WHERE id = ?').run(Number(undated));
-  const clock = app.locals.clockFormatSettingsService;
+  const clock = savedSettingsOf(db);
   const original = clock.getClockFormat();
   try {
     for (const [preference, pattern] of [['12h', /^2026-10-1[456] \d{1,2}:\d{2} [AP]M$/], ['24h', /^2026-10-1[456] \d{2}:\d{2}$/]]) {

@@ -6,6 +6,7 @@ import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 const APP_NAME = 'CreatorCrate';
 
@@ -70,11 +71,11 @@ describe('project tags — HTTP', () => {
   }
 
   function createTag(name) {
-    return app.locals.tagService.createTag({ name });
+    return catalogueRecords(db).createTag({ name });
   }
 
   function assignProjectTags(projectId, tagIds) {
-    return app.locals.projectTagService.replaceProjectTags(projectId, tagIds);
+    return catalogueRecords(db).replaceProjectTags(projectId, tagIds);
   }
 
   function createAsset(projectId, relativePath = 'source/cover.png') {
@@ -230,7 +231,7 @@ describe('project tags — HTTP', () => {
     const retained = createTag('Retained Tag');
     const removed = createTag('Removed Tag');
     assignProjectTags(projectId, [original.id, removed.id]);
-    app.locals.assetTagService.replaceAssetTags(assetId, [retained.id]);
+    catalogueRecords(db).replaceAssetTags(assetId, [retained.id]);
 
     const projectBefore = db.prepare('SELECT * FROM projects WHERE id = ?').get(projectId);
     const tagsBefore = db.prepare('SELECT * FROM tags ORDER BY id').all();
@@ -306,7 +307,7 @@ describe('project tags — HTTP', () => {
     assignProjectTags(projectId, [retained.id]);
     await agent.get(`/projects/${projectId}/tags`).expect(200);
 
-    app.locals.tagService.deleteTag(deleted.id);
+    catalogueRecords(db).deleteTag(deleted.id);
     const before = projectTagRows(projectId);
     const response = await agent
       .post(`/projects/${projectId}/tags`)
@@ -317,7 +318,7 @@ describe('project tags — HTTP', () => {
     expect(response.text).toContain('One or more selected tags no longer exists');
     expect(response.text).toContain('Retained Before Post');
     expect(projectTagRows(projectId)).toEqual(before);
-    expect(app.locals.tagService.listTags().map((tag) => tag.display_name)).toEqual(['Retained Before Post']);
+    expect(catalogueRecords(db).list().map((tag) => tag.display_name)).toEqual(['Retained Before Post']);
   });
 
   it('uses normal 404 behavior for malformed and missing project IDs', async () => {

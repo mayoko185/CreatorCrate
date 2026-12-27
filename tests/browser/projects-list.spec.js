@@ -8,6 +8,7 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { resolveProjectDir } from '../../src/storage/project-storage.js';
 import sharp from 'sharp';
 import { openTestDatabase } from '../helpers/database.js';
+import { primaryImagesOf } from '../helpers/project-primary-images.js';
 
 async function withProjectsApp(run, setup) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-projects-list-'));
@@ -273,7 +274,7 @@ async function seedGridStyleImages({ app, db, projectsRoot }) {
     const project = app.locals.projectService.create({ title, status: 'ready' });
     const { project_dir: projectDir } = db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(project.id);
     const categories = app.locals.projectAssetCategoryService;
-    if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+    if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
       categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     }
     const categoryDir = path.join(resolveProjectDir(projectsRoot, projectDir), 'wip');
@@ -282,7 +283,7 @@ async function seedGridStyleImages({ app, db, projectsRoot }) {
       .toFile(path.join(categoryDir, 'cover.png'));
     app.locals.assetScanner.scanProjectAssets(project.id);
     const asset = app.locals.assetScanner.repository.findByProjectId(project.id)[0];
-    app.locals.projectPrimaryImageService.setPrimaryImage(project.id, asset.id);
+    await primaryImagesOf(db).setPrimaryImage(project.id, asset.id);
     return project.id;
   };
   return { wideId: await seed('Wide Cover Project', 640, 160), tallId: await seed('Tall Cover Project', 160, 640) };

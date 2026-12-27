@@ -94,7 +94,7 @@ describe('page defaults dialog model', () => {
   });
 
 
-  it('passes supplied live catalogues through the shared post handler', () => {
+  it('passes what was submitted, and no more, through the shared post handler', async () => {
     const optionCatalogues = { tag: [{ value: '42', label: 'Featured projects' }] };
     const values = {
       view: 'grid',
@@ -105,20 +105,17 @@ describe('page defaults dialog model', () => {
       projectType: 'all',
       tag: '42',
     };
-    const validationCalls = [];
+    const saved = { values: { ...values, tag: ['42'] }, generation: 3 };
     const saveCalls = [];
     let success;
 
-    handlePageDefaultsPost({ body: values }, {}, expect.unreachable, {
+    await handlePageDefaultsPost({ body: { ...values, unrelated: 'x' } }, {}, expect.unreachable, {
       page: 'projects',
       optionCatalogues,
       pageDefaultsService: {
-        validatePageDefaults(...args) {
-          validationCalls.push(args);
-          return values;
-        },
-        saveDefault(...args) {
+        async savePageDefaults(...args) {
           saveCalls.push(args);
+          return saved;
         },
       },
       onSuccess(result) {
@@ -126,17 +123,9 @@ describe('page defaults dialog model', () => {
       },
     });
 
-    expect(validationCalls).toEqual([['projects', values, optionCatalogues]]);
-    expect(saveCalls).toEqual([
-      ['projects', 'view', 'grid'],
-      ['projects', 'gridStyle', 'cropped'],
-      ['projects', 'sort', 'created'],
-      ['projects', 'order', 'desc'],
-      ['projects', 'status', 'all'],
-      ['projects', 'projectType', 'all'],
-      ['projects', 'tag', '42', optionCatalogues.tag],
-    ]);
-    expect(success).toEqual({ validatedValues: values });
+    expect(saveCalls).toHaveLength(1);
+    expect(saveCalls[0].slice(0, 2)).toEqual(['projects', values]);
+    expect(success).toEqual({ savedValues: saved.values });
   });
 
   it('marks Project Assets Extension and Tag as multi-select fields', () => {
@@ -324,27 +313,26 @@ describe('page defaults dialog model', () => {
     }
   });
 
-  it('maps omitted Asset Viewer multi-select controls to neutral all', () => {
-    const validationCalls = [];
+  it('maps omitted Asset Viewer multi-select controls to neutral all', async () => {
+    const saveCalls = [];
 
-    handlePageDefaultsPost({ body: {
+    await handlePageDefaultsPost({ body: {
       view: 'grid', sort: 'filename', order: 'asc', pageSize: '25', category: 'all', presence: 'all',
     } }, {}, expect.unreachable, {
       page: 'assetViewer',
       pageDefaultsService: {
-        validatePageDefaults(...args) {
-          validationCalls.push(args);
-          return args[1];
+        async savePageDefaults(...args) {
+          saveCalls.push(args);
+          return { values: args[1], generation: 1 };
         },
-        saveDefault() {},
       },
       onSuccess() {},
     });
 
-    expect(validationCalls[0][1]).toMatchObject({ extension: 'all', tag: 'all' });
+    expect(saveCalls[0][1]).toMatchObject({ extension: 'all', tag: 'all' });
   });
 
-  it('preserves repeated Project Assets values and maps an omitted multi-select to all', () => {
+  it('preserves repeated Project Assets values and maps an omitted multi-select to all', async () => {
     const values = {
       view: 'grid',
       gridSize: 'default',
@@ -355,44 +343,38 @@ describe('page defaults dialog model', () => {
       extension: ['jpg', 'png'],
       tag: ['1', '2'],
     };
-    const validationCalls = [];
+    const saveCalls = [];
+    const pageDefaultsService = {
+      async savePageDefaults(...args) {
+        saveCalls.push(args);
+        return { values: args[1], generation: 1 };
+      },
+    };
 
-    handlePageDefaultsPost({ body: values }, {}, expect.unreachable, {
+    await handlePageDefaultsPost({ body: values }, {}, expect.unreachable, {
       page: 'projectAssets',
       optionCatalogues: {
         extension: [{ value: 'jpg' }, { value: 'png' }],
         tag: [{ value: '1' }, { value: '2' }],
       },
-      pageDefaultsService: {
-        validatePageDefaults(...args) {
-          validationCalls.push(args);
-          return args[1];
-        },
-        saveDefault() {},
-      },
+      pageDefaultsService,
       onSuccess() {},
     });
 
-    handlePageDefaultsPost({ body: {
+    await handlePageDefaultsPost({ body: {
       view: 'grid', gridSize: 'default', listSize: 'large', sort: 'filename',
       order: 'asc', pageSize: '25',
     } }, {}, expect.unreachable, {
       page: 'projectAssets',
-      pageDefaultsService: {
-        validatePageDefaults(...args) {
-          validationCalls.push(args);
-          return args[1];
-        },
-        saveDefault() {},
-      },
+      pageDefaultsService,
       onSuccess() {},
     });
 
-    expect(validationCalls[0][1]).toMatchObject({
+    expect(saveCalls[0][1]).toMatchObject({
       extension: ['jpg', 'png'],
       tag: ['1', '2'],
     });
-    expect(validationCalls[1][1]).toMatchObject({
+    expect(saveCalls[1][1]).toMatchObject({
       extension: 'all',
       tag: 'all',
     });

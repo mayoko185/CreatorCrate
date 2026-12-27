@@ -9,18 +9,18 @@ import { encode as encodeBmp } from '@nktkas/bmp';
 import yauzl from 'yauzl';
 import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
-import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
+import { createGeneratedArtifactRepository } from './helpers/generated-artifacts.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
 import { createAssetProcessingService } from '../src/services/asset-processing-service.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
+import { loggerTo } from './helpers/application-logs.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
@@ -543,7 +543,7 @@ describe('standalone archive processing', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create(projectInput());
     projectDir = path.join(projectsRoot, project.project_dir);
@@ -3499,9 +3499,7 @@ describe('standalone archive processing', () => {
       const smb = modelSmbTimeSettling((filePath) => filePath === cbzPath);
       const records = [];
       processingService = makeProcessingService({
-        applicationLogger: createApplicationLogger({
-          repository: { insert: (record) => records.push(record), prune: () => {} },
-        }),
+        applicationLogger: loggerTo((record) => records.push(record)),
       });
       let result;
       try {
@@ -3621,9 +3619,7 @@ describe('standalone archive processing', () => {
       const VALIDATION_EVENT = 'processing.archive.validation.failed';
       const withRealLogger = () => {
         const records = [];
-        const applicationLogger = createApplicationLogger({
-          repository: { insert: (record) => records.push(record), prune: () => {} },
-        });
+        const applicationLogger = loggerTo((record) => records.push(record));
         processingService = makeProcessingService({ applicationLogger });
         return records;
       };

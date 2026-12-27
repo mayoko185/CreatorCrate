@@ -11,7 +11,7 @@ import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { openDatabase, closeDatabase } from '../src/db.js';
-import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './helpers/creation-ledger.js';
 import { addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
 import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';

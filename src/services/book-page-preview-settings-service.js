@@ -1,4 +1,12 @@
-import { BookPagePreviewSettingsRepositoryError } from '../data/book-page-preview-settings-repository.js';
+/**
+ * Which Pages a Book's own page previews, and the Book Defaults form, which
+ * saves them together with the navigation every Book shows. CreatorCrate Core
+ * reads, checks and writes them
+ * (native/creatorcrate-native/src/persistence/previews.rs); this service
+ * words its refusals as the Notes routes always have.
+ */
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
+import { PageDefaultValidationError } from './page-defaults-service.js';
 
 export const BOOK_PAGE_PREVIEW_DEFAULTS = Object.freeze({
   mode: 'random',
@@ -25,104 +33,80 @@ function assertBookId(bookId) {
   }
 }
 
-function normalizeSettings(input) {
+function assertSettings(input) {
   if (input === null || typeof input !== 'object' || Array.isArray(input)) {
     throw new BookPagePreviewSettingsError('Page preview settings must be an object.', {
       code: 'INVALID_INPUT',
       errors: { settings: 'Page preview settings must be an object.' },
     });
   }
-
-  const errors = {};
-  if (input.mode !== 'random' && input.mode !== 'selected') {
-    errors.mode = 'Mode must be random or selected.';
-  }
-  if (!Number.isSafeInteger(input.randomCount) || input.randomCount < 1 || input.randomCount > 25) {
-    errors.randomCount = 'Random count must be an integer from 1 through 25.';
-  }
-  if (!Array.isArray(input.selectedPageIds)
-    || input.selectedPageIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
-    errors.selectedPageIds = 'Selected Page IDs must be positive integers.';
-  }
-  if (Object.keys(errors).length > 0) {
-    throw new BookPagePreviewSettingsError('Page preview settings are invalid.', {
-      code: 'INVALID_INPUT',
-      errors,
-    });
-  }
-
-  return {
-    mode: input.mode,
-    randomCount: input.randomCount,
-    selectedPageIds: [...new Set(input.selectedPageIds)].sort((left, right) => left - right),
-  };
 }
 
-function present(row) {
-  return {
-    mode: row.mode,
-    randomCount: row.random_count,
-    selectedPageIds: row.selected_page_ids,
-  };
-}
+const bookNotFound = (bookId, cause) => new BookPagePreviewSettingsError(`Book ${bookId} not found.`, {
+  code: 'BOOK_NOT_FOUND', status: 404, cause,
+});
 
-export function createBookPagePreviewSettingsService({ repository, bookRepository } = {}) {
-  if (!repository) {
-    throw new Error('createBookPagePreviewSettingsService requires a repository dependency.');
+/**
+ * @param {object} deps
+ * @param {object} deps.reads - Core's Book reads (catalogue-client.js)
+ * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
+ * @param {{ refresh(): Promise<void> }} deps.settings - the settings the request was given (request-settings.js)
+ */
+export function createBookPagePreviewSettingsService({ reads, changes, settings } = {}) {
+  if (typeof reads?.previews !== 'function' || typeof changes?.replaceBookPreviews !== 'function') {
+    throw new Error('createBookPagePreviewSettingsService requires the Core Book reads and changes.');
   }
-  if (!bookRepository || typeof bookRepository.findById !== 'function') {
-    throw new Error('createBookPagePreviewSettingsService requires a bookRepository dependency.');
+  if (typeof settings?.refresh !== 'function') {
+    throw new Error('createBookPagePreviewSettingsService requires a settings dependency.');
   }
 
-  function requireBook(bookId) {
-    assertBookId(bookId);
-    if (!bookRepository.findById(bookId)) {
-      throw new BookPagePreviewSettingsError(`Book ${bookId} not found.`, {
-        code: 'BOOK_NOT_FOUND',
-        status: 404,
-      });
+  // What Core decided about the Book, a refusal as this service's own.
+  async function decided(bookId, navigation, change) {
+    try {
+      await change;
+    } catch (cause) {
+      if (!(cause instanceof CatalogueChangeRefusal)) throw cause;
+      const errors = cause.fields ?? {};
+      switch (cause.code) {
+        case 'BOOK_NOT_FOUND': throw bookNotFound(bookId, cause);
+        case 'PAGE_DEFAULTS_INVALID':
+          throw new PageDefaultValidationError({ navigation: `Value "${navigation}" is not supported for bookDetail.navigation.` });
+        case 'PAGE_NOT_IN_BOOK':
+          throw new BookPagePreviewSettingsError('Every selected Page must belong to this Book.', { code: cause.code, errors, cause });
+        default:
+          throw new BookPagePreviewSettingsError('Page preview settings are invalid.', { code: 'INVALID_INPUT', errors, cause });
+      }
     }
   }
 
   return {
-    getBookPagePreviewSettings(bookId) {
-      requireBook(bookId);
-      try {
-        const stored = repository.findByBookId(bookId);
-        return stored ? present(stored) : {
-          mode: BOOK_PAGE_PREVIEW_DEFAULTS.mode,
-          randomCount: BOOK_PAGE_PREVIEW_DEFAULTS.randomCount,
-          selectedPageIds: [],
-        };
-      } catch (error) {
-        throw new BookPagePreviewSettingsError('Book Page preview settings could not be read.', {
-          code: 'DATABASE_ERROR',
-          status: 500,
-          cause: error,
-        });
-      }
+    /** The Book's own settings or, while it has none, the defaults. */
+    async getBookPagePreviewSettings(bookId) {
+      assertBookId(bookId);
+      const previews = await reads.previews(bookId);
+      if (!previews) throw bookNotFound(bookId);
+      return previews;
     },
 
-    replaceBookPagePreviewSettings(bookId, input) {
-      requireBook(bookId);
-      const normalized = normalizeSettings(input);
-      try {
-        return present(repository.replace(bookId, normalized));
-      } catch (error) {
-        if (error instanceof BookPagePreviewSettingsRepositoryError
-          && error.code === 'PAGE_NOT_IN_BOOK') {
-          throw new BookPagePreviewSettingsError('Every selected Page must belong to this Book.', {
-            code: 'PAGE_NOT_IN_BOOK',
-            errors: { selectedPageIds: 'Every selected Page must belong to this Book.' },
-            cause: error,
-          });
-        }
-        throw new BookPagePreviewSettingsError('Book Page preview settings could not be saved.', {
-          code: 'DATABASE_ERROR',
-          status: 500,
-          cause: error,
-        });
-      }
+    /**
+     * The Book Defaults form: how every Book Detail shows its chapter
+     * navigation, and which Pages this Book previews. Both are saved or
+     * neither is.
+     */
+    async saveBookDefaults(bookId, { navigation, previewSettings }) {
+      assertBookId(bookId);
+      assertSettings(previewSettings);
+      await decided(bookId, navigation, changes.saveBookDefaults(bookId, navigation, previewSettings));
+      await settings.refresh();
+    },
+
+    /** The settings as they are stored: each chosen Page once, ascending. */
+    async replaceBookPagePreviewSettings(bookId, input) {
+      assertBookId(bookId);
+      assertSettings(input);
+      await decided(bookId, null, changes.replaceBookPreviews(bookId, input));
+      const { mode, randomCount, selectedPageIds } = input;
+      return { mode, randomCount, selectedPageIds: [...new Set(selectedPageIds)].sort((left, right) => left - right) };
     },
   };
 }

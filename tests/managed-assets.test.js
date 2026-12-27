@@ -9,6 +9,8 @@ import { createManagedAssetRepository } from '../src/data/managed-asset-reposito
 import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
 import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
+const isReferenced = (db, id) => db.prepare('SELECT 1 FROM book_primary_images WHERE managed_asset_id = ?').get(id) !== undefined;
+
 const migrations = fileURLToPath(new URL('../migrations', import.meta.url));
 const migration = '029_add_managed_assets.sql';
 const record = (overrides = {}) => ({
@@ -63,7 +65,7 @@ describe('managed assets foundation', () => {
     expect(repo.setPrimaryImage(1, 2)).toEqual({
       book_id: 1, asset_id: 2, managed_asset_id: null, source: { kind: 'project_asset', id: 2 },
     });
-    expect(repo.clearPrimaryImageIfMatches(1, 2)).toBe(true);
+    expect(db.prepare('DELETE FROM book_primary_images WHERE book_id = 1 AND asset_id = 2').run().changes).toBe(1);
     db.exec('DELETE FROM assets WHERE id = 1; DELETE FROM books WHERE id = 3;');
     expect(db.prepare('SELECT * FROM book_primary_images').all()).toEqual([]);
     db = migrateDatabase(db);
@@ -98,11 +100,11 @@ describe('managed assets foundation', () => {
     expect(() => update.run(999, null)).toThrow(/FOREIGN KEY/);
     expect(() => db.prepare('INSERT INTO book_primary_images (book_id, managed_asset_id) VALUES (999, ?)').run(managed.id)).toThrow(/FOREIGN KEY/);
     update.run(null, managed.id);
-    expect(repo.isReferenced(managed.id)).toBe(true);
+    expect(isReferenced(db, managed.id)).toBe(true);
     expect(() => db.prepare('DELETE FROM managed_assets WHERE id = ?').run(managed.id)).toThrow(/FOREIGN KEY/);
     expect(() => db.prepare('INSERT INTO book_primary_images (book_id, asset_id) VALUES (1, 1)').run()).toThrow(/UNIQUE/);
     db.exec('DELETE FROM books WHERE id = 1');
-    expect(repo.isReferenced(managed.id)).toBe(false);
+    expect(isReferenced(db, managed.id)).toBe(false);
     expect(repo.findById(managed.id)).toEqual(managed);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
@@ -116,7 +118,7 @@ describe('managed assets foundation', () => {
       sha256: input.sha256, created_at: expect.any(String) });
     expect(repo.findById(input.id)).toEqual(saved);
     expect(repo.findById('missing')).toBeUndefined();
-    expect(repo.isReferenced(input.id)).toBe(false);
+    expect(isReferenced(db, input.id)).toBe(false);
     expect(db.pragma('foreign_key_list(managed_assets)')).toEqual([]);
     expect(db.pragma('table_info(managed_assets)').map((row) => row.name)).not.toContain('project_id');
     expect(() => repo.insertCommitted(record({ id: input.id }))).toThrow(/UNIQUE/);
@@ -126,7 +128,7 @@ describe('managed assets foundation', () => {
     const rolledBack = record();
     expect(() => db.transaction(() => { repo.insertCommitted(rolledBack); throw new Error('rollback'); })()).toThrow('rollback');
     expect(repo.findById(rolledBack.id)).toBeUndefined();
-    expect(Object.keys(repo).sort()).toEqual(['findById', 'insertCommitted', 'isReferenced', 'rollbackCommitted']);
+    expect(Object.keys(repo).sort()).toEqual(['findById', 'insertCommitted', 'rollbackCommitted']);
   });
 
   it('requires the original insertion result and preserves unrelated records', () => {
@@ -169,7 +171,7 @@ describe('managed assets foundation', () => {
     db.pragma('foreign_keys = OFF');
     expect(repo.rollbackCommitted(saved)).toBe(false);
     expect(repo.findById(saved.id)).toEqual(saved);
-    expect(repo.isReferenced(saved.id)).toBe(true);
+    expect(isReferenced(db, saved.id)).toBe(true);
   });
 
   it('fails closed after another connection commits a replacement', () => {

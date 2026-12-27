@@ -9,6 +9,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord } from '../helpers/catalogue-records.js';
 
 // WP11B-2: Delete release from the Edit Release dialog on its real hosts
 // (Release Detail, Dashboard, Calendar) in real Chromium with the compiled
@@ -767,7 +768,7 @@ test('J: eligibility races — archived elsewhere is refused with drafts kept; p
   await openDeleteConfirmation(page);
   await confirmButton(page).click();
   await expect.poll(() => gate.held.length).toBe(1);
-  app.locals.projectService.archive(projectLater.id);
+  archiveProjectRecord(db, projectLater.id);
   gate.release();
   const [upstream] = await Promise.all(control.upstream.slice(-1));
   expect(upstream.status).toBe(409);
@@ -875,7 +876,7 @@ for (const kind of ['project', 'release']) {
       await editFromCard(page, release);
       await titleField(page).fill('Unsaved F1 title');
       await notesField(page).fill('Unsaved F1 notes');
-      if (kind === 'project') app.locals.projectService.archive(project.id);
+      if (kind === 'project') archiveProjectRecord(db, project.id);
       else await archiveInOtherTab(page, release);
       const archiveLogsBefore = release.archiveLogs();
       expect(archiveLogsBefore).toBe(kind === 'project' ? 0 : 1);
@@ -1002,7 +1003,7 @@ test('F1-B8: Dashboard — an older refresh held behind a newer one cannot bring
 
   // The refused Delete's observational refresh is held.
   await editFromCard(page, refused);
-  app.locals.projectService.archive(refusedProject.id);
+  archiveProjectRecord(db, refusedProject.id);
   refresh.mode = 'hold-once';
   await openDeleteConfirmation(page);
   await confirmButton(page).click();

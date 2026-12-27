@@ -324,7 +324,6 @@ export function createAssetProcessingService({
   watermarkPath,
   watermarkRoot,
   watermarkService,
-  scaleMapService,
   watermarkScaleMap = WATERMARK_WINDOW_SCALE_MAP,
   alreadyCoordinatedCapability,
   processingConcurrencyService,
@@ -1190,19 +1189,11 @@ export function createAssetProcessingService({
     };
   }
 
-  function resolveManagedScaleMap() {
-    if (!scaleMapService) return { definition: watermarkScaleMap, scaleMap: null };
-    if (typeof scaleMapService.resolveForProcessing !== 'function') {
-      throw new AssetProcessingError('Managed scale maps are unavailable.', { code: 'SCALE_MAP_UNAVAILABLE' });
-    }
-    try {
-      return scaleMapService.resolveForProcessing();
-    } catch (cause) {
-      throw new AssetProcessingError(cause?.message || 'Managed scale map is unavailable.', {
-        code: cause?.code || 'SCALE_MAP_INVALID',
-        cause,
-      });
-    }
+  // The scale map an operation runs with: the one its accepted plan was made
+  // with, which its options carry. A change of the managed map after that is
+  // the next operation's.
+  function acceptedScaleMap(options) {
+    return options && Object.hasOwn(options, 'scaleMap') ? options.scaleMap : watermarkScaleMap;
   }
 
   function inspectOptionalDestination(absPath) {
@@ -5734,8 +5725,7 @@ export function createAssetProcessingService({
   async function watermarkAssets(projectId, assetIds, rawOptions, onProgress, coordinationToken) {
     checkWatermarkSelection(projectId, assetIds);
 
-    const resolvedScaleMap = resolveManagedScaleMap();
-    const options = normalizeWatermarkServiceOptions(rawOptions, resolvedScaleMap.definition);
+    const options = normalizeWatermarkServiceOptions(rawOptions, acceptedScaleMap(rawOptions));
     const watermarkId = rawOptions?.watermarkId;
     if (!processingRecoveryEvidenceRecorder || !processingRecoveryEvidenceRepository) {
       throw new AssetProcessingError('Watermark processing requires recovery evidence persistence.', {
@@ -6168,7 +6158,7 @@ export function createAssetProcessingService({
    * replacement with its recorded digest, which the worker verifies once at execution time; a
    * destination's content is never read here, and a recorded size that differs refuses it at
    * once. The Watermark is named by its path beneath the managed Watermark root and read by the
-   * worker as it is now (`resolveForNativeProcessing`); the raw options travel with the managed
+   * worker as it is now (`resolveForNativeProcessing`); the raw options travel with their
    * scale map to the renderer's own normalization. Each output carries what its registration
    * needs, including its destination row's state as planned, which the registration expects.
    * Paths an unsettled native operation still protects refuse the plan. `present` maps the
@@ -6177,8 +6167,8 @@ export function createAssetProcessingService({
    */
   function watermarkCreateJob(projectId, assetIds, rawOptions) {
     checkWatermarkSelection(projectId, assetIds);
-    const resolvedScaleMap = resolveManagedScaleMap();
-    const options = normalizeWatermarkServiceOptions(rawOptions, resolvedScaleMap.definition);
+    const scaleMap = acceptedScaleMap(rawOptions);
+    const options = normalizeWatermarkServiceOptions(rawOptions, scaleMap);
     const watermarkId = rawOptions?.watermarkId;
     if (!watermarkService || typeof watermarkService.resolveForNativeProcessing !== 'function'
       || !isPositiveSafeInteger(watermarkId)) {
@@ -6240,7 +6230,7 @@ export function createAssetProcessingService({
         watermark: watermark.relativePath,
         options: rawOptions,
         // Absent, the renderer's normalization falls back to the built-in map; null is none.
-        scale_map: resolvedScaleMap.definition === undefined ? WATERMARK_WINDOW_SCALE_MAP : resolvedScaleMap.definition,
+        scale_map: scaleMap === undefined ? WATERMARK_WINDOW_SCALE_MAP : scaleMap,
         outputs: items.map((item) => ({
           source: item.sourceRelativePath,
           path: item.outputRelativePath,

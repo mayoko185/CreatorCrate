@@ -57,7 +57,7 @@ use std::sync::Arc;
 use serde_json::{Map, Value, json};
 
 use crate::jobs::{
-    Class, SpecificationAuthority, Completion, Continuation, Decision, Declared, Disposition, Execution, Identity, Need, Next, Reservation,
+    Bound, Class, SpecificationAuthority, Completion, Continuation, Decision, Declared, Disposition, Execution, Identity, Need, Next, Reservation,
     Resource, Retained, Wait, WriteClass, WriteOutcome, Written,
 };
 use crate::persistence::PersistenceError;
@@ -375,8 +375,10 @@ impl Specified {
                     directory_slug: text(directory_slug, "intent.directory_slug")?,
                 };
                 #[cfg(target_os = "linux")]
-                if let SpecificationAuthority::Authorized { creation } = admission {
-                    let creation = creation.ok_or("a keyed creation is accepted only under its request's own creation authority")?;
+                if let SpecificationAuthority::Authorized(bound) = admission {
+                    let Bound::Creation(creation) = bound else {
+                        return Err("a keyed creation is accepted only under its request's own creation authority".to_owned());
+                    };
                     let parts = crate::authentication::admission::CreationParts {
                         owner_key: &text(owner_key, "claims.owner_key")?,
                         operation_id: claims.operation_id(),
@@ -406,7 +408,7 @@ impl Specified {
                 ));
             }
         };
-        if matches!(admission, SpecificationAuthority::Authorized { creation: Some(_) }) && !matches!(request, Request::CreateDisabled { .. }) {
+        if matches!(admission, SpecificationAuthority::Authorized(Bound::Creation(_))) && !matches!(request, Request::CreateDisabled { .. }) {
             return Err("a creation authority binds only a keyed creation".to_owned());
         }
         Ok(Specified { project, request })

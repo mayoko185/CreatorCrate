@@ -3,7 +3,6 @@ import express from 'express';
 import { getLocalTodayIso } from '../util/date.js';
 import {
   AssetNotFoundError,
-  createReleaseService,
   ReleaseArchivedError,
   ReleaseLinkConflictError,
   ReleaseParentArchivedError,
@@ -11,8 +10,10 @@ import {
   ReleaseScheduleConflictError,
   ReleaseValidationError,
   ReleaseNotFoundError,
+  RELEASE_ASSET_ROLES,
 } from '../services/release-service.js';
-import { RELEASE_ASSET_ROLES } from '../data/release-repository.js';
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
+import { refusesAuthority } from '../native/request-authority.js';
 import { buildSocialContent } from '../services/social-content-builder.js';
 import { buildReleaseSocialPrepPresentation } from '../services/release-social-prep-presenter.js';
 import { isProjectArchived } from '../services/project-state.js';
@@ -21,6 +22,8 @@ import { ARCHIVED_PROJECT_STATUS } from '../data/project-repository.js';
 import { isSafeRedirectTarget, parseCookies } from '../middleware/auth.js';
 import {
   buildPageDefaultsDialogModel,
+  committedOf,
+  describeChangeFailure,
   handlePageDefaultsPost,
 } from './page-defaults.js';
 import {
@@ -37,13 +40,14 @@ import {
   readSubmittedSocialPlatforms,
 } from './release-create-form.js';
 import { separateCreationTransport } from '../middleware/creation-operation-transport.js';
-import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import { runNativeCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 import {
   RELEASE_CREATE_OPERATION,
   RELEASE_CREATE_SCOPE,
   RELEASE_SELECTED_ASSETS_CREATE_OPERATION,
   releaseSelectedAssetsCreationScope,
 } from '../services/release-creation-operations.js';
+import { asyncRoute } from './async-route.js';
 
 const SORT_OPTIONS = ['updated', 'created', 'planned', 'title'];
 const PAGE_SIZE = 25;
@@ -132,7 +136,7 @@ function assetCountText(count) {
 // delivery (message, `release` with its Manage Release Assets location, and
 // the host-project reset values), merged into the shared creation body. A
 // refused selection reads as the legacy route words it.
-function keyedSelectedAssetsReleaseCreationPresentation(disposition, projectService) {
+function keyedSelectedAssetsReleaseCreationPresentation(disposition, project) {
   if (disposition.disposition === 'committed') {
     const result = disposition.result;
     if (result?.state === 'available') {
@@ -151,7 +155,7 @@ function keyedSelectedAssetsReleaseCreationPresentation(disposition, projectServ
         values: {
           ...RELEASE_CREATE_RESET_VALUES,
           projectId: String(release.projectId),
-          title: projectService.findById(release.projectId)?.title ?? '',
+          title: project?.title ?? '',
         },
       };
     }
@@ -221,9 +225,11 @@ export function retainReleaseAssetSaveRawBody(req, _res, buf, encoding) {
 }
 
 export function createReleasesRouter({
-  appName, db, releaseService, projectService, workflowQueryService, creationOperationOrchestrator = null,
+  appName, releaseService, projectService, workflowQueryService, catalogueChanges, creationOperationOrchestrator = null,
 }) {
   const router = express.Router();
+  // Core completes every Release creation.
+  const deliverNatively = (delivered, request) => catalogueChanges.create(delivered, request);
   // Pending one-time Manage Assets Save confirmations, owned by this router.
   const assetsSavedConfirmations = createReleaseAssetsSavedConfirmations();
 
@@ -238,7 +244,7 @@ export function createReleasesRouter({
     if (!creationOperationOrchestrator) {
       return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: json ? null : {} });
     }
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator: creationOperationOrchestrator,
       req,
       res,
@@ -252,8 +258,7 @@ export function createReleasesRouter({
         if (disposition.result?.state !== 'available') return;
         releaseService.recordReleaseCreatedActivity(disposition.result.result);
       },
-      // The adapter requires a key, so an unkeyed request runs no code of its own.
-      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
+      deliverNatively,
     });
   }
 
@@ -262,13 +267,16 @@ export function createReleasesRouter({
   // `project:<submitted projectId>`, which must be the scope the ticket was
   // issued for. The activity carries the attachment count of the Release this
   // delivery created.
-  function deliverSelectedAssetsReleaseCreation(req, res) {
+  async function deliverSelectedAssetsReleaseCreation(req, res) {
     const json = wantsJson(req);
     if (!creationOperationOrchestrator) {
       return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: json ? null : {} });
     }
     const projectId = parseStrictInt(req.body?.projectId);
-    return runCreationDelivery({
+    // Read before anything is created: the title only resets the dialog, so
+    // failing to read it stops nothing.
+    const project = json ? await projectService.find(projectId).catch(() => null) : null;
+    return runNativeCreationDelivery({
       orchestrator: creationOperationOrchestrator,
       req,
       res,
@@ -277,26 +285,25 @@ export function createReleasesRouter({
       scope: projectId === null ? '' : releaseSelectedAssetsCreationScope(projectId),
       input: separateCreationTransport(req.body || {}),
       native: json ? null : { fallbackLocation: '/releases' },
-      presentation: (disposition) => keyedSelectedAssetsReleaseCreationPresentation(disposition, projectService),
+      presentation: (disposition) => keyedSelectedAssetsReleaseCreationPresentation(disposition, project),
       afterDelivery: (disposition) => {
         if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
         if (disposition.result?.state !== 'available') return;
         const release = disposition.result.result;
         releaseService.recordReleaseCreatedActivity(release, { assetCount: release.assetCount });
       },
-      // The adapter requires a key, so an unkeyed request runs no code of its own.
-      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native: json ? null : {} }),
+      deliverNatively,
     });
   }
 
   // GET /releases — release-record list.
-  router.get('/', (req, res, next) => {
-    handleReleaseList(req, res, next, {
+  router.get('/', asyncRoute(async (req, res, next) => {
+    await handleReleaseList(req, res, next, {
       appName,
       projectService,
       workflowQueryService,
     });
-  });
+  }));
 
   // WP12 read-only authority: the current saved-state metadata, for reopening
   // Filters & Defaults or reconciling an uncertain Save / Reset defaults
@@ -318,11 +325,10 @@ export function createReleasesRouter({
     }
   });
 
-  // A stale or missing generation: nothing was written (the fence threw inside
-  // the write transaction, which rolled back). JSON clients get a correlated
-  // 409 with the current authority when it can be read; a native post
+  // A stale or missing generation: nothing was written. JSON clients get a
+  // correlated 409 with the current authority when it can be read; a native post
   // re-renders Releases with the conflict, never a success redirect.
-  function respondReleasesDefaultsConflict(req, res, next, { kind, mutation, err, enhanced }) {
+  async function respondReleasesDefaultsConflict(req, res, next, { kind, mutation, err, enhanced }) {
     if (enhanced) {
       let authority = null;
       try {
@@ -341,7 +347,7 @@ export function createReleasesRouter({
       });
       return;
     }
-    handleReleaseList(req, res, next, {
+    await handleReleaseList(req, res, next, {
       appName,
       projectService,
       workflowQueryService,
@@ -354,13 +360,13 @@ export function createReleasesRouter({
     });
   }
 
-  router.post('/defaults', (req, res, next) => {
+  router.post('/defaults', asyncRoute(async (req, res, next) => {
     let nativeRedirectParams;
     try {
-      resolveReleaseListAssetScope(req, req.query);
+      await resolveReleaseListAssetScope(req.query, workflowQueryService);
       if (!isEnhancedReleasesDefaultsRequest(req)) {
         // Native forms carry list context in the action query and return to page one.
-        const filters = workflowQueryService.normalizeListFilters(req.query);
+        const filters = await workflowQueryService.normalizeListFilters(req.query);
         nativeRedirectParams = toRepeatedSearchParams(buildReleaseManagementUrlQuery(filters, null, 1));
       }
     } catch (err) {
@@ -368,32 +374,21 @@ export function createReleasesRouter({
     }
     const pageDefaultsService = getReleasePageDefaultsService(req, RELEASES_PAGE_DEFAULTS);
     const mutation = readReleasesDefaultsMutationRequest(req);
-    handlePageDefaultsPost(req, res, next, {
-      db,
+    await handlePageDefaultsPost(req, res, next, {
       pageDefaultsService,
       page: RELEASES_PAGE_DEFAULTS,
       successMessage: RELEASES_NOTICES.defaultsSaved,
       saveErrorMessage: 'Releases defaults could not be saved. No changes were made.',
-      validateSubmission: () => ({ generation: null }),
-      // The generation fence runs inside the same transaction as the two
-      // writes; a stale generation throws before anything is written, and any
-      // later failure rolls the generation back with the writes. Only Sort and
-      // Order are ever written (the page definition's allowlist).
-      saveValidatedValues: ({ validatedValues, submission }) => {
-        submission.generation = pageDefaultsService.advanceMutationGeneration(
-          RELEASES_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        for (const option of RELEASES_DEFAULT_FIELDS) {
-          pageDefaultsService.saveDefault(RELEASES_PAGE_DEFAULTS, option, validatedValues[option]);
-        }
-      },
-      enhancedOperationPayload: ({ outcome, submission }) => releasesDefaultsOperationAcknowledgement('save', mutation, {
+      save: ({ submittedValues }) => pageDefaultsService.savePageDefaults(
+        RELEASES_PAGE_DEFAULTS, submittedValues, { expectedGeneration: mutation.expectedGeneration },
+      ),
+      enhancedOperationPayload: ({ outcome, saved }) => releasesDefaultsOperationAcknowledgement('save', mutation, {
         result: outcome,
-        generation: outcome === 'committed' ? submission?.generation ?? null : null,
+        generation: saved?.generation ?? null,
       }),
-      handleSaveError: ({ err, enhanced }) => {
+      handleSaveError: async ({ err, enhanced }) => {
         if (!(err instanceof PageDefaultsGenerationConflictError)) return false;
-        respondReleasesDefaultsConflict(req, res, next, { kind: 'save', mutation, err, enhanced });
+        await respondReleasesDefaultsConflict(req, res, next, { kind: 'save', mutation, err, enhanced });
         return true;
       },
       // The JSON acknowledgement carries the post-commit authority so the
@@ -401,8 +396,8 @@ export function createReleasesRouter({
       enhancedSuccessPayload: () => ({
         authority: buildReleasesDefaultsAuthority(getReleasePageDefaultsService(req, RELEASES_PAGE_DEFAULTS)),
       }),
-      onValidationError: ({ submittedValues, errors }) => {
-        handleReleaseList(req, res, next, {
+      onValidationError: async ({ submittedValues, errors }) => {
+        await handleReleaseList(req, res, next, {
           appName,
           projectService,
           workflowQueryService,
@@ -415,14 +410,14 @@ export function createReleasesRouter({
           pagePath: '/',
         });
       },
-      onSuccess: ({ validatedValues }) => {
-        nativeRedirectParams.set('sort', validatedValues.sort);
-        nativeRedirectParams.set('order', validatedValues.order);
+      onSuccess: ({ savedValues }) => {
+        nativeRedirectParams.set('sort', savedValues.sort);
+        nativeRedirectParams.set('order', savedValues.order);
         nativeRedirectParams.set('notice', 'releases_defaults_saved');
         res.redirect(`/releases?${nativeRedirectParams.toString()}`);
       },
     });
-  });
+  }));
 
   // WP12 Reset defaults: deletes only the allowlisted Releases keys (Sort and
   // Order, from PAGE_DEFAULT_DEFINITIONS, never the request). Every other
@@ -430,13 +425,13 @@ export function createReleasesRouter({
   // temporary context of `returnTo` (exact asset, Search, Projects, Project
   // Types, Schedule, Include archived, page size) and lets Sort/Order resolve
   // to their application fallbacks, page 1.
-  router.post('/defaults/reset', (req, res, next) => {
+  router.post('/defaults/reset', asyncRoute(async (req, res, next) => {
     const enhanced = isEnhancedReleasesDefaultsRequest(req);
     let pageDefaultsService;
     let refreshUrl;
     try {
       pageDefaultsService = getReleasePageDefaultsService(req, RELEASES_PAGE_DEFAULTS);
-      refreshUrl = buildReleasesTemporaryContextUrl(readReleasesReturnQuery(req), workflowQueryService);
+      refreshUrl = await buildReleasesTemporaryContextUrl(readReleasesReturnQuery(req), workflowQueryService);
     } catch (err) {
       next(err);
       return;
@@ -446,25 +441,22 @@ export function createReleasesRouter({
     let reset;
     let generation = null;
     try {
-      // Fence and deletion in one transaction. A no-op Reset (no saved keys)
-      // still advances the generation, so an older request prepared before it
-      // is rejected as stale.
-      reset = db.transaction(() => {
-        generation = pageDefaultsService.advanceMutationGeneration(
-          RELEASES_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        return pageDefaultsService.resetGlobalPageDefaults(RELEASES_PAGE_DEFAULTS);
-      })();
+      // A no-op Reset (no saved keys) still advances the generation, so an
+      // older request prepared before it is rejected as stale.
+      ({ reset, generation } = await pageDefaultsService.resetGlobalPageDefaults(RELEASES_PAGE_DEFAULTS, {
+        expectedGeneration: mutation.expectedGeneration,
+      }));
     } catch (err) {
       if (err instanceof PageDefaultsGenerationConflictError) {
-        respondReleasesDefaultsConflict(req, res, next, { kind: 'resetDefaults', mutation, err, enhanced });
+        await respondReleasesDefaultsConflict(req, res, next, { kind: 'resetDefaults', mutation, err, enhanced });
         return;
       }
       if (enhanced) {
+        const { result, message } = describeChangeFailure(err, 'Releases defaults could not be reset. No changes were made.');
         res.status(500).json({
-          ...releasesDefaultsOperationAcknowledgement('resetDefaults', mutation, { result: 'failed' }),
+          ...releasesDefaultsOperationAcknowledgement('resetDefaults', mutation, { result }),
           status: 'error',
-          message: 'Releases defaults could not be reset. No changes were made.',
+          message,
         });
         return;
       }
@@ -498,7 +490,7 @@ export function createReleasesRouter({
         refreshUrl,
       });
     }
-  });
+  }));
 
   // GET /releases/calendar — Phase 2D: compatibility redirect. The
   // release-backed calendar lives at the canonical /calendar route (see
@@ -510,9 +502,9 @@ export function createReleasesRouter({
   });
 
   // GET /releases/new — Create form (requires project selection)
-  router.get('/new', (req, res, next) => {
+  router.get('/new', asyncRoute(async (req, res, next) => {
     try {
-      const formModel = buildCreateReleaseFormModel({
+      const formModel = await buildCreateReleaseFormModel({
         appName,
         projectService,
         values: req.query,
@@ -533,10 +525,10 @@ export function createReleasesRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
   // POST /releases — Create a release
-  router.post('/', (req, res, next) => {
+  router.post('/', asyncRoute(async (req, res, next) => {
     const body = req.body || {};
     const selectedAssetsIntent = Object.hasOwn(body, 'releaseCreateFlow') || Object.hasOwn(body, 'selectedAssetIds');
 
@@ -551,17 +543,17 @@ export function createReleasesRouter({
           throw new ReleaseValidationError({ assetIds: 'Invalid asset selection format.' });
         }
 
-        const assetIds = releaseService.validateAndNormalizeSelectedAssetIds(
+        const assetIds = await releaseService.validateAndNormalizeSelectedAssetIds(
           req.query.projectId,
           normalizedSelection.ids,
         );
         const projectId = parseStrictInt(req.query.projectId);
-        const project = projectId === null ? null : projectService.findById(projectId);
+        const project = projectId === null ? null : await projectService.find(projectId);
         if (!project) {
           return next(createNotFound());
         }
         const selectedAssetsReturnTo = readSelectedAssetsReleaseReturnLocation(body.returnTo, projectId);
-        const releaseCreateForm = buildCreateReleaseFormModel({
+        const releaseCreateForm = await buildCreateReleaseFormModel({
           appName,
           projectService,
           selectedAssetsFlow: true,
@@ -574,7 +566,7 @@ export function createReleasesRouter({
           errors: {},
         });
 
-        handleReleaseList(req, res, next, {
+        await handleReleaseList(req, res, next, {
           appName,
           projectService,
           workflowQueryService,
@@ -596,11 +588,11 @@ export function createReleasesRouter({
           }
 
           const projectId = parseStrictInt(req.query.projectId);
-          const project = projectId === null ? null : projectService.findById(projectId);
+          const project = projectId === null ? null : await projectService.find(projectId);
           const selectedAssetsReturnTo = project
             ? readSelectedAssetsReleaseReturnLocation(body.returnTo, projectId)
             : '';
-          const releaseCreateForm = buildCreateReleaseFormModel({
+          const releaseCreateForm = await buildCreateReleaseFormModel({
             appName,
             projectService,
             selectedAssetsFlow: true,
@@ -616,7 +608,7 @@ export function createReleasesRouter({
             errors,
           });
 
-          handleReleaseList(req, res, next, {
+          await handleReleaseList(req, res, next, {
             appName,
             projectService,
             workflowQueryService,
@@ -644,39 +636,29 @@ export function createReleasesRouter({
     return selectedAssetsIntent
       ? deliverSelectedAssetsReleaseCreation(req, res)
       : deliverStandardReleaseCreation(req, res);
-  });
+  }));
 
   // GET /releases/:id — Release detail
-  router.get('/:id', (req, res, next) => {
+  router.get('/:id', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
     }
 
-    const release = releaseService.findRelease(id);
-    if (!release) {
+    const detail = await releaseService.getReleaseDetail(id);
+    if (!detail) {
       return next(createNotFound());
     }
 
-    const project = projectService.findById(release.project_id);
-    const releaseAssets = releaseService.listReleaseAssets(id);
+    const model = await buildReleaseDetailRenderModel({ appName, releaseService, detail, req });
+    // Consumed only for a page that is shown.
     const assetsSaved = consumeReleaseAssetsSavedConfirmation(req, res, id, assetsSavedConfirmations);
 
-    res.render('releases/detail.njk', {
-      ...buildReleaseDetailRenderModel({
-        appName,
-        releaseService,
-        release,
-        project,
-        releaseAssets,
-        req,
-      }),
-      assetsSavedNotice: assetsSaved ? RELEASE_ASSETS_SAVED_MESSAGE : null,
-    });
-  });
+    res.render('releases/detail.njk', { ...model, assetsSavedNotice: assetsSaved ? RELEASE_ASSETS_SAVED_MESSAGE : null });
+  }));
 
   // GET /releases/:id/edit — Edit form, or the editable release model for JSON clients
-  router.get('/:id/edit', (req, res, next) => {
+  router.get('/:id/edit', asyncRoute(async (req, res, next) => {
     const json = wantsJson(req);
     if (json) {
       // The same URL serves HTML redirects and JSON models.
@@ -688,14 +670,14 @@ export function createReleasesRouter({
       return json ? sendReleaseNotFoundJson(res) : next(createNotFound());
     }
 
-    const release = releaseService.findRelease(id);
-    if (!release) {
+    const found = await releaseService.getRelease(id);
+    if (!found) {
       return json ? sendReleaseNotFoundJson(res) : next(createNotFound());
     }
 
     // Archived releases and releases in archived projects are read-only.
     // Redirect to detail view instead of showing the edit form.
-    const project = projectService.findById(release.project_id);
+    const { release, project } = found;
     if (release.archived_at || isProjectArchived(project)) {
       if (json) {
         const releaseArchived = Boolean(release.archived_at);
@@ -708,20 +690,20 @@ export function createReleasesRouter({
     }
 
     if (json) {
-      return res.json({ status: 'success', ...buildReleaseEditModel(req, release, project) });
+      return res.json({ status: 'success', ...buildReleaseEditModel(req, found) });
     }
 
     // Compatibility for bookmarked and external /edit links. Editing stays on
     // Release Detail, so a legacy returnTo is not carried along.
     return res.redirect(buildReleaseEditDeepLink(id));
-  });
+  }));
 
   // POST /releases/:id — Update a release. Only the shared async Edit Release
   // dialog edits releases: it submits the complete form with
   // Accept: application/json and receives the authoritative edit model. Every
   // save names the Release link the form loaded (expectedPatreonUrl); a save
   // without it, or one whose link is no longer stored, changes nothing.
-  router.post('/:id', (req, res, next) => {
+  router.post('/:id', asyncRoute(async (req, res, next) => {
     if (!wantsJson(req)) {
       return next(createReleaseEditNotAcceptable());
     }
@@ -730,39 +712,54 @@ export function createReleasesRouter({
       return sendReleaseNotFoundJson(res);
     }
 
+    const input = parseReleaseInput(req.body);
+    let updated;
     try {
-      const input = parseReleaseInput(req.body);
-      const release = releaseService.updateRelease(id, input);
-      if (!release) {
-        return sendReleaseNotFoundJson(res);
-      }
-      return res.json({
-        status: 'success',
-        message: 'Release updated.',
-        ...buildReleaseEditModel(req, release, projectService.findById(release.project_id)),
-      });
+      updated = await releaseService.updateRelease(id, input);
     } catch (err) {
-      return sendReleaseUpdateJsonError(req, res, id, err);
+      return sendReleaseUpdateJsonError(req, res, id, err, releaseService);
     }
-  });
+    return res.json({
+      status: 'success',
+      message: 'Release updated.',
+      ...buildReleaseEditModel(req, await savedRelease(id, updated, input)),
+    });
+  }));
+
+  // The release a committed save left. Where it cannot be read now, what the
+  // save itself told and what was submitted stand for it: the save is done.
+  async function savedRelease(id, updated, input) {
+    try {
+      const saved = await releaseService.getRelease(id);
+      if (saved) return saved;
+    } catch {
+      // Told from the save below.
+    }
+    return {
+      release: {
+        ...updated, description: input.description ?? '', notes: input.notes ?? '', patreon_url: input.patreonUrl || null,
+      },
+      project: { title: updated.project_title },
+      platforms: (input.selectedPlatforms ?? []).map((platform) => ({ platform, is_selected: 1 })),
+    };
+  }
 
   // GET /releases/:id/publish — Open the detail-hosted publication dialog.
-  router.get('/:id/publish', (req, res, next) => {
+  router.get('/:id/publish', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
     }
 
-    const release = releaseService.findRelease(id);
-    if (!release) {
+    const detail = await releaseService.getReleaseDetail(id);
+    if (!detail) {
       return wantsJson(req) ? sendReleaseNotFoundJson(res) : next(createNotFound());
     }
 
-    const project = projectService.findById(release.project_id);
-
     if (wantsJson(req)) {
-      return sendReleasePublishModelJson(req, res, next, { appName, releaseService, release, project });
+      return await sendReleasePublishModelJson(req, res, next, { appName, releaseService, detail });
     }
+    const { release, project } = detail;
 
     // Archived and already-published releases cannot enter publication review.
     if (release.archived_at || isProjectArchived(project)) {
@@ -773,11 +770,11 @@ export function createReleasesRouter({
     }
 
     return res.redirect(`/releases/${id}?publish=1`);
-  });
+  }));
 
   // POST /releases/:id/publish — Publish a release. The Review & Publish dialog
   // asks for JSON and stays on its page; a plain form post keeps its redirect.
-  router.post('/:id/publish', (req, res, next) => {
+  router.post('/:id/publish', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return wantsJson(req) ? sendReleaseNotFoundJson(res) : next(createNotFound());
@@ -786,161 +783,93 @@ export function createReleasesRouter({
     // Resolve the published date from: explicit form value, then the release's
     // previously edited date, then null (service falls back to today).
     const submittedDate = parsePublishedDateInput(req.body.publishedDate);
-    const existingRelease = releaseService.findRelease(id);
+    const existingRelease = await releaseService.findRelease(id);
     if (!existingRelease) {
       return wantsJson(req) ? sendReleaseNotFoundJson(res) : next(createNotFound());
     }
     const publishedDate = submittedDate || existingRelease.published_date || null;
     const submittedProjectStatus = req.body.projectStatus ?? '';
 
+    let published;
     try {
-      const published = releaseService.publishRelease(id, publishedDate, { projectStatus: submittedProjectStatus });
-      // Nothing after this point may report the committed publication as failed.
-      const socialPreparationAvailable = initializeSocialPreparationAfterPublication(req, id);
-
-      if (wantsJson(req)) {
-        return res.json({
-          status: 'success',
-          message: 'Release published.',
-          ...buildReleasePublishModel(published, projectService.findById(published.project_id)),
-          socialPreparation: { available: socialPreparationAvailable },
-          values: { publishedDate: published.published_date, projectStatus: '' },
-        });
-      }
-      res.redirect(`/releases/${id}${socialPreparationAvailable ? '?prep=1' : ''}`);
+      published = await releaseService.publishRelease(id, publishedDate, { projectStatus: submittedProjectStatus });
     } catch (err) {
       if (wantsJson(req)) {
-        return sendReleasePublishJsonError(req, res, id, err, { releaseService, projectService });
+        return await sendReleasePublishJsonError(req, res, id, err, { releaseService });
       }
       if (err instanceof ReleaseNotFoundError) {
         return next(createNotFound());
       }
       if (err instanceof ReleaseValidationError) {
-        const release = releaseService.findRelease(id);
-        if (!release) {
-          return next(createNotFound());
-        }
-        const project = projectService.findById(release.project_id);
-        const releaseAssets = releaseService.listReleaseAssets(id);
-        // Resolve prefill date: submitted value (even if invalid), then persisted, then today
-        const today = getLocalTodayIso();
-        const prefillDate = submittedDate || release.published_date || today;
-
         const errors = err.errors || { general: err.message };
-        if (release.published_date != null) {
-          res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-            appName,
-            releaseService,
-            release,
-            project,
-            releaseAssets,
-            req,
-            errors,
+        return await renderReleaseDetailError(req, res, next, id, errors, ({ release }) => (
+          release.published_date != null ? { errors } : {
+            errors: {},
+            publishDialogOpen: true,
+            // The submitted date, even an invalid one, then today.
+            publishDialogForm: {
+              prefillDate: submittedDate || getLocalTodayIso(), projectStatus: submittedProjectStatus, errors,
+            },
           }));
-          return;
-        }
-
-        res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-          appName,
-          releaseService,
-          release,
-          project,
-          releaseAssets,
-          req,
-          publishDialogOpen: true,
-          publishDialogForm: {
-            prefillDate,
-            projectStatus: submittedProjectStatus,
-            errors,
-          },
-        }));
-        return;
       }
       if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        const release = releaseService.findRelease(id);
-        if (!release) {
-          return next(createNotFound());
-        }
-        const project = projectService.findById(release.project_id);
-        const releaseAssets = releaseService.listReleaseAssets(id);
-        res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-          appName,
-          releaseService,
-          release,
-          project,
-          releaseAssets,
-          req,
-          errors: { general: err.message },
-        }));
-        return;
+        return await renderReleaseDetailError(req, res, next, id, { general: err.message });
       }
-      next(err);
+      return next(err);
     }
-  });
+
+    const { release, preparable } = published;
+    if (wantsJson(req)) {
+      return res.json({
+        status: 'success',
+        message: 'Release published.',
+        ...buildReleasePublishModel(release, { status: release.project_status, archived_at: null }),
+        socialPreparation: { available: preparable },
+        values: { publishedDate: release.published_date, projectStatus: '' },
+      });
+    }
+    return res.redirect(`/releases/${id}${preparable ? '?prep=1' : ''}`);
+  }));
+
+  // Release Detail as it is now, with what a submission on it was refused for.
+  async function renderReleaseDetailError(req, res, next, id, errors, shownWith = () => ({ errors })) {
+    const detail = await releaseService.getReleaseDetail(id);
+    if (!detail) return next(createNotFound());
+    return res.status(422).render('releases/detail.njk', await buildReleaseDetailRenderModel({
+      appName, releaseService, detail, req, ...shownWith(detail),
+    }));
+  }
 
   // POST /releases/:id/archive — Archive a release
-  router.post('/:id/archive', (req, res, next) => {
+  router.post('/:id/archive', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     // The Edit Release dialog archives in place (Accept: application/json);
     // any other request keeps the native redirect and error pages below.
     if (wantsJson(req)) {
-      return handleReleaseArchiveJson(res, releaseService, projectService, id);
+      return await handleReleaseArchiveJson(res, releaseService, id);
     }
     if (id === null) {
       return next(createNotFound());
     }
 
     try {
-      releaseService.archiveRelease(id);
-      res.redirect(`/releases/${id}`);
+      await releaseService.archiveRelease(id);
     } catch (err) {
       if (err instanceof ReleaseNotFoundError) {
         return next(createNotFound());
       }
-      if (err instanceof ReleaseValidationError) {
-        const release = releaseService.findRelease(id);
-        if (!release) {
-          return next(createNotFound());
-        }
-        const project = projectService.findById(release.project_id);
-        const releaseAssets = releaseService.listReleaseAssets(id);
-        res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-          appName,
-          releaseService,
-          release,
-          project,
-          releaseAssets,
-          req,
-          errors: err.errors,
-        }));
-        return;
-      }
       if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        const release = releaseService.findRelease(id);
-        if (!release) {
-          return next(createNotFound());
-        }
-        const project = projectService.findById(release.project_id);
-        const releaseAssets = releaseService.listReleaseAssets(id);
-        res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-          appName,
-          releaseService,
-          release,
-          project,
-          releaseAssets,
-          req,
-          errors: { general: err.message },
-        }));
-        return;
+        return await renderReleaseDetailError(req, res, next, id, { general: err.message });
       }
-      next(err);
+      return next(err);
     }
-  });
+    return res.redirect(`/releases/${id}`);
+  }));
 
   // POST /releases/:id/schedule — JSON-only date-only quick schedule / Undo.
   // Fields are forwarded only when present so the service can tell an omitted
   // expected schedule from an intentional null.
-  router.post('/:id/schedule', (req, res, next) => {
+  router.post('/:id/schedule', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return res.status(404).json({ status: 'error', code: 'RELEASE_NOT_FOUND', message: 'Release not found.' });
@@ -952,21 +881,9 @@ export function createReleasesRouter({
       if (Object.hasOwn(body, field)) input[field] = body[field];
     }
 
+    let result;
     try {
-      const result = releaseService.scheduleRelease(id, input);
-      const { plannedDate } = result.schedule;
-      let message = 'Release schedule unchanged.';
-      if (result.changed) message = plannedDate ? `Release scheduled for ${plannedDate}.` : 'Release schedule cleared.';
-      res.json({
-        status: 'success',
-        message,
-        changed: result.changed,
-        release: {
-          id: result.release.id,
-          previousSchedule: result.previousSchedule,
-          schedule: result.schedule,
-        },
-      });
+      result = await releaseService.scheduleRelease(id, input);
     } catch (err) {
       if (err instanceof ReleaseNotFoundError) {
         return res.status(404).json({ status: 'error', code: 'RELEASE_NOT_FOUND', message: 'Release not found.' });
@@ -996,53 +913,52 @@ export function createReleasesRouter({
           errors: { general: err.message },
         });
       }
-      next(err);
+      return next(err);
     }
-  });
+
+    const { plannedDate } = result.schedule;
+    let message = 'Release schedule unchanged.';
+    if (result.changed) message = plannedDate ? `Release scheduled for ${plannedDate}.` : 'Release schedule cleared.';
+    return res.json({
+      status: 'success',
+      message,
+      changed: result.changed,
+      release: {
+        id: result.release.id,
+        previousSchedule: result.previousSchedule,
+        schedule: result.schedule,
+      },
+    });
+  }));
 
   // POST /releases/:id/delete — Permanently delete a release
-  router.post('/:id/delete', (req, res, next) => {
+  router.post('/:id/delete', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     // The Edit Release dialog deletes in place (Accept: application/json);
     // any other request keeps the native redirect and error pages below.
     if (wantsJson(req)) {
-      return handleReleaseDeleteJson(res, releaseService, projectService, id);
+      return await handleReleaseDeleteJson(res, releaseService, id);
     }
     if (id === null) {
       return next(createNotFound());
     }
 
     try {
-      releaseService.deleteRelease(id);
-      res.redirect('/releases');
+      await releaseService.deleteRelease(id);
     } catch (err) {
       if (err instanceof ReleaseNotFoundError) {
         return next(createNotFound());
       }
       if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        const existing = releaseService.findRelease(id);
-        if (!existing) {
-          return next(createNotFound());
-        }
-        const project = projectService.findById(existing.project_id);
-        const releaseAssets = releaseService.listReleaseAssets(id);
-        res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-          appName,
-          releaseService,
-          release: existing,
-          project,
-          releaseAssets,
-          req,
-          errors: { general: err.message },
-        }));
-        return;
+        return await renderReleaseDetailError(req, res, next, id, { general: err.message });
       }
-      next(err);
+      return next(err);
     }
-  });
+    return res.redirect('/releases');
+  }));
 
   // GET /releases/:id/assets — Asset management page (Phase 9-1)
-  router.get('/:id/assets', (req, res, next) => {
+  router.get('/:id/assets', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
@@ -1052,7 +968,7 @@ export function createReleasesRouter({
     try {
       // The page service is the single authority for loading and validating
       // both the release and its parent project.
-      viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
+      viewModel = await releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
     } catch (err) {
       if (err instanceof ReleaseNotFoundError) {
         return next(createNotFound());
@@ -1065,17 +981,16 @@ export function createReleasesRouter({
       ...buildAssetPageRenderModel(id, req, viewModel),
       roles: RELEASE_ASSET_ROLES,
     });
-  });
+  }));
 
   // POST /releases/:id/assets — Save asset selection
-  router.post('/:id/assets', (req, res, next) => {
+  router.post('/:id/assets', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
     }
 
-    const release = releaseService.findRelease(id);
-    if (!release) {
+    if (!await releaseService.findRelease(id)) {
       return next(createNotFound());
     }
 
@@ -1111,9 +1026,7 @@ export function createReleasesRouter({
         membershipOnly ? { assetId } : { assetId, role, sortOrder }
       ));
 
-      releaseService.selectAssets(id, selections, { membershipOnly });
-      // Only a completed Save reaches here, so only it is issued a ticket.
-      res.redirect(buildReleaseAssetsSavedLocation(id, assetsSavedConfirmations.issue(id)));
+      await releaseService.selectAssets(id, selections, { membershipOnly });
     } catch (err) {
       if (err instanceof ReleaseNotFoundError) {
         return next(createNotFound());
@@ -1125,7 +1038,7 @@ export function createReleasesRouter({
         // keeps submitted and persisted membership separate and hydrates
         // off-page submitted IDs with one batched project-scoped lookup.
         const submitted = buildSubmittedReleaseAssets(req);
-        const viewModel = releaseService.getReleaseAssetSaveErrorPage(
+        const viewModel = await releaseService.getReleaseAssetSaveErrorPage(
           id,
           req.query,
           submitted.assets,
@@ -1183,7 +1096,7 @@ export function createReleasesRouter({
         return;
       }
       if (err instanceof ReleasePublishedError) {
-        const viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
+        const viewModel = await releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
         res.status(422).render('releases/assets.njk', {
           appName,
           ...buildAssetPageRenderModel(id, req, viewModel, {
@@ -1194,7 +1107,7 @@ export function createReleasesRouter({
         return;
       }
       if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        const viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
+        const viewModel = await releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
         res.status(422).render('releases/assets.njk', {
           appName,
           ...buildAssetPageRenderModel(id, req, viewModel, {
@@ -1204,14 +1117,16 @@ export function createReleasesRouter({
         });
         return;
       }
-      next(err);
+      return next(err);
     }
-  });
+    // Only a completed Save reaches here, so only it is issued a ticket.
+    return res.redirect(buildReleaseAssetsSavedLocation(id, assetsSavedConfirmations.issue(id)));
+  }));
 
   // POST /releases/:id/assets/:assetId/remove — Remove a single selected asset from a release
   // This is a corrective mutation for missing selected assets.
   // Only selected assets that are currently missing can be removed through this route.
-  router.post('/:id/assets/:assetId/remove', (req, res, next) => {
+  router.post('/:id/assets/:assetId/remove', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
@@ -1222,115 +1137,75 @@ export function createReleasesRouter({
       return next(createNotFound());
     }
 
-    const release = releaseService.findRelease(id);
-    if (!release) {
+    if (!await releaseService.findRelease(id)) {
       return next(createNotFound());
     }
 
     try {
-      releaseService.removeAssetFromRelease(id, assetId);
-      res.redirect(`/releases/${id}`);
+      await releaseService.removeAssetFromRelease(id, assetId);
     } catch (err) {
       if (err instanceof ReleaseNotFoundError || err instanceof AssetNotFoundError) {
         return next(createNotFound());
       }
-      if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        const project = projectService.findById(release.project_id);
-        const releaseAssets = releaseService.listReleaseAssets(id);
-        res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-          appName,
-          releaseService,
-          release,
-          project,
-          releaseAssets,
-          req,
-          errors: { general: err.message },
-        }));
-        return;
+      if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError
+        || err instanceof ReleasePublishedError || err instanceof ReleaseValidationError) {
+        return await renderReleaseDetailError(req, res, next, id, err.errors || { general: err.message });
       }
-      if (err instanceof ReleasePublishedError || err instanceof ReleaseValidationError) {
-        const project = projectService.findById(release.project_id);
-        const releaseAssets = releaseService.listReleaseAssets(id);
-        res.status(422).render('releases/detail.njk', buildReleaseDetailRenderModel({
-          appName,
-          releaseService,
-          release,
-          project,
-          releaseAssets,
-          req,
-          errors: err.errors || { general: err.message },
-        }));
-        return;
-      }
-      next(err);
+      return next(err);
     }
-  });
+    return res.redirect(`/releases/${id}`);
+  }));
 
-  // ─── Phase 9-2: Explicit Release Asset Curation Mutations ─────────────
-  //
-  // Every POST describes one deliberate mutation and must not affect
-  // selections hidden by filtering or pagination. All routes use
-  // POST/redirect/GET after successful mutations.
-  //
-  // Routes do NOT import repositories — all lifecycle and ownership
-  // decisions are in the service layer.
+  // One change of the assets from the Manage Assets page: back to the page it
+  // was made on, or that page with why it was refused.
+  async function changeReleaseAssets(req, res, next, id, change) {
+    try {
+      await change();
+    } catch (err) {
+      if (err instanceof ReleaseNotFoundError || err instanceof AssetNotFoundError) {
+        return next(createNotFound());
+      }
+      if (err instanceof ReleaseValidationError || err instanceof ReleasePublishedError
+        || err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
+        return await renderAssetPageWithError(req, res, id, err.errors || { general: err.message }, { releaseService, appName });
+      }
+      return next(err);
+    }
+    let location = `/releases/${id}/assets`;
+    try {
+      const viewModel = await releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
+      location = buildAssetRedirectUrl(id, viewModel, req.query);
+    } catch {
+      // The change is made whether or not the page it was made on can be shown.
+    }
+    return res.redirect(location);
+  }
 
-  // POST /releases/:id/assets/add — Add one candidate asset
-  router.post('/:id/assets/add', (req, res, next) => {
+  router.post('/:id/assets/add', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) return next(createNotFound());
 
     const assetId = parseStrictInt(req.body.assetId);
     if (assetId === null) {
-      return renderAssetPageWithError(req, res, id, { general: 'Invalid asset ID.' }, { releaseService, appName });
+      return await renderAssetPageWithError(req, res, id, { general: 'Invalid asset ID.' }, { releaseService, appName });
     }
 
-    try {
-      releaseService.addCandidateAsset(id, assetId);
-      const viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
-      res.redirect(buildAssetRedirectUrl(id, viewModel, req.query));
-    } catch (err) {
-      if (err instanceof ReleaseNotFoundError || err instanceof AssetNotFoundError) {
-        return next(createNotFound());
-      }
-      if (err instanceof ReleaseValidationError || err instanceof ReleasePublishedError) {
-        return renderAssetPageWithError(req, res, id, err.errors || { general: err.message }, { releaseService, appName });
-      }
-      if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        return renderAssetPageWithError(req, res, id, { general: err.message }, { releaseService, appName });
-      }
-      next(err);
-    }
-  });
+    return await changeReleaseAssets(req, res, next, id, () => releaseService.addCandidateAsset(id, assetId));
+  }));
 
   // POST /releases/:id/assets/:assetId/remove-selected — Remove one selected mutable asset
-  router.post('/:id/assets/:assetId/remove-selected', (req, res, next) => {
+  router.post('/:id/assets/:assetId/remove-selected', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) return next(createNotFound());
 
     const assetId = parseId(req.params.assetId);
     if (assetId === null) return next(createNotFound());
 
-    try {
-      releaseService.removeSelectedAsset(id, assetId);
-      const viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
-      res.redirect(buildAssetRedirectUrl(id, viewModel, req.query));
-    } catch (err) {
-      if (err instanceof ReleaseNotFoundError || err instanceof AssetNotFoundError) {
-        return next(createNotFound());
-      }
-      if (err instanceof ReleaseValidationError || err instanceof ReleasePublishedError) {
-        return renderAssetPageWithError(req, res, id, err.errors || { general: err.message }, { releaseService, appName });
-      }
-      if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        return renderAssetPageWithError(req, res, id, { general: err.message }, { releaseService, appName });
-      }
-      next(err);
-    }
-  });
+    return await changeReleaseAssets(req, res, next, id, () => releaseService.removeSelectedAsset(id, assetId));
+  }));
 
   // POST /releases/:id/assets/:assetId/role — Change one selected asset's role
-  router.post('/:id/assets/:assetId/role', (req, res, next) => {
+  router.post('/:id/assets/:assetId/role', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) return next(createNotFound());
 
@@ -1339,75 +1214,30 @@ export function createReleasesRouter({
 
     const role = typeof req.body.role === 'string' ? req.body.role.trim().toLowerCase() : '';
 
-    try {
-      releaseService.updateAssetRole(id, assetId, role);
-      const viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
-      res.redirect(buildAssetRedirectUrl(id, viewModel, req.query));
-    } catch (err) {
-      if (err instanceof ReleaseNotFoundError || err instanceof AssetNotFoundError) {
-        return next(createNotFound());
-      }
-      if (err instanceof ReleaseValidationError || err instanceof ReleasePublishedError) {
-        return renderAssetPageWithError(req, res, id, err.errors || { general: err.message }, { releaseService, appName });
-      }
-      if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        return renderAssetPageWithError(req, res, id, { general: err.message }, { releaseService, appName });
-      }
-      next(err);
-    }
-  });
+    return await changeReleaseAssets(req, res, next, id, () => releaseService.updateAssetRole(id, assetId, role));
+  }));
 
   // POST /releases/:id/assets/:assetId/move-up — Move one selected asset up
-  router.post('/:id/assets/:assetId/move-up', (req, res, next) => {
+  router.post('/:id/assets/:assetId/move-up', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) return next(createNotFound());
 
     const assetId = parseId(req.params.assetId);
     if (assetId === null) return next(createNotFound());
 
-    try {
-      releaseService.moveAssetUp(id, assetId);
-      const viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
-      res.redirect(buildAssetRedirectUrl(id, viewModel, req.query));
-    } catch (err) {
-      if (err instanceof ReleaseNotFoundError || err instanceof AssetNotFoundError) {
-        return next(createNotFound());
-      }
-      if (err instanceof ReleaseValidationError || err instanceof ReleasePublishedError) {
-        return renderAssetPageWithError(req, res, id, err.errors || { general: err.message }, { releaseService, appName });
-      }
-      if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        return renderAssetPageWithError(req, res, id, { general: err.message }, { releaseService, appName });
-      }
-      next(err);
-    }
-  });
+    return await changeReleaseAssets(req, res, next, id, () => releaseService.moveAssetUp(id, assetId));
+  }));
 
   // POST /releases/:id/assets/:assetId/move-down — Move one selected asset down
-  router.post('/:id/assets/:assetId/move-down', (req, res, next) => {
+  router.post('/:id/assets/:assetId/move-down', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) return next(createNotFound());
 
     const assetId = parseId(req.params.assetId);
     if (assetId === null) return next(createNotFound());
 
-    try {
-      releaseService.moveAssetDown(id, assetId);
-      const viewModel = releaseService.getReleaseAssetManagementPage(id, req.query, res.locals.clockFormat);
-      res.redirect(buildAssetRedirectUrl(id, viewModel, req.query));
-    } catch (err) {
-      if (err instanceof ReleaseNotFoundError || err instanceof AssetNotFoundError) {
-        return next(createNotFound());
-      }
-      if (err instanceof ReleaseValidationError || err instanceof ReleasePublishedError) {
-        return renderAssetPageWithError(req, res, id, err.errors || { general: err.message }, { releaseService, appName });
-      }
-      if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
-        return renderAssetPageWithError(req, res, id, { general: err.message }, { releaseService, appName });
-      }
-      next(err);
-    }
-  });
+    return await changeReleaseAssets(req, res, next, id, () => releaseService.moveAssetDown(id, assetId));
+  }));
 
   return router;
 }
@@ -1436,7 +1266,7 @@ function releaseListQueryFromSearchParams(searchParams) {
  * @param {import('express').NextFunction} next
  * @param {object} deps - { appName, projectService, workflowQueryService }
  */
-function handleReleaseList(
+async function handleReleaseList(
   req,
   res,
   next,
@@ -1460,21 +1290,21 @@ function handleReleaseList(
     const pageDefaultsService = getReleasePageDefaultsService(req, RELEASES_PAGE_DEFAULTS);
     const rawQuery = listQuery && typeof listQuery === 'object' ? listQuery : {};
     const normalizedRawQuery = omitLegacyStatusField(rawQuery);
-    const assetScope = resolveReleaseListAssetScope(req, normalizedRawQuery, projectService);
+    const assetScope = await resolveReleaseListAssetScope(normalizedRawQuery, workflowQueryService);
     const presentation = resolveReleasePresentation(normalizedRawQuery, pageDefaultsService, RELEASES_PAGE_DEFAULTS);
     const effectiveQuery = {
       ...normalizedRawQuery,
       sort: presentation.sort,
       order: presentation.order,
     };
-    const normalizedFilters = workflowQueryService.normalizeListFilters(effectiveQuery);
-    const projectOptions = workflowQueryService.getProjectsPageFilterOptions(normalizedFilters.projectIds);
+    const normalizedFilters = await workflowQueryService.normalizeListFilters(effectiveQuery);
+    const projectOptions = await workflowQueryService.getProjectsPageFilterOptions(normalizedFilters.projectIds);
     const basePath = req.baseUrl;
     const pageUrlRequest = pagePath === req.path ? req : { baseUrl: req.baseUrl, path: pagePath };
 
     // Release lists always use the list presentation; legacy view query values
     // are intentionally ignored so existing board URLs remain safe.
-    const { releases, total, page, pageSize, pageCount, today, hasAnyReleases } = workflowQueryService.getReleaseList(
+    const { releases, total, page, pageSize, pageCount, today, hasAnyReleases } = await workflowQueryService.getReleaseList(
       effectiveQuery,
       { normalizedFilters },
     );
@@ -1526,7 +1356,7 @@ function handleReleaseList(
       projectOptions,
       projectFilterOptions: projectFilter.options,
       projectFilterSelectedValues: projectFilter.selectedValues,
-      projectTypeOptions: buildReleasesProjectTypeOptions(req, normalizedFilters.projectTypes),
+      projectTypeOptions: await buildReleasesProjectTypeOptions(req, normalizedFilters.projectTypes),
       selectedProjectId: normalizedFilters.projectId,
       assetScope,
       releasesDefaultsAuthority,
@@ -1539,7 +1369,7 @@ function handleReleaseList(
       releaseCreateDialogOpen: Boolean(releaseCreateDialogOpen),
       releaseSignatureConfiguration: getReleaseSignatureConfiguration(req),
       platformChoices: getReleasePlatformChoices(req),
-      releaseCreateForm: releaseCreateForm || buildCreateReleaseFormModel({
+      releaseCreateForm: releaseCreateForm || await buildCreateReleaseFormModel({
         appName,
         projectService,
       }),
@@ -1589,7 +1419,7 @@ function releasesDefaultsOperationAcknowledgement(kind, mutation, { result, gene
       id: mutation.operationId,
       kind,
       result,
-      committed: result === 'committed',
+      committed: committedOf(result),
       expectedGeneration: mutation.expectedGeneration,
       generation,
     },
@@ -1618,7 +1448,7 @@ function readReleasesReturnQuery(req) {
  * Schedule, Include archived and the URL page size. Sort/Order are left to
  * resolve from the (now deleted) defaults, page 1.
  */
-function buildReleasesTemporaryContextUrl(rawQuery, workflowQueryService) {
+async function buildReleasesTemporaryContextUrl(rawQuery, workflowQueryService) {
   const source = rawQuery && typeof rawQuery === 'object' ? rawQuery : {};
   const temporary = {};
   for (const key of ['search', ...RELEASES_TEMPORARY_REPEATED_KEYS, 'schedule', 'includeArchived', 'pageSize']) {
@@ -1628,7 +1458,7 @@ function buildReleasesTemporaryContextUrl(rawQuery, workflowQueryService) {
   if (Object.hasOwn(source, 'asset')) {
     query.asset = Array.isArray(source.asset) ? source.asset.map(String) : String(source.asset ?? '');
   }
-  Object.assign(query, buildReleaseManagementUrlQuery(workflowQueryService.normalizeListFilters(temporary), null, 1));
+  Object.assign(query, buildReleaseManagementUrlQuery(await workflowQueryService.normalizeListFilters(temporary), null, 1));
   const search = toRepeatedSearchParams(query).toString();
   return search ? `/releases?${search}` : '/releases';
 }
@@ -1712,10 +1542,9 @@ function buildReleasesProjectFilterModel(projectOptions, selectedProjectIds) {
 }
 
 // The Project Types multi-select options: the stable catalogue values (never
-// display labels) from projectOptionCatalogueService.getProjectTypeCatalogue().
-function buildReleasesProjectTypeOptions(req, selectedProjectTypes) {
-  const service = req.app?.locals?.projectOptionCatalogueService;
-  const catalogue = typeof service?.getProjectTypeCatalogue === 'function' ? service.getProjectTypeCatalogue() : [];
+// display labels).
+async function buildReleasesProjectTypeOptions(req, selectedProjectTypes) {
+  const { projectType: catalogue } = await req.app.locals.projectOptionCatalogueService.getCatalogues();
   const selected = new Set(selectedProjectTypes ?? []);
   return catalogue
     .filter((entry) => typeof entry?.value === 'string' && entry.value !== '' && entry.value !== 'all')
@@ -1750,14 +1579,6 @@ function getReleasePageDefaultsService(req, pageDefaultsKey) {
   return service;
 }
 
-function getReleaseListAssetRepository(req) {
-  const repository = req.app?.locals?.assetScanner?.repository;
-  if (!repository) {
-    throw new Error('Releases asset scope requires app.locals.assetScanner.repository.');
-  }
-  return repository;
-}
-
 function createBadRequest(message) {
   const err = new Error(message);
   err.status = 400;
@@ -1767,7 +1588,7 @@ function createBadRequest(message) {
 // A supplied asset scope is never dropped or broadened: a malformed, empty,
 // unsafe or repeated value is a client error and a vanished asset is 404, so
 // the list cannot silently fall back to every release.
-function resolveReleaseListAssetScope(req, rawQuery, projectService = null) {
+async function resolveReleaseListAssetScope(rawQuery, workflowQueryService) {
   if (!rawQuery || !Object.hasOwn(rawQuery, 'asset')) return null;
   const raw = rawQuery.asset;
   if (typeof raw !== 'string' || !/^[1-9]\d*$/.test(raw)) {
@@ -1776,14 +1597,13 @@ function resolveReleaseListAssetScope(req, rawQuery, projectService = null) {
   const assetId = Number(raw);
   if (!Number.isSafeInteger(assetId)) throw createBadRequest('Invalid asset filter.');
 
-  const asset = getReleaseListAssetRepository(req).findById(assetId);
+  const asset = await workflowQueryService.findAsset(assetId);
   if (!asset) throw createNotFound();
-  const project = projectService ? projectService.findById(asset.project_id) : null;
   return {
     id: asset.id,
     filename: asset.filename,
     projectId: asset.project_id,
-    projectTitle: project?.title || null,
+    projectTitle: asset.project_title || null,
   };
 }
 
@@ -1939,11 +1759,9 @@ const KEEP_CURRENT_PROJECT_STATUS_OPTION = Object.freeze({ value: '', label: 'Ke
  * plus the optional target selector sourced from the live editable Project
  * status catalogue, the same one the Project edit form uses.
  */
-function buildPublishProjectStatusModel(req, project, submittedStatus) {
-  const statusCatalogue = presentProjectOptionCatalogue(
-    getReleasePageDefaultsService(req, 'new_project').getOptionCatalogue('new_project', 'status'),
-    'status',
-  );
+async function buildPublishProjectStatusModel(req, project, submittedStatus) {
+  const { status } = await req.app.locals.projectOptionCatalogueService.getCatalogues();
+  const statusCatalogue = presentProjectOptionCatalogue(status, 'status');
   const options = [
     KEEP_CURRENT_PROJECT_STATUS_OPTION,
     ...statusCatalogue
@@ -2045,22 +1863,20 @@ function consumeReleaseAssetsSavedConfirmation(req, res, releaseId, confirmation
   return confirmations.consume(req.query[RELEASE_ASSETS_SAVED_PARAM], releaseId);
 }
 
-function buildReleaseDetailRenderModel({
+async function buildReleaseDetailRenderModel({
   appName,
   releaseService,
-  release,
-  project,
-  releaseAssets,
+  detail,
   req,
   errors = {},
   publishDialogOpen = false,
   publishDialogForm = null,
 }) {
-  const selectedAssets = Array.isArray(releaseAssets) ? releaseAssets : [];
+  const { release, project, platforms, assets: selectedAssets, action } = detail;
   const projectArchived = isProjectArchived(project);
   const editAvailable = !release.archived_at && !projectArchived;
   const publishAvailable = editAvailable && release.published_date == null;
-  const savedPlatforms = listSelectedReleasePlatforms(req, release.id);
+  const savedPlatforms = selectedPlatformsOf(detail);
   // The Edit Release dialog always renders closed: the shared async
   // controller loads the JSON edit model on open. The ?edit=1 deep link only
   // marks the dialog so that controller opens this release on load.
@@ -2083,19 +1899,16 @@ function buildReleaseDetailRenderModel({
     projectStatus: '',
   };
   const socialPreparation = buildReleaseSocialPrepPresentation(
-    req.app.locals.socialPrepRepository.listPlatformsByReleaseId(release.id),
+    platforms,
     req.app.locals.socialPrepSettingsService.getSettings(),
     { allowActions: editAvailable && release.published_date != null },
   );
-  const companionAction = editAvailable && release.published_date != null
-    ? req.app.locals.socialPrepService.getCompanionAction(release.id)
-    : null;
-  if (companionAction) {
+  if (editAvailable && release.published_date != null && action) {
     socialPreparation.companionAction = {
-      ...companionAction,
-      label: companionAction.mode === 'reissue'
+      ...action,
+      label: action.mode === 'reissue'
         ? 'Retry opening companion'
-        : companionAction.mode === 'reprepare'
+        : action.mode === 'reprepare'
           ? 'Reopen publishing companion'
           : 'Open publishing companion',
       autoLaunch: req?.query?.prep === '1',
@@ -2109,7 +1922,7 @@ function buildReleaseDetailRenderModel({
     projectArchived,
     releaseAssets: selectedAssets,
     assetCount: selectedAssets.length,
-    assetPresentation: releaseService.getReleaseAssetPresentation(release.id, selectedAssets, req.res.locals.clockFormat),
+    assetPresentation: releaseService.presentReleaseAssets(detail, req.res.locals.clockFormat),
     view: resolveReleaseAssetView(req?.query),
     pageUrl: buildReleaseDetailPageUrl(release.id, req?.query),
     errors,
@@ -2120,7 +1933,7 @@ function buildReleaseDetailRenderModel({
     publishDialogOpen: publishAvailable && !editDeepLink && (publishDialogOpen || req?.query?.publish === '1'),
     publishDialogForm: resolvedPublishDialogForm,
     publishProjectStatus: publishAvailable
-      ? buildPublishProjectStatusModel(req, project, resolvedPublishDialogForm.projectStatus)
+      ? await buildPublishProjectStatusModel(req, project, resolvedPublishDialogForm.projectStatus)
       : null,
     socialPrepPublish: publishAvailable ? buildSocialPrepPublishModel(req, release, selectedAssets, savedPlatforms) : null,
     socialPreparation,
@@ -2218,9 +2031,9 @@ function buildAssetPageRenderModel(
  * @param {object} errors
  * @param {object} deps - { releaseService, appName }
  */
-function renderAssetPageWithError(req, res, releaseId, errors, deps = {}) {
+async function renderAssetPageWithError(req, res, releaseId, errors, deps = {}) {
   const { releaseService, appName } = deps;
-  const viewModel = releaseService.getReleaseAssetManagementPage(releaseId, req.query, res.locals.clockFormat);
+  const viewModel = await releaseService.getReleaseAssetManagementPage(releaseId, req.query, res.locals.clockFormat);
   res.status(422).render('releases/assets.njk', {
     appName,
     ...buildAssetPageRenderModel(releaseId, req, viewModel, { errors }),
@@ -2309,18 +2122,16 @@ function wantsJson(req) {
   return req.accepts(['html', 'json']) === 'json';
 }
 
-function listSelectedReleasePlatforms(req, releaseId) {
-  return req.app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)
-    .filter((row) => row.is_selected === 1).map((row) => row.platform);
-}
+const selectedPlatformsOf = ({ platforms }) => platforms.filter((row) => row.is_selected === 1).map((row) => row.platform).sort();
 
 /**
  * Authoritative state for populating an Edit Release dialog. Saved platforms
  * that are no longer configured stay selectable (and are reported separately)
  * so editing other fields never silently drops them.
  */
-function buildReleaseEditModel(req, release, project) {
-  const selectedPlatforms = listSelectedReleasePlatforms(req, release.id);
+function buildReleaseEditModel(req, saved) {
+  const { release, project } = saved;
+  const selectedPlatforms = selectedPlatformsOf(saved);
   const configuredPlatforms = new Set(req.app.locals.socialPrepSettingsService.getPlatforms());
   const values = releaseToFormValues(release);
   const published = release.published_date != null;
@@ -2361,7 +2172,7 @@ const RELEASE_EDIT_TEXT_FIELDS = Object.freeze([
 
 // Echo only the editable fields the request actually carried: omitted fields
 // keep their stored values on update, so reporting them as blank would mislead.
-function submittedReleaseEditValues(req, releaseId) {
+async function submittedReleaseEditValues(req, releaseId, releaseService) {
   const body = req.body !== null && typeof req.body === 'object' ? req.body : {};
   const values = {};
   for (const field of RELEASE_EDIT_TEXT_FIELDS) {
@@ -2369,7 +2180,7 @@ function submittedReleaseEditValues(req, releaseId) {
   }
   values.selectedPlatforms = Object.hasOwn(body, 'selectedPlatformsPresent')
     ? readSubmittedSocialPlatforms(body.selectedPlatforms).filter((platform) => typeof platform === 'string')
-    : listSelectedReleasePlatforms(req, releaseId);
+    : selectedPlatformsOf(await releaseService.getRelease(releaseId) ?? { platforms: [] });
   return values;
 }
 
@@ -2408,14 +2219,12 @@ function presentArchivedRelease(release) {
  * - 409 PROJECT_ARCHIVED, outcome 'refused': the parent project is archived,
  *   so the release is read-only; nothing changed.
  * - 404 RELEASE_NOT_FOUND, outcome 'refused': no such release.
- * - 500 RELEASE_ARCHIVE_FAILED, outcome 'failed': the service failed and the
- *   record, read again in the same synchronous request, is still active, so
- *   nothing was archived.
- * - 500 RELEASE_ARCHIVE_UNKNOWN, outcome 'unknown': the service failed and
- *   the record could not be shown to be unchanged.
+ * - 500 RELEASE_ARCHIVE_FAILED, outcome 'failed': Core changed nothing.
+ * - 500 RELEASE_ARCHIVE_UNKNOWN, outcome 'unknown': whether it was archived
+ *   could not be established.
  * Messages never carry backend detail.
  */
-function handleReleaseArchiveJson(res, releaseService, projectService, id) {
+async function handleReleaseArchiveJson(res, releaseService, id) {
   res.set('Cache-Control', 'no-store');
   res.vary('Accept');
   const refuse = (status, code, message, extra = {}) => sendReleaseEditJsonError(res, status, code, message, {
@@ -2423,17 +2232,16 @@ function handleReleaseArchiveJson(res, releaseService, projectService, id) {
   });
   if (id === null) return refuse(404, 'RELEASE_NOT_FOUND', 'Release not found.');
 
-  let existing;
-  let project;
+  let found;
   try {
-    existing = releaseService.findRelease(id);
-    project = existing ? projectService.findById(existing.project_id) : null;
+    found = await releaseService.getRelease(id);
   } catch {
     // Nothing has been attempted yet.
     return sendReleaseEditJsonError(res, 500, 'RELEASE_ARCHIVE_FAILED',
       'Release archive failed. Nothing was archived. Please try again.', { outcome: 'failed' });
   }
-  if (!existing) return refuse(404, 'RELEASE_NOT_FOUND', 'Release not found.');
+  if (!found) return refuse(404, 'RELEASE_NOT_FOUND', 'Release not found.');
+  const { release: existing, project } = found;
   if (existing.archived_at) {
     return refuse(409, 'RELEASE_ALREADY_ARCHIVED', 'This release was already archived. Nothing was changed.', {
       releaseId: existing.id,
@@ -2449,26 +2257,11 @@ function handleReleaseArchiveJson(res, releaseService, projectService, id) {
       });
   }
 
+  let archived;
   try {
-    const archived = releaseService.archiveRelease(id);
-    if (!archived?.archived_at) throw new Error('Archive returned no archived record.');
-    return res.json({
-      status: 'success',
-      outcome: 'archived',
-      message: `Release “${archived.title}” archived.`,
-      releaseId: archived.id,
-      projectId: archived.project_id,
-      release: presentArchivedRelease(archived),
-      urls: {
-        release: `/releases/${archived.id}`,
-        releases: '/releases',
-        project: `/projects/${archived.project_id}`,
-      },
-      refreshRequired: true,
-    });
+    archived = await releaseService.archiveRelease(id);
   } catch (err) {
-    // The service re-reads the release itself, so its own refusals still say
-    // exactly what held.
+    // Decided against what is stored now, a refusal says exactly what held.
     if (err instanceof ReleaseNotFoundError) return refuse(404, 'RELEASE_NOT_FOUND', 'Release not found.');
     if (err instanceof ReleaseParentArchivedError) {
       return refuse(409, 'PROJECT_ARCHIVED',
@@ -2476,31 +2269,46 @@ function handleReleaseArchiveJson(res, releaseService, projectService, id) {
           releaseId: id, projectId: existing.project_id,
         });
     }
-    // The service and its database are synchronous, so no other request ran
-    // between its failure and this read: a still-active record proves that
-    // nothing was archived. Anything else is not proof either way.
-    let current = null;
-    try { current = releaseService.findRelease(id); } catch { current = null; }
-    if (err instanceof ReleaseArchivedError && current?.archived_at) {
+    if (err instanceof ReleaseArchivedError) {
+      const current = await releaseService.findRelease(id).catch(() => null);
       return refuse(409, 'RELEASE_ALREADY_ARCHIVED', 'This release was already archived. Nothing was changed.', {
-        releaseId: current.id, projectId: current.project_id, release: presentArchivedRelease(current),
+        releaseId: id, projectId: existing.project_id, release: { ...presentArchivedRelease(current ?? existing), archived: true },
       });
     }
-    if (current && !current.archived_at) {
+    if (changedNothing(err)) {
       return sendReleaseEditJsonError(res, 500, 'RELEASE_ARCHIVE_FAILED',
-        'Release archive failed. Nothing was archived. Please try again.', { outcome: 'failed', releaseId: current.id });
+        'Release archive failed. Nothing was archived. Please try again.', { outcome: 'failed', releaseId: id });
     }
     return sendReleaseEditJsonError(res, 500, 'RELEASE_ARCHIVE_UNKNOWN',
       'Could not confirm whether the release was archived.', { outcome: 'unknown', releaseId: id });
   }
+  return res.json({
+    status: 'success',
+    outcome: 'archived',
+    message: `Release “${archived.title}” archived.`,
+    releaseId: archived.id,
+    projectId: archived.project_id,
+    release: presentArchivedRelease(archived),
+    urls: {
+      release: `/releases/${archived.id}`,
+      releases: '/releases',
+      project: `/projects/${archived.project_id}`,
+    },
+    refreshRequired: true,
+  });
 }
+
+// Whether a change that threw is known to have written nothing. Of an error
+// that does not say so, nothing is known.
+const changedNothing = (err) => refusesAuthority(err)
+  || (err instanceof CatalogueChangeError && err.disposition === 'not_performed');
 
 // Where the native Delete redirects, and the only destination the enhanced
 // Delete reports.
 const RELEASE_DELETE_DESTINATION = '/releases';
 
 /**
- * WP11B-2: the enhanced Release Delete (Edit Release dialog). The service,
+ * The enhanced Release Delete (Edit Release dialog). The service,
  * its rules (an existing release, not archived, in a project that is not
  * archived; a published release may be deleted) and its activity log are
  * unchanged. Delete is database-only: the release row goes, and the
@@ -2514,14 +2322,12 @@ const RELEASE_DELETE_DESTINATION = '/releases';
  *   deleted; nothing changed.
  * - 409 PROJECT_ARCHIVED, outcome 'refused': the parent project is archived,
  *   so the release is read-only; nothing changed.
- * - 500 RELEASE_DELETE_FAILED, outcome 'failed': the service failed and the
- *   release, read again in the same synchronous request, still exists, so
- *   nothing was deleted (the delete is a single statement).
- * - 500 RELEASE_DELETE_UNKNOWN, outcome 'unknown': the service failed and the
- *   release could not be shown to still exist.
+ * - 500 RELEASE_DELETE_FAILED, outcome 'failed': Core deleted nothing.
+ * - 500 RELEASE_DELETE_UNKNOWN, outcome 'unknown': whether it was deleted
+ *   could not be established.
  * Messages never carry backend detail.
  */
-function handleReleaseDeleteJson(res, releaseService, projectService, id) {
+async function handleReleaseDeleteJson(res, releaseService, id) {
   res.set('Cache-Control', 'no-store');
   res.vary('Accept');
   const refuse = (status, code, message, extra = {}) => sendReleaseEditJsonError(res, status, code, message, {
@@ -2538,62 +2344,45 @@ function handleReleaseDeleteJson(res, releaseService, projectService, id) {
     });
   if (id === null) return notFound();
 
-  let existing;
-  let project;
+  let found;
   try {
-    existing = releaseService.findRelease(id);
-    project = existing ? projectService.findById(existing.project_id) : null;
+    found = await releaseService.getRelease(id);
   } catch {
     // Nothing has been attempted yet.
     return sendReleaseEditJsonError(res, 500, 'RELEASE_DELETE_FAILED',
       'Release delete failed. Nothing was deleted. Please try again.', { outcome: 'failed' });
   }
-  if (!existing) return notFound();
+  if (!found) return notFound();
+  const { release: existing, project } = found;
   // The service checks the project first; so does this answer.
   if (isProjectArchived(project)) return archivedProject(existing);
   if (existing.archived_at) return archivedRelease(existing);
 
   let deleted;
   try {
-    deleted = releaseService.deleteRelease(id);
+    deleted = await releaseService.deleteRelease(id);
   } catch (err) {
-    // The service re-reads the release itself, so its own refusals still say
-    // exactly what held.
+    // Decided against what is stored now, a refusal says exactly what held.
     if (err instanceof ReleaseNotFoundError) return notFound();
     if (err instanceof ReleaseParentArchivedError) return archivedProject(existing);
     if (err instanceof ReleaseArchivedError) return archivedRelease(existing);
-    // The service and its database are synchronous, so no other request ran
-    // between its failure and this read: a release that still exists proves
-    // nothing was deleted. Anything else is not proof either way.
-    let current = null;
-    try { current = releaseService.findRelease(id); } catch { current = null; }
-    if (current) {
+    if (changedNothing(err)) {
       return sendReleaseEditJsonError(res, 500, 'RELEASE_DELETE_FAILED',
-        'Release delete failed. Nothing was deleted. Please try again.', { outcome: 'failed', releaseId: current.id });
+        'Release delete failed. Nothing was deleted. Please try again.', { outcome: 'failed', releaseId: id });
     }
     return sendReleaseEditJsonError(res, 500, 'RELEASE_DELETE_UNKNOWN',
       'Could not confirm whether the release was deleted.', { outcome: 'unknown', releaseId: id });
   }
-  // No row removed: this request deleted nothing. Said as a refusal only when
-  // the release is shown to be gone (it went before the statement ran).
-  if (!deleted) {
-    let current = null;
-    let readable = true;
-    try { current = releaseService.findRelease(id); } catch { readable = false; }
-    if (readable && !current) return notFound();
-    return sendReleaseEditJsonError(res, 500, 'RELEASE_DELETE_FAILED',
-      'Release delete failed. Nothing was deleted. Please try again.', { outcome: 'failed', releaseId: id });
-  }
   return res.json({
     status: 'success',
     outcome: 'deleted',
-    message: `Release “${existing.title}” deleted.`,
-    releaseId: existing.id,
-    projectId: existing.project_id,
+    message: `Release “${deleted.title}” deleted.`,
+    releaseId: deleted.id,
+    projectId: deleted.project_id,
     release: {
-      id: existing.id,
-      projectId: existing.project_id,
-      title: existing.title,
+      id: deleted.id,
+      projectId: deleted.project_id,
+      title: deleted.title,
       deleted: true,
     },
     redirect: RELEASE_DELETE_DESTINATION,
@@ -2609,14 +2398,14 @@ function createReleaseEditNotAcceptable() {
   return err;
 }
 
-function sendReleaseUpdateJsonError(req, res, releaseId, err) {
+async function sendReleaseUpdateJsonError(req, res, releaseId, err, releaseService) {
   if (err instanceof ReleaseNotFoundError) return sendReleaseNotFoundJson(res);
   if (err instanceof ReleaseValidationError) {
     const errors = err.errors || { general: err.message };
     return sendReleaseEditJsonError(res, 422, 'VALIDATION_FAILED',
       errors.general || 'Fix the highlighted fields and try again.', {
         errors,
-        values: submittedReleaseEditValues(req, releaseId),
+        values: await submittedReleaseEditValues(req, releaseId, releaseService),
       });
   }
   if (err instanceof ReleaseArchivedError || err instanceof ReleaseParentArchivedError) {
@@ -2631,35 +2420,13 @@ function sendReleaseUpdateJsonError(req, res, releaseId, err) {
       'Not saved. The saved Release link changed after this form was loaded.',
       { currentReleaseLink: err.currentReleaseLink });
   }
-  return sendReleaseEditJsonError(res, 500, 'SERVER_ERROR', 'Release update failed. Please try again.');
+  return sendReleaseChangeFailureJson(res, err, 'Release update failed. Please try again.');
 }
 
-function initializeSocialPreparationAfterPublication(req, releaseId) {
-  let selectedPlatforms = [];
-  try {
-    selectedPlatforms = listSelectedReleasePlatforms(req, releaseId);
-    const socialPrepSettingsService = req.app?.locals?.socialPrepSettingsService;
-    const socialPrepService = req.app?.locals?.socialPrepService;
-    if (selectedPlatforms.length > 0 && socialPrepSettingsService?.isEnabled?.()
-      && typeof socialPrepService?.initializePlatformState === 'function') {
-      const initialized = socialPrepService.initializePlatformState(releaseId, selectedPlatforms);
-      return Array.isArray(initialized) && initialized.length > 0;
-    }
-  } catch (socialPrepError) {
-    try {
-      req.app?.locals?.applicationLogger?.error?.({
-        kind: 'diagnostic',
-        subsystem: 'social-preparation',
-        event: 'social_preparation.platform_initialization_failed',
-        message: 'Social Preparation platform state could not be initialized after publication.',
-        context: { releaseId, selectedPlatformCount: selectedPlatforms.length },
-        error: socialPrepError,
-      });
-    } catch {
-      // Social Preparation logging must not change the completed publication outcome.
-    }
-  }
-  return false;
+// A change without an answer: `message`, except where Core could not establish
+// what it did, which is never told as failed.
+function sendReleaseChangeFailureJson(res, err, message) {
+  return sendReleaseEditJsonError(res, 500, 'SERVER_ERROR', describeChangeFailure(err, message).message);
 }
 
 /**
@@ -2685,17 +2452,10 @@ function buildReleasePublishModel(release, project) {
 
 // The publication state, plus the rendered closed dialog when the release can
 // be published, so a page without the dialog can host the same Review & Publish.
-function sendReleasePublishModelJson(req, res, next, { appName, releaseService, release, project }) {
-  const model = buildReleasePublishModel(release, project);
+async function sendReleasePublishModelJson(req, res, next, { appName, releaseService, detail }) {
+  const model = buildReleasePublishModel(detail.release, detail.project);
   if (!model.eligibility.publishable) return res.json({ status: 'success', ...model, dialogHtml: null });
-  const renderModel = buildReleaseDetailRenderModel({
-    appName,
-    releaseService,
-    release,
-    project,
-    releaseAssets: releaseService.listReleaseAssets(release.id),
-    req,
-  });
+  const renderModel = await buildReleaseDetailRenderModel({ appName, releaseService, detail, req });
   return res.render('releases/publish-dialog-fragment.njk', renderModel, (err, dialogHtml) => {
     if (err) return next(err);
     return res.json({ status: 'success', ...model, dialogHtml });
@@ -2710,12 +2470,12 @@ function submittedReleasePublishValues(req) {
   };
 }
 
-function sendReleasePublishJsonError(req, res, releaseId, err, { releaseService, projectService }) {
+async function sendReleasePublishJsonError(req, res, releaseId, err, { releaseService }) {
   if (err instanceof ReleaseNotFoundError) return sendReleaseNotFoundJson(res);
   if (err instanceof ReleaseValidationError) {
-    const release = releaseService.findRelease(releaseId);
-    if (!release) return sendReleaseNotFoundJson(res);
-    const model = buildReleasePublishModel(release, projectService.findById(release.project_id));
+    const found = await releaseService.getRelease(releaseId);
+    if (!found) return sendReleaseNotFoundJson(res);
+    const model = buildReleasePublishModel(found.release, found.project);
     if (model.release.published) {
       return sendReleaseEditJsonError(res, 409, 'RELEASE_ALREADY_PUBLISHED', 'This release is already published.', model);
     }
@@ -2745,7 +2505,7 @@ function sendReleasePublishJsonError(req, res, releaseId, err, { releaseService,
   } catch {
     // Logging must not change the reported outcome.
   }
-  return sendReleaseEditJsonError(res, 500, 'SERVER_ERROR', 'The release was not published. Please try again.');
+  return sendReleaseChangeFailureJson(res, err, 'The release was not published. Please try again.');
 }
 
 function parseId(value) {

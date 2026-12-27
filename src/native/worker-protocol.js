@@ -28,7 +28,7 @@
 //
 // Protocol 3 answers every exchange promptly. A records-only request that
 // reads the database or the managed Backups (`recovery_view`,
-// `recovery_obligations`, `backup_list`, `backup_validate`) is accepted
+// `recovery_obligations`, `backup_list`, `backup_inspect`) is accepted
 // with a `read` reply (`read_id`, `state: 'pending'`); `read_query` then
 // reports the read `pending`, `completed` with its `result` (the reply the
 // request names) or `failed` with its `error` (`{ code, message }`), and
@@ -84,31 +84,60 @@ export const EXCHANGES = Object.freeze({ ordinary: 8, bulk: 8, control: 8, retir
 // Protected classes of a request presenting the owner of what it names
 // (protocol.rs CONTROL_REQUESTS and BULK_REQUESTS).
 export const CONTROL_REQUESTS = Object.freeze(new Set([
-  'job_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report', 'result_release',
+  'job_proceed', 'notification_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report', 'result_release',
   'result_publish_report',
 ]));
 export const BULK_REQUESTS = Object.freeze(new Set([
-  'job_query', 'job_status', 'job_release', 'result_read', 'recovery_result', 'read_query', 'read_release',
+  'job_query', 'job_status', 'job_release', 'result_read', 'recovery_result', 'read_query', 'read_page',
+  'read_release',
 ]));
 // The largest canonical decimal identity (u64::MAX).
 export const MAX_DECIMAL = '18446744073709551615';
-// Creation-ticket issuance (protocol.rs, crate::issuance::REQUESTS): each
-// admits one `creation_ticket` job under the request's own authority, from
-// the same submission sequence as `job_submit`, and issues its delivery owner.
+// The requests that act on a creation owner's operations (protocol.rs,
+// crate::issuance::REQUESTS and crate::creations::CLOSE): each admits one
+// `creation_ticket` or `creation_close` job under the request's own authority,
+// from the same submission sequence as `job_submit`, and issues its delivery
+// owner.
 export const ISSUANCE_REQUESTS = Object.freeze(new Set([
-  'creation_issue', 'creation_prepare', 'creation_recover', 'creation_resume',
+  'creation_issue', 'creation_prepare', 'creation_recover', 'creation_resume', 'creation_close',
 ]));
+// What an owner reads of its creations that the worker completes
+// (crate::creations::READS).
+export const CREATION_READS = Object.freeze(new Set(['creation_status', 'creation_list']));
+// A posting helper's change of its own Social Preparation session
+// (crate::helper): admitted like an issuance, under the capability it presents.
+export const HELPER_CHANGE = 'helper_change';
+// The catalogue reads (protocol.rs, crate::catalogue::REQUESTS) and a posting
+// helper's of its own session (crate::helper), served in a correlated session.
+export const CATALOGUE_REQUESTS = Object.freeze(new Set([
+  'catalogue_projects', 'catalogue_assets', 'catalogue_library', 'catalogue_release', 'catalogue_picker',
+  'catalogue_tags', 'catalogue_options', 'catalogue_settings', 'catalogue_processing',
+  'catalogue_books', 'catalogue_notes', 'catalogue_book_export', 'catalogue_releases', 'helper_read',
+]));
+// The application's own notification work (crate::notifications): a read, the
+// admission of an operation and the delivery of its specification. They act for
+// no web request, and none carries an authority.
+export const NOTIFICATION_READ = 'notification_read';
+export const NOTIFICATION_SUBMIT = 'notification_submit';
+export const NOTIFICATION_PROCEED = 'notification_proceed';
+// What the application observes about itself (crate::observations): each admits
+// one job of its own. Whether the database answers (crate::health): a read
+// that takes nothing. Neither acts for a web request or carries an authority.
+export const OBSERVATION_APPEND = 'observation_append';
+export const OBSERVATION_PRUNE = 'observation_prune';
+export const OBSERVATIONS = Object.freeze(new Set([OBSERVATION_APPEND, OBSERVATION_PRUNE]));
+export const HEALTH_READ = 'health_read';
 // The requests whose acceptance admits a job and issues its delivery owner.
-const ADMISSIONS = new Set(['job_submit', ...ISSUANCE_REQUESTS]);
+export const ADMISSIONS = Object.freeze(new Set(['job_submit', ...ISSUANCE_REQUESTS, HELPER_CHANGE, NOTIFICATION_SUBMIT, ...OBSERVATIONS]));
 // Request type -> reply type.
 const JOB_REQUESTS = new Map([
-  ['job_submit', 'job'],
-  ...[...ISSUANCE_REQUESTS].map((type) => [type, 'job']),
+  ...[...ADMISSIONS].map((type) => [type, 'job']),
   ['job_query', 'job'],
   ['job_cancel', 'job'],
   ['job_abandon', 'job'],
   ['job_release', 'job'],
   ['job_proceed', 'job'],
+  [NOTIFICATION_PROCEED, 'job'],
   ['job_registration', 'job'],
   ['job_report', 'job'],
   ['engine_query', 'engine'],
@@ -117,9 +146,11 @@ const JOB_REQUESTS = new Map([
   ['recovery_view', 'read'],
   ['recovery_obligations', 'read'],
   ['backup_list', 'read'],
-  ['backup_validate', 'read'],
+  ['backup_inspect', 'read'],
   ['recovery_result', 'recovery_result'],
+  ...[...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ].map((type) => [type, 'read']),
   ['read_query', 'read'],
+  ['read_page', 'read_page'],
   ['read_release', 'read'],
   ['job_status', 'job_status'],
   ['result_read', 'result_page'],
@@ -131,21 +162,56 @@ const JOB_REQUESTS = new Map([
 ]);
 // The requests that need the recovery capability.
 export const RECOVERY_REQUESTS = Object.freeze([
-  'recovery_view', 'recovery_obligations', 'recovery_result', 'read_query', 'read_release',
-  'backup_list', 'backup_validate',
+  'recovery_view', 'recovery_obligations', 'recovery_result', 'read_query', 'read_page', 'read_release',
+  'backup_list', 'backup_inspect', ...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ,
 ]);
 // The records-only requests answered by a read, and the reply type its result has.
 export const READ_REQUESTS = Object.freeze(new Map([
   ['recovery_view', 'recovery_view'],
   ['recovery_obligations', 'recovery_obligations'],
-  // The managed Backup listing and validation (DBF-L4-WP3), served where the
+  // The managed Backup listing and inspection (DBF-L4-WP3), served where the
   // worker's composition manages Backups.
   ['backup_list', 'backup_list'],
-  ['backup_validate', 'backup_validate'],
+  ['backup_inspect', 'backup_inspect'],
+  ...[...CREATION_READS].map((type) => [type, type]),
+  // Retained in pages (`readPagedResult`), but for the one that answers a flag.
+  ...[...CATALOGUE_REQUESTS].map((type) => [type, 'asset_presence']),
+  [NOTIFICATION_READ, 'notification_read'],
+  [HEALTH_READ, 'health'],
 ]));
-const BACKUP_STATES = new Set(['valid', 'invalid', 'absent']);
+// The most bytes of one retained result (reads/snapshot.rs CEILING_BYTES),
+// and the version of its records' format.
+export const SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const SNAPSHOT_FORMAT = 1;
+// What the worker knows of one Backup's validity, and those of them that
+// report a completed check.
+const VERIFICATION_STATUSES = Object.freeze(['verified', 'failed', 'unverified', 'unavailable', 'verifying']);
+const CHECKED_STATUSES = new Set(['verified', 'failed']);
+const VERIFY_OUTCOMES = new Set([...CHECKED_STATUSES, 'unavailable', 'not_found', 'refused', 'stopped']);
 
-// One managed Backup's listing metadata, as a page or a validity carries it.
+// A status with the time of its check, which exactly a completed one has.
+function isVerification(verification) {
+  return isPlainObject(verification) && VERIFICATION_STATUSES.includes(verification.status)
+    && (CHECKED_STATUSES.has(verification.status) ? typeof verification.completed_at === 'string' : verification.completed_at === null);
+}
+
+const isMessageList = (errors) => Array.isArray(errors) && errors.every((error) => typeof error === 'string');
+
+/**
+ * Whether `summary` is the outcome of an explicit verification of the Backup
+ * `filename` (`database_backup`, operation `verify`): a completed check has
+ * its time, only a failed one its reasons, and only a refusal its cause.
+ */
+export function isVerifyOutcome(summary, filename) {
+  if (!isPlainObject(summary) || summary.operation !== 'verify' || !VERIFY_OUTCOMES.has(summary.outcome)) return false;
+  const refused = summary.outcome === 'refused';
+  return (summary.filename === filename || (summary.filename === null && refused))
+    && isMessageList(summary.errors) && (summary.errors.length > 0) === (summary.outcome === 'failed')
+    && (CHECKED_STATUSES.has(summary.outcome) ? typeof summary.completed_at === 'string' : summary.completed_at === null)
+    && (refused ? typeof summary.refusal === 'string' : summary.refusal === null);
+}
+
+// One managed Backup's listing metadata, as a page or an inspection carries it.
 function isBackupEntry(entry) {
   return isPlainObject(entry) && typeof entry.filename === 'string' && entry.filename !== ''
     && typeof entry.created_at === 'string' && Number.isSafeInteger(entry.modified_ms) && isCount(entry.size_bytes);
@@ -165,13 +231,13 @@ const INTEGER_SOURCE = /^(?:0|[1-9][0-9]*)$/;
 // other type (notably `hello`) such a field is unknown and must be ignored.
 const IDENTIFIER_FIELDS = new Map([
   ['id', new Set([
-    'ping', 'pong', 'error', 'job', 'engine', 'read', 'recovery_result', 'job_status', 'result_released',
+    'ping', 'pong', 'error', 'job', 'engine', 'read', 'read_page', 'recovery_result', 'job_status', 'result_released',
     'report_published', 'report_page', 'report_released', 'auth',
   ])],
   ['job_id', new Set([
     'job', 'recovery_result', 'job_status', 'result_released', 'report_published', 'report_page', 'report_released',
   ])],
-  ['read_id', new Set(['read'])],
+  ['read_id', new Set(['read', 'read_page'])],
   ['auth_id', new Set(['auth'])],
 ]);
 const CANONICAL_DECIMAL = /^(?:0|[1-9][0-9]{0,19})$/;
@@ -296,7 +362,7 @@ export function requestExpectation(type, id, fields = {}) {
   // An authentication request's inputs and pages are never kept.
   const { data, job, inputs, ...rest } = fields;
   const expectation = { ...rest, type, id };
-  if (type === 'job_proceed') expectation.dataBytes = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : 0;
+  if (type === 'job_proceed' || type === NOTIFICATION_PROCEED) expectation.dataBytes = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : 0;
   return expectation;
 }
 
@@ -797,7 +863,7 @@ function jobReplyProblem(message, request) {
   if (!ADMISSIONS.has(request.type) && jobId !== request.job_id) {
     return ['correlation_mismatch', `job_id ${jobId} does not match the requested job ${JSON.stringify(request.job_id)}`];
   }
-  if (request.type === 'job_proceed') {
+  if (request.type === 'job_proceed' || request.type === NOTIFICATION_PROCEED) {
     const proceedProblem = proceededGateProblem(message.gate, request);
     if (proceedProblem) return ['malformed_message', proceedProblem];
   }
@@ -1040,14 +1106,20 @@ function engineReplyProblem(message, requestType) {
 function recoveryReplyProblem(message, request) {
   const isNext = (value) => value === null || isCount(value);
   if (message.type === 'backup_list') {
-    const { entries, total, newer, older, next, previous } = message;
+    const { entries, total, newer, older, next, previous, verification_counts: counts } = message;
     const limit = request.limit;
+    // Every managed Backup is counted once, those of the page among them.
+    const counted = isPlainObject(counts) && Object.keys(counts).length === VERIFICATION_STATUSES.length
+      && VERIFICATION_STATUSES.every((status) => isCount(counts[status]))
+      && VERIFICATION_STATUSES.reduce((sum, status) => sum + counts[status], 0) === total;
     const isKey = (key) => isPlainObject(key) && typeof key.name === 'string' && Number.isSafeInteger(key.modified_ms);
     // The page lies within the counts, and only the side away from its
     // cursor may leave entries out of a full page.
     if (!Array.isArray(entries) || ![total, newer, older].every(isCount) || entries.length > limit
       || newer + older + entries.length !== total
-      || !entries.every(isBackupEntry)
+      || !entries.every((entry) => isBackupEntry(entry) && isVerification(entry.verification))
+      || !counted
+      || VERIFICATION_STATUSES.some((status) => entries.filter((entry) => entry.verification.status === status).length > counts[status])
       || !(next === null || isKey(next)) || !(previous === null || isKey(previous))
       || (next !== null) !== (older > 0 && entries.length > 0)
       || (previous !== null) !== (newer > 0 && entries.length > 0)
@@ -1058,14 +1130,13 @@ function recoveryReplyProblem(message, request) {
     }
     return null;
   }
-  if (message.type === 'backup_validate') {
-    const { filename, state, errors, entry } = message;
-    if (filename !== request.filename) return ['correlation_mismatch', 'Backup validity names another Backup'];
-    if (!BACKUP_STATES.has(state) || !Array.isArray(errors) || !errors.every((error) => typeof error === 'string')
-      || (state === 'invalid') !== (errors.length > 0)
-      || !(entry === null || (isBackupEntry(entry) && entry.filename === filename))
-      || (state === 'absent' && entry !== null)) {
-      return ['malformed_message', 'Backup validity is not a validity'];
+  if (message.type === 'backup_inspect') {
+    const { filename, entry, verification } = message;
+    if (filename !== request.filename) return ['correlation_mismatch', 'Backup inspection names another Backup'];
+    const absent = entry === null && verification === null;
+    if (!absent && !(isBackupEntry(entry) && entry.filename === filename && isVerification(verification)
+      && isMessageList(verification.errors) && (verification.errors.length > 0) === (verification.status === 'failed'))) {
+      return ['malformed_message', 'Backup inspection is not consistent'];
     }
     return null;
   }
@@ -1133,6 +1204,61 @@ function readReplyProblem(message, request) {
   return null;
 }
 
+// Returns why a `read_page` reply is not the page `request` asked for, or
+// null. Whether the page belongs to its result is its consumer's to check.
+function readPageReplyProblem(message, request) {
+  const { read_id: readId, offset, next, records } = message;
+  if (readId !== request.read_id || offset !== request.offset) {
+    return ['correlation_mismatch', 'the page is not the one requested'];
+  }
+  if (!Number.isSafeInteger(next) || next <= offset || !Array.isArray(records) || records.length === 0
+    || !records.every((record) => Array.isArray(record) && record.length > 0)) {
+    return ['malformed_message', 'read page is not consistent'];
+  }
+  return null;
+}
+
+/**
+ * The size in bytes of the paged result a completed read retains, from its
+ * `result`: the pages of `read_page` end exactly there.
+ */
+export function readPagedResult(result) {
+  if (!isPlainObject(result) || result.delivery !== 'paged' || result.format !== SNAPSHOT_FORMAT
+    || !Number.isSafeInteger(result.bytes) || result.bytes < 0 || result.bytes > SNAPSHOT_BYTES) {
+    throw new WorkerProtocolError('unsupported_message', 'a completed read does not retain a paged result this client reads');
+  }
+  return result.bytes;
+}
+
+// Returns why an `asset_presence` result, the one catalogue answer that is no
+// paged result, is not what the worker answers, or null.
+// An owner's operation, as the worker tells it: of the one asked for, if any.
+function isCreationStanding(standing, operationId) {
+  return isPlainObject(standing) && typeof standing.operation_id === 'string' && typeof standing.disposition === 'string'
+    && typeof standing.state === 'string' && typeof standing.current_timeline === 'boolean'
+    && [standing.issued_at, standing.admission_deadline].every(Number.isSafeInteger)
+    && (standing.result === null || (isPlainObject(standing.result) && typeof standing.result.state === 'string'))
+    && (operationId === undefined || standing.operation_id === operationId);
+}
+
+function creationReadProblem(message, request) {
+  if (request.type === 'creation_status') {
+    const { standing } = message;
+    return standing === null || isCreationStanding(standing, request.operation_id)
+      ? null : ['malformed_message', 'standing is not the operation asked for'];
+  }
+  const { operations, more, counts } = message;
+  const consistent = Array.isArray(operations) && operations.length <= request.limit
+    && operations.every((operation) => isCreationStanding(operation) && [0, 1, 2].includes(operation.rank))
+    && typeof more === 'boolean' && (!more || operations.length > 0)
+    && isPlainObject(counts) && isCount(counts.accepted) && isCount(counts.unused);
+  return consistent ? null : ['malformed_message', 'the page of operations is not consistent'];
+}
+
+function presenceProblem(result) {
+  return typeof result.present === 'boolean' ? null : ['malformed_message', 'present is not a boolean'];
+}
+
 /**
  * Validates the `result` of a completed read against the records-only
  * request `request` (as built by jobRequestMessage) that the read was
@@ -1146,7 +1272,11 @@ export function readReadResult(result, request) {
   if (!isPlainObject(result) || result.type !== expected) {
     throw new WorkerProtocolError('unsupported_message', `a completed read is not a "${expected}" result`);
   }
-  const problem = recoveryReplyProblem(result, request);
+  let problem;
+  if (CATALOGUE_REQUESTS.has(request.type)) problem = presenceProblem(result);
+  else if (CREATION_READS.has(request.type)) problem = creationReadProblem(result, request);
+  else if (request.type === HEALTH_READ) problem = Object.keys(result).length === 1 ? null : ['malformed_message', 'it tells more than that the database answers'];
+  else problem = recoveryReplyProblem(result, request);
   if (problem) {
     const [code, reason] = problem;
     throw new WorkerProtocolError(code, `worker sent an invalid "${expected}" result: ${reason}`);
@@ -1218,6 +1348,7 @@ export function readJobReply(message, request) {
   if (replyType === 'job') problem = jobReplyProblem(message, request);
   else if (replyType === 'engine') problem = engineReplyProblem(message, requestType);
   else if (replyType === 'read') problem = readReplyProblem(message, request);
+  else if (replyType === 'read_page') problem = readPageReplyProblem(message, request);
   else if (replyType === 'job_status') problem = statusReplyProblem(message, request);
   else if (replyType === 'result_released') problem = releasedReplyProblem(message, request);
   else if (replyType === 'report_published') problem = publishedReplyProblem(message, request);

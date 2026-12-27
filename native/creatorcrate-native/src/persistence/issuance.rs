@@ -117,7 +117,7 @@ pub fn registered(operation_type: &str) -> Option<&'static Registered> {
 
 /// A positive safe integer written as the outgoing parsers accept it: no
 /// sign, no leading zero, at most 2^53 - 1.
-fn identifier(text: &str) -> Option<i64> {
+pub(super) fn identifier(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > 16 || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
         return None;

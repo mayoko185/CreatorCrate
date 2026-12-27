@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { openTestDatabase } from './helpers/database.js';

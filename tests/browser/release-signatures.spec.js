@@ -5,8 +5,8 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords, signatureRecords } from '../helpers/release-records.js';
 
 async function expectSignatureControlRow(form) {
   const row = form.locator('.release-signature-row');
@@ -59,7 +59,7 @@ test('release signature controls stay on one row in New and Edit dialogs at 360p
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     const project = app.locals.projectService.create({ title: 'Signature layout project' });
-    const release = createReleaseRepository(db).create({ projectId: project.id, title: 'Signature layout release', description: '', notes: '' });
+    const release = releaseRecords(db).create({ projectId: project.id, title: 'Signature layout release', description: '', notes: '' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     await page.setViewportSize({ width: 360, height: 800 });
@@ -93,7 +93,7 @@ test('identical trusted replacement relinquishes managed signature ownership', a
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const settings = app.locals.releaseSignatureSettingsService;
+    const settings = signatureRecords(db);
     const a = settings.add({ name: 'Alpha', body: 'Alpha body' }).entries[0];
     const b = settings.add({ name: 'Beta', body: 'Beta body' }).entries[1];
     settings.setDefault(a.id);
@@ -143,12 +143,12 @@ test('release signatures follow fresh draft, ownership, configuration, and limit
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const settings = app.locals.releaseSignatureSettingsService;
+    const settings = signatureRecords(db);
     const a = settings.add({ name: 'Alpha', body: 'Alpha body' }).entries[0];
     const b = settings.add({ name: 'Beta', body: 'Beta body' }).entries[1];
     settings.setDefault(a.id);
     const project = app.locals.projectService.create({ title: 'Signature edit project' });
-    const releases = createReleaseRepository(db);
+    const releases = releaseRecords(db);
     const emptyEdit = releases.create({ projectId: project.id, title: 'Empty edit', description: '', notes: '' });
     const matchingEdit = releases.create({ projectId: project.id, title: 'Matching edit', description: 'Alpha body', notes: '' });
     server = app.listen(0, '127.0.0.1');
@@ -322,7 +322,7 @@ test('Manage signatures uses the refined layout for rendered and added cards wit
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.releaseSignatureSettingsService.add({ name: 'Rendered', body: 'Rendered body' });
+    signatureRecords(db).add({ name: 'Rendered', body: 'Rendered body' });
     app.locals.projectService.create({ title: 'Signature dialog project' });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));

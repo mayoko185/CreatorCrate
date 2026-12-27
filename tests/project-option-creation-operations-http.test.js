@@ -15,7 +15,7 @@ import { createApp } from './helpers/app.js';
 import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
-} from '../src/services/project-option-catalogue-service.js';
+} from '../src/services/project-option-catalogue-reader.js';
 import {
   PROJECT_OPTION_CREATE_OPERATION as TYPE,
   projectOptionCreationScope,
@@ -25,7 +25,7 @@ import { installationAuthentication } from './helpers/native-authentication-doub
 import { openTestDatabase } from './helpers/database.js';
 
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
+const T0 = Date.now();
 
 const CATALOGUES = [
   ['status', 'status', PROJECT_STATUS_CATALOGUE_KEY],
@@ -78,8 +78,8 @@ describe('ID-07.2d Project option creation (keyed POST /settings/defaults/projec
     return req.send({ ...body, _csrf: csrf });
   };
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.2d injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.2d injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id072d-http-'));

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
@@ -52,10 +52,10 @@ describe('/notes/projects/:projectId/order', () => {
 
     projectId = insertProject(db, 'Host Project');
     otherProjectId = insertProject(db, 'Other Project');
-    const book = app.locals.bookService.createBook({ title: 'Lore Book' });
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Lore Chapter' });
+    const book = shelfOf(app).createBook({ title: 'Lore Book' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Lore Chapter' });
     const assetId = insertAsset(db, projectId, 'a.png');
-    const create = (title, input) => app.locals.noteService.createNote({ chapterId: chapter.id, title, ...input }).id;
+    const create = (title, input) => pagesOf(app).createNote({ chapterId: chapter.id, title, ...input }).id;
     a = create('Alpha', { projectIds: [projectId, otherProjectId] });
     b = create('Beta', { assetIds: [assetId] });
     c = create('Gamma', { projectIds: [projectId], assetIds: [assetId] });
@@ -168,7 +168,7 @@ describe('/notes/projects/:projectId/order', () => {
     });
     expect(stale.body.message).toMatch(/changed/i);
 
-    const d = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Delta', projectIds: [projectId] }).id;
+    const d = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Delta', projectIds: [projectId] }).id;
     const grown = await save(projectId, { expectedNoteIds: [b, c, a], orderedNoteIds: [a, b, c] }).expect(409);
     expect(grown.body.expectedNoteIds).toEqual([b, c, a, d]);
     expect((await read(projectId)).body.expectedNoteIds).toEqual([b, c, a, d]);

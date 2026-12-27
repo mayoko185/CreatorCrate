@@ -1,4 +1,5 @@
 import express from 'express';
+import { asyncRoute } from './async-route.js';
 
 function createNotFound() {
   const err = new Error('Not found');
@@ -26,15 +27,15 @@ export function createProjectAssetCategoriesRouter({
 
   const router = express.Router();
 
-  router.get('/:projectId/asset-categories', (req, res, next) => {
+  router.get('/:projectId/asset-categories', asyncRoute(async (req, res, next) => {
     const projectId = parseId(req.params.projectId);
     if (projectId === null) return next(createNotFound());
-    if (!projectService.findById(projectId)) return next(createNotFound());
+    if (!await projectService.find(projectId)) return next(createNotFound());
     const notice = typeof req.query?.notice === 'string' && req.query.notice
       ? `&notice=${encodeURIComponent(req.query.notice)}`
       : '';
     return res.redirect(`/projects/${projectId}/assets?manage_categories=1${notice}`);
-  });
+  }));
 
   return router;
 }

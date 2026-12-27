@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createBookImportPersistenceRepository } from '../src/data/book-import-persistence-repository.js';
 import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
 import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';

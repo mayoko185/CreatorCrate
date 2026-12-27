@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueReadsOf } from '../helpers/catalogue-core.js';
 
 test('timing unit dropdowns stay enhanced across autosave and validation replacement', async ({ page }) => {
   page.setDefaultTimeout(10_000);
@@ -124,7 +125,7 @@ test('timing unit dropdowns stay enhanced across autosave and validation replace
     await page.waitForTimeout(300);
     expect(posts.length).toBe(before + 1);
 
-    const settings = app.locals.releaseNotificationService.getSettings();
+    const { settings } = await catalogueReadsOf(db).settings.releaseNotifications('UTC');
     expect(settings.overdue.graceMinutes).toBe(2);
     expect(settings.overdueRepeat.intervalMinutes).toBe(60);
     expect(errors).toEqual([]);

@@ -1,13 +1,16 @@
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import {
   AssetCategoryValidationError,
   assertPositiveIntegerId,
   validateDirectorySlug,
 } from './asset-category-validation.js';
+import { ProjectArchivedError } from './project-asset-category-service.js';
 import { ProjectNotFoundError } from './project-service.js';
 
 export { AssetCategoryValidationError, ProjectNotFoundError };
 
 export const PROJECT_PREFERENCE_MODES = Object.freeze(['inherit', 'all', 'category']);
+export const GLOBAL_DEFAULT_KEY = 'asset_browser.default_category';
 
 export const PREFERENCE_FALLBACK_REASONS = Object.freeze({
   PROJECT_PREFERENCE_MALFORMED: 'project-preference-malformed',
@@ -39,29 +42,6 @@ function normalizeProjectPreference(row) {
   const mode = row?.default_category_mode ?? 'inherit';
   const categoryId = mode === 'category' ? (row?.default_category_id ?? null) : null;
   return { mode, categoryId };
-}
-
-function invalid(errors) {
-  throw new AssetCategoryValidationError(errors);
-}
-
-function parseProjectPreferenceValue(value) {
-  if (value === 'inherit') return { mode: 'inherit', categoryId: null };
-  if (value === 'all') return { mode: 'all', categoryId: null };
-
-  if (typeof value === 'string' && value.startsWith('category:')) {
-    const rawId = value.slice('category:'.length);
-    if (!/^[1-9]\d*$/.test(rawId)) {
-      invalid({ categoryId: 'Category ID must be a positive integer.' });
-    }
-    const categoryId = Number(rawId);
-    if (!Number.isSafeInteger(categoryId) || categoryId <= 0) {
-      invalid({ categoryId: 'Category ID must be a positive integer.' });
-    }
-    return { mode: 'category', categoryId };
-  }
-
-  invalid({ value: 'Preference must be inherit, all, or category:<positive integer>.' });
 }
 
 function isMalformedGlobalValue(value) {
@@ -129,44 +109,60 @@ function extractExplicitCategory(value) {
 }
 
 /**
- * Domain service for persisted asset-browser category defaults.
+ * The asset-browser category defaults, the global one and each project's, and
+ * which category they have a project open with.
  *
- * Category ownership and enabled-state checks are deliberately performed here
- * rather than by a foreign key: disabled references remain retainable, while
- * deleted references are reset by an explicit deletion integration later.
+ * Ownership and enabled state of a named category are no foreign key: a
+ * preference may keep naming a category that was disabled, and one that was
+ * deleted, which reading it resolves with an explicit fallback reason.
+ * CreatorCrate Core checks and stores a change.
+ *
+ * @param {object} deps
+ * @param {object} deps.settings - the request's settings (src/native/request-settings.js)
+ * @param {object} [deps.changes] - src/native/catalogue-changes.js
+ * @param {object} deps.reads - Core's project reads (src/native/catalogue-client.js)
  */
-export function createAssetBrowserPreferenceService({
-  preferenceRepository,
-  assetBrowserPreferenceRepository,
-  projectRepository,
-  assetCategoryRepository,
-} = {}) {
-  const repository = assetBrowserPreferenceRepository ?? preferenceRepository;
-
-  if (!repository) {
-    throw new Error('createAssetBrowserPreferenceService requires a preferenceRepository dependency.');
+export function createAssetBrowserPreferenceService({ settings, changes = null, reads } = {}) {
+  if (typeof settings?.findProjectPreference !== 'function') {
+    throw new Error('createAssetBrowserPreferenceService requires a settings dependency.');
   }
-  if (!projectRepository) {
-    throw new Error('createAssetBrowserPreferenceService requires a projectRepository dependency.');
-  }
-  if (!assetCategoryRepository) {
-    throw new Error('createAssetBrowserPreferenceService requires an assetCategoryRepository dependency.');
+  if (typeof reads?.categories !== 'function') {
+    throw new Error('createAssetBrowserPreferenceService requires the Core project reads.');
   }
 
-  function requireProject(projectId) {
+  const getGlobalPreference = () => settings.getValue(GLOBAL_DEFAULT_KEY) ?? 'all';
+
+  // A change's refusal in this service's terms. What is read afterwards is
+  // read anew either way.
+  async function changed(run, projectId) {
+    try {
+      const done = await run();
+      await settings.refresh();
+      return done;
+    } catch (error) {
+      if (!(error instanceof CatalogueChangeRefusal)) throw error;
+      await settings.refresh();
+      if (error.code === 'project_not_found') throw new ProjectNotFoundError(projectId);
+      if (error.code === 'project_archived') throw new ProjectArchivedError(projectId);
+      throw error.fields ? new AssetCategoryValidationError(error.fields) : error;
+    }
+  }
+
+  // A project's stored preference and its categories, as one read tells them;
+  // `foreign` whether the category asked for is another project's.
+  async function readProject(projectId, asked = {}) {
     assertPositiveIntegerId(projectId, 'projectId');
-    const project = projectRepository.findById(projectId);
-    if (!project) throw new ProjectNotFoundError(projectId);
-    return project;
-  }
-
-  function readProjectPreference(projectId) {
-    requireProject(projectId);
-    return normalizeProjectPreference(repository.findProjectPreference(projectId));
+    const found = await reads.categories(projectId, asked);
+    if (!found) throw new ProjectNotFoundError(projectId);
+    return {
+      preference: normalizeProjectPreference(settings.findProjectPreference(projectId)),
+      categories: found.categories,
+      foreign: found.foreign,
+    };
   }
 
   function findGlobalCategory(slug) {
-    return assetCategoryRepository.listDefaults().find((category) => category.directory_slug === slug);
+    return settings.listDefaults().find((category) => category.directory_slug === slug);
   }
 
   return {
@@ -175,34 +171,15 @@ export function createAssetBrowserPreferenceService({
      * preference. Existing and newly-created projects both safely read as
      * inherit until an explicit value is stored.
      */
-    getProjectPreference(projectId) {
-      return readProjectPreference(projectId);
+    async getProjectPreference(projectId) {
+      return (await readProject(projectId)).preference;
     },
 
-    /**
-     * Validate and persist inherit, all, or a project-owned enabled category.
-     */
-    setProjectPreference(projectId, value) {
+    /** Stores `inherit`, `all`, or `category:<id>` of an enabled category of the project. */
+    async setProjectPreference(projectId, value) {
       assertPositiveIntegerId(projectId, 'projectId');
-      const parsed = parseProjectPreferenceValue(value);
-      requireProject(projectId);
-
-      if (parsed.mode === 'category') {
-        const category = assetCategoryRepository.findProjectCategoryById(projectId, parsed.categoryId);
-        if (!category) {
-          invalid({ categoryId: 'Category must exist and belong to this project.' });
-        }
-        if (!isEnabled(category)) {
-          invalid({ categoryId: 'Disabled categories cannot be selected directly.' });
-        }
-      }
-
-      const stored = repository.upsertProjectPreference(
-        projectId,
-        parsed.mode,
-        parsed.categoryId,
-      );
-      return normalizeProjectPreference(stored);
+      const { mode, category_id: categoryId } = await changed(() => changes.setProjectBrowserDefault(projectId, value), projectId);
+      return { mode, categoryId };
     },
 
     /**
@@ -210,51 +187,11 @@ export function createAssetBrowserPreferenceService({
      * effective resolution so malformed/stale rows remain observable and are
      * never silently rewritten.
      */
-    getGlobalPreference() {
-      return repository.getGlobalDefault();
-    },
+    getGlobalPreference,
 
-    /**
-     * Persist `all` or the stable slug of an enabled global category.
-     */
-    setGlobalPreference(value) {
-      if (value === 'all') {
-        return repository.setGlobalDefault(value);
-      }
-
-      if (isMalformedGlobalValue(value)) {
-        invalid({ value: 'Global preference must be all or an enabled global category slug.' });
-      }
-
-      const category = findGlobalCategory(value);
-      if (!category) {
-        invalid({ value: 'Global preference must be all or an enabled global category slug.' });
-      }
-      if (!isEnabled(category)) {
-        invalid({ value: 'The selected global category is disabled.' });
-      }
-
-      return repository.setGlobalDefault(value);
-    },
-
-    setGlobalPreferenceWithOutcome(value) {
-      if (value === 'all') {
-        return repository.setGlobalDefaultWithOutcome(value);
-      }
-
-      if (isMalformedGlobalValue(value)) {
-        invalid({ value: 'Global preference must be all or an enabled global category slug.' });
-      }
-
-      const category = findGlobalCategory(value);
-      if (!category) {
-        invalid({ value: 'Global preference must be all or an enabled global category slug.' });
-      }
-      if (!isEnabled(category)) {
-        invalid({ value: 'The selected global category is disabled.' });
-      }
-
-      return repository.setGlobalDefaultWithOutcome(value);
+    /** Stores `all` or the slug of an enabled global category: `{ value, changed }`. */
+    async setGlobalPreference(value) {
+      return { value, changed: await changed(() => changes.setBrowserDefault(value)) };
     },
 
     /**
@@ -262,9 +199,9 @@ export function createAssetBrowserPreferenceService({
      * preference store. All results carry the stored state and an explicit
      * fallback reason when a requested category cannot be used.
      */
-    resolveEffectiveCategory(projectId, explicitCategoryInput) {
-      if (arguments.length < 2) return resolveProjectEffectiveCategory(projectId);
-      return resolveExplicitCategory(projectId, extractExplicitCategory(explicitCategoryInput));
+    async resolveEffectiveCategory(projectId, ...explicitCategoryInput) {
+      if (explicitCategoryInput.length === 0) return resolveProjectEffectiveCategory(projectId, await readProject(projectId));
+      return resolveExplicitCategory(projectId, extractExplicitCategory(explicitCategoryInput[0]));
     },
 
     /**
@@ -273,29 +210,15 @@ export function createAssetBrowserPreferenceService({
      * This keeps non-bare browser requests from being mistaken for default
      * activation while retaining one domain implementation of resolution.
      */
-    getProjectPreferenceState(projectId) {
-      const preference = readProjectPreference(projectId);
-      return {
-        preference,
-        resolution: resolveProjectEffectiveCategory(projectId),
-      };
-    },
-
-    /**
-     * Resolve the effective category without mutating either preference store.
-     * Kept private to the service so page presentation and bare visits share
-     * exactly the same fallback rules.
-     */
-    resetPreferenceForDeletedCategory(projectId, categoryId) {
-      assertPositiveIntegerId(projectId, 'projectId');
-      assertPositiveIntegerId(categoryId, 'categoryId');
-      requireProject(projectId);
-      return repository.resetProjectPreferenceIfCategory(projectId, categoryId);
+    async getProjectPreferenceState(projectId) {
+      const read = await readProject(projectId);
+      return { preference: read.preference, resolution: resolveProjectEffectiveCategory(projectId, read) };
     },
   };
 
-  function resolveExplicitCategory(projectId, rawCategory) {
-    const preference = readProjectPreference(projectId);
+  async function resolveExplicitCategory(projectId, rawCategory) {
+    const categoryId = parseExplicitCategoryId(rawCategory);
+    const { preference, categories, foreign } = await readProject(projectId, { category: categoryId });
 
     if (rawCategory === 'all') {
       return makeResolution(
@@ -318,7 +241,6 @@ export function createAssetBrowserPreferenceService({
       );
     }
 
-    const categoryId = parseExplicitCategoryId(rawCategory);
     if (categoryId === null) {
       return makeResolution(
         projectId,
@@ -330,18 +252,15 @@ export function createAssetBrowserPreferenceService({
       );
     }
 
-    const category = assetCategoryRepository.findProjectCategoryById(projectId, categoryId);
+    const category = categories.find(({ id }) => id === categoryId);
     if (!category) {
-      const foreignCategory = typeof assetCategoryRepository.findProjectCategoryByIdAnyProject === 'function'
-        ? assetCategoryRepository.findProjectCategoryByIdAnyProject(categoryId)
-        : null;
       return makeResolution(
         projectId,
         preference,
         null,
         true,
         null,
-        foreignCategory && foreignCategory.project_id !== projectId
+        foreign
           ? AUTO_RENAME_UNAVAILABLE_REASONS.CROSS_PROJECT
           : AUTO_RENAME_UNAVAILABLE_REASONS.MISSING,
       );
@@ -360,9 +279,7 @@ export function createAssetBrowserPreferenceService({
     return makeResolution(projectId, preference, category, false, null);
   }
 
-  function resolveProjectEffectiveCategory(projectId) {
-    const preference = readProjectPreference(projectId);
-
+  function resolveProjectEffectiveCategory(projectId, { preference, categories }) {
       if (!PROJECT_PREFERENCE_MODES.includes(preference.mode)) {
         return makeResolution(
           projectId,
@@ -388,10 +305,7 @@ export function createAssetBrowserPreferenceService({
           );
         }
 
-        const category = assetCategoryRepository.findProjectCategoryById(
-          projectId,
-          preference.categoryId,
-        );
+        const category = categories.find(({ id }) => id === preference.categoryId);
         if (!category) {
           return makeResolution(
             projectId,
@@ -413,7 +327,7 @@ export function createAssetBrowserPreferenceService({
         return makeResolution(projectId, preference, category, false, null);
       }
 
-      const globalValue = repository.getGlobalDefault();
+      const globalValue = getGlobalPreference();
       if (globalValue === 'all') {
         return makeResolution(projectId, preference, null, false, null);
       }
@@ -447,9 +361,7 @@ export function createAssetBrowserPreferenceService({
         );
       }
 
-      const projectCategory = assetCategoryRepository
-        .listProjectCategories(projectId)
-        .find((category) => category.directory_slug === globalValue);
+      const projectCategory = categories.find((category) => category.directory_slug === globalValue);
       if (!projectCategory) {
         return makeResolution(
           projectId,

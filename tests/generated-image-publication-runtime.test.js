@@ -21,7 +21,7 @@ import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openDatabase, closeDatabase } from '../src/db.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
 import {
@@ -156,7 +156,7 @@ function makeHarness() {
       h.appMeta = createAppMetaRepository(db);
       h.lifecycleRepo = createGeneratedImagePublicationLifecycleRepository(db);
       h.publications = createGeneratedImagePublicationRepository(db);
-      h.imageSettings = createProjectImageSettingsService({ appMetaRepository: h.appMeta });
+      h.imageSettings = createProjectImageSettingsService({ settings: h.appMeta });
       h.preview = h.makePreview();
     },
     makePreview(overrides = {}) {

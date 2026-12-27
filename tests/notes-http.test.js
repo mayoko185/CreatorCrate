@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
@@ -13,6 +13,9 @@ import { createNoteDeletionId } from '../src/services/note-service.js';
 import { keyedNotesPost } from './helpers/keyed-notes-post.js';
 import { issueCreationTicket, keyedChapterPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
+import { observeCatalogueReads } from './helpers/catalogue-core.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
 
 function getNewNoteDialog(html) {
   return html.match(/<dialog\b[^>]*id="note-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -163,14 +166,14 @@ function archiveProject(db, projectId) {
 }
 
 function createChapterContext(app) {
-  const book = app.locals.bookService.createBook({ title: 'Page Book' });
-  const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Page Chapter' });
+  const book = shelfOf(app).createBook({ title: 'Page Book' });
+  const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Page Chapter' });
   return { book, chapter };
 }
 
 function createPage(app, input = {}) {
   const { book, chapter } = createChapterContext(app);
-  const note = app.locals.noteService.createNote({ chapterId: chapter.id, ...input });
+  const note = pagesOf(app).createNote({ chapterId: chapter.id, ...input });
   return { book, chapter, note };
 }
 
@@ -323,7 +326,7 @@ describe('top-level Notes HTTP slice', () => {
   describe('POST /notes as JSON for the in-place New Page dialog', () => {
     const postJson = (body) => keyedNotesPost(agent).set('Accept', 'application/json').type('form')
       .send({ _csrf: csrfToken, ...body });
-    const noteCount = () => app.locals.noteService.listNotes().length;
+    const noteCount = () => pagesOf(app).listNotes().length;
 
     it('creates one Chapter Page and reports it without redirecting', async () => {
       const { book, chapter } = createChapterContext(app);
@@ -333,7 +336,7 @@ describe('top-level Notes HTTP slice', () => {
       }).expect(201);
       expect(response.headers.location).toBeUndefined();
       expect(noteCount()).toBe(before + 1);
-      const saved = app.locals.noteService.getNote(response.body.page.id);
+      const saved = pagesOf(app).getNote(response.body.page.id);
       expect(saved.title).toBe('Dialog Page');
       expect(saved.content).toBe('# Heading\n\n**Body**');
       // WP04A-4: the keyed contract (status/creation) with the created Page.
@@ -352,7 +355,7 @@ describe('top-level Notes HTTP slice', () => {
       const { book } = createChapterContext(app);
       const response = await postJson({ bookId: String(book.id), title: 'Direct Page' }).expect(201);
       expect(response.body.page).toMatchObject({ bookId: book.id, chapterId: null });
-      const contents = app.locals.bookService.listBookContents(book.id);
+      const contents = shelfOf(app).listBookContents(book.id);
       expect(contents.at(-1)).toMatchObject({ type: 'page', id: response.body.page.id });
     });
 
@@ -398,7 +401,7 @@ describe('top-level Notes HTTP slice', () => {
     it('reports a service failure without its details', async () => {
       const { chapter } = createChapterContext(app);
       const before = noteCount();
-      db.exec("CREATE TEMP TRIGGER wp04a4_fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'SQLITE secret /private/path'); END");
+      db.exec("CREATE TRIGGER wp04a4_fail BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'SQLITE secret /private/path'); END");
       try {
         const response = await postJson({ chapterId: String(chapter.id), title: 'Boom' }).expect(500);
         expect(response.body).toMatchObject({
@@ -408,7 +411,7 @@ describe('top-level Notes HTTP slice', () => {
         });
         expect(JSON.stringify(response.body)).not.toMatch(/secret|private|SQLITE/);
       } finally {
-        db.exec('DROP TRIGGER temp.wp04a4_fail');
+        db.exec('DROP TRIGGER wp04a4_fail');
       }
       expect(noteCount()).toBe(before);
     });
@@ -442,7 +445,7 @@ describe('top-level Notes HTTP slice', () => {
 
     it('saves once through the Page service and answers its saved baseline', async () => {
       const { book, chapter } = createChapterContext(app);
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Before', content: 'Old' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Before', content: 'Old' });
       const projectId = insertProject('Alpha');
       const update = vi.spyOn(app.locals.noteService, 'updateNote');
       try {
@@ -451,7 +454,7 @@ describe('top-level Notes HTTP slice', () => {
         }).expect(200);
         expect(update).toHaveBeenCalledTimes(1);
         expect(response.headers.location).toBeUndefined();
-        expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+        expect(pagesOf(app).getNote(note.id)).toMatchObject({
           title: 'After', content: '# Heading\n\n**Body**', chapter_id: chapter.id, book_id: book.id, projectIds: [projectId],
         });
         expect(response.body).toEqual({
@@ -472,38 +475,38 @@ describe('top-level Notes HTTP slice', () => {
     it('removes connections that are no longer submitted', async () => {
       const { chapter } = createChapterContext(app);
       const projectId = insertProject('Beta');
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Linked', projectIds: [projectId] });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Linked', projectIds: [projectId] });
       const response = await postJson(note.id, { title: 'Linked', content: '', 'assetIds[]': '' }).expect(200);
       expect(response.body.values.projectIds).toEqual([]);
-      expect(app.locals.noteService.getNote(note.id).projectIds).toEqual([]);
+      expect(pagesOf(app).getNote(note.id).projectIds).toEqual([]);
     });
 
     it('does not move the Page, whatever association fields are submitted', async () => {
       const { book, chapter } = createChapterContext(app);
-      const other = app.locals.bookService.createBook({ title: 'Other Book' });
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Stays' });
+      const other = shelfOf(app).createBook({ title: 'Other Book' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Stays' });
       await postJson(note.id, { title: 'Stays', content: '', bookId: String(other.id), chapterId: '' }).expect(200);
-      expect(app.locals.noteService.getNote(note.id)).toMatchObject({ chapter_id: chapter.id, book_id: book.id });
+      expect(pagesOf(app).getNote(note.id)).toMatchObject({ chapter_id: chapter.id, book_id: book.id });
     });
 
     it('refuses invalid fields and stale connections with nothing written', async () => {
       const { chapter } = createChapterContext(app);
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Kept', content: 'Kept body' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Kept', content: 'Kept body' });
       const blank = await postJson(note.id, { title: ' ', content: 'Draft' }).expect(422);
       expect(blank.body).toMatchObject({ status: 'error', code: 'VALIDATION', errors: { title: 'Title is required.' } });
       const stale = await postJson(note.id, { title: 'Stale', 'projectIds[]': '999999', 'assetIds[]': '999998' }).expect(422);
       expect(stale.body.errors).toMatchObject({
         projectIds: 'Project 999999 not found.', assetIds: 'Asset 999998 not found.',
       });
-      expect(app.locals.noteService.getNote(note.id)).toMatchObject({ title: 'Kept', content: 'Kept body' });
+      expect(pagesOf(app).getNote(note.id)).toMatchObject({ title: 'Kept', content: 'Kept body' });
     });
 
     it('reports a missing Page or parent as coded JSON, not HTML', async () => {
       const { chapter } = createChapterContext(app);
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Gone soon' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Gone soon' });
       expect((await postJson('999999', { title: 'x' }).expect(404)).body.code).toBe('PAGE_NOT_FOUND');
       expect((await postJson('abc', { title: 'x' }).expect(404)).body.code).toBe('PAGE_NOT_FOUND');
-      const lookup = vi.spyOn(app.locals.chapterService, 'getChapter').mockImplementation(() => {
+      const lookup = vi.spyOn(app.locals.chapterService, 'getChapterWithBook').mockImplementation(async () => {
         throw new ChapterNotFoundError(chapter.id);
       });
       try {
@@ -513,13 +516,13 @@ describe('top-level Notes HTTP slice', () => {
       } finally {
         lookup.mockRestore();
       }
-      app.locals.noteService.deleteNote(note.id);
+      pagesOf(app).deleteNote(note.id);
       expect((await postJson(note.id, { title: 'x' }).expect(404)).body.code).toBe('PAGE_NOT_FOUND');
     });
 
     it('reports a service failure without its details', async () => {
       const { chapter } = createChapterContext(app);
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Boom' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Boom' });
       const spy = vi.spyOn(app.locals.noteService, 'updateNote').mockImplementation(() => {
         throw new Error('SQLITE secret /private/path');
       });
@@ -536,18 +539,18 @@ describe('top-level Notes HTTP slice', () => {
 
     it('still requires a CSRF token', async () => {
       const { chapter } = createChapterContext(app);
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Guarded' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Guarded' });
       const response = await agent.post(`/notes/${note.id}`).set('Accept', 'application/json').type('form')
         .send({ title: 'No token' }).expect(403);
       expect(response.body.status).toBe('error');
-      expect(app.locals.noteService.getNote(note.id).title).toBe('Guarded');
+      expect(pagesOf(app).getNote(note.id).title).toBe('Guarded');
     });
 
     // WP04A-4: the directly visited Edit Page (and its re-render) saves in
     // place with script too; an HTML (native) request still answers natively.
     it('stays native for an HTML request and renders async on Page Detail and its standalone form', async () => {
       const { chapter } = createChapterContext(app);
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Native' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Native' });
       const form = (html) => html.match(/<form id="note-form"[^>]*>/)?.[0];
       expect(form((await agent.get(`/notes/${note.id}`).expect(200)).text)).toContain('data-dialog-async="true"');
       expect(form((await agent.get(`/notes/${note.id}/edit`).expect(200)).text)).toMatch(/data-dialog-async="true"[^>]*data-notes-standalone/);
@@ -619,7 +622,7 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('GET /notes/new renders the direct Book-scoped form contract', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Book Page Book' });
+    const book = shelfOf(app).createBook({ title: 'Direct Book Page Book' });
     const response = await agent.get('/notes/new').query({ bookId: book.id }).expect(200);
 
     expectNewNoteDialog(response.text, true);
@@ -730,19 +733,19 @@ describe('top-level Notes HTTP slice', () => {
 
   it('GET /notes/new renders a Chapter-targeted create in the authoritative mixed Book navigator', async () => {
     const { book, chapter } = createChapterContext(app);
-    const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First New Chapter Page' });
-    const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second New Chapter Page' });
-    const directBookPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Book Page' });
-    const unrelatedChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Unrelated Create Chapter' });
-    const unrelatedPage = app.locals.noteService.createNote({ chapterId: unrelatedChapter.id, title: 'Unrelated Create Page' });
-    app.locals.noteService.reorderNotes(chapter.id, [second.id, first.id]);
-    app.locals.bookService.reorderBookContents(book.id, [
+    const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First New Chapter Page' });
+    const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second New Chapter Page' });
+    const directBookPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Book Page' });
+    const unrelatedChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Unrelated Create Chapter' });
+    const unrelatedPage = pagesOf(app).createNote({ chapterId: unrelatedChapter.id, title: 'Unrelated Create Page' });
+    pagesOf(app).reorderNotes(chapter.id, [second.id, first.id]);
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: directBookPage.id },
       { type: 'chapter', id: chapter.id },
       { type: 'chapter', id: unrelatedChapter.id },
     ]);
 
-    const authoritativeContents = app.locals.bookService.listBookContents(book.id);
+    const authoritativeContents = shelfOf(app).listBookContents(book.id);
     const listBookContents = vi.spyOn(app.locals.bookService, 'listBookContents')
       .mockReturnValue(authoritativeContents);
     const originalRender = app.response.render;
@@ -789,18 +792,18 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('GET /notes/new renders direct Book create in mixed order with no current item', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct New Page Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Direct Create Chapter' });
-    const nestedPage = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested Direct Create Page' });
-    const first = app.locals.noteService.createNote({ bookId: book.id, title: 'First New Direct Page' });
-    const second = app.locals.noteService.createNote({ bookId: book.id, title: 'Second New Direct Page' });
-    app.locals.bookService.reorderBookContents(book.id, [
+    const book = shelfOf(app).createBook({ title: 'Direct New Page Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Direct Create Chapter' });
+    const nestedPage = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested Direct Create Page' });
+    const first = pagesOf(app).createNote({ bookId: book.id, title: 'First New Direct Page' });
+    const second = pagesOf(app).createNote({ bookId: book.id, title: 'Second New Direct Page' });
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: second.id },
       { type: 'chapter', id: chapter.id },
       { type: 'page', id: first.id },
     ]);
 
-    const authoritativeContents = app.locals.bookService.listBookContents(book.id);
+    const authoritativeContents = shelfOf(app).listBookContents(book.id);
     const listBookContents = vi.spyOn(app.locals.bookService, 'listBookContents')
       .mockReturnValue(authoritativeContents);
     const originalRender = app.response.render;
@@ -840,7 +843,7 @@ describe('top-level Notes HTTP slice', () => {
 
   it('GET /notes/new renders an empty Book navigator without the sibling Page nav', async () => {
     const { chapter } = createChapterContext(app);
-    const directBook = app.locals.bookService.createBook({ title: 'Empty Direct Book' });
+    const directBook = shelfOf(app).createBook({ title: 'Empty Direct Book' });
 
     const chapterResponse = await agent.get('/notes/new').query({ chapterId: chapter.id }).expect(200);
     const chapterRail = chapterResponse.text.match(/<aside class="notes-workspace-context notes-book-detail-sidebar notes-book-detail-sidebar--embedded"[\s\S]*?<\/aside>/)?.[0] || '';
@@ -947,15 +950,16 @@ describe('top-level Notes HTTP slice', () => {
       db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2026-09-01T00:00:00.000Z', direct);
       const expected = new Map([direct, missing, unsupported, incomplete, retained].map(id => [String(id), thumbnailFor(id)]));
       const capture = captureForms();
-      const repository = app.locals.assetScanner.repository;
-      const batch = vi.spyOn(repository, 'findByIds');
+      const namedBy = async (send) => (await observeCatalogueReads(send)).reads
+        .filter(({ type, read }) => type === 'catalogue_assets' && read === 'named').map(({ query }) => query.assets);
+      const every = [[direct, missing, unsupported, incomplete, retained]];
       try {
         const context = { [container + 'Id']: container === 'book' ? book.id : chapter.id };
-        await agent.get('/notes/new').query(context).expect(200);
+        expect(await namedBy(() => agent.get('/notes/new').query(context).expect(200))).toEqual([]);
         expect(capture.forms.at(-1).connections.assets).toEqual([]);
-        expect(batch).not.toHaveBeenCalled();
         const body = { _csrf: csrfToken, ...context, title: ' ', projectIds: [projectId], assetIds: [direct, retained] };
-        await keyedNotesPost(agent).type('form').send(body).expect(422);
+        const refusedNew = keyedNotesPost(agent).type('form');
+        expect(await namedBy(() => refusedNew.send(body).expect(422))).toEqual(every);
         const check = form => {
           expect(form.connections.assets.map(option => option.value)).toEqual([direct, missing, unsupported, incomplete].map(String));
           expect(form.connections.retained.map(option => option.value)).toEqual([String(retained)]);
@@ -968,34 +972,22 @@ describe('top-level Notes HTTP slice', () => {
           expect(form.connections.assets[3].thumbnail).toMatchObject({ state: 'previewable', sourceMetadataValid: false, urls: { thumbnail: null } });
         };
         check(capture.forms.at(-1));
-        expect(batch).toHaveBeenCalledTimes(1);
-        expect(batch).toHaveBeenLastCalledWith([direct, missing, unsupported, incomplete, retained]);
-        const note = app.locals.noteService.createNote({ ...context, title: 'Saved', projectIds: [projectId], assetIds: [direct, retained] });
-        await agent.get('/notes/' + note.id + '/edit').expect(200);
+        const note = pagesOf(app).createNote({ ...context, title: 'Saved', projectIds: [projectId], assetIds: [direct, retained] });
+        expect((await namedBy(() => agent.get('/notes/' + note.id + '/edit').expect(200))).at(-1)).toEqual(every[0]);
         check(capture.forms.at(-1));
         await agent.post('/notes/' + note.id).type('form').send(body).expect(422);
         check(capture.forms.at(-1));
-        expect(batch).toHaveBeenCalledTimes(3);
-        batch.mockReturnValueOnce([]);
-        await agent.get('/notes/' + note.id + '/edit').expect(200);
-        const unavailable = capture.forms.at(-1).connections;
-        expect(unavailable.assets.map(option => option.value)).toEqual([direct, missing, unsupported, incomplete].map(String));
-        expect(unavailable.retained[0]).toMatchObject({
-          value: String(retained), selected: true,
-          thumbnail: { state: 'missing', sourceMetadataValid: false, urls: { thumbnail: null }, nsfwBlur: false },
-        });
-        expect(unavailable.assets[0].selected).toBe(true);
-      } finally { batch.mockRestore(); capture.restore(); }
+      } finally { capture.restore(); }
     });
 
     it.each(['asset', 'project', 'disabled'])('shares %s NSFW presentation between forms and dynamic picker', async policy => {
       const projectId = insertProject(db, 'NSFW option');
       const id = insertAsset(db, projectId);
       db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2026-09-01T00:00:00.000Z', id);
-      const tag = app.locals.tagService.createTag({ name: 'NSFW' });
-      app.locals.assetTagService.replaceAssetTags(id, policy === 'asset' || policy === 'disabled' ? [tag.id] : []);
-      app.locals.projectTagService.replaceProjectTags(projectId, policy !== 'asset' ? [tag.id] : []);
-      app.locals.nsfwFilterSettingsService.setEnabled(policy !== 'disabled');
+      const tag = catalogueRecords(db).createTag({ name: 'NSFW' });
+      catalogueRecords(db).replaceAssetTags(id, policy === 'asset' || policy === 'disabled' ? [tag.id] : []);
+      catalogueRecords(db).replaceProjectTags(projectId, policy !== 'asset' ? [tag.id] : []);
+      catalogueRecords(db).setNsfwFilter(policy !== 'disabled');
       const { note } = createPage(app, { title: 'Tagged', projectIds: [projectId], assetIds: [id] });
       const capture = captureForms();
       try {
@@ -1006,21 +998,29 @@ describe('top-level Notes HTTP slice', () => {
       } finally { capture.restore(); }
     });
 
-    it('batch-resolves only each picker page and preserves rows when full metadata is unavailable', async () => {
+    it('batch-resolves only each picker page and keeps the rows of assets deleted meanwhile', async () => {
       const projectId = insertProject(db, 'Batch options');
       const ids = Array.from({ length: 26 }, (_, i) => insertAsset(db, projectId, 'asset-' + String(i).padStart(2, '0') + '.png'));
-      const batch = vi.spyOn(app.locals.assetScanner.repository, 'findByIds').mockReturnValue([]);
-      try {
-        const first = await agent.get('/notes/asset-picker/assets').query({ projectId }).expect(200);
-        expect(batch).toHaveBeenCalledExactlyOnceWith(ids.slice(0, 25));
-        expect(first.body.items).toHaveLength(25);
-        expect(first.body.items.every(item => item.thumbnail.state === 'missing' && item.thumbnail.urls.thumbnail === null)).toBe(true);
-        const second = await agent.get('/notes/asset-picker/assets').query({ projectId, cursor: first.body.nextCursor }).expect(200);
-        expect(batch).toHaveBeenCalledTimes(2);
-        expect(batch).toHaveBeenLastCalledWith(ids.slice(25));
-        expect(second.body.items.map(item => item.id)).toEqual(ids.slice(25));
-        expect(second.body.nextCursor).toBeNull();
-      } finally { batch.mockRestore(); }
+      const page = async (query, onRead) => {
+        const { result, reads } = await observeCatalogueReads(
+          () => agent.get('/notes/asset-picker/assets').query({ projectId, ...query }).expect(200), onRead,
+        );
+        const named = reads.filter(({ type, read }) => type === 'catalogue_assets' && read === 'named');
+        return { body: result.body, named: named.map(({ query: { assets } }) => assets) };
+      };
+      const first = await page({});
+      expect(first.named).toEqual([ids.slice(0, 25)]);
+      expect(first.body.items).toHaveLength(25);
+      const second = await page({ cursor: first.body.nextCursor });
+      expect(second.named).toEqual([ids.slice(25)]);
+      expect(second.body.items.map(item => item.id)).toEqual(ids.slice(25));
+      expect(second.body.nextCursor).toBeNull();
+
+      const deleted = await page({}, ({ type }) => {
+        if (type === 'catalogue_picker') db.prepare('DELETE FROM assets WHERE project_id = ?').run(projectId);
+      });
+      expect(deleted.body.items).toHaveLength(25);
+      expect(deleted.body.items.every(item => item.thumbnail.state === 'missing' && item.thumbnail.urls.thumbnail === null)).toBe(true);
     });
   });
 
@@ -1111,7 +1111,7 @@ describe('top-level Notes HTTP slice', () => {
 
     expect(response.headers.location).toMatch(/^\/notes\/\d+$/);
     const noteId = Number(response.headers.location.replace('/notes/', ''));
-    expect(app.locals.noteService.getNote(noteId)).toMatchObject({
+    expect(pagesOf(app).getNote(noteId)).toMatchObject({
       chapter_id: chapter.id,
       title: 'Canonical Note',
       content,
@@ -1121,7 +1121,7 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('POST /notes creates a direct Book Page with associations and redirects to shallow detail', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Create Book' });
+    const book = shelfOf(app).createBook({ title: 'Direct Create Book' });
     const firstProjectId = insertProject(db, 'Direct Create Project');
     const secondProjectId = insertProject(db, 'Direct Create Other Project');
     const firstAssetId = insertAsset(db, firstProjectId, 'direct-first.txt', {
@@ -1148,7 +1148,7 @@ describe('top-level Notes HTTP slice', () => {
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
     expect(response.headers.location).toBe(`/notes/${noteId}`);
-    expect(app.locals.noteService.getNote(noteId)).toMatchObject({
+    expect(pagesOf(app).getNote(noteId)).toMatchObject({
       book_id: book.id,
       chapter_id: null,
       title: 'Direct Book Page',
@@ -1172,7 +1172,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
-    expect(app.locals.noteService.getNote(noteId).projectIds).toEqual([projectId]);
+    expect(pagesOf(app).getNote(noteId).projectIds).toEqual([projectId]);
   });
 
   it('POST /notes creates a note with multiple projects', async () => {
@@ -1192,7 +1192,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
-    expect(app.locals.noteService.getNote(noteId).projectIds).toEqual([firstProjectId, secondProjectId]);
+    expect(pagesOf(app).getNote(noteId).projectIds).toEqual([firstProjectId, secondProjectId]);
   });
 
   it('POST /notes normalizes one asset checkbox scalar without implicitly associating its project', async () => {
@@ -1209,7 +1209,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
-    expect(app.locals.noteService.getNote(noteId)).toMatchObject({
+    expect(pagesOf(app).getNote(noteId)).toMatchObject({
       projectIds: [],
       assetIds: [assetId],
     });
@@ -1241,11 +1241,11 @@ describe('top-level Notes HTTP slice', () => {
       .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
-    expect(app.locals.noteService.getNote(noteId)).toMatchObject({
+    expect(pagesOf(app).getNote(noteId)).toMatchObject({
       projectIds: [secondProjectId],
       assetIds: [firstAssetId, secondAssetId],
     });
-    expect(app.locals.noteService.getNote(noteId).projectIds).not.toContain(firstProjectId);
+    expect(pagesOf(app).getNote(noteId).projectIds).not.toContain(firstProjectId);
   });
 
   it('POST /notes deduplicates duplicate submitted asset IDs', async () => {
@@ -1268,7 +1268,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
-    expect(app.locals.noteService.getNote(noteId).assetIds).toEqual([assetId]);
+    expect(pagesOf(app).getNote(noteId).assetIds).toEqual([assetId]);
     expect(db.prepare('SELECT COUNT(*) AS count FROM note_assets WHERE note_id = ?').get(noteId).count).toBe(1);
   });
 
@@ -1284,7 +1284,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(response.text).toContain('>body</textarea>');
     expect(response.text).not.toContain('SQLITE');
     expect(response.text).not.toContain('FOREIGN KEY');
-    expect(app.locals.noteService.listNotes()).toHaveLength(0);
+    expect(pagesOf(app).listNotes()).toHaveLength(0);
   });
 
   it('POST /notes rehydrates only submitted assets after a validation failure', async () => {
@@ -1333,13 +1333,13 @@ describe('top-level Notes HTTP slice', () => {
 
   it('POST /notes keeps the Chapter-targeted Book navigator after a validation failure', async () => {
     const { book, chapter } = createChapterContext(app);
-    const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Existing Chapter Page' });
-    const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second Existing Chapter Page' });
-    const directBookPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Failed Create Page' });
-    const unrelatedChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Unrelated Failed Create Chapter' });
-    const unrelatedPage = app.locals.noteService.createNote({ chapterId: unrelatedChapter.id, title: 'Unrelated Failed Create Page' });
-    app.locals.noteService.reorderNotes(chapter.id, [second.id, first.id]);
-    app.locals.bookService.reorderBookContents(book.id, [
+    const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Existing Chapter Page' });
+    const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second Existing Chapter Page' });
+    const directBookPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Failed Create Page' });
+    const unrelatedChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Unrelated Failed Create Chapter' });
+    const unrelatedPage = pagesOf(app).createNote({ chapterId: unrelatedChapter.id, title: 'Unrelated Failed Create Page' });
+    pagesOf(app).reorderNotes(chapter.id, [second.id, first.id]);
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: directBookPage.id },
       { type: 'chapter', id: chapter.id },
       { type: 'chapter', id: unrelatedChapter.id },
@@ -1378,7 +1378,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(response.text).not.toContain('Back to Chapter');
     expect(response.text).not.toContain('Back to Book');
     expect(response.text).not.toContain('This Page will belong');
-    expect(app.locals.noteService.listNotesForChapter(chapter.id)).toHaveLength(2);
+    expect(pagesOf(app).listNotesForChapter(chapter.id)).toHaveLength(2);
   });
 
   it('POST /notes deduplicates duplicate submitted project IDs', async () => {
@@ -1397,7 +1397,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(303);
 
     const noteId = Number(response.headers.location.replace('/notes/', ''));
-    expect(app.locals.noteService.getNote(noteId).projectIds).toEqual([projectId]);
+    expect(pagesOf(app).getNote(noteId).projectIds).toEqual([projectId]);
     expect(db.prepare('SELECT COUNT(*) AS count FROM note_projects WHERE note_id = ?').get(noteId).count).toBe(1);
   });
 
@@ -1411,7 +1411,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(response.text).toContain('Project 999999 not found.');
     expect(response.text).not.toContain('SQLITE');
     expect(response.text).not.toContain('FOREIGN KEY');
-    expect(app.locals.noteService.listNotes()).toHaveLength(0);
+    expect(pagesOf(app).listNotes()).toHaveLength(0);
   });
 
   it('POST /notes preserves project error ARIA on the standard dropdown and checkboxes', async () => {
@@ -1477,14 +1477,14 @@ describe('top-level Notes HTTP slice', () => {
     expect(getNoteDialogBaseline(getNewNoteDialog(response.text))).toMatchObject({
       title: '', content: '', projectIds: [], assetIds: [],
     });
-    expect(app.locals.noteService.listNotes()).toHaveLength(0);
+    expect(pagesOf(app).listNotes()).toHaveLength(0);
   });
 
   it('POST /notes rerenders direct Book validation with navigator and selected state intact', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Validation Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Direct Validation Chapter' });
-    const nestedPage = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Direct Validation Nested Page' });
-    const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Validation Existing Page' });
+    const book = shelfOf(app).createBook({ title: 'Direct Validation Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Direct Validation Chapter' });
+    const nestedPage = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Direct Validation Nested Page' });
+    const directPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Validation Existing Page' });
     const firstProjectId = insertProject(db, 'Direct Validation Project');
     const secondProjectId = insertProject(db, 'Direct Validation Other Project');
     const firstAssetId = insertAsset(db, firstProjectId, 'direct-validation-first.txt', {
@@ -1496,7 +1496,7 @@ describe('top-level Notes HTTP slice', () => {
       mimeType: 'text/plain',
     });
     const attemptedContent = 'Direct attempted content';
-    app.locals.bookService.reorderBookContents(book.id, [
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: directPage.id },
       { type: 'chapter', id: chapter.id },
     ]);
@@ -1542,7 +1542,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(navigator).not.toContain('aria-current="page"');
     expect(navigator).not.toContain(' open>');
     expect(getNewNoteDialog(response.text)).not.toContain('<nav class="notes-page-nav"');
-    expect(app.locals.noteService.listNotes()).toHaveLength(2);
+    expect(pagesOf(app).listNotes()).toHaveLength(2);
   });
 
   it('POST /notes rejects missing or malformed Chapter IDs and a Chapter removed after rendering', async () => {
@@ -1574,7 +1574,7 @@ describe('top-level Notes HTTP slice', () => {
       })
       .expect(404);
 
-    app.locals.chapterService.deleteChapter(chapter.id);
+    shelfOf(app).deleteChapter(chapter.id);
 
     // The keyed delivery refuses it definitively (nothing written); with its
     // Chapter gone there is no form to render again.
@@ -1582,7 +1582,7 @@ describe('top-level Notes HTTP slice', () => {
       .type('form')
       .send({ _csrf: csrfToken, _creationOperation: formTicket, chapterId: String(chapter.id), title: 'Removed parent', content: '' })
       .expect(422);
-    expect(app.locals.noteService.listNotes()).toHaveLength(0);
+    expect(pagesOf(app).listNotes()).toHaveLength(0);
   });
 
   it('POST /notes remains CSRF-protected with Chapter context', async () => {
@@ -1595,20 +1595,20 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('POST /notes remains CSRF-protected with direct Book context', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Protected Direct Book' });
+    const book = shelfOf(app).createBook({ title: 'Protected Direct Book' });
 
     await keyedNotesPost(agent)
       .type('form')
       .send({ bookId: String(book.id), title: 'No CSRF', content: '' })
       .expect(403);
 
-    expect(app.locals.noteService.listNotes()).toHaveLength(0);
+    expect(pagesOf(app).listNotes()).toHaveLength(0);
   });
 
   it('renders sanitized Markdown detail content with the persistent Book navigator', async () => {
     const content = '<script>alert("unsafe")</script>\n\n# Markdown **text**\nline two';
     const { book, chapter } = createChapterContext(app);
-    const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Detail Note', content });
+    const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Detail Note', content });
 
     const response = await agent.get(`/notes/${note.id}`).expect(200);
 
@@ -1704,7 +1704,7 @@ describe('top-level Notes HTTP slice', () => {
       title: 'Revision one',
       content: 'One',
     }).expect(302);
-    const firstRevisions = app.locals.noteService.listNoteRevisions(noteId);
+    const firstRevisions = pagesOf(app).listNoteRevisions(noteId);
     expect(firstRevisions).toHaveLength(1);
 
     const firstPopulated = await agent.get(`/notes/${noteId}`).expect(200);
@@ -1720,7 +1720,7 @@ describe('top-level Notes HTTP slice', () => {
       title: 'Revision two',
       content: 'Two',
     }).expect(302);
-    const revisions = app.locals.noteService.listNoteRevisions(noteId);
+    const revisions = pagesOf(app).listNoteRevisions(noteId);
     const populated = await agent.get(`/notes/${noteId}`).expect(200);
     const populatedSidebar = populated.text.slice(
       populated.text.indexOf('<div class="notes-page-sidebar">'),
@@ -1734,13 +1734,13 @@ describe('top-level Notes HTTP slice', () => {
     expect(populatedSidebar).not.toContain('Revision one');
     expect(populated.text).toContain('id="notes-detail-content-heading">Revision two</p>');
 
-    app.locals.noteRevisionSettingsService.setRevisionRetention(1);
+    savedSettingsOf(db).setRevisionRetention(1);
     await agent.post(`/notes/${noteId}`).type('form').send({
       _csrf: csrfToken,
       title: 'Revision three',
       content: 'Three',
     }).expect(302);
-    const prunedRevisions = app.locals.noteService.listNoteRevisions(noteId);
+    const prunedRevisions = pagesOf(app).listNoteRevisions(noteId);
     expect(prunedRevisions).toHaveLength(1);
     expect(prunedRevisions[0].id).not.toBe(revisions[0].id);
     const pruned = await agent.get(`/notes/${noteId}`).expect(200);
@@ -1753,12 +1753,12 @@ describe('top-level Notes HTTP slice', () => {
 
   it('formats Page details and revision text using the clock preference without changing datetime values', async () => {
     const { note } = createPage(app, { title: 'Clock Page', content: 'Original' });
-    app.locals.noteService.updateNote(note.id, { title: 'Clock Page', content: 'Updated' });
-    const [revision] = app.locals.noteService.listNoteRevisions(note.id);
+    pagesOf(app).updateNote(note.id, { title: 'Clock Page', content: 'Updated' });
+    const [revision] = pagesOf(app).listNoteRevisions(note.id);
     db.prepare("UPDATE notes SET created_at = '2026-09-07 13:05:42', updated_at = '2026-09-08 00:06:07' WHERE id = ?").run(note.id);
     db.prepare("UPDATE note_revisions SET created_at = '2026-09-09 13:05:42' WHERE id = ?").run(revision.id);
 
-    app.locals.clockFormatSettingsService.setClockFormat('12h');
+    savedSettingsOf(db).setClockFormat('12h');
     const page12h = (await agent.get(`/notes/${note.id}`).expect(200)).text;
     expect(page12h).toContain('<dt>Created</dt>\n    <dd>2026-09-07 1:05:42 PM</dd>');
     expect(page12h).toContain('<dd>2026-09-08 12:06:07 AM</dd>');
@@ -1766,7 +1766,7 @@ describe('top-level Notes HTTP slice', () => {
     const revision12h = (await agent.get(`/notes/${note.id}/revisions/${revision.id}`).expect(200)).text;
     expect(revision12h).toContain('<time datetime="2026-09-09 13:05:42">2026-09-09 1:05:42 PM</time>');
 
-    app.locals.clockFormatSettingsService.setClockFormat('24h');
+    savedSettingsOf(db).setClockFormat('24h');
     const page24h = (await agent.get(`/notes/${note.id}`).expect(200)).text;
     expect(page24h).toContain('<dd>2026-09-07 13:05:42</dd>');
     expect(page24h).toContain('<dd>2026-09-08 00:06:07</dd>');
@@ -1788,10 +1788,10 @@ describe('top-level Notes HTTP slice', () => {
       projectIds: [availableProjectId, deletedProjectId],
       assetIds: [availableAssetId, deletedAssetId],
     });
-    app.locals.noteService.updateNote(note.id, {
+    pagesOf(app).updateNote(note.id, {
       title: 'Current title', content: 'Current body', projectIds: [], assetIds: [],
     });
-    const [revision] = app.locals.noteService.listNoteRevisions(note.id);
+    const [revision] = pagesOf(app).listNoteRevisions(note.id);
     db.prepare('DELETE FROM projects WHERE id = ?').run(deletedProjectId);
     db.prepare('DELETE FROM assets WHERE id = ?').run(deletedAssetId);
 
@@ -1818,8 +1818,8 @@ describe('top-level Notes HTTP slice', () => {
   it('returns 404 for malformed, missing, and cross-Page historical revision access', async () => {
     const first = createPage(app, { title: 'First history Page', content: 'First before' }).note;
     const second = createPage(app, { title: 'Second history Page', content: 'Second before' }).note;
-    app.locals.noteService.updateNote(first.id, { title: 'First current', content: 'First current' });
-    const [revision] = app.locals.noteService.listNoteRevisions(first.id);
+    pagesOf(app).updateNote(first.id, { title: 'First current', content: 'First current' });
+    const [revision] = pagesOf(app).listNoteRevisions(first.id);
 
     await agent.get(`/notes/${first.id}/revisions/01`).expect(404);
     await agent.get(`/notes/${first.id}/revisions/999999`).expect(404);
@@ -1829,8 +1829,8 @@ describe('top-level Notes HTTP slice', () => {
 
   it('fails safely for malformed historical data without exposing payloads or changing the current Page', async () => {
     const { note } = createPage(app, { title: 'Malformed before', content: 'Before' });
-    app.locals.noteService.updateNote(note.id, { title: 'Malformed current', content: 'Current' });
-    const [revision] = app.locals.noteService.listNoteRevisions(note.id);
+    pagesOf(app).updateNote(note.id, { title: 'Malformed current', content: 'Current' });
+    const [revision] = pagesOf(app).listNoteRevisions(note.id);
     const currentBefore = db.prepare('SELECT title, content FROM notes WHERE id = ?').get(note.id);
     const historyCountBefore = db.prepare('SELECT COUNT(*) AS count FROM note_revisions WHERE note_id = ?').get(note.id).count;
     db.prepare("UPDATE note_revisions SET project_ids_json = '{malformed' WHERE id = ?").run(revision.id);
@@ -1849,8 +1849,8 @@ describe('top-level Notes HTTP slice', () => {
   it('restores through the service, redirects to current Page, and remains CSRF- and Note-scoped', async () => {
     const first = createPage(app, { title: 'Restore before', content: 'Before body' }).note;
     const second = createPage(app, { title: 'Other Page', content: 'Other body' }).note;
-    app.locals.noteService.updateNote(first.id, { title: 'Restore current', content: 'Current body' });
-    const [revision] = app.locals.noteService.listNoteRevisions(first.id);
+    pagesOf(app).updateNote(first.id, { title: 'Restore current', content: 'Current body' });
+    const [revision] = pagesOf(app).listNoteRevisions(first.id);
     const restore = vi.spyOn(app.locals.noteService, 'restoreNoteRevision');
 
     await agent.post(`/notes/${first.id}/revisions/${revision.id}/restore`).type('form').send({}).expect(403);
@@ -1862,7 +1862,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(response.headers.location).toBe(`/notes/${first.id}`);
     expect(restore).toHaveBeenCalledTimes(2);
     expect(restore).toHaveBeenLastCalledWith(first.id, revision.id);
-    expect(app.locals.noteService.getNote(first.id)).toMatchObject({
+    expect(pagesOf(app).getNote(first.id)).toMatchObject({
       title: 'Restore before', content: 'Before body',
     });
   });
@@ -1873,13 +1873,13 @@ describe('top-level Notes HTTP slice', () => {
     const { note } = createPage(app, {
       title: 'Blocked before', content: 'Blocked before body', projectIds: [projectId], assetIds: [assetId],
     });
-    app.locals.noteService.updateNote(note.id, {
+    pagesOf(app).updateNote(note.id, {
       title: 'Blocked current', content: 'Blocked current body', projectIds: [], assetIds: [],
     });
-    const [revision] = app.locals.noteService.listNoteRevisions(note.id);
+    const [revision] = pagesOf(app).listNoteRevisions(note.id);
     db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
-    const before = app.locals.noteService.getNote(note.id);
-    const historyBefore = app.locals.noteService.listNoteRevisions(note.id);
+    const before = pagesOf(app).getNote(note.id);
+    const historyBefore = pagesOf(app).listNoteRevisions(note.id);
 
     const response = await agent.post(`/notes/${note.id}/revisions/${revision.id}/restore`).type('form')
       .send({ _csrf: csrfToken }).expect(409);
@@ -1887,8 +1887,8 @@ describe('top-level Notes HTTP slice', () => {
     expect(response.text).toContain('This revision cannot be restored because one or more linked Projects or Assets are unavailable. The current Page was not changed.');
     expect(response.text).toContain(`Project ${projectId} — Unavailable`);
     expect(response.text).toContain(`Asset ${assetId} — Unavailable`);
-    expect(app.locals.noteService.getNote(note.id)).toEqual(before);
-    expect(app.locals.noteService.listNoteRevisions(note.id)).toEqual(historyBefore);
+    expect(pagesOf(app).getNote(note.id)).toEqual(before);
+    expect(pagesOf(app).listNoteRevisions(note.id)).toEqual(historyBefore);
   });
 
   it('suppresses a matching leading Markdown H1 only in Page detail while preserving Edit source', async () => {
@@ -1915,7 +1915,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(validationContent).not.toContain(`<h1>${title}</h1>`);
     expect(validationContent).toContain('<p>Body remains.</p>');
     expect(getEditNoteDialog(validationResponse.text)).toContain(`# ${title}\n\nAttempted edit`);
-    expect(app.locals.noteService.getNote(note.id).content).toBe(content);
+    expect(pagesOf(app).getNote(note.id).content).toBe(content);
   });
 
   it.each([
@@ -1932,28 +1932,28 @@ describe('top-level Notes HTTP slice', () => {
     if (retained) expect(renderedContent).toContain('<h1>Foo<br />\nBar</h1>');
     expect(renderedContent).toContain('<p>Body remains.</p>');
     expect(renderedContent).toContain('<h2>Section</h2>');
-    expect(app.locals.noteService.getNote(note.id).content).toBe(content);
+    expect(pagesOf(app).getNote(note.id).content).toBe(content);
   });
 
   it('renders a Chapter Page in the authoritative mixed Book navigator', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Mixed Navigator Book' });
-    const directFirst = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct First Page' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Containing Chapter' });
-    const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Chapter Page' });
-    const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Current Chapter Page' });
-    const third = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Last Chapter Page' });
-    const otherChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Unrelated Chapter' });
-    app.locals.noteService.createNote({ chapterId: otherChapter.id, title: 'Unrelated Chapter Page' });
-    const directLast = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Last Page' });
-    app.locals.bookService.reorderBookContents(book.id, [
+    const book = shelfOf(app).createBook({ title: 'Mixed Navigator Book' });
+    const directFirst = pagesOf(app).createNote({ bookId: book.id, title: 'Direct First Page' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Containing Chapter' });
+    const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Chapter Page' });
+    const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Current Chapter Page' });
+    const third = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Last Chapter Page' });
+    const otherChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Unrelated Chapter' });
+    pagesOf(app).createNote({ chapterId: otherChapter.id, title: 'Unrelated Chapter Page' });
+    const directLast = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Last Page' });
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: directFirst.id },
       { type: 'chapter', id: chapter.id },
       { type: 'page', id: directLast.id },
       { type: 'chapter', id: otherChapter.id },
     ]);
-    app.locals.noteService.reorderNotes(chapter.id, [third.id, first.id, second.id]);
+    pagesOf(app).reorderNotes(chapter.id, [third.id, first.id, second.id]);
 
-    const authoritativeContents = app.locals.bookService.listBookContents(book.id);
+    const authoritativeContents = shelfOf(app).listBookContents(book.id);
     const listBookContents = vi.spyOn(app.locals.bookService, 'listBookContents')
       .mockReturnValue(authoritativeContents);
     const originalRender = app.response.render;
@@ -2001,19 +2001,19 @@ describe('top-level Notes HTTP slice', () => {
 
     expect(response.text).toContain('<p>before<br />\nafter</p>');
     expect(response.text.replace(getEditNoteDialog(response.text), '')).not.toContain('&lt;br&gt;');
-    expect(app.locals.noteService.getNote(note.id).content).toBe(source);
+    expect(pagesOf(app).getNote(note.id).content).toBe(source);
     expect(db.prepare('SELECT content FROM notes WHERE id = ?').get(note.id).content).toBe(source);
   });
 
   it('renders a direct Book Page at its mixed top-level position without opening a Chapter', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Page Book' });
-    const firstChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    app.locals.noteService.createNote({ chapterId: firstChapter.id, title: 'First Chapter Page' });
-    const current = app.locals.noteService.createNote({ bookId: book.id, title: 'Current Direct Page' });
-    const secondChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second Chapter' });
-    app.locals.noteService.createNote({ chapterId: secondChapter.id, title: 'Second Chapter Page' });
-    const directLast = app.locals.noteService.createNote({ bookId: book.id, title: 'Last Direct Page' });
-    app.locals.bookService.reorderBookContents(book.id, [
+    const book = shelfOf(app).createBook({ title: 'Direct Page Book' });
+    const firstChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'First Chapter' });
+    pagesOf(app).createNote({ chapterId: firstChapter.id, title: 'First Chapter Page' });
+    const current = pagesOf(app).createNote({ bookId: book.id, title: 'Current Direct Page' });
+    const secondChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Second Chapter' });
+    pagesOf(app).createNote({ chapterId: secondChapter.id, title: 'Second Chapter Page' });
+    const directLast = pagesOf(app).createNote({ bookId: book.id, title: 'Last Direct Page' });
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'chapter', id: firstChapter.id },
       { type: 'page', id: current.id },
       { type: 'chapter', id: secondChapter.id },
@@ -2033,7 +2033,7 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('round-trips a direct Book Page through detail, edit, update, and delete', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Round-trip Book' });
+    const book = shelfOf(app).createBook({ title: 'Direct Round-trip Book' });
     const createResponse = await keyedNotesPost(agent)
       .type('form')
       .send({
@@ -2077,7 +2077,7 @@ describe('top-level Notes HTTP slice', () => {
       })
       .expect(302);
     expect(updateResponse.headers.location).toBe(`/notes/${noteId}`);
-    expect(app.locals.noteService.getNote(noteId)).toMatchObject({
+    expect(pagesOf(app).getNote(noteId)).toMatchObject({
       book_id: book.id,
       chapter_id: null,
       title: 'Direct Page After',
@@ -2090,7 +2090,7 @@ describe('top-level Notes HTTP slice', () => {
       .send({ _csrf: csrfToken, deletionId: createNoteDeletionId() })
       .expect(302);
     expect(deleteResponse.headers.location).toMatch(new RegExp(`^/notes/books/${book.id}\\?notice=page_deleted&undo=[0-9a-f]{64}$`));
-    expect(app.locals.noteRepository.findById(noteId)).toBeUndefined();
+    expect(pagesOf(app).findById(noteId)).toBeUndefined();
   });
 
   it('GET /notes/:id returns 404 for a nonexistent note', async () => {
@@ -2103,7 +2103,7 @@ describe('top-level Notes HTTP slice', () => {
     const assetId = insertAsset(db, projectId, 'edit-hosted-missing.png');
     markAssetMissing(db, assetId);
     archiveProject(db, projectId);
-    const note = app.locals.noteService.createNote({
+    const note = pagesOf(app).createNote({
       [container + 'Id']: container === 'book' ? book.id : chapter.id,
       title: 'Hosted original', content: '**Original**', projectIds: [projectId], assetIds: [assetId],
     });
@@ -2134,7 +2134,7 @@ describe('top-level Notes HTTP slice', () => {
       _csrf: csrfToken, title: 'Hosted saved', content: '# Saved source', assetIds: String(assetId),
     }).expect(302);
     expect(response.headers.location).toBe('/notes/' + note.id);
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       title: 'Hosted saved', content: '# Saved source', projectIds: [], assetIds: [assetId],
       book_id: book.id, chapter_id: container === 'chapter' ? chapter.id : null,
     });
@@ -2159,7 +2159,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(dialog).toMatch(new RegExp('name="projectIds\\[\\]"[^>]*value="' + projectId + '"[^>]*checked'));
     expect(dialog).toMatch(new RegExp('id="note-asset-option-' + assetId + '"[^>]*checked'));
     expect(failed.text.replace(dialog, '')).toContain('Stored body');
-    expect(app.locals.noteService.getNote(note.id).title).toBe('Stored error context');
+    expect(pagesOf(app).getNote(note.id).title).toBe('Stored error context');
   });
 
   it('GET /notes/:id/edit populates the shared form with existing values', async () => {
@@ -2193,7 +2193,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(getEditNoteDialog(response.text)).toContain('<span class="notes-book-nav-chapter-title">Page Chapter</span>');
     expect(response.text).not.toContain('name="chapterId"');
     expect(getEditNoteDialog(response.text)).not.toContain('<strong>bold</strong>');
-    expect(app.locals.noteService.getNote(note.id).content).toBe(content);
+    expect(pagesOf(app).getNote(note.id).content).toBe(content);
     expect(response.text).toContain('<legend>Projects</legend>');
     expect(extractNoteProjectsField(response.text)).toContain('data-cc-dropdown-summary-current class="asset-filter-multiselect-summary-current">No projects selected</span>');
     expect(response.text).toContain('<legend>Assets</legend>');
@@ -2218,20 +2218,20 @@ describe('top-level Notes HTTP slice', () => {
 
   it('GET /notes/:id/edit renders the authoritative Book navigator inside the workspace context rail', async () => {
     const { book, chapter } = createChapterContext(app);
-    const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Edit Page' });
-    const current = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Current Edit Page' });
-    const last = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Last Edit Page' });
-    const directBookPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Edit Page' });
-    const unrelatedChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Unrelated Edit Chapter' });
-    app.locals.noteService.createNote({ chapterId: unrelatedChapter.id, title: 'Unrelated Edit Page' });
-    app.locals.noteService.reorderNotes(chapter.id, [last.id, first.id, current.id]);
-    app.locals.bookService.reorderBookContents(book.id, [
+    const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Edit Page' });
+    const current = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Current Edit Page' });
+    const last = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Last Edit Page' });
+    const directBookPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Edit Page' });
+    const unrelatedChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Unrelated Edit Chapter' });
+    pagesOf(app).createNote({ chapterId: unrelatedChapter.id, title: 'Unrelated Edit Page' });
+    pagesOf(app).reorderNotes(chapter.id, [last.id, first.id, current.id]);
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: directBookPage.id },
       { type: 'chapter', id: chapter.id },
       { type: 'chapter', id: unrelatedChapter.id },
     ]);
 
-    const authoritativeContents = app.locals.bookService.listBookContents(book.id);
+    const authoritativeContents = shelfOf(app).listBookContents(book.id);
     const listBookContents = vi.spyOn(app.locals.bookService, 'listBookContents')
       .mockReturnValue(authoritativeContents);
     const originalRender = app.response.render;
@@ -2286,14 +2286,14 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('GET /notes/:id/edit renders a direct Book Page at its mixed top-level position', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Direct Edit Book' });
-    const firstChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First Direct Edit Chapter' });
-    app.locals.noteService.createNote({ chapterId: firstChapter.id, title: 'First Chapter Edit Page' });
-    const current = app.locals.noteService.createNote({ bookId: book.id, title: 'Current Direct Edit Page' });
-    const secondChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second Direct Edit Chapter' });
-    app.locals.noteService.createNote({ chapterId: secondChapter.id, title: 'Second Chapter Edit Page' });
-    const last = app.locals.noteService.createNote({ bookId: book.id, title: 'Last Direct Edit Page' });
-    app.locals.bookService.reorderBookContents(book.id, [
+    const book = shelfOf(app).createBook({ title: 'Direct Edit Book' });
+    const firstChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'First Direct Edit Chapter' });
+    pagesOf(app).createNote({ chapterId: firstChapter.id, title: 'First Chapter Edit Page' });
+    const current = pagesOf(app).createNote({ bookId: book.id, title: 'Current Direct Edit Page' });
+    const secondChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Second Direct Edit Chapter' });
+    pagesOf(app).createNote({ chapterId: secondChapter.id, title: 'Second Chapter Edit Page' });
+    const last = pagesOf(app).createNote({ bookId: book.id, title: 'Last Direct Edit Page' });
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'chapter', id: firstChapter.id },
       { type: 'page', id: current.id },
       { type: 'chapter', id: secondChapter.id },
@@ -2427,8 +2427,8 @@ describe('top-level Notes HTTP slice', () => {
     const assetId = insertAsset(db, projectId);
     const { chapter, note } = createPage(app, { title: 'Before', content: 'Before content' });
     const { chapter: otherChapter } = createChapterContext(app);
-    app.locals.noteRepository.replaceProjects(note.id, [projectId]);
-    app.locals.noteRepository.replaceAssets(note.id, [assetId]);
+    pagesOf(app).replaceProjects(note.id, [projectId]);
+    pagesOf(app).replaceAssets(note.id, [assetId]);
 
     const response = await agent
       .post(`/notes/${note.id}`)
@@ -2444,13 +2444,13 @@ describe('top-level Notes HTTP slice', () => {
       .expect(302);
 
     expect(response.headers.location).toBe(`/notes/${note.id}`);
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       title: 'After',
       content: 'After content\nline two',
       projectIds: [projectId],
       assetIds: [assetId],
     });
-    expect(app.locals.noteService.getNote(note.id).chapter_id).toBe(chapter.id);
+    expect(pagesOf(app).getNote(note.id).chapter_id).toBe(chapter.id);
   });
 
   it('POST /notes/:id adds and removes project associations', async () => {
@@ -2465,7 +2465,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(302);
 
     expect(response.headers.location).toBe(`/notes/${note.id}`);
-    expect(app.locals.noteService.getNote(note.id).projectIds).toEqual([secondProjectId]);
+    expect(pagesOf(app).getNote(note.id).projectIds).toEqual([secondProjectId]);
   });
 
   it('POST /notes/:id adds and removes asset associations without changing projects', async () => {
@@ -2497,7 +2497,7 @@ describe('top-level Notes HTTP slice', () => {
       })
       .expect(302);
 
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       projectIds: [firstProjectId],
       assetIds: [secondAssetId],
     });
@@ -2523,7 +2523,7 @@ describe('top-level Notes HTTP slice', () => {
       })
       .expect(302);
 
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       projectIds: [],
       assetIds: [assetId],
     });
@@ -2553,7 +2553,7 @@ describe('top-level Notes HTTP slice', () => {
       })
       .expect(302);
 
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       projectIds: [projectId],
       assetIds: [],
     });
@@ -2569,7 +2569,7 @@ describe('top-level Notes HTTP slice', () => {
       .send({ _csrf: csrfToken, title: 'Clear projects', content: '' })
       .expect(302);
 
-    expect(app.locals.noteService.getNote(note.id).projectIds).toEqual([]);
+    expect(pagesOf(app).getNote(note.id).projectIds).toEqual([]);
   });
 
   it('POST /notes/:id rerenders validation errors with attempted edit values', async () => {
@@ -2603,25 +2603,25 @@ describe('top-level Notes HTTP slice', () => {
     expect(getEditNoteDialog(response.text)).toContain('<details class="notes-book-nav-disclosure" open>');
     expect(getEditNoteDialog(response.text)).toContain('<span class="notes-book-nav-chapter-title">Page Chapter</span>');
     expect(response.text).not.toContain('name="chapterId"');
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       title: 'Existing',
       content: 'Stored content',
     });
-    expect(app.locals.noteService.getNote(note.id).chapter_id).toBe(chapter.id);
+    expect(pagesOf(app).getNote(note.id).chapter_id).toBe(chapter.id);
   });
 
   it('reuses the Book preview cover pipeline for direct and Chapter Page detail render paths', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Covered Page Book' });
-    const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Covered Chapter' });
-    const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Covered Page' });
-    const chapterPage = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Chapter Covered Page' });
+    const book = shelfOf(app).createBook({ title: 'Covered Page Book' });
+    const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Covered Chapter' });
+    const directPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Covered Page' });
+    const chapterPage = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Chapter Covered Page' });
     const projectId = insertProject(db, 'Covered Page Project');
     const assetId = insertAsset(db, projectId, 'page-cover.png');
     db.prepare("UPDATE assets SET modified_at = '2026-09-06 12:00:00' WHERE id = ?").run(assetId);
-    const nsfwTag = app.locals.tagService.createTag({ name: 'NSFW' });
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
-    app.locals.assetTagService.replaceAssetTags(assetId, [nsfwTag.id]);
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    const nsfwTag = catalogueRecords(db).createTag({ name: 'NSFW' });
+    shelfOf(app).selectCover(book.id, assetId);
+    catalogueRecords(db).replaceAssetTags(assetId, [nsfwTag.id]);
+    catalogueRecords(db).setNsfwFilter(true);
     const attachPrimaryImages = vi.spyOn(app.locals.bookPrimaryImageService, 'attachPrimaryImages');
 
     const responses = [
@@ -2653,13 +2653,13 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('renders the existing absent and unavailable Book cover fallbacks on Page detail', async () => {
-    const noCoverBook = app.locals.bookService.createBook({ title: 'No Page Cover Book' });
-    const noCoverPage = app.locals.noteService.createNote({ bookId: noCoverBook.id, title: 'No Cover Page' });
-    const unavailableBook = app.locals.bookService.createBook({ title: 'Unavailable Page Cover Book' });
-    const unavailablePage = app.locals.noteService.createNote({ bookId: unavailableBook.id, title: 'Unavailable Cover Page' });
+    const noCoverBook = shelfOf(app).createBook({ title: 'No Page Cover Book' });
+    const noCoverPage = pagesOf(app).createNote({ bookId: noCoverBook.id, title: 'No Cover Page' });
+    const unavailableBook = shelfOf(app).createBook({ title: 'Unavailable Page Cover Book' });
+    const unavailablePage = pagesOf(app).createNote({ bookId: unavailableBook.id, title: 'Unavailable Cover Page' });
     const projectId = insertProject(db, 'Unavailable Page Cover Project');
     const assetId = insertAsset(db, projectId, 'unavailable-page-cover.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(unavailableBook.id, assetId);
+    shelfOf(app).selectCover(unavailableBook.id, assetId);
     markAssetMissing(db, assetId);
 
     const noCover = await agent.get(`/notes/${noCoverPage.id}`).expect(200);
@@ -2754,12 +2754,12 @@ describe('top-level Notes HTTP slice', () => {
 
   it('POST /notes/:id keeps the Book navigator and edit state after a validation failure', async () => {
     const { book, chapter } = createChapterContext(app);
-    const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Edit Sibling' });
-    const current = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Current Edit Sibling' });
-    const last = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Last Edit Sibling' });
-    const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Edit Peer' });
-    app.locals.noteService.reorderNotes(chapter.id, [last.id, first.id, current.id]);
-    app.locals.bookService.reorderBookContents(book.id, [
+    const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Edit Sibling' });
+    const current = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Current Edit Sibling' });
+    const last = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Last Edit Sibling' });
+    const directPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Edit Peer' });
+    pagesOf(app).reorderNotes(chapter.id, [last.id, first.id, current.id]);
+    shelfOf(app).reorderBookContents(book.id, [
       { type: 'page', id: directPage.id },
       { type: 'chapter', id: chapter.id },
     ]);
@@ -2806,7 +2806,7 @@ describe('top-level Notes HTTP slice', () => {
     expect(response.text).toMatch(new RegExp(`name="projectIds\\[\\]"[^>]*value="${projectId}"[^>]*checked`));
     expect(response.text).toMatch(new RegExp(`id="note-asset-option-${assetId}"[^>]*checked`));
     expect(response.text).toContain('failed-edit.txt');
-    expect(app.locals.noteService.getNote(current.id)).toMatchObject({
+    expect(pagesOf(app).getNote(current.id)).toMatchObject({
       title: 'Current Edit Sibling',
       content: '',
     });
@@ -2816,7 +2816,7 @@ describe('top-level Notes HTTP slice', () => {
     const firstProjectId = insertProject(db, 'Detail First');
     const secondProjectId = insertProject(db, 'Detail Second');
     const { chapter } = createChapterContext(app);
-    const note = app.locals.noteService.createNote({
+    const note = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Project Detail Note',
       projectIds: [firstProjectId, secondProjectId],
@@ -2844,7 +2844,7 @@ describe('top-level Notes HTTP slice', () => {
       extension: 'kra',
       mimeType: 'application/x-krita',
     });
-    const note = app.locals.noteService.createNote({
+    const note = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Asset Detail Note',
       assetIds: [firstAssetId, secondAssetId],
@@ -2876,7 +2876,7 @@ describe('top-level Notes HTTP slice', () => {
     });
     markAssetMissing(db, assetId);
     archiveProject(db, projectId);
-    const note = app.locals.noteService.createNote({
+    const note = pagesOf(app).createNote({
       chapterId: chapter.id,
       title: 'Historical asset note',
       assetIds: [assetId],
@@ -2915,7 +2915,7 @@ describe('top-level Notes HTTP slice', () => {
       .send({ title: 'Updated', content: 'Changed content' })
       .expect(403);
 
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       title: 'Protected Page',
       content: 'Stored content',
     });
@@ -2939,14 +2939,14 @@ describe('top-level Notes HTTP slice', () => {
     const projectId = insertProject(db, 'Delete Association Project');
     const assetId = insertAsset(db, projectId, 'delete-note-asset.png');
     const { chapter } = createChapterContext(app);
-    const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Page', content: 'Content' });
-    const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Delete me', content: 'Content' });
-    const last = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Last Page', content: 'Content' });
-    app.locals.noteRepository.replaceProjects(note.id, [projectId]);
-    app.locals.noteRepository.replaceAssets(note.id, [assetId]);
+    const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Page', content: 'Content' });
+    const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Delete me', content: 'Content' });
+    const last = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Last Page', content: 'Content' });
+    pagesOf(app).replaceProjects(note.id, [projectId]);
+    pagesOf(app).replaceAssets(note.id, [assetId]);
 
     await agent.post(`/notes/${note.id}/delete`).type('form').send({}).expect(403);
-    expect(app.locals.noteRepository.findById(note.id)).toBeDefined();
+    expect(pagesOf(app).findById(note.id)).toBeDefined();
 
     const deletionId = createNoteDeletionId();
     const response = await agent
@@ -2956,7 +2956,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(302);
 
     expect(response.headers.location).toBe(`/notes/chapters/${chapter.id}?notice=page_deleted&undo=${deletionId}`);
-    expect(app.locals.noteRepository.findById(note.id)).toBeUndefined();
+    expect(pagesOf(app).findById(note.id)).toBeUndefined();
     expect(db.prepare('SELECT * FROM note_projects WHERE note_id = ?').all(note.id)).toEqual([]);
     expect(db.prepare('SELECT * FROM note_assets WHERE note_id = ?').all(note.id)).toEqual([]);
 
@@ -2969,12 +2969,12 @@ describe('top-level Notes HTTP slice', () => {
 
   it('POST /notes/:id/delete answers JSON with the parent, and the parent names the outcome', async () => {
     const { book, chapter } = createChapterContext(app);
-    const inChapter = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Chapter Page', content: 'Saved' });
-    const direct = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Page', content: '' });
+    const inChapter = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Chapter Page', content: 'Saved' });
+    const direct = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Page', content: '' });
     const send = (id, token = csrfToken, deletionId = createNoteDeletionId()) => agent.post(`/notes/${id}/delete`).set('Accept', 'application/json').type('form').send({ _csrf: token, deletionId });
 
     expect((await send(inChapter.id, 'wrong').expect(403)).body.status).toBe('error');
-    expect(app.locals.noteRepository.findById(inChapter.id)).toBeDefined();
+    expect(pagesOf(app).findById(inChapter.id)).toBeDefined();
 
     const deletionId = createNoteDeletionId();
     expect((await send(inChapter.id, csrfToken, deletionId).expect(200)).body).toEqual({
@@ -2984,7 +2984,7 @@ describe('top-level Notes HTTP slice', () => {
       redirectUrl: `/notes/chapters/${chapter.id}?notice=page_deleted&undo=${deletionId}`,
       recovery: expect.objectContaining({ available: true, deletionId }),
     });
-    expect(app.locals.noteRepository.findById(inChapter.id)).toBeUndefined();
+    expect(pagesOf(app).findById(inChapter.id)).toBeUndefined();
     expect((await send(direct.id).expect(200)).body.redirectUrl).toMatch(new RegExp(`^/notes/books/${book.id}\\?notice=page_deleted&undo=[0-9a-f]{64}$`));
 
     expect((await send(inChapter.id).expect(404)).body).toEqual({
@@ -3009,7 +3009,7 @@ describe('top-level Notes HTTP slice', () => {
 
   it('POST /notes/:id/delete reports a service failure safely as JSON, with the Page kept', async () => {
     const { chapter } = createChapterContext(app);
-    const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Kept', content: 'Saved' });
+    const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Kept', content: 'Saved' });
     const deleteNote = vi.spyOn(app.locals.noteService, 'deleteNoteWithUndo').mockImplementation(() => {
       throw new Error('SQLITE internal detail');
     });
@@ -3021,7 +3021,7 @@ describe('top-level Notes HTTP slice', () => {
     } finally {
       deleteNote.mockRestore();
     }
-    expect(app.locals.noteRepository.findById(note.id)).toBeDefined();
+    expect(pagesOf(app).findById(note.id)).toBeDefined();
   });
 
   it('POST /notes/:id/delete returns 404 for malformed and nonexistent Page IDs', async () => {
@@ -3039,41 +3039,41 @@ describe('top-level Notes HTTP slice', () => {
   });
 
   it('POST /notes/:id/move moves a Page across Chapters and preserves its data', async () => {
-    const sourceBook = app.locals.bookService.createBook({ title: 'Source Book' });
-    const sourceChapter = app.locals.chapterService.createChapter({
+    const sourceBook = shelfOf(app).createBook({ title: 'Source Book' });
+    const sourceChapter = shelfOf(app).createChapter({
       bookId: sourceBook.id,
       title: 'Source Chapter',
     });
-    const targetBook = app.locals.bookService.createBook({ title: 'Target Book' });
-    const targetChapter = app.locals.chapterService.createChapter({
+    const targetBook = shelfOf(app).createBook({ title: 'Target Book' });
+    const targetChapter = shelfOf(app).createChapter({
       bookId: targetBook.id,
       title: 'Target Chapter',
     });
     const projectId = insertProject(db, 'Move Page Project');
     const assetId = insertAsset(db, projectId, 'move-page-asset.png');
-    const first = app.locals.noteService.createNote({
+    const first = pagesOf(app).createNote({
       chapterId: sourceChapter.id,
       title: 'First Source Page',
       content: 'First content',
     });
-    const moved = app.locals.noteService.createNote({
+    const moved = pagesOf(app).createNote({
       chapterId: sourceChapter.id,
       title: 'Moved Page',
       content: '**Preserve this Markdown**',
       projectIds: [projectId],
       assetIds: [assetId],
     });
-    const last = app.locals.noteService.createNote({
+    const last = pagesOf(app).createNote({
       chapterId: sourceChapter.id,
       title: 'Last Source Page',
       content: 'Last content',
     });
-    const existing = app.locals.noteService.createNote({
+    const existing = pagesOf(app).createNote({
       chapterId: targetChapter.id,
       title: 'Existing Target Page',
       content: 'Existing content',
     });
-    const before = app.locals.noteService.getNote(moved.id);
+    const before = pagesOf(app).getNote(moved.id);
 
     const detail = await agent.get(`/notes/${moved.id}`).expect(200);
     expect(detail.text).not.toContain(`<form method="post" action="/notes/${moved.id}/move"`);
@@ -3088,7 +3088,7 @@ describe('top-level Notes HTTP slice', () => {
 
     expect(response.headers.location).toBe(`/notes/chapters/${targetChapter.id}`);
 
-    const after = app.locals.noteService.getNote(moved.id);
+    const after = pagesOf(app).getNote(moved.id);
     expect(after).toMatchObject({
       chapter_id: targetChapter.id,
       title: before.title,
@@ -3098,9 +3098,9 @@ describe('top-level Notes HTTP slice', () => {
       created_at: before.created_at,
       updated_at: before.updated_at,
     });
-    expect(app.locals.noteService.listNotesForChapter(sourceChapter.id).map((note) => note.id))
+    expect(pagesOf(app).listNotesForChapter(sourceChapter.id).map((note) => note.id))
       .toEqual([first.id, last.id]);
-    expect(app.locals.noteService.listNotesForChapter(targetChapter.id).map((note) => note.id))
+    expect(pagesOf(app).listNotesForChapter(targetChapter.id).map((note) => note.id))
       .toEqual([existing.id, moved.id]);
     expect(db.prepare('SELECT id, sort_order FROM notes WHERE chapter_id = ? ORDER BY sort_order').all(sourceChapter.id))
       .toEqual([
@@ -3121,14 +3121,14 @@ describe('top-level Notes HTTP slice', () => {
 
   it('POST /notes/:id/move allows a same-Chapter no-op and requires CSRF', async () => {
     const { chapter, note } = createPage(app, { title: 'Same Chapter Page', content: 'Content' });
-    const before = app.locals.noteService.getNote(note.id);
+    const before = pagesOf(app).getNote(note.id);
 
     await agent
       .post(`/notes/${note.id}/move`)
       .type('form')
       .send({ targetChapterId: String(chapter.id) })
       .expect(403);
-    expect(app.locals.noteService.getNote(note.id)).toEqual(before);
+    expect(pagesOf(app).getNote(note.id)).toEqual(before);
 
     const response = await agent
       .post(`/notes/${note.id}/move`)
@@ -3137,14 +3137,14 @@ describe('top-level Notes HTTP slice', () => {
       .expect(302);
 
     expect(response.headers.location).toBe(`/notes/chapters/${chapter.id}`);
-    expect(app.locals.noteService.listNotesForChapter(chapter.id).map((page) => page.id)).toEqual([note.id]);
-    expect(app.locals.noteService.getNote(note.id)).toEqual(before);
+    expect(pagesOf(app).listNotesForChapter(chapter.id).map((page) => page.id)).toEqual([note.id]);
+    expect(pagesOf(app).getNote(note.id)).toEqual(before);
   });
 
   it('POST /notes/:id/move supports direct Book destinations', async () => {
-    const sourceBook = app.locals.bookService.createBook({ title: 'Direct Move Source' });
-    const targetBook = app.locals.bookService.createBook({ title: 'Direct Move Target' });
-    const note = app.locals.noteService.createNote({
+    const sourceBook = shelfOf(app).createBook({ title: 'Direct Move Source' });
+    const targetBook = shelfOf(app).createBook({ title: 'Direct Move Target' });
+    const note = pagesOf(app).createNote({
       bookId: sourceBook.id,
       title: 'Direct Move Page',
       content: 'Direct content',
@@ -3161,7 +3161,7 @@ describe('top-level Notes HTTP slice', () => {
       .expect(302);
 
     expect(response.headers.location).toBe(`/notes/books/${targetBook.id}`);
-    expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+    expect(pagesOf(app).getNote(note.id)).toMatchObject({
       book_id: targetBook.id,
       chapter_id: null,
       title: 'Direct Move Page',
@@ -3206,10 +3206,10 @@ describe('top-level Notes HTTP slice', () => {
 
     it('moves once into a Chapter and answers with the saved location, not the Page fields', async () => {
       const { chapter: source, note } = createPage(app, { title: 'JSON Move Page', content: 'Kept' });
-      const book = app.locals.bookService.createBook({ title: 'JSON Target Book' });
-      const target = app.locals.chapterService.createChapter({ bookId: book.id, title: 'JSON Target Chapter' });
-      const existing = app.locals.noteService.createNote({ chapterId: target.id, title: 'Already Here', content: '' });
-      const before = app.locals.noteService.getNote(note.id);
+      const book = shelfOf(app).createBook({ title: 'JSON Target Book' });
+      const target = shelfOf(app).createChapter({ bookId: book.id, title: 'JSON Target Chapter' });
+      const existing = pagesOf(app).createNote({ chapterId: target.id, title: 'Already Here', content: '' });
+      const before = pagesOf(app).getNote(note.id);
 
       const response = await postMove(note.id, { targetContainer: `chapter:${target.id}` }).expect(200);
 
@@ -3225,22 +3225,22 @@ describe('top-level Notes HTTP slice', () => {
           url: `/notes/chapters/${target.id}`,
         },
       });
-      expect(app.locals.noteService.getNote(note.id)).toMatchObject({
+      expect(pagesOf(app).getNote(note.id)).toMatchObject({
         id: note.id, book_id: book.id, chapter_id: target.id, title: before.title, content: before.content,
       });
-      expect(app.locals.noteService.listNotesForChapter(source.id)).toEqual([]);
-      expect(app.locals.noteService.listNotesForChapter(target.id).map((page) => page.id)).toEqual([existing.id, note.id]);
+      expect(pagesOf(app).listNotesForChapter(source.id)).toEqual([]);
+      expect(pagesOf(app).listNotesForChapter(target.id).map((page) => page.id)).toEqual([existing.id, note.id]);
     });
 
     it('moves to a Book as a direct Page and reports a move that changes nothing', async () => {
       const { note } = createPage(app, { title: 'JSON Direct Page', content: 'Kept' });
-      const book = app.locals.bookService.createBook({ title: 'JSON Direct Book' });
+      const book = shelfOf(app).createBook({ title: 'JSON Direct Book' });
 
       const response = await postMove(note.id, { targetContainer: `book:${book.id}` }).expect(200);
       expect(response.body.destination).toEqual({
         container: `book:${book.id}`, kind: 'book', label: 'Book “JSON Direct Book”', url: `/notes/books/${book.id}`,
       });
-      expect(app.locals.noteService.getNote(note.id)).toMatchObject({ book_id: book.id, chapter_id: null });
+      expect(pagesOf(app).getNote(note.id)).toMatchObject({ book_id: book.id, chapter_id: null });
 
       const again = await postMove(note.id, { targetContainer: `book:${book.id}` }).expect(200);
       expect(again.body).toMatchObject({ changed: false, message: 'This Page is already in Book “JSON Direct Book”.' });
@@ -3258,7 +3258,7 @@ describe('top-level Notes HTTP slice', () => {
       expect(chapterGone.body).toMatchObject({ status: 'error', code: 'CHAPTER_NOT_FOUND', message: 'This Chapter is no longer available.' });
       const bookGone = await postMove(note.id, { targetContainer: 'book:999999' }).expect(404);
       expect(bookGone.body).toMatchObject({ status: 'error', code: 'BOOK_NOT_FOUND', message: 'This Book is no longer available.' });
-      expect(app.locals.noteService.getNote(note.id).chapter_id).toBe(chapter.id);
+      expect(pagesOf(app).getNote(note.id).chapter_id).toBe(chapter.id);
     });
 
     it('reports a missing Page or malformed ID as unavailable', async () => {
@@ -3271,19 +3271,19 @@ describe('top-level Notes HTTP slice', () => {
 
     it('requires CSRF', async () => {
       const { chapter, note } = createPage(app, { title: 'JSON CSRF Page', content: 'Kept' });
-      const book = app.locals.bookService.createBook({ title: 'JSON CSRF Book' });
+      const book = shelfOf(app).createBook({ title: 'JSON CSRF Book' });
       await agent
         .post(`/notes/${note.id}/move`)
         .set('Accept', 'application/json')
         .type('form')
         .send({ targetContainer: `book:${book.id}` })
         .expect(403);
-      expect(app.locals.noteService.getNote(note.id).chapter_id).toBe(chapter.id);
+      expect(pagesOf(app).getNote(note.id).chapter_id).toBe(chapter.id);
     });
 
     it('sanitizes a service failure', async () => {
       const { chapter, note } = createPage(app, { title: 'JSON Failure Page', content: 'Kept' });
-      const book = app.locals.bookService.createBook({ title: 'JSON Failure Book' });
+      const book = shelfOf(app).createBook({ title: 'JSON Failure Book' });
       const spy = vi.spyOn(app.locals.noteService, 'moveNote').mockImplementation(() => {
         throw new Error('SQLITE_BUSY: secret internal detail');
       });
@@ -3295,7 +3295,7 @@ describe('top-level Notes HTTP slice', () => {
       } finally {
         spy.mockRestore();
       }
-      expect(app.locals.noteService.getNote(note.id).chapter_id).toBe(chapter.id);
+      expect(pagesOf(app).getNote(note.id).chapter_id).toBe(chapter.id);
     });
   });
 
@@ -3314,17 +3314,17 @@ describe('top-level Notes HTTP slice', () => {
 
   describe('Book Chapters', () => {
     it('decorates the owning Book across every Chapter shell render path', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Decorated Chapter Book' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Decorated Chapter' });
-      const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Decorated Page' });
-      const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second Decorated Page' });
+      const book = shelfOf(app).createBook({ title: 'Decorated Chapter Book' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Decorated Chapter' });
+      const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Decorated Page' });
+      const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second Decorated Page' });
       const projectId = insertProject(db, 'Decorated Chapter Project');
       const assetId = insertAsset(db, projectId, 'chapter-cover.png');
       db.prepare("UPDATE assets SET modified_at = '2026-09-06 12:00:00' WHERE id = ?").run(assetId);
-      const nsfwTag = app.locals.tagService.createTag({ name: 'NSFW' });
-      app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
-      app.locals.assetTagService.replaceAssetTags(assetId, [nsfwTag.id]);
-      app.locals.nsfwFilterSettingsService.setEnabled(true);
+      const nsfwTag = catalogueRecords(db).createTag({ name: 'NSFW' });
+      shelfOf(app).selectCover(book.id, assetId);
+      catalogueRecords(db).replaceAssetTags(assetId, [nsfwTag.id]);
+      catalogueRecords(db).setNsfwFilter(true);
       const attachPrimaryImages = vi.spyOn(app.locals.bookPrimaryImageService, 'attachPrimaryImages');
       const capture = captureChapterDetailLocals(app);
       const responses = [];
@@ -3371,32 +3371,32 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('preserves Chapter Book cover fallback and Project NSFW association semantics', async () => {
-      const nsfwTag = app.locals.tagService.createTag({ name: 'NSFW' });
-      const inheritedBook = app.locals.bookService.createBook({ title: 'Inherited NSFW Chapter Book' });
-      const inheritedChapter = app.locals.chapterService.createChapter({ bookId: inheritedBook.id, title: 'Inherited Chapter' });
+      const nsfwTag = catalogueRecords(db).createTag({ name: 'NSFW' });
+      const inheritedBook = shelfOf(app).createBook({ title: 'Inherited NSFW Chapter Book' });
+      const inheritedChapter = shelfOf(app).createChapter({ bookId: inheritedBook.id, title: 'Inherited Chapter' });
       const inheritedProjectId = insertProject(db, 'Inherited Chapter Project');
       const inheritedAssetId = insertAsset(db, inheritedProjectId, 'inherited-chapter-cover.png');
       db.prepare("UPDATE assets SET modified_at = '2026-09-06 12:00:00' WHERE id = ?").run(inheritedAssetId);
-      app.locals.bookPrimaryImageService.setPrimaryImage(inheritedBook.id, inheritedAssetId);
-      app.locals.projectTagService.replaceProjectTags(inheritedProjectId, [nsfwTag.id]);
+      shelfOf(app).selectCover(inheritedBook.id, inheritedAssetId);
+      catalogueRecords(db).replaceProjectTags(inheritedProjectId, [nsfwTag.id]);
 
-      const noCoverBook = app.locals.bookService.createBook({ title: 'No Cover Chapter Book' });
-      const noCoverChapter = app.locals.chapterService.createChapter({ bookId: noCoverBook.id, title: 'No Cover Chapter' });
-      const unavailableBook = app.locals.bookService.createBook({ title: 'Unavailable Chapter Book' });
-      const unavailableChapter = app.locals.chapterService.createChapter({ bookId: unavailableBook.id, title: 'Unavailable Chapter' });
+      const noCoverBook = shelfOf(app).createBook({ title: 'No Cover Chapter Book' });
+      const noCoverChapter = shelfOf(app).createChapter({ bookId: noCoverBook.id, title: 'No Cover Chapter' });
+      const unavailableBook = shelfOf(app).createBook({ title: 'Unavailable Chapter Book' });
+      const unavailableChapter = shelfOf(app).createChapter({ bookId: unavailableBook.id, title: 'Unavailable Chapter' });
       const unavailableProjectId = insertProject(db, 'Unavailable Chapter Project');
       const unavailableAssetId = insertAsset(db, unavailableProjectId, 'unavailable-chapter-cover.png');
-      app.locals.bookPrimaryImageService.setPrimaryImage(unavailableBook.id, unavailableAssetId);
+      shelfOf(app).selectCover(unavailableBook.id, unavailableAssetId);
       markAssetMissing(db, unavailableAssetId);
       const capture = captureChapterDetailLocals(app);
       const responses = [];
 
       try {
-        app.locals.nsfwFilterSettingsService.setEnabled(true);
+        catalogueRecords(db).setNsfwFilter(true);
         responses.push(await agent.get(`/notes/chapters/${inheritedChapter.id}`).expect(200));
         responses.push(await agent.get(`/notes/chapters/${noCoverChapter.id}`).expect(200));
         responses.push(await agent.get(`/notes/chapters/${unavailableChapter.id}`).expect(200));
-        app.locals.nsfwFilterSettingsService.setEnabled(false);
+        catalogueRecords(db).setNsfwFilter(false);
         responses.push(await agent.get(`/notes/chapters/${inheritedChapter.id}`).expect(200));
       } finally {
         capture.restore();
@@ -3432,10 +3432,10 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('forwards unexpected Chapter Book decoration failures from every shell caller', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Failed Decoration Book' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Failed Decoration Chapter' });
-      const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Failure Page' });
-      app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second Failure Page' });
+      const book = shelfOf(app).createBook({ title: 'Failed Decoration Book' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Failed Decoration Chapter' });
+      const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Failure Page' });
+      pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second Failure Page' });
       const decorationFailure = vi.spyOn(app.locals.bookPrimaryImageService, 'attachPrimaryImages')
         .mockImplementation(() => { throw new Error('Chapter Book decoration failed'); });
 
@@ -3451,10 +3451,10 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('renders Book-detail defaults and icon toolbar in the required order', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Defaulted Book' });
-      const first = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-      const second = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second Chapter' });
-      app.locals.noteService.createNote({ chapterId: first.id, title: 'Nested Page' });
+      const book = shelfOf(app).createBook({ title: 'Defaulted Book' });
+      const first = shelfOf(app).createChapter({ bookId: book.id, title: 'First Chapter' });
+      const second = shelfOf(app).createChapter({ bookId: book.id, title: 'Second Chapter' });
+      pagesOf(app).createNote({ chapterId: first.id, title: 'Nested Page' });
 
       const collapsedResponse = await agent.get(`/notes/books/${book.id}`).expect(200);
       const sidebar = collapsedResponse.text.match(/<nav class="notes-book-nav"[\s\S]*?<\/nav>/)?.[0] || '';
@@ -3501,11 +3501,11 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('renders Book-scoped preview defaults with authoritative contextual Page choices', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Preview Book' });
-      const directFirst = app.locals.noteService.createNote({ bookId: book.id, title: 'Duplicate' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Context Chapter' });
-      const nested = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Duplicate' });
-      const directLast = app.locals.noteService.createNote({ bookId: book.id, title: 'Last Page' });
+      const book = shelfOf(app).createBook({ title: 'Preview Book' });
+      const directFirst = pagesOf(app).createNote({ bookId: book.id, title: 'Duplicate' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Context Chapter' });
+      const nested = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Duplicate' });
+      const directLast = pagesOf(app).createNote({ bookId: book.id, title: 'Last Page' });
 
       const response = await agent.get(`/notes/books/${book.id}?defaults=1`).expect(200);
       const dialog = response.text.match(/<dialog id="book-defaults-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -3532,12 +3532,12 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('reopens stored Random and Selected preview settings without exposing stale foreign memberships', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Reopen Book' });
-      const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Local Page' });
-      const otherBook = app.locals.bookService.createBook({ title: 'Foreign Book' });
-      const foreignPage = app.locals.noteService.createNote({ bookId: otherBook.id, title: 'Foreign Page' });
+      const book = shelfOf(app).createBook({ title: 'Reopen Book' });
+      const page = pagesOf(app).createNote({ bookId: book.id, title: 'Local Page' });
+      const otherBook = shelfOf(app).createBook({ title: 'Foreign Book' });
+      const foreignPage = pagesOf(app).createNote({ bookId: otherBook.id, title: 'Foreign Page' });
 
-      app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+      shelfOf(app).setPreviews(book.id, {
         mode: 'random', randomCount: 17, selectedPageIds: [page.id],
       });
       let response = await agent.get(`/notes/books/${book.id}?defaults=1`).expect(200);
@@ -3546,7 +3546,7 @@ describe('top-level Notes HTTP slice', () => {
       expect(dialog).toMatch(/<option value="17" selected>17<\/option>/);
       expect(dialog).toMatch(new RegExp(`<option value="${page.id}" selected>`));
 
-      app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+      shelfOf(app).setPreviews(book.id, {
         mode: 'selected', randomCount: 9, selectedPageIds: [page.id],
       });
       db.prepare('INSERT INTO book_page_preview_pages (book_id, page_id) VALUES (?, ?)')
@@ -3562,11 +3562,11 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('saves both preview modes, retains inactive configuration, deduplicates Pages, and isolates Books', async () => {
-      const bookA = app.locals.bookService.createBook({ title: 'Preview A' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: bookA.id, title: 'Chapter A' });
-      const first = app.locals.noteService.createNote({ bookId: bookA.id, title: 'First' });
-      const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second' });
-      const bookB = app.locals.bookService.createBook({ title: 'Preview B' });
+      const bookA = shelfOf(app).createBook({ title: 'Preview A' });
+      const chapter = shelfOf(app).createChapter({ bookId: bookA.id, title: 'Chapter A' });
+      const first = pagesOf(app).createNote({ bookId: bookA.id, title: 'First' });
+      const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second' });
+      const bookB = shelfOf(app).createBook({ title: 'Preview B' });
       const navigationKey = PAGE_DEFAULT_DEFINITIONS.bookDetail.navigation.key;
 
       await agent.post(`/notes/books/${bookA.id}/defaults`).set('Accept', 'application/json').type('form').send({
@@ -3576,7 +3576,7 @@ describe('top-level Notes HTTP slice', () => {
         randomPageCount: '1',
         selectedPageIds: [String(first.id), String(second.id), String(first.id)],
       }).expect(200);
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(bookA.id)).toEqual({
+      expect(shelfOf(app).previewsOf(bookA.id)).toEqual({
         mode: 'random', randomCount: 1, selectedPageIds: [first.id, second.id].sort((a, b) => a - b),
       });
 
@@ -3588,10 +3588,10 @@ describe('top-level Notes HTTP slice', () => {
         selectedPageIds: [String(second.id), String(first.id)],
       }).expect(302);
       expect(native.headers.location).toBe(`/notes/books/${bookA.id}?notice=book_detail_defaults_saved`);
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(bookA.id)).toEqual({
+      expect(shelfOf(app).previewsOf(bookA.id)).toEqual({
         mode: 'selected', randomCount: 25, selectedPageIds: [first.id, second.id].sort((a, b) => a - b),
       });
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(bookB.id)).toEqual({
+      expect(shelfOf(app).previewsOf(bookB.id)).toEqual({
         mode: 'random', randomCount: 5, selectedPageIds: [],
       });
       expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(navigationKey)?.value).toBe('collapsed');
@@ -3603,12 +3603,12 @@ describe('top-level Notes HTTP slice', () => {
         previewMode: 'selected',
         randomPageCount: '25',
       }).expect(200);
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(bookA.id).selectedPageIds).toEqual([]);
+      expect(shelfOf(app).previewsOf(bookA.id).selectedPageIds).toEqual([]);
     });
 
     it('acknowledges Book Defaults autosave directly with the canonical detail refresh URL', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Acknowledged Defaults' });
-      const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Selected Page' });
+      const book = shelfOf(app).createBook({ title: 'Acknowledged Defaults' });
+      const page = pagesOf(app).createNote({ bookId: book.id, title: 'Selected Page' });
 
       const response = await agent.post(`/notes/books/${book.id}/defaults`)
         .set('X-CreatorCrate-Enhancement', 'book-defaults-autosave')
@@ -3627,7 +3627,7 @@ describe('top-level Notes HTTP slice', () => {
         status: 'success',
         refreshUrl: `/notes/books/${book.id}`,
       });
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id)).toEqual({
+      expect(shelfOf(app).previewsOf(book.id)).toEqual({
         mode: 'selected', randomCount: 9, selectedPageIds: [page.id],
       });
     });
@@ -3639,10 +3639,10 @@ describe('top-level Notes HTTP slice', () => {
       ['non-integer count', { previewMode: 'random', randomPageCount: '1.5' }, 'randomPageCount'],
       ['malformed Page', { previewMode: 'selected', randomPageCount: '5', selectedPageIds: '01' }, 'selectedPageIds'],
     ])('rejects %s without partially saving either settings domain', async (_label, preview, errorKey) => {
-      const book = app.locals.bookService.createBook({ title: `Invalid ${_label}` });
-      const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Existing' });
-      app.locals.pageDefaultsService.saveDefault('bookDetail', 'navigation', 'expanded');
-      app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+      const book = shelfOf(app).createBook({ title: `Invalid ${_label}` });
+      const page = pagesOf(app).createNote({ bookId: book.id, title: 'Existing' });
+      pageDefaultsOf(db).saveDefault('bookDetail', 'navigation', 'expanded');
+      shelfOf(app).setPreviews(book.id, {
         mode: 'selected', randomCount: 7, selectedPageIds: [page.id],
       });
 
@@ -3651,19 +3651,19 @@ describe('top-level Notes HTTP slice', () => {
           _csrf: csrfToken, navigation: 'collapsed', ...preview,
         }).expect(422);
       expect(response.body.errors).toHaveProperty(errorKey);
-      expect(app.locals.pageDefaultsService.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'expanded' });
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id)).toEqual({
+      expect(pageDefaultsOf(db).resolvePageDefaults('bookDetail')).toEqual({ navigation: 'expanded' });
+      expect(shelfOf(app).previewsOf(book.id)).toEqual({
         mode: 'selected', randomCount: 7, selectedPageIds: [page.id],
       });
     });
 
     it('rejects a foreign-Book Page with 422 and rerenders submitted preview errors natively', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Owned Preview' });
-      const localPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Local' });
-      const foreignBook = app.locals.bookService.createBook({ title: 'Foreign Preview' });
-      const foreignPage = app.locals.noteService.createNote({ bookId: foreignBook.id, title: 'Foreign' });
-      app.locals.pageDefaultsService.saveDefault('bookDetail', 'navigation', 'expanded');
-      app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+      const book = shelfOf(app).createBook({ title: 'Owned Preview' });
+      const localPage = pagesOf(app).createNote({ bookId: book.id, title: 'Local' });
+      const foreignBook = shelfOf(app).createBook({ title: 'Foreign Preview' });
+      const foreignPage = pagesOf(app).createNote({ bookId: foreignBook.id, title: 'Foreign' });
+      pageDefaultsOf(db).saveDefault('bookDetail', 'navigation', 'expanded');
+      shelfOf(app).setPreviews(book.id, {
         mode: 'random', randomCount: 8, selectedPageIds: [localPage.id],
       });
 
@@ -3681,52 +3681,43 @@ describe('top-level Notes HTTP slice', () => {
       expect(dialog).toMatch(/<option value="12" selected>12<\/option>/);
       const pageSelect = dialog.match(/<select id="book-preview-pages"[\s\S]*?<\/select>/)?.[0] || '';
       expect(pageSelect).not.toContain(`value="${foreignPage.id}"`);
-      expect(app.locals.pageDefaultsService.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'expanded' });
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id)).toEqual({
+      expect(pageDefaultsOf(db).resolvePageDefaults('bookDetail')).toEqual({ navigation: 'expanded' });
+      expect(shelfOf(app).previewsOf(book.id)).toEqual({
         mode: 'random', randomCount: 8, selectedPageIds: [localPage.id],
       });
     });
 
     it('rolls navigation back when preview persistence fails and leaves previews unchanged when navigation fails', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Atomic Defaults' });
-      const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Atomic Page' });
-      app.locals.pageDefaultsService.saveDefault('bookDetail', 'navigation', 'collapsed');
+      const book = shelfOf(app).createBook({ title: 'Atomic Defaults' });
+      const page = pagesOf(app).createNote({ bookId: book.id, title: 'Atomic Page' });
+      pageDefaultsOf(db).saveDefault('bookDetail', 'navigation', 'collapsed');
 
-      const previewFailure = vi.spyOn(app.locals.bookPagePreviewSettingsService, 'replaceBookPagePreviewSettings')
-        .mockImplementationOnce(() => { throw new Error('preview persistence failed'); });
-      await agent.post(`/notes/books/${book.id}/defaults`).set('Accept', 'application/json').type('form').send({
-        _csrf: csrfToken,
-        navigation: 'expanded',
-        previewMode: 'selected',
-        randomPageCount: '6',
-        selectedPageIds: String(page.id),
-      }).expect(500);
-      expect(app.locals.pageDefaultsService.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'collapsed' });
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id)).toEqual({
-        mode: 'random', randomCount: 5, selectedPageIds: [],
-      });
-      previewFailure.mockRestore();
-
-      const navigationFailure = vi.spyOn(app.locals.pageDefaultsService, 'saveDefault')
-        .mockImplementationOnce(() => { throw new Error('navigation persistence failed'); });
-      await agent.post(`/notes/books/${book.id}/defaults`).set('Accept', 'application/json').type('form').send({
-        _csrf: csrfToken,
-        navigation: 'expanded',
-        previewMode: 'selected',
-        randomPageCount: '6',
-        selectedPageIds: String(page.id),
-      }).expect(500);
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id)).toEqual({
-        mode: 'random', randomCount: 5, selectedPageIds: [],
-      });
-      navigationFailure.mockRestore();
+      // The write of either fails in the database itself, after the other's.
+      const key = PAGE_DEFAULT_DEFINITIONS.bookDetail.navigation.key;
+      for (const failing of [
+        'BEFORE INSERT ON book_page_preview_pages',
+        `BEFORE UPDATE ON app_meta WHEN NEW.key = '${key}'`,
+      ]) {
+        db.exec(`CREATE TRIGGER failing_save ${failing} BEGIN SELECT RAISE(ABORT, 'persistence failed'); END`);
+        const response = await agent.post(`/notes/books/${book.id}/defaults`).set('Accept', 'application/json').type('form').send({
+          _csrf: csrfToken,
+          navigation: 'expanded',
+          previewMode: 'selected',
+          randomPageCount: '6',
+          selectedPageIds: String(page.id),
+        }).expect(500);
+        expect(response.body.message).toBe('Book defaults could not be saved. No changes were made.');
+        db.exec('DROP TRIGGER failing_save');
+        expect(pageDefaultsOf(db).resolvePageDefaults('bookDetail')).toEqual({ navigation: 'collapsed' });
+        expect(shelfOf(app).previewsOf(book.id)).toEqual({ mode: 'random', randomCount: 5, selectedPageIds: [] });
+      }
     });
 
     it('saves Book navigation defaults through app_meta for enhanced and native requests', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Saved Defaults Book' });
-      const firstChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-      app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second Chapter' });
-      const currentPage = app.locals.noteService.createNote({ chapterId: firstChapter.id, title: 'Current Page' });
+      const book = shelfOf(app).createBook({ title: 'Saved Defaults Book' });
+      const firstChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'First Chapter' });
+      shelfOf(app).createChapter({ bookId: book.id, title: 'Second Chapter' });
+      const currentPage = pagesOf(app).createNote({ chapterId: firstChapter.id, title: 'Current Page' });
       const key = PAGE_DEFAULT_DEFINITIONS.bookDetail.navigation.key;
 
       const enhanced = await agent
@@ -3784,10 +3775,10 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('rejects invalid Book defaults, preserves storage, and protects the endpoint with CSRF', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Invalid Defaults Book' });
+      const book = shelfOf(app).createBook({ title: 'Invalid Defaults Book' });
       const key = PAGE_DEFAULT_DEFINITIONS.bookDetail.navigation.key;
-      app.locals.pageDefaultsService.saveDefault('bookDetail', 'navigation', 'expanded');
-      app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(book.id, {
+      pageDefaultsOf(db).saveDefault('bookDetail', 'navigation', 'expanded');
+      shelfOf(app).setPreviews(book.id, {
         mode: 'random', randomCount: 7, selectedPageIds: [],
       });
 
@@ -3808,7 +3799,7 @@ describe('top-level Notes HTTP slice', () => {
       });
       expect(enhanced.body.errors.navigation).toContain('is not supported');
       expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key)?.value).toBe('expanded');
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id).randomCount).toBe(7);
+      expect(shelfOf(app).previewsOf(book.id).randomCount).toBe(7);
 
       const autosaveValidation = await agent
         .post(`/notes/books/${book.id}/defaults`)
@@ -3826,7 +3817,7 @@ describe('top-level Notes HTTP slice', () => {
       expect(dialog).toContain('Value &quot;partially-expanded&quot; is not supported for bookDetail.navigation.');
       expect(dialog).toContain('data-dialog-submitted-value');
       expect(db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key)?.value).toBe('expanded');
-      expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(book.id).randomCount).toBe(7);
+      expect(shelfOf(app).previewsOf(book.id).randomCount).toBe(7);
 
       await agent
         .post(`/notes/books/${book.id}/defaults`)
@@ -3843,7 +3834,7 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('propagates asynchronous Book render failures from native defaults validation', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Defaults Render Error Book' });
+      const book = shelfOf(app).createBook({ title: 'Defaults Render Error Book' });
       const renderFailure = vi.spyOn(app.locals.bookPrimaryImageService, 'attachPrimaryImages')
         .mockImplementationOnce(() => { throw new Error('defaults validation render failed'); });
 
@@ -3862,27 +3853,27 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('enables Reorder book contents when one Chapter contains nested Pages', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Order Eligibility Book' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Only Top-Level Item' });
-      app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested One' });
-      app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested Two' });
+      const book = shelfOf(app).createBook({ title: 'Order Eligibility Book' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Only Top-Level Item' });
+      pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested One' });
+      pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested Two' });
 
       const oneItemPage = await agent.get(`/notes/books/${book.id}`).expect(200);
       const oneItemToolbar = oneItemPage.text.match(/<div class="asset-viewer-display-controls" data-book-detail-toolbar>\s*(<div class="project-filter-actions project-filter-actions--projects">[\s\S]*?<\/div>)\s*<\/div>/)?.[1] || '';
       expect(oneItemToolbar).toContain('aria-label="Reorder book contents"');
 
-      app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Top-Level Page' });
+      pagesOf(app).createNote({ bookId: book.id, title: 'Direct Top-Level Page' });
       const twoItemPage = await agent.get(`/notes/books/${book.id}`).expect(200);
       const twoItemToolbar = twoItemPage.text.match(/<div class="asset-viewer-display-controls" data-book-detail-toolbar>\s*(<div class="project-filter-actions project-filter-actions--projects">[\s\S]*?<\/div>)\s*<\/div>/)?.[1] || '';
       expect(twoItemToolbar).toContain('aria-label="Reorder book contents"');
     });
 
     it('renders only the Book Chapters in canonical order and has an empty state', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Chapter Book' });
-      const otherBook = app.locals.bookService.createBook({ title: 'Other Book' });
-      const first = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-      const second = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second Chapter' });
-      app.locals.chapterService.createChapter({ bookId: otherBook.id, title: 'Unrelated Chapter' });
+      const book = shelfOf(app).createBook({ title: 'Chapter Book' });
+      const otherBook = shelfOf(app).createBook({ title: 'Other Book' });
+      const first = shelfOf(app).createChapter({ bookId: book.id, title: 'First Chapter' });
+      const second = shelfOf(app).createChapter({ bookId: book.id, title: 'Second Chapter' });
+      shelfOf(app).createChapter({ bookId: otherBook.id, title: 'Unrelated Chapter' });
 
       const response = await agent.get(`/notes/books/${book.id}`).expect(200);
 
@@ -3893,13 +3884,13 @@ describe('top-level Notes HTTP slice', () => {
       expect(response.text).not.toContain('Unrelated Chapter');
       expect(response.text).not.toContain('<h2>Details</h2>');
 
-      const emptyBook = app.locals.bookService.createBook({ title: 'Empty Chapter Book' });
+      const emptyBook = shelfOf(app).createBook({ title: 'Empty Chapter Book' });
       const emptyResponse = await agent.get(`/notes/books/${emptyBook.id}`).expect(200);
       expect(emptyResponse.text).toContain('No Pages or Chapters yet');
     });
 
     it('renders and creates a Chapter with a trimmed title', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Create Chapter Book' });
+      const book = shelfOf(app).createBook({ title: 'Create Chapter Book' });
 
       const form = await agent.get(`/notes/books/${book.id}/chapters/new`).expect(200);
       expect(form.text).toContain(`<form id="chapter-form" method="post" action="/notes/books/${book.id}/chapters"`);
@@ -3912,14 +3903,14 @@ describe('top-level Notes HTTP slice', () => {
 
       expect(response.headers.location).toMatch(/^\/notes\/chapters\/\d+$/);
       const chapterId = Number(response.headers.location.replace('/notes/chapters/', ''));
-      expect(app.locals.chapterService.getChapter(chapterId)).toMatchObject({
+      expect(shelfOf(app).getChapter(chapterId)).toMatchObject({
         book_id: book.id,
         title: 'Created Chapter',
       });
     });
 
     it('validates Chapter creation and returns 404 for missing or malformed Books', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Validated Chapter Book' });
+      const book = shelfOf(app).createBook({ title: 'Validated Chapter Book' });
 
       for (const title of ['', 'x'.repeat(201)]) {
         await keyedChapterPost(agent, `/notes/books/${book.id}/chapters`)
@@ -3927,7 +3918,7 @@ describe('top-level Notes HTTP slice', () => {
           .send({ _csrf: csrfToken, title })
           .expect(422);
       }
-      expect(app.locals.chapterService.listChapters(book.id)).toEqual([]);
+      expect(shelfOf(app).listChapters(book.id)).toEqual([]);
 
       await agent.get('/notes/books/not-an-id/chapters/new').expect(404);
       await agent.get('/notes/books/999999/chapters/new').expect(404);
@@ -3946,28 +3937,28 @@ describe('top-level Notes HTTP slice', () => {
         .send({ _csrf: csrfToken, ...body });
 
       it('creates exactly one Chapter in place, appended after existing contents', async () => {
-        const book = app.locals.bookService.createBook({ title: 'Async Create Book' });
-        const page = app.locals.noteService.createNote({ bookId: book.id, title: 'Existing Page' });
+        const book = shelfOf(app).createBook({ title: 'Async Create Book' });
+        const page = pagesOf(app).createNote({ bookId: book.id, title: 'Existing Page' });
 
         const response = await postKeyedJson(`/notes/books/${book.id}/chapters`, { title: '  Async Chapter  ' }).expect(201);
 
-        const [chapter] = app.locals.chapterService.listChapters(book.id);
-        expect(app.locals.chapterService.listChapters(book.id)).toHaveLength(1);
+        const [chapter] = shelfOf(app).listChapters(book.id);
+        expect(shelfOf(app).listChapters(book.id)).toHaveLength(1);
         expect(response.body).toMatchObject({
           status: 'ok',
           message: 'Chapter “Async Chapter” created.',
           chapter: { id: chapter.id, title: 'Async Chapter', bookId: book.id, url: `/notes/chapters/${chapter.id}` },
           values: { title: '' },
         });
-        expect(app.locals.bookService.listBookContents(book.id).map(({ type, id }) => [type, id]))
+        expect(shelfOf(app).listBookContents(book.id).map(({ type, id }) => [type, id]))
           .toEqual([['page', page.id], ['chapter', chapter.id]]);
       });
 
       it('updates a Chapter in place without changing its Book, order or Pages', async () => {
-        const book = app.locals.bookService.createBook({ title: 'Async Edit Book' });
-        const first = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First' });
-        const second = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second' });
-        const page = app.locals.noteService.createNote({ chapterId: first.id, title: 'Kept Page' });
+        const book = shelfOf(app).createBook({ title: 'Async Edit Book' });
+        const first = shelfOf(app).createChapter({ bookId: book.id, title: 'First' });
+        const second = shelfOf(app).createChapter({ bookId: book.id, title: 'Second' });
+        const page = pagesOf(app).createNote({ chapterId: first.id, title: 'Kept Page' });
 
         const response = await postJson(`/notes/chapters/${first.id}`, { title: '  Renamed  ' }).expect(200);
 
@@ -3977,13 +3968,13 @@ describe('top-level Notes HTTP slice', () => {
           chapter: { id: first.id, title: 'Renamed', bookId: book.id, url: `/notes/chapters/${first.id}` },
           values: { title: 'Renamed' },
         });
-        expect(app.locals.chapterService.listChapters(book.id).map(({ id }) => id)).toEqual([first.id, second.id]);
-        expect(app.locals.noteService.listNotesForChapter(first.id).map(({ id }) => id)).toEqual([page.id]);
+        expect(shelfOf(app).listChapters(book.id).map(({ id }) => id)).toEqual([first.id, second.id]);
+        expect(pagesOf(app).listNotesForChapter(first.id).map(({ id }) => id)).toEqual([page.id]);
       });
 
       it('returns field errors without writing', async () => {
-        const book = app.locals.bookService.createBook({ title: 'Async Validation Book' });
-        const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Unchanged' });
+        const book = shelfOf(app).createBook({ title: 'Async Validation Book' });
+        const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Unchanged' });
 
         for (const title of ['', 'x'.repeat(201)]) {
           const response = await postKeyedJson(`/notes/books/${book.id}/chapters`, { title }).expect(422);
@@ -3993,8 +3984,8 @@ describe('top-level Notes HTTP slice', () => {
         const response = await postJson(`/notes/chapters/${chapter.id}`, { title: '   ' }).expect(422);
         expect(response.body).toMatchObject({ status: 'error', code: 'VALIDATION' });
         expect(response.body.errors.title).toEqual(expect.any(String));
-        expect(app.locals.chapterService.listChapters(book.id)).toHaveLength(1);
-        expect(app.locals.chapterService.getChapter(chapter.id).title).toBe('Unchanged');
+        expect(shelfOf(app).listChapters(book.id)).toHaveLength(1);
+        expect(shelfOf(app).getChapter(chapter.id).title).toBe('Unchanged');
       });
 
       it('reports a missing Chapter as JSON', async () => {
@@ -4003,16 +3994,16 @@ describe('top-level Notes HTTP slice', () => {
       });
 
       it('refuses a request without a valid CSRF token', async () => {
-        const book = app.locals.bookService.createBook({ title: 'Async CSRF Book' });
+        const book = shelfOf(app).createBook({ title: 'Async CSRF Book' });
         const response = await agent.post(`/notes/books/${book.id}/chapters`).set('Accept', 'application/json')
           .type('form').send({ title: 'Forged' }).expect(403);
         expect(response.body.status).toBe('error');
-        expect(app.locals.chapterService.listChapters(book.id)).toEqual([]);
+        expect(shelfOf(app).listChapters(book.id)).toEqual([]);
       });
 
       it('reports Chapter save failures without internal details', async () => {
-        const book = app.locals.bookService.createBook({ title: 'Async Failure Book' });
-        const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Stable' });
+        const book = shelfOf(app).createBook({ title: 'Async Failure Book' });
+        const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Stable' });
         const secret = 'SQLITE_FULL at /secret/path';
         vi.spyOn(app.locals.chapterService, 'updateChapter').mockImplementationOnce(() => { throw new Error(secret); });
 
@@ -4022,8 +4013,8 @@ describe('top-level Notes HTTP slice', () => {
       });
 
       it('keeps the native form routes and marks only hosted dialogs async', async () => {
-        const book = app.locals.bookService.createBook({ title: 'Native Book' });
-        const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Native Chapter' });
+        const book = shelfOf(app).createBook({ title: 'Native Book' });
+        const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Native Chapter' });
         const asyncAttribute = (html, id) => html
           .match(new RegExp(`<dialog\\b[^>]*id="${id}"[\\s\\S]*?</dialog>`))?.[0]
           .match(/id="chapter-form"[\s\S]*?data-dialog-async="(\w+)"/)?.[1];
@@ -4053,8 +4044,8 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('renders an empty Chapter with parent Book context and a New Page action', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Parent Book' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Detail Chapter' });
+      const book = shelfOf(app).createBook({ title: 'Parent Book' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Detail Chapter' });
 
       const response = await agent.get(`/notes/chapters/${chapter.id}`).expect(200);
       expect(response.text).toContain('Detail Chapter');
@@ -4071,14 +4062,14 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('renders Chapter detail with the authoritative mixed Book navigator and local Page outline', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Navigator Book' });
-      const directFirst = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct First' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Current Chapter' });
-      const nestedFirst = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested First' });
-      const nestedSecond = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Nested Second' });
-      const otherChapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Other Chapter' });
-      const otherNested = app.locals.noteService.createNote({ chapterId: otherChapter.id, title: 'Other Nested' });
-      const directSecond = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Second' });
+      const book = shelfOf(app).createBook({ title: 'Navigator Book' });
+      const directFirst = pagesOf(app).createNote({ bookId: book.id, title: 'Direct First' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Current Chapter' });
+      const nestedFirst = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested First' });
+      const nestedSecond = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Nested Second' });
+      const otherChapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Other Chapter' });
+      const otherNested = pagesOf(app).createNote({ chapterId: otherChapter.id, title: 'Other Nested' });
+      const directSecond = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Second' });
       const authoritativeContents = [
         {
           type: 'chapter',
@@ -4161,7 +4152,7 @@ describe('top-level Notes HTTP slice', () => {
 
     it('renders a Chapter Page with a shallow Page link', async () => {
       const { chapter } = createChapterContext(app);
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Only Page' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Only Page' });
 
       const response = await agent.get(`/notes/chapters/${chapter.id}`).expect(200);
 
@@ -4174,12 +4165,12 @@ describe('top-level Notes HTTP slice', () => {
 
     it('renders only Chapter Pages in canonical Chapter-local order', async () => {
       const { book, chapter } = createChapterContext(app);
-      const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Chapter Page' });
-      const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second Chapter Page' });
-      const third = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Third Chapter Page' });
-      const directBookPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Book Page' });
+      const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Chapter Page' });
+      const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second Chapter Page' });
+      const third = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Third Chapter Page' });
+      const directBookPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Book Page' });
       const { chapter: otherChapter } = createChapterContext(app);
-      const unrelated = app.locals.noteService.createNote({ chapterId: otherChapter.id, title: 'Other Chapter Page' });
+      const unrelated = pagesOf(app).createNote({ chapterId: otherChapter.id, title: 'Other Chapter Page' });
 
       const response = await agent.get(`/notes/chapters/${chapter.id}`).expect(200);
 
@@ -4239,11 +4230,11 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('edits a Chapter and rerenders validation failures', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Edit Chapter Book' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Before Rename' });
+      const book = shelfOf(app).createBook({ title: 'Edit Chapter Book' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Before Rename' });
 
-      const page = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Hosted Chapter Page' });
-      const directPage = app.locals.noteService.createNote({ bookId: book.id, title: 'Direct Book Context' });
+      const page = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Hosted Chapter Page' });
+      const directPage = pagesOf(app).createNote({ bookId: book.id, title: 'Direct Book Context' });
       const detail = await agent.get(`/notes/chapters/${chapter.id}`).expect(200);
       expectEditChapterDialog(detail.text, chapter.id, false);
       await agent.post(`/notes/chapters/${chapter.id}`).type('form').send({ title: 'No CSRF' }).expect(403);
@@ -4285,7 +4276,7 @@ describe('top-level Notes HTTP slice', () => {
         .send({ _csrf: csrfToken, title: '  After Rename  ' })
         .expect(302);
       expect(response.headers.location).toBe(`/notes/chapters/${chapter.id}`);
-      expect(app.locals.chapterService.getChapter(chapter.id).title).toBe('After Rename');
+      expect(shelfOf(app).getChapter(chapter.id).title).toBe('After Rename');
 
       const invalid = await agent
         .post(`/notes/chapters/${chapter.id}`)
@@ -4304,9 +4295,9 @@ describe('top-level Notes HTTP slice', () => {
       expectEditChapterDialog(tooLong.text, chapter.id, true);
       expect(tooLong.text).toContain(`value="${longTitle}"`);
       expect(tooLong.text).toContain('Title must be 200 characters or fewer.');
-      expect(app.locals.chapterService.getChapter(chapter.id).title).toBe('After Rename');
-      expect(app.locals.noteService.getNote(page.id).chapter_id).toBe(chapter.id);
-      expect(app.locals.noteService.getNote(directPage.id).chapter_id).toBeNull();
+      expect(shelfOf(app).getChapter(chapter.id).title).toBe('After Rename');
+      expect(pagesOf(app).getNote(page.id).chapter_id).toBe(chapter.id);
+      expect(pagesOf(app).getNote(directPage.id).chapter_id).toBeNull();
       expect(invalid.text).toContain('Title is required.');
       expect(invalid.text).toContain('value=""');
       expect(invalid.text).toContain('<h1 class="app-section-title">Notes — After Rename</h1>');
@@ -4322,8 +4313,8 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('deletes an empty Chapter, rejects non-empty Chapters, and preserves CSRF protection', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Delete Chapter Book' });
-      const empty = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Empty Chapter' });
+      const book = shelfOf(app).createBook({ title: 'Delete Chapter Book' });
+      const empty = shelfOf(app).createChapter({ bookId: book.id, title: 'Empty Chapter' });
 
       await agent.post(`/notes/chapters/${empty.id}/delete`).type('form').send({}).expect(403);
       const deleted = await agent
@@ -4332,9 +4323,9 @@ describe('top-level Notes HTTP slice', () => {
         .send({ _csrf: csrfToken })
         .expect(302);
       expect(deleted.headers.location).toBe(`/notes/books/${book.id}`);
-      expect(app.locals.chapterService.listChapters(book.id).map((chapter) => chapter.id)).not.toContain(empty.id);
+      expect(shelfOf(app).listChapters(book.id).map((chapter) => chapter.id)).not.toContain(empty.id);
 
-      const nonEmpty = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Non-empty Chapter' });
+      const nonEmpty = shelfOf(app).createChapter({ bookId: book.id, title: 'Non-empty Chapter' });
       db.prepare(`
         INSERT INTO notes (book_id, chapter_id, title, content, sort_order)
         VALUES (?, ?, 'Chapter Note', '', 0)
@@ -4346,7 +4337,7 @@ describe('top-level Notes HTTP slice', () => {
         .type('form')
         .send({ _csrf: csrfToken })
         .expect(409);
-      expect(app.locals.chapterService.listChapters(book.id).map((chapter) => chapter.id)).toContain(nonEmpty.id);
+      expect(shelfOf(app).listChapters(book.id).map((chapter) => chapter.id)).toContain(nonEmpty.id);
 
       await agent
         .post('/notes/chapters/999999/delete')
@@ -4357,10 +4348,10 @@ describe('top-level Notes HTTP slice', () => {
 
     it('answers an enhanced Delete Chapter with JSON for each outcome', async () => {
       const json = (url, body) => agent.post(url).set('Accept', 'application/json').type('form').send(body);
-      const book = app.locals.bookService.createBook({ title: 'JSON Delete Book' });
-      const empty = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Empty' });
-      const full = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Full' });
-      const page = app.locals.noteService.createNote({ chapterId: full.id, title: 'Kept Page', content: '' });
+      const book = shelfOf(app).createBook({ title: 'JSON Delete Book' });
+      const empty = shelfOf(app).createChapter({ bookId: book.id, title: 'Empty' });
+      const full = shelfOf(app).createChapter({ bookId: book.id, title: 'Full' });
+      const page = pagesOf(app).createNote({ chapterId: full.id, title: 'Kept Page', content: '' });
 
       const forbidden = await json(`/notes/chapters/${empty.id}/delete`, {}).expect(403);
       expect(forbidden.body).toMatchObject({ status: 'error' });
@@ -4381,7 +4372,7 @@ describe('top-level Notes HTTP slice', () => {
       const refused = await json(`/notes/chapters/${full.id}/delete`, { _csrf: csrfToken }).expect(409);
       expect(refused.body).toMatchObject({ status: 'error', code: 'CHAPTER_NOT_EMPTY' });
       expect(refused.body.message).toContain('still contains Pages');
-      expect(app.locals.noteService.getNote(page.id).chapter_id).toBe(full.id);
+      expect(pagesOf(app).getNote(page.id).chapter_id).toBe(full.id);
 
       const original = app.locals.chapterService.deleteChapter;
       app.locals.chapterService.deleteChapter = () => { throw new Error('SQLITE_BUSY: internal detail'); };
@@ -4398,11 +4389,11 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('reorders Chapters only within their Book and renders authoritative Book-content order', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Reorder Chapter Book' });
-      const otherBook = app.locals.bookService.createBook({ title: 'Other Reorder Book' });
-      const first = app.locals.chapterService.createChapter({ bookId: book.id, title: 'First Ordered Chapter' });
-      const second = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Second Ordered Chapter' });
-      const other = app.locals.chapterService.createChapter({ bookId: otherBook.id, title: 'Other Ordered Chapter' });
+      const book = shelfOf(app).createBook({ title: 'Reorder Chapter Book' });
+      const otherBook = shelfOf(app).createBook({ title: 'Other Reorder Book' });
+      const first = shelfOf(app).createChapter({ bookId: book.id, title: 'First Ordered Chapter' });
+      const second = shelfOf(app).createChapter({ bookId: book.id, title: 'Second Ordered Chapter' });
+      const other = shelfOf(app).createChapter({ bookId: otherBook.id, title: 'Other Ordered Chapter' });
       const orderedIds = [second.id, first.id];
 
       await agent
@@ -4410,7 +4401,7 @@ describe('top-level Notes HTTP slice', () => {
         .type('form')
         .send({ orderedChapterIds: orderedIds.join(',') })
         .expect(403);
-      expect(app.locals.chapterService.listChapters(book.id).map((chapter) => chapter.id))
+      expect(shelfOf(app).listChapters(book.id).map((chapter) => chapter.id))
         .toEqual([first.id, second.id]);
 
       await agent
@@ -4419,7 +4410,7 @@ describe('top-level Notes HTTP slice', () => {
         .send({ _csrf: csrfToken, orderedChapterIds: orderedIds.join(',') })
         .expect(302)
         .expect('Location', `/notes/books/${book.id}`);
-      expect(app.locals.chapterService.listChapters(book.id).map((chapter) => chapter.id)).toEqual(orderedIds);
+      expect(shelfOf(app).listChapters(book.id).map((chapter) => chapter.id)).toEqual(orderedIds);
 
       for (const orderedChapterIds of [`${second.id},${other.id}`, 'not-an-id']) {
         const response = await agent
@@ -4428,11 +4419,11 @@ describe('top-level Notes HTTP slice', () => {
           .send({ _csrf: csrfToken, orderedChapterIds })
           .expect(422);
         expect(response.text).toContain('submitted chapter order is invalid');
-        expect(app.locals.chapterService.listChapters(book.id).map((chapter) => chapter.id)).toEqual(orderedIds);
+        expect(shelfOf(app).listChapters(book.id).map((chapter) => chapter.id)).toEqual(orderedIds);
       }
 
       const bookPage = await agent.get(`/notes/books/${book.id}`).expect(200);
-      const bookContents = app.locals.bookService.listBookContents(book.id);
+      const bookContents = shelfOf(app).listBookContents(book.id);
       expect(bookContents.map(({ type, id }) => ({ type, id }))).toEqual([
         { type: 'chapter', id: first.id },
         { type: 'chapter', id: second.id },
@@ -4441,27 +4432,27 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('reorders mixed Book contents by typed identity and persists only the target Book order', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Mixed Reorder Book' });
-      const pageA = app.locals.noteService.createNote({
+      const book = shelfOf(app).createBook({ title: 'Mixed Reorder Book' });
+      const pageA = pagesOf(app).createNote({
         bookId: book.id,
         title: 'Page A',
         content: 'Page A content',
       });
-      const chapterX = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter X' });
-      const pageB = app.locals.noteService.createNote({
+      const chapterX = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter X' });
+      const pageB = pagesOf(app).createNote({
         bookId: book.id,
         title: 'Page B',
         content: 'Page B content',
       });
-      const chapterY = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter Y' });
-      const chapterPage = app.locals.noteService.createNote({
+      const chapterY = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter Y' });
+      const chapterPage = pagesOf(app).createNote({
         chapterId: chapterX.id,
         title: 'Nested Chapter Page',
         content: 'Nested content',
       });
-      const otherBook = app.locals.bookService.createBook({ title: 'Other Mixed Reorder Book' });
-      const otherChapter = app.locals.chapterService.createChapter({ bookId: otherBook.id, title: 'Foreign Chapter' });
-      const otherPage = app.locals.noteService.createNote({
+      const otherBook = shelfOf(app).createBook({ title: 'Other Mixed Reorder Book' });
+      const otherChapter = shelfOf(app).createChapter({ bookId: otherBook.id, title: 'Foreign Chapter' });
+      const otherPage = pagesOf(app).createNote({
         bookId: otherBook.id,
         title: 'Foreign Page',
         content: 'Foreign content',
@@ -4523,27 +4514,27 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('requires CSRF and rejects malformed or non-permutation mixed Book orders atomically', async () => {
-      const book = app.locals.bookService.createBook({ title: 'Mixed Validation Book' });
-      const pageA = app.locals.noteService.createNote({
+      const book = shelfOf(app).createBook({ title: 'Mixed Validation Book' });
+      const pageA = pagesOf(app).createNote({
         bookId: book.id,
         title: 'Validation Page A',
         content: 'Page A content',
       });
-      const chapterX = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Validation Chapter X' });
-      const pageB = app.locals.noteService.createNote({
+      const chapterX = shelfOf(app).createChapter({ bookId: book.id, title: 'Validation Chapter X' });
+      const pageB = pagesOf(app).createNote({
         bookId: book.id,
         title: 'Validation Page B',
         content: 'Page B content',
       });
-      const chapterY = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Validation Chapter Y' });
-      const chapterPage = app.locals.noteService.createNote({
+      const chapterY = shelfOf(app).createChapter({ bookId: book.id, title: 'Validation Chapter Y' });
+      const chapterPage = pagesOf(app).createNote({
         chapterId: chapterX.id,
         title: 'Validation Chapter Page',
         content: 'Nested content',
       });
-      const otherBook = app.locals.bookService.createBook({ title: 'Validation Other Book' });
-      const otherChapter = app.locals.chapterService.createChapter({ bookId: otherBook.id, title: 'Other Chapter' });
-      const otherPage = app.locals.noteService.createNote({
+      const otherBook = shelfOf(app).createBook({ title: 'Validation Other Book' });
+      const otherChapter = shelfOf(app).createChapter({ bookId: otherBook.id, title: 'Other Chapter' });
+      const otherPage = pagesOf(app).createNote({
         bookId: otherBook.id,
         title: 'Other Page',
         content: 'Other content',
@@ -4656,8 +4647,8 @@ describe('top-level Notes HTTP slice', () => {
         ORDER BY sort_order
       `).all(book.id)).toEqual(before);
 
-      const typeSwapBook = app.locals.bookService.createBook({ title: 'Type Swap Book' });
-      const typeSwapPage = app.locals.noteService.createNote({
+      const typeSwapBook = shelfOf(app).createBook({ title: 'Type Swap Book' });
+      const typeSwapPage = pagesOf(app).createNote({
         bookId: typeSwapBook.id,
         title: 'Type Swap Page',
         content: 'Type swap content',
@@ -4690,7 +4681,7 @@ describe('top-level Notes HTTP slice', () => {
     });
 
     it('handles empty and one-item Book content reorder posts', async () => {
-      const emptyBook = app.locals.bookService.createBook({ title: 'Empty Reorder Book' });
+      const emptyBook = shelfOf(app).createBook({ title: 'Empty Reorder Book' });
 
       await agent
         .post(`/notes/books/${emptyBook.id}/contents/reorder`)
@@ -4701,8 +4692,8 @@ describe('top-level Notes HTTP slice', () => {
       expect(db.prepare('SELECT COUNT(*) AS count FROM book_contents WHERE book_id = ?').get(emptyBook.id).count)
         .toBe(0);
 
-      const oneItemBook = app.locals.bookService.createBook({ title: 'One Item Reorder Book' });
-      const page = app.locals.noteService.createNote({
+      const oneItemBook = shelfOf(app).createBook({ title: 'One Item Reorder Book' });
+      const page = pagesOf(app).createNote({
         bookId: oneItemBook.id,
         title: 'Only Book Page',
         content: 'Only content',
@@ -4720,10 +4711,10 @@ describe('top-level Notes HTTP slice', () => {
 
     it('reorders Pages only within their Chapter and returns to that Chapter', async () => {
       const { chapter } = createChapterContext(app);
-      const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Ordered Page' });
-      const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second Ordered Page' });
+      const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Ordered Page' });
+      const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second Ordered Page' });
       const { chapter: otherChapter } = createChapterContext(app);
-      const other = app.locals.noteService.createNote({ chapterId: otherChapter.id, title: 'Other Chapter Page' });
+      const other = pagesOf(app).createNote({ chapterId: otherChapter.id, title: 'Other Chapter Page' });
       const updatedAtBefore = db.prepare('SELECT id, updated_at FROM notes ORDER BY id').all();
       const orderedIds = [second.id, first.id];
 
@@ -4741,8 +4732,8 @@ describe('top-level Notes HTTP slice', () => {
         .expect(302);
 
       expect(response.headers.location).toBe(`/notes/chapters/${chapter.id}`);
-      expect(app.locals.noteService.listNotesForChapter(chapter.id).map((note) => note.id)).toEqual(orderedIds);
-      expect(app.locals.noteService.listNotesForChapter(otherChapter.id).map((note) => note.id)).toEqual([other.id]);
+      expect(pagesOf(app).listNotesForChapter(chapter.id).map((note) => note.id)).toEqual(orderedIds);
+      expect(pagesOf(app).listNotesForChapter(otherChapter.id).map((note) => note.id)).toEqual([other.id]);
       expect(db.prepare('SELECT id, updated_at FROM notes ORDER BY id').all()).toEqual(updatedAtBefore);
 
       const chapterPage = await agent.get(response.headers.location).expect(200);
@@ -4763,7 +4754,7 @@ describe('top-level Notes HTTP slice', () => {
         .expect(302)
         .expect('Location', `/notes/chapters/${chapter.id}`);
 
-      const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Only Page' });
+      const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Only Page' });
       const singlePage = await agent.get(`/notes/chapters/${chapter.id}`).expect(200);
       expect(singlePage.text.match(/<main\b[\s\S]*?<\/main>/)?.[0]).not.toContain(`/notes/chapters/${chapter.id}/notes/reorder`);
       expect(singlePage.text.match(/<main\b[\s\S]*?<\/main>/)?.[0]).not.toContain('Change order');
@@ -4779,11 +4770,11 @@ describe('top-level Notes HTTP slice', () => {
 
     it('requires CSRF and rejects malformed or non-local Page reorder payloads', async () => {
       const { chapter } = createChapterContext(app);
-      const first = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First Page' });
-      const second = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second Page' });
+      const first = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First Page' });
+      const second = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second Page' });
       const { chapter: otherChapter } = createChapterContext(app);
-      const other = app.locals.noteService.createNote({ chapterId: otherChapter.id, title: 'Other Page' });
-      const before = app.locals.noteService.listNotesForChapter(chapter.id).map((note) => note.id);
+      const other = pagesOf(app).createNote({ chapterId: otherChapter.id, title: 'Other Page' });
+      const before = pagesOf(app).listNotesForChapter(chapter.id).map((note) => note.id);
       const reorderUrl = `/notes/chapters/${chapter.id}/notes/reorder`;
 
       await agent
@@ -4807,7 +4798,7 @@ describe('top-level Notes HTTP slice', () => {
 
         expect(response.text).toContain('submitted note order is invalid');
         expect(response.text).not.toContain('999999');
-        expect(app.locals.noteService.listNotesForChapter(chapter.id).map((note) => note.id)).toEqual(before);
+        expect(pagesOf(app).listNotesForChapter(chapter.id).map((note) => note.id)).toEqual(before);
       }
 
       for (const chapterId of ['01', '999999']) {
@@ -4828,10 +4819,10 @@ describe('top-level Notes HTTP slice', () => {
       const threePages = () => {
         const { chapter } = createChapterContext(app);
         const pages = ['First', 'Second', 'Third']
-          .map((title) => app.locals.noteService.createNote({ chapterId: chapter.id, title }));
+          .map((title) => pagesOf(app).createNote({ chapterId: chapter.id, title }));
         return { chapter, ids: pages.map((note) => note.id) };
       };
-      const order = (chapterId) => app.locals.noteService.listNotesForChapter(chapterId).map((note) => note.id);
+      const order = (chapterId) => pagesOf(app).listNotesForChapter(chapterId).map((note) => note.id);
 
       it('saves through the ordering service once and answers with the persisted order', async () => {
         const { chapter, ids } = threePages();
@@ -4865,10 +4856,10 @@ describe('top-level Notes HTTP slice', () => {
       it('refuses drafts that no longer match the Chapter as stale and reports its current Pages', async () => {
         const { chapter, ids } = threePages();
         const { chapter: otherChapter } = createChapterContext(app);
-        const foreign = app.locals.noteService.createNote({ chapterId: otherChapter.id, title: 'Foreign' });
-        const deleted = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Deleted' });
+        const foreign = pagesOf(app).createNote({ chapterId: otherChapter.id, title: 'Foreign' });
+        const deleted = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Deleted' });
         const draftWithDeleted = [...ids, deleted.id].join(',');
-        app.locals.noteService.deleteNote(deleted.id);
+        pagesOf(app).deleteNote(deleted.id);
         for (const draft of [
           draftWithDeleted,
           `${ids[0]},${ids[1]}`,

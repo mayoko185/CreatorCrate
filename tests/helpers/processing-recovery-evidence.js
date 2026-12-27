@@ -14,6 +14,13 @@ export function processingRecoveryEvidenceDependencies(db, { repository } = {}) 
   };
 }
 
+/** Gates a project's processing until recovery, as a job that never finished leaves it. */
+export function requireRecovery(db, projectId) {
+  db.prepare('INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)').run(
+    `processing.recovery_required.v1.project.${projectId}`, JSON.stringify({ version: 1, since: new Date().toISOString() }),
+  );
+}
+
 const idsOf = (db, table, column, projectId) => db.prepare(
   `SELECT ${column} FROM ${table} WHERE project_id = ? ORDER BY created_at, ${column}`,
 ).pluck().all(projectId);

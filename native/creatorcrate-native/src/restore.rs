@@ -160,7 +160,7 @@ pub const COPY_BYTES_PER_STEP: u64 = 64 << 20;
 const MAX_DETAIL_BYTES: usize = 512;
 /// The longest time zone name a client may name for the release
 /// notification transformation.
-pub const MAX_ZONE_BYTES: usize = 128;
+pub const MAX_ZONE_BYTES: usize = crate::persistence::notifications::schedule::MAX_ZONE_BYTES;
 /// A token's hexadecimal length (16 random bytes).
 const TOKEN_LEN: usize = 32;
 /// A recovery reference's length in bytes (32 hexadecimal digits).
@@ -1647,8 +1647,19 @@ impl Restoring {
         self.end(execution)
     }
 
+    /// Forgets what the session observed of the managed Backups: which file is
+    /// the live database changes with a replacement. A Restore only ever
+    /// clears those observations and never reads them; what it installs it
+    /// has validated itself, completely, from its own copy.
+    fn forget_observations(&self) {
+        if let Some(managed) = self.composition.backups() {
+            managed.forget_observations();
+        }
+    }
+
     /// Steps 14 to 18.
     fn replace(mut self: Box<Self>, execution: &Execution<'_>, prepared: Prepared, previous: &str) -> Next {
+        self.forget_observations();
         let database = self.authority.database.clone();
         let directory = prepared.directory.clone();
         let original = directory.join(ORIGINAL);
@@ -1747,6 +1758,7 @@ impl Restoring {
     /// `recovered` (or, before anything moved, `refused` with `refusal`).
     /// Either way its client adopts it again before the exclusion ends.
     fn reopen_original(mut self: Box<Self>, execution: &Execution<'_>, prepared: Prepared, previous: &str, refusal: &'static str, why: &str) -> Next {
+        self.forget_observations();
         let (Some(engine), Some(reads)) = (self.authority.engine(), self.authority.reads.get().cloned()) else {
             return self.unavailable(execution, "the composition's database services are gone");
         };
@@ -1778,6 +1790,7 @@ impl Restoring {
     /// The composition could not be confirmed serving a database: it stays
     /// excluded, and the material stays where it is.
     fn unavailable(mut self: Box<Self>, execution: &Execution<'_>, why: impl std::fmt::Display) -> Next {
+        self.forget_observations();
         if let Some(engine) = self.authority.engine() {
             // Never narrowed again: only the process's end releases it.
             engine.exclude();
@@ -1807,6 +1820,7 @@ impl Restoring {
                 }
                 slot.concluded = Concluded::new(token, "settled");
                 drop(slot);
+                self.forget_observations();
                 // The adoption is settled: new work is admitted again.
                 if let Some(engine) = self.authority.engine() {
                     engine.end_exclusion();

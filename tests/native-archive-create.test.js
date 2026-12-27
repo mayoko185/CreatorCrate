@@ -7,7 +7,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
@@ -17,7 +17,7 @@ import { createAssetCategoryService } from '../src/services/asset-category-servi
 import { createAssetProcessingService } from '../src/services/asset-processing-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { openTestDatabase } from './helpers/database.js';
 
 function sha256(bytes) {
@@ -63,7 +63,7 @@ describe('native Archive planning and registration', () => {
     const projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create({
       title: 'Native Archive', description: '', notes: '', status: 'tbd', priority: 'normal',

@@ -14,17 +14,6 @@ const POLICY_FIELDS = [
   ['preview', 'webpQuality', 'previewWebpQuality'],
   ['preview', 'maxDimension', 'previewMaxDimension'],
 ];
-const EXAMPLES = [
-  { extension: 'png', source_animated: 0 },
-  { extension: 'gif', source_animated: 1 },
-  { extension: 'webp', source_animated: 0 },
-  { extension: 'kra', source_animated: 0 },
-];
-
-export function effectiveProjectImagePolicyChanged(previous, target) {
-  return EXAMPLES.some((asset) => projectImageRebuildScope(previous, target, asset).needsRebuild);
-}
-
 function validPolicy(policy) {
   if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return false;
   return POLICY_FIELDS.every(([group, field, setting]) => {
@@ -86,14 +75,6 @@ export function createGeneratedImageRebuildService({
   let wakeRequested = false;
   const windowSize = backgroundRebuildWindow(processingConcurrency, maxBackgroundWindow);
 
-  function readStatus() {
-    return repository.get() ?? {
-      version: 1, phase: 'idle', mode: null, runId: null, targetPolicy: null,
-      cursor: 0, upperBound: 0, total: 0, attempted: 0, succeeded: 0, failed: 0, skipped: 0,
-      failures: [],
-    };
-  }
-
   function newRecord(mode, previousPolicy, targetPolicy, reconcileAll = false) {
     const { total, upperBound } = repository.bounds();
     return {
@@ -103,32 +84,13 @@ export function createGeneratedImageRebuildService({
     };
   }
 
-  // Called inside the same transaction that persists the new Settings values.
-  function queueAutomatic(previousPolicy, targetPolicy) {
-    const prior = repository.get();
-    const unfinished = prior && (ACTIVE_PHASES.has(prior.phase)
-      || (prior.mode === 'automatic' && prior.phase === 'failed' && prior.cursor < prior.upperBound));
-    if (!unfinished && !effectiveProjectImagePolicyChanged(previousPolicy, targetPolicy)) return false;
-    const baseline = unfinished && prior.mode === 'automatic' ? prior.previousPolicy : previousPolicy;
-    // A started run may have published any dispatched asset, including ones
-    // after its durable cursor, so its successor cannot trust `cursor > 0`.
-    const reconcileAll = Boolean(unfinished && (prior.phase === 'failed' || prior.reconcileAll
-      || prior.cursor > 0 || prior.phase === 'running' || prior.started === true));
-    repository.save(newRecord('automatic', baseline, targetPolicy, reconcileAll));
-    return true;
-  }
-
-  function queueManual() {
-    repository.save(newRecord('manual', null, imageSettings.getPolicy()));
-  }
-
   // Publication repair admission (generated-image publication lifecycle):
   // some assets have no trustworthy committed publication (legacy cache not
   // importable, abandoned recovery, restore reset). A reconcile-all pass
   // under the saved policy visits every eligible asset; Preview Service
   // republishes those whose committed publication is missing or does not
   // match the published pair, and skips the rest. It is the same automatic
-  // run a policy change queues, under the same window and processing pool.
+  // run a policy change queues (native/creatorcrate-native/src/persistence/settings.rs), under the same window and processing pool.
   // Returns:
   //   'queued'   — a new reconcile-all run was recorded (an unfinished
   //                automatic run is superseded, keeping its baseline);
@@ -137,7 +99,7 @@ export function createGeneratedImageRebuildService({
   //   'deferred' — a started manual (force) run is left to finish; the
   //                caller keeps its repair need and admits it again when
   //                `onRunTerminal` reports that run (or a successor) ended.
-  function queueRepair() {
+  const queueRepair = () => repository.exclusively(() => {
     let prior = null;
     try { prior = repository.get(); } catch (error) {
       if (!(error instanceof InvalidGeneratedImageRebuildRecordError)) throw error;
@@ -151,9 +113,9 @@ export function createGeneratedImageRebuildService({
     const baseline = active?.mode === 'automatic' ? active.previousPolicy : policy;
     repository.save({ ...newRecord('automatic', baseline, policy, true), reason: 'publication-repair' });
     return 'queued';
-  }
+  });
 
-  function recover({ restartAutomatic = true } = {}) {
+  const recover = ({ restartAutomatic = true } = {}) => repository.exclusively(() => {
     let record;
     try { record = repository.get(); } catch (error) {
       if (!(error instanceof InvalidGeneratedImageRebuildRecordError)) throw error;
@@ -178,7 +140,7 @@ export function createGeneratedImageRebuildService({
     } else {
       repository.save({ ...record, phase: 'queued' });
     }
-  }
+  });
 
   function isCurrent(record) {
     const current = repository.get();
@@ -187,9 +149,11 @@ export function createGeneratedImageRebuildService({
   }
 
   function saveIfCurrent(record) {
-    if (!isCurrent(record)) return false;
-    repository.save(record);
-    return true;
+    return repository.exclusively(() => {
+      if (!isCurrent(record)) return false;
+      repository.save(record);
+      return true;
+    });
   }
 
   function scheduleRetry() {
@@ -416,7 +380,11 @@ export function createGeneratedImageRebuildService({
       return true;
     }
     try {
-      repository.save({ ...current, phase: 'failed', runnerError: String(error?.message || error).slice(0, 180) });
+      repository.exclusively(() => {
+        // A run queued since is not the one that failed.
+        if (repository.get()?.runId !== current.runId) return;
+        repository.save({ ...current, phase: 'failed', runnerError: String(error?.message || error).slice(0, 180) });
+      });
     } catch (saveError) {
       applicationLogger?.error?.({ kind: 'diagnostic', subsystem: 'generated_images',
         event: 'generated_images.rebuild.failed',
@@ -486,7 +454,7 @@ export function createGeneratedImageRebuildService({
   }
 
   return {
-    readStatus, queueAutomatic, queueManual, queueRepair, recover, signal,
+    queueRepair, recover, signal,
     pauseForMaintenance() {
       pauseCount++;
       if (timer) clearTimeout(timer);

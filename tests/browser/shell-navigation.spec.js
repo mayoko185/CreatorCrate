@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 const DESKTOP_VIEWPORT = { width: 1280, height: 800 };
 const MOBILE_VIEWPORT = { width: 390, height: 844 };
@@ -33,11 +34,11 @@ test.beforeAll(async () => {
     { appName: 'CreatorCrate', db, projectsRoot },
     { appDataRoot, authentication }
   );
-  app.locals.pageDefaultsService.saveDefault('projects', 'sort', 'title');
-  app.locals.pageDefaultsService.saveDefault('projects', 'order', 'asc');
-  app.locals.pageDefaultsService.saveDefault('assetViewer', 'sort', 'category');
-  app.locals.pageDefaultsService.saveDefault('assetViewer', 'order', 'desc');
-  app.locals.pageDefaultsService.saveDefault('assetViewer', 'pageSize', '50');
+  pageDefaultsOf(db).saveDefault('projects', 'sort', 'title');
+  pageDefaultsOf(db).saveDefault('projects', 'order', 'asc');
+  pageDefaultsOf(db).saveDefault('assetViewer', 'sort', 'category');
+  pageDefaultsOf(db).saveDefault('assetViewer', 'order', 'desc');
+  pageDefaultsOf(db).saveDefault('assetViewer', 'pageSize', '50');
 
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));

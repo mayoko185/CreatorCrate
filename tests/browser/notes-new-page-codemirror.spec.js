@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
@@ -60,15 +60,17 @@ async function withHosts(page, run) {
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Alpha Project', status: 'tbd' });
     const other = projectService.create({ title: 'Beta Project', status: 'tbd' });
     db.prepare("INSERT INTO assets (project_id, relative_path, filename, extension, mime_type, size_bytes, is_present, last_seen_at) VALUES (?, 'alpha-1.png', 'alpha-1.png', 'png', 'image/png', 1, 1, datetime('now'))").run(project.id);
     const assetId = db.prepare('SELECT id FROM assets ORDER BY id DESC LIMIT 1').get().id;
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    noteService.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
-    noteService.createNote({ bookId: book.id, title: 'Existing Direct Page' });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
+    noteRecords.createNote({ bookId: book.id, title: 'Existing Direct Page' });
     const origin = `http://127.0.0.1:${server.address().port}`;
 
     const errors = [];
@@ -103,7 +105,7 @@ async function withHosts(page, run) {
     };
     const pathOf = (host) => (host === 'Chapter' ? `/notes/chapters/${chapter.id}` : `/notes/books/${book.id}`);
     const t = {
-      app, db, origin, project, other, assetId, book, chapter, noteService, posts, navigations, editorChunks, dialog, toolbar, form, consoleErrors,
+      app, db, origin, project, other, assetId, book, chapter, noteRecords, posts, navigations, editorChunks, dialog, toolbar, form, consoleErrors,
       editor: dialog.locator('#content-editor .cm-content'),
       tool: (name) => toolbar.getByRole('button', { name, exact: true }),
       title: dialog.locator('[name="title"]'),
@@ -146,12 +148,12 @@ async function withHosts(page, run) {
           assetIds: body.getAll('assetIds[]').concat(body.getAll('assetIds')),
         };
       },
-      pages: () => noteService.listNotes(),
-      latest: () => noteService.getNote(noteService.listNotes().map((note) => note.id).sort((a, b) => a - b).at(-1)),
+      pages: () => noteRecords.listNotes(),
+      latest: () => noteRecords.getNote(noteRecords.listNotes().map((note) => note.id).sort((a, b) => a - b).at(-1)),
       noteAssets: (id) => db.prepare('SELECT asset_id FROM note_assets WHERE note_id = ? ORDER BY asset_id').all(id).map((row) => row.asset_id),
       parentTitles: (host) => (host === 'Chapter'
-        ? noteService.listNotesForChapter(chapter.id).map((note) => note.title)
-        : bookService.listBookContents(book.id).filter(({ type }) => type === 'page').map(({ page: p }) => p.title)),
+        ? noteRecords.listNotesForChapter(chapter.id).map((note) => note.title)
+        : shelf.listBookContents(book.id).filter(({ type }) => type === 'page').map(({ page: p }) => p.title)),
       pathOf,
       visit: async (host) => {
         watching = false;

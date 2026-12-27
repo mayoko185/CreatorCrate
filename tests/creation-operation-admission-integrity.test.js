@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createCreationOperationRepository } from '../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './helpers/creation-ledger.js';
 import {
   CreationAdapterContractError,
   CreationAdmissionError,

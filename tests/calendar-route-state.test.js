@@ -5,23 +5,10 @@ import { fileURLToPath } from 'node:url';
 import { createCalendarRouter } from '../src/routes/calendar.js';
 import { createPageDefaultsService } from '../src/services/page-defaults-service.js';
 
-function createHarness(saved = {}, { counters = false } = {}) {
+function createHarness(saved = {}, { generation = true } = {}) {
   const values = new Map(Object.entries(saved));
-  const repository = {
-    getValue: (key) => values.get(key),
-    setValue: (key, value) => values.set(key, value),
-  };
-  // WP14a: the durable defaults generation the Calendar authority reports.
-  if (counters) {
-    repository.getCounter = (key) => Number(values.get(key) ?? 0);
-    repository.compareAndIncrement = (key, expected) => {
-      const current = Number(values.get(key) ?? 0);
-      if (expected !== current) return { advanced: false, current };
-      values.set(key, String(current + 1));
-      return { advanced: true, current: current + 1 };
-    };
-  }
-  const pageDefaultsService = createPageDefaultsService({ appMetaRepository: repository });
+  const pageDefaultsService = createPageDefaultsService({ settings: { getValue: (key) => values.get(key) } });
+  if (!generation) pageDefaultsService.getMutationGeneration = () => { throw new Error('generation unavailable'); };
   const calls = [];
   const workflowQueryService = {
     getReleaseCalendar(month, options) {
@@ -312,7 +299,7 @@ describe('Calendar route state', () => {
     });
 
     it('resets Projects, Types and the explicit View with the other filters while keeping the month (WP14b)', async () => {
-      const { app } = createHarness({}, { counters: true });
+      const { app } = createHarness();
       const model = await get(app, '/calendar?month=2026-09&view=list&project=7&project=12&type=comic');
       expect(model.resetFiltersUrl).toBe('/calendar?month=2026-09');
       expect(model.resetFiltersUrl).toBe(model.calendarDefaultsAuthority.resetFiltersUrl);
@@ -322,7 +309,7 @@ describe('Calendar route state', () => {
       const { app, values } = createHarness({
         'page_defaults.calendar.view': 'list',
         'page_defaults.calendar.status': 'all',
-      }, { counters: true });
+      });
       const model = await get(app, '/calendar?month=2026-09&status=planned&weekStart=sunday&project=12&project=7&type=comic');
       expect(model.calendarDefaultsAuthority).toMatchObject({
         page: 'calendar',
@@ -339,7 +326,7 @@ describe('Calendar route state', () => {
     });
 
     it('fails closed without the generation authority while still rendering Calendar (WP14a)', async () => {
-      const { app } = createHarness({ 'page_defaults.calendar.view': 'list' });
+      const { app } = createHarness({ 'page_defaults.calendar.view': 'list' }, { generation: false });
       const model = await get(app, '/calendar?month=2026-09');
       expect(model.calendarDefaultsAuthority).toBeNull();
       expect(model).toMatchObject({ view: 'list', month: '2026-09' });

@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import express from 'express';
 import { NativeBackupError } from '../native/backup-client.js';
 import { isManagedBackupFilename } from '../storage/backup-storage.js';
@@ -5,12 +6,13 @@ import { clearSessionCookie, getSessionToken } from '../middleware/auth.js';
 import { NativeAuthorityUnavailableError, credentialProblems } from '../auth/native-authority.js';
 import { formatLocalDate, formatLocalTime, formatRelativeTime } from '../util/date.js';
 import { describeReleaseVersions } from '../release-versions.js';
-import { effectiveTimeZone } from '../services/release-notification-service.js';
+import { effectiveTimeZone } from '../util/date.js';
 import {
   AssetCategoryValidationError,
   AssetCategoryNotFoundError,
   AssetCategoryStaleError,
-} from '../services/asset-category-service.js';
+} from '../services/asset-category-default-service.js';
+import { ApplicationSettingsValidationError } from '../services/application-settings-service.js';
 import { AssetCategoryValidationError as PreferenceValidationError } from '../services/asset-browser-preference-service.js';
 import { buildGlobalAssetBrowserPreferenceModel } from '../services/asset-browser-preference-presenter.js';
 import { parseEnabledField } from '../services/asset-category-validation.js';
@@ -19,13 +21,15 @@ import {
   LOGS_TIMEZONE_VALUES,
   PageDefaultValidationError,
   PAGE_DEFAULT_DEFINITIONS,
+  readRequestPageDefaults,
 } from '../services/page-defaults-service.js';
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
 import { TAG_NAME_MAX, TagNotFoundError, TagValidationError } from '../services/tag-service.js';
 import { OpenLocallySettingsValidationError } from '../services/open-locally-settings-service.js';
 import { SocialPrepSettingsValidationError } from '../services/social-prep-settings-service.js';
 import { NoteRevisionSettingsValidationError } from '../services/note-revision-settings-service.js';
-import { ClockFormatSettingsValidationError, validateClockFormat } from '../services/clock-format-settings-service.js';
 import { PROJECT_IMAGE_FIELDS, PROJECT_IMAGE_SETTINGS } from '../services/project-image-settings-service.js';
+import { parseGeneratedImageRebuildRecord } from '../data/generated-image-rebuild-repository.js';
 import { presentGeneratedImageRebuild } from '../static/client/generated-image-rebuild-presenter.js';
 import {
   ProjectOptionCatalogueConflictError,
@@ -49,7 +53,9 @@ import {
   projectOptionCreationScope,
 } from '../services/project-option-creation-operations.js';
 import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
-import { runCreationDelivery, sendCreationDisposition } from './creation-operations.js';
+import { asyncRoute } from './async-route.js';
+import { refusesAuthority } from '../native/request-authority.js';
+import { runNativeCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 import {
   PreviewCategoryValidationError,
   PREVIEW_CATEGORY_DISABLED_VALUE,
@@ -58,18 +64,16 @@ import {
   AUTO_SCAN_LAST_COMPLETED_AT_KEY,
   AUTO_SCAN_NEXT_SCHEDULED_AT_KEY,
 } from '../services/automatic-project-scan-scheduler.js';
-import { APPLICATION_LOG_LEVELS } from '../services/application-logger.js';
 import {
   LOG_TIME_OPTIONS,
   LOG_TIME_PRESETS,
+  createLogTimestampFormatter,
   formatLogRecord,
-  resolveLogSinceMs,
   safeLogViewerText,
 } from '../services/application-log-presentation.js';
-import { ApplicationLogExportError, buildApplicationLogExport } from '../services/application-log-export.js';
-import { ApplicationLogRepositoryError } from '../data/application-log-repository.js';
 import {
   buildPageDefaultsDialogModel,
+  describeChangeFailure,
   handlePageDefaultsPost,
 } from './page-defaults.js';
 
@@ -103,6 +107,29 @@ const NOTICES = {
     text: 'This backup was not restored, and the database was left unchanged. There are unsettled recovery records that this backup does not contain in their current state. Resolve them in Recovery Details on the Assets page of each affected project, then restore this backup again.',
   },
   backup_deleted: { variant: 'success', text: 'Backup deleted.' },
+  backup_verified: {
+    variant: 'success',
+    text: 'Backup verified. The check found no problems with the file as it is now; it cannot rule out damage that happens later.',
+  },
+  backup_verify_failed: {
+    variant: 'error',
+    text: 'Verification failed. This backup is damaged or not supported by this version, so it cannot be restored. You can delete it.',
+  },
+  backup_verify_unavailable: {
+    variant: 'warning',
+    text: 'This backup could not be verified because its file changed or could not be checked reliably. Whether it is usable is unknown.',
+  },
+  backup_verify_busy: {
+    variant: 'warning',
+    text: 'The backup was not verified because another verification is still running. Try again when it has finished.',
+  },
+  backup_verify_refused: { variant: 'error', text: 'That file is not a backup that can be verified.' },
+  backup_verify_not_found: { variant: 'error', text: 'The backup was not found. It may have already been removed.' },
+  backup_verify_not_run: { variant: 'error', text: 'The backup was not verified. Nothing was changed. Please try again in a moment.' },
+  backup_verify_uncertain: {
+    variant: 'warning',
+    text: 'The verification result could not be confirmed. Check the list below before trying again.',
+  },
   delete_failed: { variant: 'error', text: 'Could not delete the backup. It may have already been removed.' },
   password_rotated: { variant: 'success', text: 'Password changed. Sign in again with the new password.' },
   backup_created_prune_warning: {
@@ -177,6 +204,10 @@ const NOTICES = {
     variant: 'error',
     text: 'Could not save the asset category default. Please try again.',
   },
+  category_mutation_unconfirmed: {
+    variant: 'warning',
+    text: 'The change could not be confirmed. Check the settings below before trying again.',
+  },
   global_default_saved: { variant: 'success', text: 'Global asset-browser default saved.' },
   preview_category_saved: { variant: 'success', text: 'Preview category saved.' },
   defaults_saved: { variant: 'success', text: 'Defaults saved successfully.' },
@@ -211,7 +242,20 @@ function backupUncertain(error) {
   return error instanceof NativeBackupError && error.disposition === 'uncertain';
 }
 
-// The Settings overview's Backup counts, aggregated page by page
+// How an explicit verification ended, as its notice and the status of a JSON
+// answer: anything that says nothing about the Backup is no success.
+const VERIFY_RESULTS = {
+  verified: ['backup_verified', 200],
+  failed: ['backup_verify_failed', 200],
+  unavailable: ['backup_verify_unavailable', 409],
+  busy: ['backup_verify_busy', 409],
+  refused: ['backup_verify_refused', 409],
+  not_found: ['backup_verify_not_found', 404],
+  not_performed: ['backup_verify_not_run', 503],
+  uncertain: ['backup_verify_uncertain', 503],
+};
+
+// The Settings overview's Backup counts, read in one listing
 // (L4-WP3-D04). Null when they could not be established, so the overview
 // shows them as unavailable, never as partial.
 async function backupOverview(backupService) {
@@ -257,6 +301,7 @@ async function backupTable(backupService, query) {
         total: listed.total,
         first: listed.newer + 1,
         last: listed.total - listed.older,
+        verificationCounts: listed.verificationCounts,
         previousUrl: backupTableUrl('before', listed.previous),
         nextUrl: backupTableUrl('after', listed.next),
       },
@@ -275,12 +320,6 @@ const DEFAULTS_POST_SECTIONS = Object.freeze([
   Object.freeze({ page: 'releases' }),
   Object.freeze({ page: 'calendar' }),
 ]);
-
-// WP14a: legacy-posted pages whose explicit Save / Reset defaults transport is
-// generation-fenced. Their legacy writes advance that generation.
-// C2: Releases joins Calendar, so a legacy Releases Sort/Order write fences an
-// older explicit Releases Save / Reset defaults.
-const LEGACY_FENCED_DEFAULTS_PAGES = new Set(['releases', 'calendar']);
 
 const NOTE_REVISION_RETENTION_FIELD = 'noteRevisionRetention';
 const CLOCK_FORMAT_FIELD = 'clockFormat';
@@ -417,10 +456,28 @@ function defaultsPageWasSubmitted(body, page) {
     .some((option) => Object.hasOwn(rawBody, pageDefaultFieldName(page, option)));
 }
 
+// The pages of the form that were submitted, each with its submitted options.
+// Core completes them from the defaults in effect when it saves them.
+function submittedDefaultsPages(rawBody) {
+  return Object.fromEntries(DEFAULTS_POST_SECTIONS
+    .filter(({ page }) => defaultsPageWasSubmitted(rawBody, page))
+    .map(({ page }) => [page, Object.fromEntries(Object.keys(PAGE_DEFAULT_DEFINITIONS[page])
+      .filter((option) => Object.hasOwn(rawBody, pageDefaultFieldName(page, option)))
+      .map((option) => [option, rawBody[pageDefaultFieldName(page, option)]]))]));
+}
+
 function getPageDefaultsService(req) {
   const service = req.app?.locals?.pageDefaultsService;
   if (!service) {
     throw new Error('Settings Defaults requires app.locals.pageDefaultsService.');
+  }
+  return service;
+}
+
+function getApplicationSettingsService(req) {
+  const service = req.app?.locals?.applicationSettingsService;
+  if (!service) {
+    throw new Error('Settings Defaults requires app.locals.applicationSettingsService.');
   }
   return service;
 }
@@ -513,6 +570,7 @@ const LOG_TIMEZONE_OPTIONS = Object.freeze(
   LOGS_TIMEZONE_VALUES.map((value) => Object.freeze({ value, label: LOG_TIMEZONE_LABELS[value] }))
 );
 const LOGS_PAGE_DEFAULTS = 'logs';
+const LOG_FILTER_FIELDS = Object.freeze(['level', 'kind', 'subsystem', 'time']);
 const LOGS_DEFAULT_LABELS = Object.freeze({
   fields: Object.freeze({
     level: 'Level',
@@ -543,16 +601,18 @@ function parseLogPage(value) {
   return Number.isSafeInteger(page) ? page : 1;
 }
 
-function getLogsDefaultsQuery(query) {
-  const values = query && typeof query === 'object' ? { ...query } : {};
-  if (!LOGS_PAGE_SIZE_VALUES.includes(values.pageSize)) delete values.pageSize;
-  return values;
+// The filters a request names, each as its text; one of another form is none.
+function readLogsQuery(query, fields = LOG_FILTER_FIELDS) {
+  return Object.fromEntries(
+    fields.filter((field) => typeof query?.[field] === 'string').map((field) => [field, query[field].toWellFormed()])
+  );
 }
 
+// Of `query`, the filters that restrict something `options` offer.
 function buildLogFilters(query, options) {
   const allowed = {
-    level: new Set([...APPLICATION_LOG_LEVELS, ...options.levels]),
-    kind: new Set(['activity', 'diagnostic', ...options.kinds]),
+    level: new Set(options.levels),
+    kind: new Set(options.kinds),
     subsystem: new Set(options.subsystems),
   };
   const filters = Object.fromEntries(
@@ -580,15 +640,6 @@ function isSafeLogFilterValue(value) {
   return typeof value === 'string' && safeLogViewerText(value, '') === value;
 }
 
-function getLogFilterOptions(applicationLogRepository) {
-  const repositoryFilterOptions = applicationLogRepository.listFilterOptions();
-  return {
-    levels: [...APPLICATION_LOG_LEVELS].sort(),
-    kinds: ['activity', 'diagnostic'],
-    subsystems: repositoryFilterOptions.subsystems.filter(isSafeLogFilterValue),
-  };
-}
-
 function buildLogsDefaultOptionCatalogues(filterOptions) {
   return {
     pageSize: LOGS_PAGE_SIZE_VALUES.map((value) => ({ value, label: value })),
@@ -600,16 +651,22 @@ function buildLogsDefaultOptionCatalogues(filterOptions) {
   };
 }
 
-function renderLogsPage(req, res, {
+// Core decides what is in effect: a filter the request names, the saved default
+// for one it does not, and the page there is, all of one snapshot with the
+// records shown.
+async function renderLogsPage(req, res, {
   appName,
-  applicationLogRepository,
-  applicationLogDefaultPageSize,
+  settingsReads,
   status = 200,
   logsDefaultsDialogOpen = req.query?.defaults === '1',
   logsDefaultsSubmittedValues = null,
   logsDefaultsErrors = {},
 } = {}) {
-  const filterOptions = getLogFilterOptions(applicationLogRepository);
+  const {
+    total: totalLogs, page, pages: totalPages, options, choices: filterOptions, records,
+  } = await settingsReads.logs({
+    ...readLogsQuery(req.query, [...LOG_FILTER_FIELDS, 'pageSize']), page: parseLogPage(req.query?.page),
+  });
   const optionCatalogues = buildLogsDefaultOptionCatalogues(filterOptions);
   const logFilterDropdowns = {
     level: filterOptions.levels.map((value) => ({ value, label: value })),
@@ -618,29 +675,11 @@ function renderLogsPage(req, res, {
     time: LOG_TIME_OPTIONS.slice(1),
     pageSize: LOGS_PAGE_SIZE_VALUES.map((value) => ({ value, label: value })),
   };
-  const pageDefaultsService = getPageDefaultsService(req);
-  const resolvedDefaults = pageDefaultsService.resolvePageDefaults(
-    LOGS_PAGE_DEFAULTS,
-    getLogsDefaultsQuery(req.query),
-    optionCatalogues,
-  );
-  const filters = {
-    ...buildLogFilters(resolvedDefaults, filterOptions),
-    pageSize: resolvedDefaults.pageSize,
-  };
-  const pageSize = Number(resolvedDefaults.pageSize) || applicationLogDefaultPageSize;
-  const sinceMs = resolveLogSinceMs(filters.time, Date.now());
-  const repositoryFilters = sinceMs === undefined ? filters : { ...filters, sinceMs };
-  const totalLogs = applicationLogRepository.count(repositoryFilters);
-  const totalPages = Math.max(1, Math.ceil(totalLogs / pageSize));
-  const page = Math.min(parseLogPage(req.query?.page), totalPages);
-  const logs = applicationLogRepository.findPage({
-    ...repositoryFilters,
-    page,
-    pageSize,
-  }).map((record) => formatLogRecord(record, resolvedDefaults.timezone, res.locals.clockFormat));
+  const filters = { ...buildLogFilters(options, filterOptions), pageSize: options.pageSize };
+  const formatTimestamp = createLogTimestampFormatter(options.timezone, res.locals.clockFormat);
+  const logs = records.map((record) => formatLogRecord(record, options.timezone, res.locals.clockFormat, formatTimestamp));
   const logsDefaults = buildPageDefaultsDialogModel({
-    pageDefaultsService,
+    pageDefaultsService: getPageDefaultsService(req),
     page: LOGS_PAGE_DEFAULTS,
     labels: LOGS_DEFAULT_LABELS,
     submittedValues: logsDefaultsSubmittedValues,
@@ -657,10 +696,10 @@ function renderLogsPage(req, res, {
     logFilterDropdowns,
     logsDefaults,
     logsDefaultsDialogOpen,
-    timezone: resolvedDefaults.timezone,
+    timezone: options.timezone,
     clockFormat: res.locals.clockFormat,
-    autoRefreshEnabled: resolvedDefaults.autoRefresh === 'enabled' && page === 1,
-    autoRefreshPreferenceEnabled: resolvedDefaults.autoRefresh === 'enabled',
+    autoRefreshEnabled: options.autoRefresh === 'enabled' && page === 1,
+    autoRefreshPreferenceEnabled: options.autoRefresh === 'enabled',
     page,
     totalPages,
     totalLogs,
@@ -672,7 +711,6 @@ function renderLogsPage(req, res, {
   });
 }
 
-const LOG_EXPORT_FILTER_FIELDS = Object.freeze(['level', 'kind', 'subsystem', 'time']);
 // Viewer-only parameters a client may carry over from the Logs URL. The export
 // is never paginated, so they are accepted and ignored.
 const LOG_EXPORT_IGNORED_PARAMS = Object.freeze(['page', 'pageSize']);
@@ -690,46 +728,25 @@ function invalidLogExportFilter(message) {
 }
 
 /**
- * Strictly validate explicit export filters, then resolve them through the same
- * saved-defaults pipeline as the viewer. Unlike the viewer, which falls back to
- * "any" for unrecognized input, an unsupported value is rejected so a typo can
- * never silently broaden the export. An explicitly empty value clears that
- * filter; an absent one uses the saved Logs default.
+ * The filters an export names. Unlike the viewer, which shows the default for
+ * unrecognized input, an export refuses it, so a typo can never silently
+ * broaden it: a parameter here, a value where Core resolves them. An
+ * explicitly empty value clears that filter; an absent one uses the saved Logs
+ * default.
  */
-function resolveLogExportFilters(req, applicationLogRepository) {
+function readLogExportQuery(req) {
   const query = req.query && typeof req.query === 'object' ? req.query : {};
   for (const key of Object.keys(query)) {
-    if (!LOG_EXPORT_FILTER_FIELDS.includes(key) && !LOG_EXPORT_IGNORED_PARAMS.includes(key)) {
+    if (!LOG_FILTER_FIELDS.includes(key) && !LOG_EXPORT_IGNORED_PARAMS.includes(key)) {
       throw invalidLogExportFilter('The export request contains an unsupported parameter.');
     }
   }
-
-  const filterOptions = getLogFilterOptions(applicationLogRepository);
-  const allowed = {
-    level: new Set(filterOptions.levels),
-    kind: new Set(filterOptions.kinds),
-    subsystem: new Set(filterOptions.subsystems),
-    time: new Set(Object.keys(LOG_TIME_PRESETS)),
-  };
-  const explicit = {};
-  for (const field of LOG_EXPORT_FILTER_FIELDS) {
-    if (!Object.hasOwn(query, field)) continue;
-    const value = query[field];
-    if (typeof value !== 'string') {
+  for (const field of LOG_FILTER_FIELDS) {
+    if (Object.hasOwn(query, field) && typeof query[field] !== 'string') {
       throw invalidLogExportFilter(`The ${field} filter must be a single value.`);
     }
-    if (value !== '' && !allowed[field].has(value)) {
-      throw invalidLogExportFilter(`The selected ${field} filter is not supported.`);
-    }
-    explicit[field] = value;
   }
-
-  const resolvedDefaults = getPageDefaultsService(req).resolvePageDefaults(
-    LOGS_PAGE_DEFAULTS,
-    explicit,
-    buildLogsDefaultOptionCatalogues(filterOptions),
-  );
-  return buildLogFilters(resolvedDefaults, filterOptions);
+  return readLogsQuery(query);
 }
 
 function buildLogExportFilename(generatedAt) {
@@ -738,17 +755,55 @@ function buildLogExportFilename(generatedAt) {
   return `creatorcrate-logs-${stamp}.txt`;
 }
 
-function classifyLogExportError(err) {
-  if (err instanceof LogExportRequestError) return err;
-  if (err instanceof ApplicationLogRepositoryError && err.code === 'EXPORT_LIMIT_EXCEEDED') {
-    return new LogExportRequestError(422, 'EXPORT_LIMIT_EXCEEDED',
+// Why Core made no export.
+function refusedLogExport({ code, field }) {
+  if (code === 'EXPORT_LIMIT_EXCEEDED') {
+    return new LogExportRequestError(422, code,
       'More than 50,000 log entries match the selected filters. Narrow the filters and try again.');
   }
-  if (err instanceof ApplicationLogExportError && err.code === 'EXPORT_TOO_LARGE') {
-    return new LogExportRequestError(422, 'EXPORT_TOO_LARGE',
+  if (code === 'EXPORT_TOO_LARGE') {
+    return new LogExportRequestError(422, code,
       'The logs export would be larger than 20 MiB. Narrow the filters and try again.');
   }
-  return null;
+  return invalidLogExportFilter(`The selected ${field} filter is not supported.`);
+}
+
+// An export being downloaded keeps one of the four results Core retains at
+// once, for as long as its client takes; every page needs one too.
+const MAX_LOG_EXPORTS = 2;
+// Core had no room for it, or none for what it would hold; nothing was made.
+const LOG_EXPORT_BUSY_CODES = new Set(['native_busy', 'read_capacity', 'read_snapshot_allocation_failed']);
+
+/**
+ * Answers with the export `filters` select, as it comes: nothing is sent, not
+ * even a header, before Core made all of it, and no more is asked for than the
+ * client takes. An export that ends early once begun ends the connection,
+ * which its declared length tells the client; it is never begun again.
+ */
+async function sendLogExport(res, settingsReads, filters) {
+  const closed = new AbortController();
+  const onClose = () => closed.abort(new Error('The client closed the connection.'));
+  res.once('close', onClose);
+  try {
+    const refused = await settingsReads.exportLogs(filters, {
+      signal: closed.signal,
+      begin({ bytes, generatedAt }) {
+        res.status(200);
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${buildLogExportFilename(generatedAt)}"`);
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Length', String(bytes));
+      },
+      async write(chunk) {
+        if (!res.write(chunk)) await once(res, 'drain', { signal: closed.signal });
+      },
+    });
+    if (refused !== null) throw refusedLogExport(refused);
+    res.end();
+  } finally {
+    res.off('close', onClose);
+  }
 }
 
 function sendLogExportError(req, res, { status, code, message }) {
@@ -760,14 +815,14 @@ function sendLogExportError(req, res, { status, code, message }) {
   return res.render('error.njk', { status, message });
 }
 
-function renderTagsPage(req, res, {
+async function renderTagsPage(req, res, {
   appName,
   status = 200,
   notice = null,
   submittedName = '',
   errors = {},
 } = {}) {
-  const tags = getTagService(req).listTags();
+  const tags = await getTagService(req).listTags();
   res.status(status).render('settings/tags.njk', {
     appName,
     tags,
@@ -862,14 +917,13 @@ function projectOptionSuccessFeedback(req, definition) {
   return text ? { code: 'SUCCESS', variant: 'success', text } : null;
 }
 
-function buildProjectOptionEditor(req, definition, {
+async function buildProjectOptionEditor(req, definition, {
   feedback = projectOptionSuccessFeedback(req, definition),
   addDraft = null,
   entries,
   unavailable = false,
 } = {}) {
-  const service = getProjectOptionCatalogueService(req);
-  const catalogueEntries = entries || service.getDeletionMetadata(definition.kind);
+  const catalogueEntries = entries || await getProjectOptionCatalogueService(req).getDeletionMetadata(definition.kind);
   return {
     ...definition,
     entries: presentProjectOptionCatalogue(catalogueEntries, definition.kind),
@@ -883,8 +937,8 @@ function buildProjectOptionEditor(req, definition, {
 }
 
 function buildProjectOptionEditors(req) {
-  return Object.values(PROJECT_OPTION_CATALOGUES)
-    .map((definition) => buildProjectOptionEditor(req, definition));
+  return Promise.all(Object.values(PROJECT_OPTION_CATALOGUES)
+    .map((definition) => buildProjectOptionEditor(req, definition)));
 }
 
 function projectOptionFailure(error) {
@@ -916,9 +970,17 @@ function projectOptionFailure(error) {
         variant: 'error',
         text: error.code === 'CATALOGUE_MISSING'
           ? 'This Project option catalogue is unavailable because its saved data is missing.'
-          : (error.code === 'CATALOGUE_REFERENCE_INTEGRITY'
-              ? 'Project references changed unexpectedly. No changes were made.'
-              : 'This Project option catalogue is unavailable because its saved data is invalid.'),
+          : 'This Project option catalogue is unavailable because its saved data is invalid.',
+      },
+    };
+  }
+  if (error instanceof CatalogueChangeError && error.disposition === 'uncertain') {
+    return {
+      status: 500,
+      feedback: {
+        code: 'CHANGE_UNCONFIRMED',
+        variant: 'error',
+        text: 'The Project option change could not be confirmed. Check the options below before trying again.',
       },
     };
   }
@@ -932,19 +994,19 @@ function projectOptionFailure(error) {
   };
 }
 
-function renderProjectOptionEditorFailure(req, res, definition, error, { addDraft } = {}) {
+async function renderProjectOptionEditorFailure(req, res, definition, error, { addDraft } = {}) {
   const failure = projectOptionFailure(error);
   let entries = [];
   let unavailable = failure.unavailable || false;
   if (!unavailable) {
     try {
-      entries = getProjectOptionCatalogueService(req).getDeletionMetadata(definition.kind);
+      entries = await getProjectOptionCatalogueService(req).getDeletionMetadata(definition.kind);
     } catch {
       unavailable = true;
     }
   }
   res.status(failure.status).render('settings/project-option-catalogue.njk', {
-    editor: buildProjectOptionEditor(req, definition, {
+    editor: await buildProjectOptionEditor(req, definition, {
       feedback: failure.feedback,
       addDraft,
       entries,
@@ -1158,26 +1220,7 @@ function buildPreviewCategoryModel({
   };
 }
 
-function validateSubmittedPageDefaults(service, submittedValues, body) {
-  const errors = {};
-  const validatedValues = {};
-
-  for (const { page } of DEFAULTS_POST_SECTIONS) {
-    if (!defaultsPageWasSubmitted(body, page)) continue;
-    try {
-      validatedValues[page] = service.validatePageDefaults(page, submittedValues[page]);
-    } catch (err) {
-      if (!(err instanceof PageDefaultValidationError)) throw err;
-      for (const [option, message] of Object.entries(err.errors || {})) {
-        errors[pageDefaultFieldName(page, option)] = message;
-      }
-    }
-  }
-
-  return { errors, validatedValues };
-}
-
-function renderDefaultsPage(req, res, {
+async function renderDefaultsPage(req, res, {
   appName,
   status = 200,
   notice = null,
@@ -1189,8 +1232,11 @@ function renderDefaultsPage(req, res, {
   submittedImageValues = null,
   errors = {},
   nsfwFilterErrors = [],
+  imageRebuild,
 } = {}) {
-  const service = getPageDefaultsService(req);
+  const [service, projectOptionEditors, rebuild] = await Promise.all([
+    readRequestPageDefaults(req), buildProjectOptionEditors(req), imageRebuild(),
+  ]);
   const noteRevisionSettingsService = getNoteRevisionSettingsService(req);
   const clockFormatSetting = getClockFormatSettingsService(req).getClockFormatSetting();
   const imageSettingsService = getProjectImageSettingsService(req);
@@ -1211,7 +1257,7 @@ function renderDefaultsPage(req, res, {
   res.status(status).render('settings/defaults.njk', {
     appName,
     notice,
-    projectOptionEditors: buildProjectOptionEditors(req),
+    projectOptionEditors,
     ...buildDefaultsPageModel(service, {
       submittedValues,
       errors,
@@ -1230,7 +1276,7 @@ function renderDefaultsPage(req, res, {
       error: errors[CLOCK_FORMAT_FIELD] || null,
     },
     imageSettings,
-    imageRebuild: presentGeneratedImageRebuild(req.app.locals.generatedImageRebuildService?.readStatus()),
+    imageRebuild: presentGeneratedImageRebuild(rebuild),
     // The NSFW Filter section keeps its own form, region, and errors.
     nsfwFilter: {
       enabled: getNsfwFilterSettingsService(req).isEnabled(),
@@ -1409,18 +1455,6 @@ function parseTagId(value) {
   return id;
 }
 
-// Directory-slug uniqueness is enforced by a case-insensitive unique index,
-// not by the service's own validation — a conflicting insert/update throws
-// straight from better-sqlite3 rather than an AssetCategoryValidationError.
-function isDuplicateSlugError(err) {
-  return (
-    err != null &&
-    err.code === 'SQLITE_CONSTRAINT_UNIQUE' &&
-    typeof err.message === 'string' &&
-    err.message.includes('asset_category_defaults')
-  );
-}
-
 /**
  * Parse the batch reorder form contract: one `orderedCategoryIds` field whose
  * value is a comma-separated list of canonical positive integer IDs. An empty
@@ -1460,95 +1494,57 @@ function sendCategoryDefaultDeleteError(res, status, code, message, extra = {}) 
   return res.status(status).json({ status: 'error', code, message, ...extra });
 }
 
-function readSettingValue(read) {
-  try {
-    const value = read();
-    return typeof value === 'string' ? value : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * WP11C: the enhanced Delete of a global asset category default (Settings →
- * Asset Categories). The service and its rules are unchanged: any existing
- * default may be deleted (there are no built-in, required or in-use
- * restrictions), by its stable AUTOINCREMENT id, which is never reused. The
- * delete is one database statement: only the default row goes. Categories
- * already copied into projects are independent rows and are untouched, as are
- * their assets, files and release selections; surviving defaults keep their
- * saved display_order. The global asset browser default and the preview
- * category store a slug and are not rewritten: a slug naming the deleted
- * default reads as unavailable afterward (the affects flags say so).
+ * The enhanced Delete of a global asset category default (Settings → Asset
+ * Categories). Any existing default may be deleted (there are no built-in,
+ * required or in-use restrictions), by its stable AUTOINCREMENT id, which is
+ * never reused. Only the default goes: categories already copied into
+ * projects are independent rows and are untouched, as are their assets, files
+ * and release selections; surviving defaults keep their saved display_order.
+ * The global asset browser default and the preview category store a slug and
+ * are not rewritten: a slug naming the deleted default reads as unavailable
+ * afterward (the affects flags say so).
  * This only says what happened:
  * - 200 outcome 'deleted': this request deleted the default.
  * - 404 ASSET_CATEGORY_DEFAULT_NOT_FOUND, outcome 'refused': no such default
  *   (never existed, or already deleted); this request deleted nothing.
- * - 500 ASSET_CATEGORY_DEFAULT_DELETE_FAILED, outcome 'failed': the delete
- *   failed and the default, read again in the same synchronous request, still
- *   exists, so nothing was deleted.
- * - 500 ASSET_CATEGORY_DEFAULT_DELETE_UNKNOWN, outcome 'unknown': the delete
- *   failed and the default could not be shown to still exist.
+ * - 500 ASSET_CATEGORY_DEFAULT_DELETE_FAILED, outcome 'failed': nothing was
+ *   deleted.
+ * - 500 ASSET_CATEGORY_DEFAULT_DELETE_UNKNOWN, outcome 'unknown': whether it
+ *   was deleted could not be established.
  * Messages never carry backend detail.
  */
-function handleCategoryDefaultDeleteJson(res, services, id) {
-  const { assetCategoryService, assetBrowserPreferenceService, previewCategorySettingsService } = services;
+async function handleCategoryDefaultDeleteJson(res, assetCategoryDefaultService, id) {
   res.set('Cache-Control', 'no-store');
   res.vary('Accept');
-  const notFound = (categoryId = id) => sendCategoryDefaultDeleteError(res, 404, 'ASSET_CATEGORY_DEFAULT_NOT_FOUND',
+  const notFound = () => sendCategoryDefaultDeleteError(res, 404, 'ASSET_CATEGORY_DEFAULT_NOT_FOUND',
     'This asset category default no longer exists. Nothing was deleted.', {
-      outcome: 'refused', ...(categoryId === null ? {} : { categoryId }),
+      outcome: 'refused', ...(id === null ? {} : { categoryId: id }),
     });
-  const failed = (categoryId) => sendCategoryDefaultDeleteError(res, 500, 'ASSET_CATEGORY_DEFAULT_DELETE_FAILED',
-    CATEGORY_DEFAULT_DELETE_FAILED_MESSAGE, { outcome: 'failed', categoryId });
-  const findCurrent = () => assetCategoryService.listDefaults().find((row) => row.id === id) || null;
-  if (id === null) return notFound(null);
-
-  let existing;
-  try {
-    existing = findCurrent();
-  } catch {
-    // Nothing has been attempted yet.
-    return failed(id);
-  }
-  if (!existing) return notFound();
-  const slug = existing.directory_slug;
-  const browserDefault = readSettingValue(() => assetBrowserPreferenceService.getGlobalPreference()) === slug;
-  const previewCategory = readSettingValue(() => previewCategorySettingsService.getPreviewCategory()) === slug;
+  if (id === null) return notFound();
 
   let deleted;
   try {
-    deleted = assetCategoryService.deleteDefault(id);
+    deleted = await assetCategoryDefaultService.deleteDefault(id);
   } catch (err) {
     if (err instanceof AssetCategoryNotFoundError) return notFound();
-    // The service and its database are synchronous, so no other request ran
-    // between its failure and this read: a default that still exists proves
-    // nothing was deleted. Anything else is not proof either way.
-    let current = null;
-    let readable = true;
-    try { current = findCurrent(); } catch { readable = false; }
-    if (readable && current) return failed(id);
-    return sendCategoryDefaultDeleteError(res, 500, 'ASSET_CATEGORY_DEFAULT_DELETE_UNKNOWN',
-      'Could not confirm whether the asset category default was deleted.', { outcome: 'unknown', categoryId: id });
+    if (describeChangeFailure(err).result === 'unknown') {
+      return sendCategoryDefaultDeleteError(res, 500, 'ASSET_CATEGORY_DEFAULT_DELETE_UNKNOWN',
+        'Could not confirm whether the asset category default was deleted.', { outcome: 'unknown', categoryId: id });
+    }
+    return sendCategoryDefaultDeleteError(res, 500, 'ASSET_CATEGORY_DEFAULT_DELETE_FAILED',
+      CATEGORY_DEFAULT_DELETE_FAILED_MESSAGE, { outcome: 'failed', categoryId: id });
   }
-  if (deleted !== true) {
-    // No row removed: this request deleted nothing. Said as a refusal only
-    // when the default is shown to be gone (it went before the statement ran).
-    let current = null;
-    let readable = true;
-    try { current = findCurrent(); } catch { readable = false; }
-    if (readable && !current) return notFound();
-    return failed(id);
-  }
+  const { category, browserDefault, previewCategory } = deleted;
   return res.json({
     status: 'success',
     outcome: 'deleted',
-    message: `Asset category default “${existing.display_name}” deleted.`,
-    categoryId: existing.id,
+    message: `Asset category default “${category.display_name}” deleted.`,
+    categoryId: category.id,
     category: {
-      id: existing.id,
-      displayName: existing.display_name,
-      directorySlug: slug,
+      id: category.id,
+      displayName: category.display_name,
+      directorySlug: category.directory_slug,
       deleted: true,
     },
     // Saved settings that named this default by its slug; they keep that
@@ -1614,7 +1610,9 @@ export function createSettingsRouter({
   releaseVersions = null,
   runningCoreVersion = () => null,
   db,
-  assetCategoryService,
+  catalogueChanges,
+  settingsReads,
+  assetCategoryDefaultService,
   backupService,
   maintenanceState,
   processingJobService,
@@ -1633,9 +1631,8 @@ export function createSettingsRouter({
   authSettings,
   assetBrowserPreferenceService,
   previewCategorySettingsService,
-  applicationLogRepository,
-  applicationLogDefaultPageSize,
   applicationLogger,
+  recordUnderMaintenance = async () => false,
   creationOperationOrchestrator = null,
   nativeSecurity,
   hostedDatabase = null,
@@ -1648,6 +1645,9 @@ export function createSettingsRouter({
   if (!assetBrowserPreferenceService) {
     throw new Error('createSettingsRouter requires an assetBrowserPreferenceService dependency.');
   }
+  if (!assetCategoryDefaultService || !settingsReads) {
+    throw new Error('createSettingsRouter requires its assetCategoryDefaultService and settingsReads dependencies.');
+  }
   if (!previewCategorySettingsService) {
     throw new Error('createSettingsRouter requires a previewCategorySettingsService dependency.');
   }
@@ -1657,25 +1657,28 @@ export function createSettingsRouter({
   if (!releaseSignatureSettingsService || typeof releaseSignatureSettingsService.getConfiguration !== 'function') {
     throw new Error('createSettingsRouter requires a releaseSignatureSettingsService dependency.');
   }
-  if (!applicationLogRepository || typeof applicationLogRepository.findPage !== 'function') {
-    throw new Error('createSettingsRouter requires an applicationLogRepository dependency.');
-  }
   if (!applicationLogger || typeof applicationLogger.info !== 'function') {
     throw new Error('createSettingsRouter requires an applicationLogger dependency.');
   }
 
   const router = express.Router();
+  // The standing of the generated-image rebuild; none where no images are made.
+  const imageRebuild = async () => (
+    generatedImageRebuildService ? parseGeneratedImageRebuildRecord(await settingsReads.imageRebuild()) : null
+  );
   function signatureMutation(action) {
-    return (req, res, next) => {
+    return asyncRoute(async (req, res) => {
+      let configuration;
       try {
-        res.json(action(req));
+        configuration = await action(req);
       } catch (error) {
         if (error instanceof ReleaseSignatureValidationError) {
           return res.status(422).json({ status: 'error', errors: error.errors });
         }
-        return next(error);
+        throw error;
       }
-    };
+      return res.json(configuration);
+    });
   }
 
   router.get('/release-signatures', (_req, res, next) => {
@@ -1685,43 +1688,45 @@ export function createSettingsRouter({
       next(error);
     }
   });
-  // ID-07.2a — keyed signature addition (releases.signature.create,
+  // Keyed signature addition (releases.signature.create,
   // release-signature-creation-operations.js). The catalogue document, the
   // identity row and the receipt commit together; a same-ticket retry
   // replays the original signature. Every keyed JSON answer also carries the
   // current catalogue (`version`, `entries`, `defaultId`), as the unkeyed
   // answer always did, so Manage Signatures reconciles the same way; a
-  // refusal carries the existing `errors` map. Unkeyed requests run the
-  // existing code unchanged.
+  // refusal carries the existing `errors` map. An unkeyed request adds one
+  // without a receipt.
   const addSignature = signatureMutation((req) => releaseSignatureSettingsService.add(req.body));
   const signatureCreationPresentation = (disposition) => {
     if (disposition.disposition === 'committed') {
       const signature = disposition.result?.state === 'available' ? disposition.result.result : null;
-      return { ...releaseSignatureSettingsService.getConfiguration(), ...(signature ? { signature } : {}) };
+      return { ...releaseSignatureSettingsService.getChangedConfiguration(), ...(signature ? { signature } : {}) };
     }
     if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
       return { errors: { ...disposition.fields } };
     }
     return null;
   };
-  router.post('/release-signatures', (req, res, next) => {
-    if (!extractCreationTicket(req).present) return addSignature(req, res, next);
+  const addKeyedSignature = asyncRoute(async (req, res) => {
     if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
-    try {
-      return runCreationDelivery({
-        orchestrator: creationOperationOrchestrator,
-        req,
-        res,
-        operationType: RELEASE_SIGNATURE_CREATE_OPERATION,
-        scope: RELEASE_SIGNATURE_CREATION_SCOPE,
-        input: separateCreationTransport(req.body),
-        presentation: signatureCreationPresentation,
-        legacy: () => addSignature(req, res, next),
-      });
-    } catch (error) {
-      return next(error);
-    }
+    return runNativeCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: RELEASE_SIGNATURE_CREATE_OPERATION,
+      scope: RELEASE_SIGNATURE_CREATION_SCOPE,
+      input: separateCreationTransport(req.body),
+      deliverNatively: async (delivered, request) => {
+        const outcome = await catalogueChanges.create(delivered, request);
+        await releaseSignatureSettingsService.refresh();
+        return outcome;
+      },
+      presentation: signatureCreationPresentation,
+    });
   });
+  router.post('/release-signatures', (req, res, next) => (
+    extractCreationTicket(req).present ? addKeyedSignature(req, res, next) : addSignature(req, res, next)
+  ));
   router.patch('/release-signatures/:id', signatureMutation((req) =>
     releaseSignatureSettingsService.edit(req.params.id, req.body)));
   router.delete('/release-signatures/:id', signatureMutation((req) =>
@@ -1753,7 +1758,7 @@ export function createSettingsRouter({
       latestBackup: overview?.latest ?? null,
       latestBackupRelative: overview?.latest ? formatRelativeTime(overview.latest.createdAt) : null,
       backupCount: overview?.count ?? 0,
-      invalidBackupCount: overview?.invalidCount ?? 0,
+      verificationCounts: overview?.verificationCounts ?? null,
       retentionCount: backupRetentionCount,
       autoScanIntervalMinutes,
       automaticScanTiming: buildAutomaticScanTiming(appMetaRepository, autoScanIntervalMinutes, res.locals.clockFormat),
@@ -1781,70 +1786,60 @@ export function createSettingsRouter({
     });
   }).catch(next));
 
-  router.get('/logs', (req, res, next) => {
-    try {
-      renderLogsPage(req, res, { appName, applicationLogRepository, applicationLogDefaultPageSize });
-    } catch (err) {
-      next(err);
-    }
-  });
+  router.get('/logs', asyncRoute((req, res) => renderLogsPage(req, res, { appName, settingsReads })));
 
-  router.post('/logs/defaults', (req, res, next) => {
-    const optionCatalogues = buildLogsDefaultOptionCatalogues(getLogFilterOptions(applicationLogRepository));
-    let changedOptionCount = 0;
-
-    handlePageDefaultsPost(req, res, next, {
-      db,
-      pageDefaultsService: getPageDefaultsService(req),
-      page: LOGS_PAGE_DEFAULTS,
-      successMessage: LOGS_DEFAULTS_NOTICE,
-      saveErrorMessage: 'Logs defaults could not be saved. No changes were made.',
-      optionCatalogues,
-      onValidationError: ({ submittedValues, errors }) => {
-        renderLogsPage(req, res, {
-          appName,
-          applicationLogRepository,
-          applicationLogDefaultPageSize,
-          status: 422,
-          logsDefaultsDialogOpen: true,
-          logsDefaultsSubmittedValues: submittedValues,
-          logsDefaultsErrors: errors,
-        });
-      },
-      saveValidatedValues: ({ validatedValues }) => {
-        const service = getPageDefaultsService(req);
-        for (const option of Object.keys(PAGE_DEFAULT_DEFINITIONS[LOGS_PAGE_DEFAULTS])) {
-          const outcome = service.saveDefaultWithOutcome(
-            LOGS_PAGE_DEFAULTS,
-            option,
-            validatedValues[option],
-            optionCatalogues[option],
-          );
-          if (outcome.changed) changedOptionCount += 1;
-        }
-        if (changedOptionCount > 0) {
-          logSettingsActivity(applicationLogger, 'settings.logs_defaults.updated', { changedOptionCount });
-        }
-      },
-      onSuccess: ({ validatedValues }) => {
-        res.redirect(buildLogsUrl(validatedValues));
-      },
-    });
-  });
+  router.post('/logs/defaults', (req, res, next) => handlePageDefaultsPost(req, res, next, {
+    pageDefaultsService: getPageDefaultsService(req),
+    page: LOGS_PAGE_DEFAULTS,
+    successMessage: LOGS_DEFAULTS_NOTICE,
+    saveErrorMessage: 'Logs defaults could not be saved. No changes were made.',
+    // Core knows which subsystems logged something; which of their names a page
+    // may show is this viewer's rule.
+    validateSubmission: ({ submittedValues: { subsystem } }) => {
+      if (typeof subsystem === 'string' && subsystem !== '' && !isSafeLogFilterValue(subsystem)) {
+        throw new PageDefaultValidationError({ subsystem: `Value "${subsystem}" is not supported for logs.subsystem.` });
+      }
+    },
+    save: async ({ submittedValues }) => {
+      const { changed } = await getPageDefaultsService(req).savePageDefaults(LOGS_PAGE_DEFAULTS, submittedValues);
+      if (changed > 0) {
+        logSettingsActivity(applicationLogger, 'settings.logs_defaults.updated', { changedOptionCount: changed });
+      }
+    },
+    onValidationError: ({ submittedValues, errors }) => renderLogsPage(req, res, {
+      appName,
+      settingsReads,
+      status: 422,
+      logsDefaultsDialogOpen: true,
+      logsDefaultsSubmittedValues: submittedValues,
+      logsDefaultsErrors: errors,
+    }),
+    onSuccess: ({ savedValues }) => {
+      res.redirect(buildLogsUrl(savedValues));
+    },
+  }));
 
   // GET never mutates — downloads the complete filtered logs as a TXT file.
-  // The export is built synchronously and fully in memory before any success
-  // header is written: the maintenance gate admitted this request against the
-  // live connection, nothing can close it mid-build, and an aborted request
-  // leaves no temporary file, open transaction, or export state behind.
-  router.get('/logs/export', (req, res) => {
-    let result;
+  // Core makes it from one snapshot whose transaction has ended before any of
+  // it is sent, so however long a download takes it holds up nothing in the
+  // database, and it leaves nothing behind however it ends.
+  let logExports = 0;
+  const logExportBusy = {
+    status: 503, code: 'EXPORT_BUSY', message: 'The logs export could not be started right now. Try again in a moment.',
+  };
+  router.get('/logs/export', asyncRoute(async (req, res) => {
+    if (logExports >= MAX_LOG_EXPORTS) return sendLogExportError(req, res, logExportBusy);
+    logExports += 1;
     try {
-      const filters = resolveLogExportFilters(req, applicationLogRepository);
-      result = buildApplicationLogExport({ applicationLogRepository, filters });
+      return await sendLogExport(res, settingsReads, readLogExportQuery(req));
     } catch (err) {
-      const known = classifyLogExportError(err);
-      if (known) return sendLogExportError(req, res, known);
+      // Its client is gone, and there is no one to answer.
+      if (res.destroyed) return undefined;
+      if (err instanceof LogExportRequestError) return sendLogExportError(req, res, err);
+      if (!res.headersSent) {
+        if (refusesAuthority(err)) throw err;
+        if (LOG_EXPORT_BUSY_CODES.has(err?.code)) return sendLogExportError(req, res, logExportBusy);
+      }
       try {
         applicationLogger.error({
           kind: 'diagnostic',
@@ -1856,63 +1851,56 @@ export function createSettingsRouter({
       } catch {
         // Diagnostic logging must never replace the controlled response.
       }
+      if (res.headersSent) return res.destroy();
       return sendLogExportError(req, res, {
         status: 500,
         code: 'EXPORT_FAILED',
         message: 'The logs export could not be generated. Try again later.',
       });
+    } finally {
+      logExports -= 1;
     }
-
-    res.status(200);
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${buildLogExportFilename(result.generatedAt)}"`);
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Length', String(result.byteLength));
-    // res.end, not res.send: no ETag/304 negotiation for a no-store download.
-    return res.end(result.content);
-  });
+  }));
 
   // GET never mutates — this is the no-JavaScript confirmation fallback for
   // the destructive clear action.
-  router.get('/logs/clear', (req, res) => {
+  router.get('/logs/clear', asyncRoute(async (req, res) => {
+    const choices = await settingsReads.logChoices();
     res.render('settings/logs-clear-confirm.njk', {
       appName,
-      returnUrl: buildLogsUrl(buildLogFilters(req.query, getLogFilterOptions(applicationLogRepository))),
+      returnUrl: buildLogsUrl(buildLogFilters(req.query, choices)),
     });
-  });
+  }));
 
-  router.post('/logs/clear', (req, res, next) => {
-    try {
-      const deletedCount = applicationLogRepository.clear();
-      logSettingsActivity(applicationLogger, 'logging.cleared', { deletedCount }, 'Application logs cleared.');
+  // Core removes the records and leaves the one that says so. What this
+  // application was still appending goes before them, never after.
+  router.post('/logs/clear', asyncRoute(async (req, res) => {
+    const clear = () => catalogueChanges.clearLogs();
+    const deletedCount = await (applicationLogger.clearing ? applicationLogger.clearing(clear) : clear());
+    if (req.get('accept')?.includes('application/json')) return res.json({ status: 'success', deletedCount });
+    return res.redirect('/settings/logs?notice=logging_cleared');
+  }));
 
-      if (req.get('accept')?.includes('application/json')) return res.json({ status: 'success', deletedCount });
-      res.redirect('/settings/logs?notice=logging_cleared');
-    } catch (err) {
-      return next(err);
-    }
-  });
+  router.get('/defaults', asyncRoute((req, res) => renderDefaultsPage(req, res, {
+    appName,
+    imageRebuild,
+    notice: resolveNotice(req.query.notice),
+  })));
 
-  router.get('/defaults', (req, res) => {
-    renderDefaultsPage(req, res, {
-      appName,
-      notice: resolveNotice(req.query.notice),
-    });
-  });
+  router.get('/defaults/generated-images/rebuild-status', asyncRoute(async (_req, res) => {
+    res.json(await imageRebuild() ?? { version: 1, phase: 'idle' });
+  }));
 
-  router.get('/defaults/generated-images/rebuild-status', (_req, res) => {
-    res.json(generatedImageRebuildService?.readStatus() ?? { version: 1, phase: 'idle' });
-  });
-
-  router.post('/defaults/generated-images/rebuild', (_req, res, next) => {
+  router.post('/defaults/generated-images/rebuild', asyncRoute(async (req, res, next) => {
     if (!generatedImageRebuildService) return res.sendStatus(503);
     try {
-      db.transaction(() => generatedImageRebuildService.queueManual())();
-      generatedImageRebuildService.signal();
-      res.redirect('/settings/defaults?notice=generated_images_rebuild_queued');
-    } catch (error) { next(error); }
-  });
+      await getApplicationSettingsService(req).queueImageRebuild();
+    } catch (error) {
+      return next(error);
+    }
+    generatedImageRebuildService.signal();
+    return res.redirect('/settings/defaults?notice=generated_images_rebuild_queued');
+  }));
 
   // ID-07.2d — keyed Project option addition (settings.project-option.create,
   // project-option-creation-operations.js). JSON only: the scripted Add row
@@ -1929,7 +1917,7 @@ export function createSettingsRouter({
   // activity is recorded once, after the delivery that itself committed.
   // The type requires a key, so an unkeyed request is answered 428
   // CREATION_KEY_REQUIRED before any domain work.
-  function withProjectOptionEditorRegion(req, res, definition, body, send) {
+  async function withProjectOptionEditorRegion(req, res, definition, body, send) {
     const kind = body?.creation?.disposition;
     let options = null;
     if (kind === 'committed' && body.created) {
@@ -1948,7 +1936,7 @@ export function createSettingsRouter({
     if (!options) return send(body);
     let editor;
     try {
-      editor = buildProjectOptionEditor(req, definition, options);
+      editor = await buildProjectOptionEditor(req, definition, options);
     } catch {
       return send(body);
     }
@@ -1957,242 +1945,155 @@ export function createSettingsRouter({
     ));
   }
 
-  function deliverProjectOptionCreation(req, res, next, definition) {
-    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
+  // The answer carries the editor as it now is, rendered before it is sent.
+  function deliverProjectOptionCreation(req, res, definition) {
     const sendJson = res.json.bind(res);
     res.json = (body) => {
       res.json = sendJson;
-      try {
-        withProjectOptionEditorRegion(req, res, definition, body, sendJson);
-      } catch {
-        if (!res.headersSent) sendJson(body);
-      }
+      withProjectOptionEditorRegion(req, res, definition, body, sendJson).catch(() => sendJson(body));
       return res;
     };
-    try {
-      return runCreationDelivery({
-        orchestrator: creationOperationOrchestrator,
-        req,
-        res,
-        operationType: PROJECT_OPTION_CREATE_OPERATION,
-        scope: projectOptionCreationScope(definition.routeId),
-        input: separateCreationTransport(req.body || {}),
-        presentation: (disposition) => {
-          if (disposition.disposition === 'committed') {
-            return disposition.result?.state === 'available' ? { created: disposition.result.result } : null;
-          }
-          if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
-            return { errors: { ...disposition.fields } };
-          }
-          return null;
-        },
-        afterDelivery: (disposition) => {
-          if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
-          if (disposition.result?.state !== 'available') return;
-          logSettingsActivity(applicationLogger, 'settings.project_option.added', {
-            catalogue: definition.routeId,
-            value: disposition.result.result.value,
-          });
-        },
-        // The adapter requires a key, so an unkeyed request runs no code of its own.
-        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
-      });
-    } catch (error) {
-      res.json = sendJson;
-      return next(error);
-    }
+    return runNativeCreationDelivery({
+      orchestrator: creationOperationOrchestrator,
+      req,
+      res,
+      operationType: PROJECT_OPTION_CREATE_OPERATION,
+      scope: projectOptionCreationScope(definition.routeId),
+      input: separateCreationTransport(req.body || {}),
+      deliverNatively: (delivered, request) => catalogueChanges.create(delivered, request),
+      presentation: (disposition) => {
+        if (disposition.disposition === 'committed') {
+          return disposition.result?.state === 'available' ? { created: disposition.result.result } : null;
+        }
+        if ((disposition.disposition === 'rejected' || disposition.disposition === 'input-invalid') && disposition.fields) {
+          return { errors: { ...disposition.fields } };
+        }
+        return null;
+      },
+      afterDelivery: (disposition) => {
+        if (disposition.disposition !== 'committed' || disposition.replayed !== false) return;
+        if (disposition.result?.state !== 'available') return;
+        logSettingsActivity(applicationLogger, 'settings.project_option.added', {
+          catalogue: definition.routeId,
+          value: disposition.result.result.value,
+        });
+      },
+    });
   }
 
-  router.post('/defaults/project-options/:catalogue/add', (req, res, next) => {
+  router.post('/defaults/project-options/:catalogue/add', asyncRoute(async (req, res) => {
     const definition = requireProjectOptionCatalogue(req.params.catalogue);
-    return deliverProjectOptionCreation(req, res, next, definition);
-  });
+    return deliverProjectOptionCreation(req, res, definition);
+  }));
 
-  router.post('/defaults/project-options/:catalogue/reorder', (req, res) => {
-    const definition = requireProjectOptionCatalogue(req.params.catalogue);
-    try {
-      getProjectOptionCatalogueService(req)
-        .reorderOptions(definition.kind, req.body?.orderedValues);
-      logSettingsActivity(applicationLogger, 'settings.project_options.reordered', {
-        catalogue: definition.routeId,
-      });
-      projectOptionRedirect(res, definition, 'project_options_reordered');
-    } catch (error) {
-      renderProjectOptionEditorFailure(req, res, definition, error);
-    }
-  });
+  // One change of a catalogue: the editor again with why, if it was refused
+  // or could not be made, and otherwise the page it changed.
+  function projectOptionChange(notice, activity, change) {
+    return asyncRoute(async (req, res) => {
+      const definition = requireProjectOptionCatalogue(req.params.catalogue);
+      let changed;
+      try {
+        changed = await change(getProjectOptionCatalogueService(req), definition.kind, req);
+      } catch (error) {
+        return renderProjectOptionEditorFailure(req, res, definition, error);
+      }
+      logSettingsActivity(applicationLogger, activity, { catalogue: definition.routeId, ...changed });
+      return projectOptionRedirect(res, definition, notice);
+    });
+  }
 
-  router.post('/defaults/project-options/:catalogue/:value/color', (req, res) => {
-    const definition = requireProjectOptionCatalogue(req.params.catalogue);
-    try {
-      const option = getProjectOptionCatalogueService(req).updateOptionColor(definition.kind, {
-        value: req.params.value,
-        color: req.body?.color,
-      });
-      logSettingsActivity(applicationLogger, 'settings.project_option.color_updated', {
-        catalogue: definition.routeId,
-        value: option.value,
-      });
-      projectOptionRedirect(res, definition, 'project_option_color_updated');
-    } catch (error) {
-      renderProjectOptionEditorFailure(req, res, definition, error);
-    }
-  });
+  router.post('/defaults/project-options/:catalogue/reorder', projectOptionChange(
+    'project_options_reordered', 'settings.project_options.reordered',
+    async (service, kind, req) => {
+      await service.reorderOptions(kind, req.body?.orderedValues);
+    },
+  ));
 
-  router.post('/defaults/project-options/:catalogue/:value/delete', (req, res) => {
-    const definition = requireProjectOptionCatalogue(req.params.catalogue);
-    try {
-      const replacement = readProjectOptionDeleteReplacement(req.body);
-      getProjectOptionCatalogueService(req)
-        .deleteOption(definition.kind, req.params.value, replacement);
-      logSettingsActivity(applicationLogger, 'settings.project_option.deleted', {
-        catalogue: definition.routeId,
-        value: req.params.value,
-      });
-      projectOptionRedirect(res, definition, 'project_option_deleted');
-    } catch (error) {
-      renderProjectOptionEditorFailure(req, res, definition, error);
-    }
-  });
+  router.post('/defaults/project-options/:catalogue/:value/color', projectOptionChange(
+    'project_option_color_updated', 'settings.project_option.color_updated',
+    async (service, kind, req) => {
+      const option = await service.updateOptionColor(kind, { value: req.params.value, color: req.body?.color });
+      return { value: option.value };
+    },
+  ));
 
-  router.post('/defaults', (req, res, next) => {
-    const service = getPageDefaultsService(req);
-    const noteRevisionSettingsService = getNoteRevisionSettingsService(req);
-    const clockFormatSettingsService = getClockFormatSettingsService(req);
-    const imageSettingsService = getProjectImageSettingsService(req);
+  router.post('/defaults/project-options/:catalogue/:value/delete', projectOptionChange(
+    'project_option_deleted', 'settings.project_option.deleted',
+    async (service, kind, req) => {
+      await service.deleteOption(kind, req.params.value, readProjectOptionDeleteReplacement(req.body));
+      return { value: req.params.value };
+    },
+  ));
+
+  router.post('/defaults', asyncRoute(async (req, res, next) => {
     const rawBody = req.body && typeof req.body === 'object' ? req.body : {};
     const imageSettingsSubmitted = Object.values(PROJECT_IMAGE_FIELDS)
       .some((field) => Object.hasOwn(rawBody, field));
-    const submittedImageValues = imageSettingsSubmitted ? rawBody : null;
-    const clockFormatSubmitted = Object.hasOwn(
-      req.body && typeof req.body === 'object' ? req.body : {},
-      CLOCK_FORMAT_FIELD,
-    );
-    const submittedClockFormat = clockFormatSubmitted ? req.body[CLOCK_FORMAT_FIELD] : undefined;
-    const noteRevisionRetentionSubmitted = Object.hasOwn(
-      req.body && typeof req.body === 'object' ? req.body : {},
-      NOTE_REVISION_RETENTION_FIELD,
-    );
+    const clockFormatSubmitted = Object.hasOwn(rawBody, CLOCK_FORMAT_FIELD);
+    const submittedClockFormat = clockFormatSubmitted ? rawBody[CLOCK_FORMAT_FIELD] : undefined;
+    const noteRevisionRetentionSubmitted = Object.hasOwn(rawBody, NOTE_REVISION_RETENTION_FIELD);
     const submittedNoteRevisionRetention = noteRevisionRetentionSubmitted
-      ? req.body[NOTE_REVISION_RETENTION_FIELD]
+      ? rawBody[NOTE_REVISION_RETENTION_FIELD]
       : undefined;
+    const service = await readRequestPageDefaults(req);
     const submittedValues = readSubmittedPageDefaults(req.body, service);
-    let validation;
-    try {
-      validation = validateSubmittedPageDefaults(service, submittedValues, req.body);
-      if (imageSettingsSubmitted) {
-        const imageValidation = imageSettingsService.validateSubmitted(rawBody);
-        validation.imageValues = imageValidation.values;
-        Object.assign(validation.errors, imageValidation.errors);
-      }
-      if (clockFormatSubmitted) {
-        try {
-          validateClockFormat(submittedClockFormat);
-        } catch (err) {
-          if (!(err instanceof ClockFormatSettingsValidationError)) throw err;
-          validation.errors[CLOCK_FORMAT_FIELD] = err.message;
-        }
-      }
-    } catch (err) {
-      return next(err);
-    }
 
-    if (Object.keys(validation.errors).length > 0) {
-      renderDefaultsPage(req, res, {
+    let saved;
+    try {
+      saved = await getApplicationSettingsService(req).save({
+        pages: submittedDefaultsPages(rawBody),
+        images: imageSettingsSubmitted
+          ? Object.fromEntries(Object.entries(PROJECT_IMAGE_FIELDS)
+            .filter(([, field]) => Object.hasOwn(rawBody, field))
+            .map(([name, field]) => [name, rawBody[field]]))
+          : undefined,
+        // A submitted value of no form at all is a value that cannot be saved.
+        clockFormat: clockFormatSubmitted ? submittedClockFormat ?? null : undefined,
+        noteRevisions: noteRevisionRetentionSubmitted ? submittedNoteRevisionRetention ?? null : undefined,
+        rebuilds: Boolean(generatedImageRebuildService),
+      });
+    } catch (err) {
+      const submitted = {
         appName,
+        imageRebuild,
         status: 422,
         submittedValues,
         submittedClockFormat,
         clockFormatSubmitted,
-        submittedImageValues,
-        errors: validation.errors,
-      });
-      return;
-    }
-
-    const changedOptionsByPage = new Map();
-    let imageRebuildQueued = false;
-    try {
-      db.transaction(() => {
-        if (noteRevisionRetentionSubmitted) {
-          const previousRetention = noteRevisionSettingsService.getRevisionRetention();
-          const savedRetention = noteRevisionSettingsService.setRevisionRetention(
-            submittedNoteRevisionRetention,
-          );
-          if (savedRetention !== previousRetention) changedOptionsByPage.set('notes', 1);
-        }
-
-        if (clockFormatSubmitted) {
-          const previousClockFormat = clockFormatSettingsService.getClockFormat();
-          clockFormatSettingsService.setClockFormat(submittedClockFormat);
-          if (submittedClockFormat !== previousClockFormat) changedOptionsByPage.set('display', 1);
-        }
-
-        if (imageSettingsSubmitted) {
-          const previousImagePolicy = imageSettingsService.getPolicy();
-          const changed = imageSettingsService.saveValidated(validation.imageValues);
-          if (changed) changedOptionsByPage.set('images', changed);
-          if (changed && generatedImageRebuildService) {
-            imageRebuildQueued = generatedImageRebuildService.queueAutomatic(
-              previousImagePolicy, imageSettingsService.getPolicy(),
-            );
+        submittedImageValues: imageSettingsSubmitted ? rawBody : null,
+      };
+      if (err instanceof ApplicationSettingsValidationError) {
+        const errors = { ...err.fields };
+        for (const [page, options] of Object.entries(err.pages)) {
+          for (const option of Object.keys(options)) {
+            errors[pageDefaultFieldName(page, option)] = `Value "${submittedValues[page][option]}" is not supported for ${page}.${option}.`;
           }
         }
-
-        for (const { page } of DEFAULTS_POST_SECTIONS) {
-          // WP14a / C2: a legacy write of Releases or Calendar defaults
-          // advances that page's defaults generation in this same
-          // transaction, so an explicit Save / Reset defaults prepared before
-          // it is rejected as stale (409) instead of overwriting it.
-          if (LEGACY_FENCED_DEFAULTS_PAGES.has(page) && defaultsPageWasSubmitted(req.body, page)) {
-            service.recordUnfencedMutation(page);
-          }
-          for (const option of Object.keys(PAGE_DEFAULT_DEFINITIONS[page])) {
-            if (!defaultsPageWasSubmitted(req.body, page)) continue;
-
-            const outcome = service.saveDefaultWithOutcome(
-              page,
-              option,
-              validation.validatedValues[page][option],
-            );
-            if (outcome.changed) {
-              changedOptionsByPage.set(page, (changedOptionsByPage.get(page) || 0) + 1);
-            }
-          }
-        }
-      })();
-    } catch (err) {
+        return renderDefaultsPage(req, res, { ...submitted, errors });
+      }
       if (err instanceof NoteRevisionSettingsValidationError) {
-        renderDefaultsPage(req, res, {
-          appName,
-          status: 422,
-          submittedValues,
+        return renderDefaultsPage(req, res, {
+          ...submitted,
           submittedNoteRevisionRetention,
           noteRevisionRetentionSubmitted: true,
-          submittedClockFormat,
-          clockFormatSubmitted,
-          submittedImageValues,
-          errors: {
-            [NOTE_REVISION_RETENTION_FIELD]: err.errors?.revisionRetention || err.message,
-          },
+          errors: { [NOTE_REVISION_RETENTION_FIELD]: err.errors?.revisionRetention || err.message },
         });
-        return;
       }
       return next(err);
     }
 
-    if (imageRebuildQueued) generatedImageRebuildService.signal();
+    if (saved.rebuildQueued) generatedImageRebuildService.signal();
 
     const changedPages = [...DEFAULTS_POST_SECTIONS.map(({ page }) => page), 'notes', 'display', 'images']
-      .filter((page) => changedOptionsByPage.has(page));
+      .filter((page) => Object.hasOwn(saved.changed, page));
     if (changedPages.length > 0) {
       logSettingsActivity(applicationLogger, 'settings.defaults.updated', {
         changedPages,
-        changedOptionCount: [...changedOptionsByPage.values()].reduce((count, value) => count + value, 0),
+        changedOptionCount: Object.values(saved.changed).reduce((count, value) => count + value, 0),
       });
     }
-    res.redirect('/settings/defaults?notice=defaults_saved');
-  });
+    return res.redirect('/settings/defaults?notice=defaults_saved');
+  }));
 
   // NSFW Filter lives in Settings > Defaults; the legacy page URL redirects
   // there, keeping only its own recognized notices.
@@ -2201,14 +2102,15 @@ export function createSettingsRouter({
     res.redirect(`/settings/defaults${notice}#${NSFW_FILTER_ANCHOR}`);
   });
 
-  router.post('/nsfw-filter', (req, res, next) => {
+  router.post('/nsfw-filter', asyncRoute(async (req, res, next) => {
     let enabled;
     try {
       enabled = parseEnabledField(req.body?.enabled, { defaultValue: false });
     } catch (err) {
       if (err instanceof AssetCategoryValidationError) {
-        renderDefaultsPage(req, res, {
+        await renderDefaultsPage(req, res, {
           appName,
+          imageRebuild,
           status: 422,
           nsfwFilterErrors: Object.values(err.errors),
         });
@@ -2217,17 +2119,12 @@ export function createSettingsRouter({
       return next(err);
     }
 
-    const service = getNsfwFilterSettingsService(req);
-    try {
-      const outcome = service.setEnabledWithOutcome(enabled);
-      if (outcome.changed) {
-        logSettingsActivity(applicationLogger, 'settings.nsfw_filter.updated', { enabled });
-      }
-      res.redirect(`/settings/defaults?notice=${enabled ? 'nsfw_filter_enabled' : 'nsfw_filter_disabled'}#${NSFW_FILTER_ANCHOR}`);
-    } catch (err) {
-      return next(err);
+    const outcome = await getNsfwFilterSettingsService(req).setEnabled(enabled);
+    if (outcome.changed) {
+      logSettingsActivity(applicationLogger, 'settings.nsfw_filter.updated', { enabled });
     }
-  });
+    res.redirect(`/settings/defaults?notice=${enabled ? 'nsfw_filter_enabled' : 'nsfw_filter_disabled'}#${NSFW_FILTER_ANCHOR}`);
+  }));
 
   router.get('/social-prep', (req, res) => {
     renderSocialPrepPage(req, res, {
@@ -2236,7 +2133,7 @@ export function createSettingsRouter({
     });
   });
 
-  router.post('/social-prep', (req, res, next) => {
+  router.post('/social-prep', asyncRoute(async (req, res, next) => {
     let enabled;
     try {
       enabled = parseEnabledField(req.body?.enabled, { defaultValue: false });
@@ -2255,11 +2152,8 @@ export function createSettingsRouter({
     const platforms = req.body?.platforms === undefined
       ? []
       : (Array.isArray(req.body.platforms) ? req.body.platforms : [req.body.platforms]);
-    const service = getSocialPrepSettingsService(req);
     try {
-      service.setPlatforms(platforms);
-      service.setEnabled(enabled);
-      res.redirect('/settings/social-prep?notice=social_prep_saved');
+      await getSocialPrepSettingsService(req).save({ enabled, platforms });
     } catch (err) {
       if (err instanceof SocialPrepSettingsValidationError) {
         renderSocialPrepPage(req, res, {
@@ -2271,45 +2165,31 @@ export function createSettingsRouter({
       }
       return next(err);
     }
-  });
+    res.redirect('/settings/social-prep?notice=social_prep_saved');
+  }));
 
   // Keyed Settings creation (settings.tag.create,
-  // settings.asset-category-default.create): JSON only, the scripted forms
-  // being the one caller. Both types require a key, so an unkeyed request is
-  // answered 428 CREATION_KEY_REQUIRED before any domain work. The entity,
-  // its identity row and the receipt commit together; a same-ticket retry
-  // replays the original.
-  function deliverSettingsCreation(req, res, next, { operationType, scope, successLocation, afterDelivery = null }) {
-    if (!creationOperationOrchestrator) return sendCreationDisposition(req, res, { disposition: 'unavailable' });
-    try {
-      return runCreationDelivery({
-        orchestrator: creationOperationOrchestrator,
-        req,
-        res,
-        operationType,
-        scope,
-        input: separateCreationTransport(req.body || {}),
-        presentation: settingsCreationPresentation(successLocation),
-        afterDelivery,
-        // The adapters require a key, so an unkeyed request runs no code of its own.
-        legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }),
-      });
-    } catch (error) {
-      return next(error);
-    }
-  }
+  // settings.project-option.create and settings.asset-category-default.create,
+  // which CreatorCrate Core completes): JSON only, the scripted forms being the
+  // one caller. Every type requires a key, so an unkeyed request is answered
+  // 428 CREATION_KEY_REQUIRED before any domain work. The entity, its identity
+  // row and the receipt commit together; a same-ticket retry replays the
+  // original.
 
-  router.get('/tags', (req, res) => {
-    renderTagsPage(req, res, {
-      appName,
-      notice: resolveNotice(req.query.notice),
-    });
-  });
+  router.get('/tags', asyncRoute((req, res) => renderTagsPage(req, res, {
+    appName,
+    notice: resolveNotice(req.query.notice),
+  })));
 
-  router.post('/tags', (req, res, next) => deliverSettingsCreation(req, res, next, {
+  router.post('/tags', asyncRoute((req, res) => runNativeCreationDelivery({
+    orchestrator: creationOperationOrchestrator,
+    req,
+    res,
     operationType: TAG_CREATE_OPERATION,
     scope: TAG_CREATION_SCOPE,
-    successLocation: '/settings/tags?notice=tag_created',
+    input: separateCreationTransport(req.body || {}),
+    deliverNatively: (delivered, request) => catalogueChanges.create(delivered, request),
+    presentation: settingsCreationPresentation('/settings/tags?notice=tag_created'),
     // The activity is recorded once, after the delivery that itself
     // committed (never on a replay, status read, recovery or Close).
     afterDelivery: (disposition) => {
@@ -2317,22 +2197,21 @@ export function createSettingsRouter({
       if (disposition.result?.state !== 'available') return;
       getTagService(req).recordTagCreatedActivity(disposition.result.result);
     },
-  }));
+  })));
 
-  router.get('/tags/:tagId/edit', (req, res, next) => {
+  router.get('/tags/:tagId/edit', asyncRoute(async (req, res, next) => {
     const tagId = parseTagId(req.params.tagId);
     if (tagId === null) return next(createNotFound());
 
     try {
-      const tag = getTagService(req).getTag(tagId);
-      renderTagEditPage(res, { appName, tag });
+      const tag = await getTagService(req).getTag(tagId);
+      return renderTagEditPage(res, { appName, tag });
     } catch (err) {
-      if (err instanceof TagNotFoundError) return next(createNotFound());
-      return next(err);
+      return next(err instanceof TagNotFoundError ? createNotFound() : err);
     }
-  });
+  }));
 
-  router.post('/tags/:tagId/edit', (req, res, next) => {
+  router.post('/tags/:tagId/edit', asyncRoute(async (req, res, next) => {
     const tagId = parseTagId(req.params.tagId);
     if (tagId === null) return next(createNotFound());
 
@@ -2341,9 +2220,8 @@ export function createSettingsRouter({
     let tag;
 
     try {
-      tag = service.getTag(tagId);
-      service.renameTag(tagId, { name: submittedName });
-      res.redirect('/settings/tags?notice=tag_renamed');
+      tag = await service.getTag(tagId);
+      await service.renameTag(tagId, { name: submittedName });
     } catch (err) {
       if (err instanceof TagNotFoundError) return next(createNotFound());
       if (err instanceof TagValidationError) {
@@ -2358,33 +2236,32 @@ export function createSettingsRouter({
       }
       return next(err);
     }
-  });
+    return res.redirect('/settings/tags?notice=tag_renamed');
+  }));
 
-  router.get('/tags/:tagId/delete', (req, res, next) => {
+  router.get('/tags/:tagId/delete', asyncRoute(async (req, res, next) => {
     const tagId = parseTagId(req.params.tagId);
     if (tagId === null) return next(createNotFound());
 
     try {
-      const tag = getTagService(req).getTag(tagId);
-      res.render('settings/tag-delete-confirm.njk', { appName, tag });
+      const tag = await getTagService(req).getTag(tagId);
+      return res.render('settings/tag-delete-confirm.njk', { appName, tag });
     } catch (err) {
-      if (err instanceof TagNotFoundError) return next(createNotFound());
-      return next(err);
+      return next(err instanceof TagNotFoundError ? createNotFound() : err);
     }
-  });
+  }));
 
-  router.post('/tags/:tagId/delete', (req, res, next) => {
+  router.post('/tags/:tagId/delete', asyncRoute(async (req, res, next) => {
     const tagId = parseTagId(req.params.tagId);
     if (tagId === null) return next(createNotFound());
 
     try {
-      getTagService(req).deleteTag(tagId);
-      res.redirect('/settings/tags?notice=tag_deleted');
+      await getTagService(req).deleteTag(tagId);
     } catch (err) {
-      if (err instanceof TagNotFoundError) return next(createNotFound());
-      return next(err);
+      return next(err instanceof TagNotFoundError ? createNotFound() : err);
     }
-  });
+    return res.redirect('/settings/tags?notice=tag_deleted');
+  }));
 
   // ─── Open locally (v2) ─────────────────────────────────────────────────
   //
@@ -2400,18 +2277,16 @@ export function createSettingsRouter({
     });
   });
 
-  router.post('/open-locally', (req, res, next) => {
+  router.post('/open-locally', asyncRoute(async (req, res, next) => {
     const submittedValue = typeof req.body?.windowsProjectsPath === 'string'
       ? req.body.windowsProjectsPath
       : '';
 
-    const service = getOpenLocallySettingsService(req);
     try {
-      const outcome = service.setWindowsProjectsPathWithOutcome(submittedValue);
-      if (outcome.changed) {
+      const { changed } = await getOpenLocallySettingsService(req).setWindowsProjectsPath(submittedValue);
+      if (changed) {
         logSettingsActivity(applicationLogger, 'settings.open_locally.updated', { configured: true });
       }
-      res.redirect('/settings/open-locally?notice=open_locally_saved');
     } catch (err) {
       if (err instanceof OpenLocallySettingsValidationError) {
         renderOpenLocallyPage(req, res, {
@@ -2423,19 +2298,17 @@ export function createSettingsRouter({
         });
         return;
       }
-      return next(err);
+      next(err);
+      return;
     }
-  });
+    res.redirect('/settings/open-locally?notice=open_locally_saved');
+  }));
 
-  router.post('/open-locally/clear', (req, res, next) => {
-    try {
-      const outcome = getOpenLocallySettingsService(req).clearWindowsProjectsPathWithOutcome();
-      if (outcome.changed) logSettingsActivity(applicationLogger, 'settings.open_locally.cleared', { configured: false });
-      res.redirect('/settings/open-locally?notice=open_locally_cleared');
-    } catch (err) {
-      return next(err);
-    }
-  });
+  router.post('/open-locally/clear', asyncRoute(async (req, res) => {
+    const { changed } = await getOpenLocallySettingsService(req).clearWindowsProjectsPath();
+    if (changed) logSettingsActivity(applicationLogger, 'settings.open_locally.cleared', { configured: false });
+    res.redirect('/settings/open-locally?notice=open_locally_cleared');
+  }));
 
   mountNativeSecurityRoutes(router, { appName, nativeSecurity, cookieOptions, applicationLogger });
 
@@ -2451,6 +2324,25 @@ export function createSettingsRouter({
       res.redirect(`/settings/backups?notice=${backupUncertain(error) ? 'backup_uncertain' : 'backup_failed'}`);
     }
   });
+
+  // Validates one Backup because its user asked: no page does. The worker
+  // re-checks the filename itself and runs one verification at a time. Only
+  // the curated notice of how it ended is ever shown.
+  router.post('/backups/:filename/verify', asyncRoute(async (req, res) => {
+    let ended;
+    let completedAt = null;
+    try {
+      const result = await backupService.verifyBackup(req.params.filename);
+      ({ status: ended, completedAt } = result);
+    } catch (error) {
+      ended = error instanceof NativeBackupError ? error.disposition : 'not_performed';
+    }
+    const [code, status] = VERIFY_RESULTS[Object.hasOwn(VERIFY_RESULTS, ended) ? ended : 'uncertain'];
+    if (req.accepts(['html', 'json']) === 'json') {
+      return res.status(status).json({ status: ended, completedAt, notice: NOTICES[code] });
+    }
+    return res.redirect(`/settings/backups?notice=${code}`);
+  }));
 
   // GET never mutates — this is purely the confirmation view.
   router.get('/backups/:filename/restore', async (req, res, next) => {
@@ -2620,7 +2512,15 @@ export function createSettingsRouter({
         // ran under this request's own session first.
         try { await invalidateRestoredSessions(); } catch { /* best-effort */ }
       }
-      if (restored) logSettingsActivity(applicationLogger, 'backup.restored');
+      // Of the restored database itself, and only of one that was installed. A
+      // record that could not be made leaves the Restore as it is.
+      if (restored) {
+        try {
+          await recordUnderMaintenance(owner, {
+            event: 'backup.restored', kind: 'activity', subsystem: 'settings', message: 'Settings activity completed.',
+          });
+        } catch { /* best-effort */ }
+      }
       owner.release();
       if (restored) return notice(settled.outcome === 'settled' ? 'restore_success' : 'restore_cleanup_warning');
       if (installed.outcome !== 'refused') return notice('restore_failed');
@@ -2666,14 +2566,27 @@ export function createSettingsRouter({
     }
   });
 
-  // ─── Asset category defaults (Phase 1) ────────────────────────────────
+  // ─── Asset category defaults ──────────────────────────────────────────
   //
-  // Database-only: every handler below talks exclusively to
-  // assetCategoryService (already-constructed, injected explicitly — see
-  // app.js). None of these routes touch project-storage, manifests, or the
-  // filesystem. These are global *defaults* copied into new projects at
-  // creation time; editing/disabling/deleting a default never reaches back
-  // into project-owned categories already copied from it.
+  // Read and changed by CreatorCrate Core, records alone. These are global
+  // *defaults* copied into new projects at creation time; editing/disabling/
+  // deleting a default never reaches back into project-owned categories
+  // already copied from it.
+
+  // The page again after a change that was not made, or whose outcome is not
+  // known.
+  function renderUnsavedCategories(res, err, more = {}) {
+    const { result } = describeChangeFailure(err);
+    renderCategoriesPage(res, {
+      status: 500,
+      notice: resolveNotice(result === 'unknown' ? 'category_mutation_unconfirmed' : 'category_mutation_failed'),
+      ...more,
+    });
+  }
+
+  const reorderNotice = (err) => (
+    describeChangeFailure(err).result === 'unknown' ? 'category_mutation_unconfirmed' : 'category_reorder_failed'
+  );
 
   function renderCategoriesPage(res, {
     status = 200,
@@ -2690,7 +2603,7 @@ export function createSettingsRouter({
     previewCategoryError = null,
     enabledControl = null,
   } = {}) {
-    const categories = assetCategoryService.listDefaults();
+    const categories = assetCategoryDefaultService.listDefaults();
     const assetBrowserPreference = buildGlobalAssetBrowserPreferenceModel({
       preferenceService: assetBrowserPreferenceService,
       categories,
@@ -2723,7 +2636,7 @@ export function createSettingsRouter({
     const editingId = parseCategoryId(req.query.edit);
     let editValues = null;
     if (editingId !== null) {
-      const found = assetCategoryService.listDefaults().find((c) => c.id === editingId);
+      const found = assetCategoryDefaultService.listDefaults().find((c) => c.id === editingId);
       if (found) {
         editValues = { displayName: found.display_name, directorySlug: found.directory_slug };
       }
@@ -2735,16 +2648,15 @@ export function createSettingsRouter({
     });
   });
 
-  router.post('/asset-categories/browser-default', (req, res) => {
+  router.post('/asset-categories/browser-default', asyncRoute(async (req, res) => {
     const submittedValue = typeof req.body?.defaultCategory === 'string' ? req.body.defaultCategory : '';
     try {
-      const outcome = assetBrowserPreferenceService.setGlobalPreferenceWithOutcome(submittedValue);
+      const outcome = await assetBrowserPreferenceService.setGlobalPreference(submittedValue);
       if (outcome.changed) {
         logSettingsActivity(applicationLogger, 'settings.asset_browser_default.updated', {
           mode: outcome.value === 'all' ? 'all' : 'category',
         });
       }
-      res.redirect('/settings/asset-categories?notice=global_default_saved');
     } catch (err) {
       if (err instanceof PreferenceValidationError) {
         renderCategoriesPage(res, {
@@ -2754,20 +2666,21 @@ export function createSettingsRouter({
         });
         return;
       }
-      renderCategoriesPage(res, { status: 500 });
+      renderUnsavedCategories(res, err);
+      return;
     }
-  });
+    res.redirect('/settings/asset-categories?notice=global_default_saved');
+  }));
 
-  router.post('/asset-categories/preview-category', (req, res) => {
+  router.post('/asset-categories/preview-category', asyncRoute(async (req, res) => {
     const submittedValue = typeof req.body?.previewCategory === 'string' ? req.body.previewCategory : '';
     try {
-      const outcome = previewCategorySettingsService.setPreviewCategoryWithOutcome(submittedValue);
+      const outcome = await previewCategorySettingsService.setPreviewCategory(submittedValue);
       if (outcome.changed) {
         logSettingsActivity(applicationLogger, 'settings.preview_category.updated', {
           enabled: outcome.value !== PREVIEW_CATEGORY_DISABLED_VALUE,
         });
       }
-      res.redirect('/settings/asset-categories?notice=preview_category_saved');
     } catch (err) {
       if (err instanceof PreviewCategoryValidationError) {
         renderCategoriesPage(res, {
@@ -2777,25 +2690,30 @@ export function createSettingsRouter({
         });
         return;
       }
-      renderCategoriesPage(res, { status: 500 });
+      renderUnsavedCategories(res, err);
+      return;
     }
-  });
+    res.redirect('/settings/asset-categories?notice=preview_category_saved');
+  }));
 
-  router.post('/asset-categories', (req, res, next) => deliverSettingsCreation(req, res, next, {
+  router.post('/asset-categories', asyncRoute((req, res) => runNativeCreationDelivery({
+    orchestrator: creationOperationOrchestrator,
+    req,
+    res,
     operationType: ASSET_CATEGORY_DEFAULT_CREATE_OPERATION,
     scope: ASSET_CATEGORY_DEFAULT_CREATION_SCOPE,
-    successLocation: '/settings/asset-categories?notice=category_added',
-  }));
+    input: separateCreationTransport(req.body || {}),
+    deliverNatively: (delivered, request) => catalogueChanges.create(delivered, request),
+    presentation: settingsCreationPresentation('/settings/asset-categories?notice=category_added'),
+  })));
 
   // Complete-set reorder mutation. Registered before the generic
   // '/asset-categories/:id' route below so the literal "reorder" segment is
   // never captured as an :id param. The existing Move Up/Move Down routes
   // below use the same service operation after building their full order.
-  router.post('/asset-categories/reorder', (req, res) => {
+  router.post('/asset-categories/reorder', asyncRoute(async (req, res) => {
     try {
-      const orderedIds = parseOrderedCategoryIds(req.body?.orderedCategoryIds);
-      assetCategoryService.reorderDefaults(orderedIds);
-      res.redirect('/settings/asset-categories?notice=category_reordered');
+      await assetCategoryDefaultService.reorderDefaults(parseOrderedCategoryIds(req.body?.orderedCategoryIds));
     } catch (err) {
       if (err instanceof AssetCategoryValidationError) {
         return renderCategoriesPage(res, {
@@ -2803,31 +2721,31 @@ export function createSettingsRouter({
           notice: resolveNotice('category_reorder_invalid'),
         });
       }
-      res.redirect('/settings/asset-categories?notice=category_reorder_failed');
+      return res.redirect(`/settings/asset-categories?notice=${reorderNotice(err)}`);
     }
-  });
+    return res.redirect('/settings/asset-categories?notice=category_reordered');
+  }));
 
-  router.post('/asset-categories/:id', (req, res, next) => {
+  router.post('/asset-categories/:id', asyncRoute(async (req, res, next) => {
     const id = parseCategoryId(req.params.id);
     if (id === null) return next(createNotFound());
 
     const editValues = { displayName: req.body?.displayName, directorySlug: req.body?.directorySlug };
-    // WP11C-F7: the saved details this form showed (hidden fields rendered
-    // from the database row). Every details save is conditional on them; a
+    // The saved details this form showed (hidden fields rendered from the
+    // database row). Every details save is conditional on them; a
     // request without exactly one of each is refused, never written blindly.
     const reviewedDisplayName = req.body?.reviewedDisplayName;
     const reviewedDirectorySlug = req.body?.reviewedDirectorySlug;
     if (typeof reviewedDisplayName !== 'string' || typeof reviewedDirectorySlug !== 'string') {
-      if (!assetCategoryService.listDefaults().some((category) => category.id === id)) return next(createNotFound());
+      if (!assetCategoryDefaultService.listDefaults().some((category) => category.id === id)) return next(createNotFound());
       renderCategoriesPage(res, { status: 400, editingId: id, editValues, editConflict: { kind: 'review_invalid' } });
       return;
     }
     try {
-      assetCategoryService.editDefault(id, {
+      await assetCategoryDefaultService.editDefault(id, {
         ...editValues,
         expected: { displayName: reviewedDisplayName, directorySlug: reviewedDirectorySlug },
       });
-      res.redirect('/settings/asset-categories?notice=category_updated');
     } catch (err) {
       if (err instanceof AssetCategoryNotFoundError) {
         return next(createNotFound());
@@ -2848,20 +2766,13 @@ export function createSettingsRouter({
         renderCategoriesPage(res, { status: 422, editingId: id, editValues, editErrors: err.errors });
         return;
       }
-      if (isDuplicateSlugError(err)) {
-        renderCategoriesPage(res, {
-          status: 422,
-          editingId: id,
-          editValues,
-          editErrors: { directorySlug: 'A category with this directory slug already exists.' },
-        });
-        return;
-      }
-      renderCategoriesPage(res, { status: 500, editingId: id, editValues, notice: resolveNotice('category_mutation_failed') });
+      renderUnsavedCategories(res, err, { editingId: id, editValues });
+      return;
     }
-  });
+    res.redirect('/settings/asset-categories?notice=category_updated');
+  }));
 
-  router.post('/asset-categories/:id/enabled', (req, res, next) => {
+  router.post('/asset-categories/:id/enabled', asyncRoute(async (req, res, next) => {
     const id = parseCategoryId(req.params.id);
     if (id === null) return next(createNotFound());
 
@@ -2883,63 +2794,45 @@ export function createSettingsRouter({
     }
 
     try {
-      assetCategoryService.setDefaultEnabled(id, enabled);
-      const notice = enabled ? 'category_enabled' : 'category_disabled';
-      res.redirect(`/settings/asset-categories?notice=${notice}`);
+      await assetCategoryDefaultService.setDefaultEnabled(id, enabled);
     } catch (err) {
-      if (err instanceof AssetCategoryNotFoundError) return next(createNotFound());
-      next(err);
+      return next(err instanceof AssetCategoryNotFoundError ? createNotFound() : err);
     }
-  });
+    return res.redirect(`/settings/asset-categories?notice=${enabled ? 'category_enabled' : 'category_disabled'}`);
+  }));
 
-  router.post('/asset-categories/:id/delete', (req, res, next) => {
+  router.post('/asset-categories/:id/delete', asyncRoute(async (req, res, next) => {
     const id = parseCategoryId(req.params.id);
     // Settings deletes in place (Accept: application/json); any other request
     // keeps the native redirect and error pages below.
     if (req.accepts(['html', 'json']) === 'json') {
-      return handleCategoryDefaultDeleteJson(res, {
-        assetCategoryService,
-        assetBrowserPreferenceService,
-        previewCategorySettingsService,
-      }, id);
+      return handleCategoryDefaultDeleteJson(res, assetCategoryDefaultService, id);
     }
     if (id === null) return next(createNotFound());
     try {
-      assetCategoryService.deleteDefault(id);
-      res.redirect('/settings/asset-categories?notice=category_deleted');
+      await assetCategoryDefaultService.deleteDefault(id);
     } catch (err) {
-      if (err instanceof AssetCategoryNotFoundError) return next(createNotFound());
-      next(err);
+      return next(err instanceof AssetCategoryNotFoundError ? createNotFound() : err);
     }
-  });
+    return res.redirect('/settings/asset-categories?notice=category_deleted');
+  }));
 
-  router.post('/asset-categories/:id/move-up', (req, res, next) => {
+  // An order moved from the one this request read: a category added or removed
+  // since makes it incomplete, and it is refused.
+  const moveCategory = (direction) => asyncRoute(async (req, res, next) => {
     const id = parseCategoryId(req.params.id);
     if (id === null) return next(createNotFound());
-    const categories = assetCategoryService.listDefaults();
-    const orderedIds = buildMovedOrder(categories, id, 'up');
+    const orderedIds = buildMovedOrder(assetCategoryDefaultService.listDefaults(), id, direction);
     if (!orderedIds) return next(createNotFound());
     try {
-      assetCategoryService.reorderDefaults(orderedIds);
-      res.redirect('/settings/asset-categories?notice=category_reordered');
-    } catch {
-      res.redirect('/settings/asset-categories?notice=category_reorder_failed');
+      await assetCategoryDefaultService.reorderDefaults(orderedIds);
+    } catch (err) {
+      return res.redirect(`/settings/asset-categories?notice=${reorderNotice(err)}`);
     }
+    return res.redirect('/settings/asset-categories?notice=category_reordered');
   });
-
-  router.post('/asset-categories/:id/move-down', (req, res, next) => {
-    const id = parseCategoryId(req.params.id);
-    if (id === null) return next(createNotFound());
-    const categories = assetCategoryService.listDefaults();
-    const orderedIds = buildMovedOrder(categories, id, 'down');
-    if (!orderedIds) return next(createNotFound());
-    try {
-      assetCategoryService.reorderDefaults(orderedIds);
-      res.redirect('/settings/asset-categories?notice=category_reordered');
-    } catch {
-      res.redirect('/settings/asset-categories?notice=category_reorder_failed');
-    }
-  });
+  router.post('/asset-categories/:id/move-up', moveCategory('up'));
+  router.post('/asset-categories/:id/move-down', moveCategory('down'));
 
   return router;
 }

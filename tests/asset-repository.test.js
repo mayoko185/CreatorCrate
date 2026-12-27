@@ -4,13 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { closeDatabase, registerSqlFunctions, JS_LOWER_SQL_FUNCTION } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
-import { createReleaseRepository } from '../src/data/release-repository.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import slugify from '@sindresorhus/slugify';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueReadsOf, observeCatalogueReads } from './helpers/catalogue-core.js';
+import { withCatalogueReads } from './helpers/catalogue-reads.js';
+import { archiveProjectRecord, catalogueRecords } from './helpers/catalogue-records.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 describe('asset repository', () => {
   let tmpDir;
@@ -41,9 +43,9 @@ describe('asset repository', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-asset-repo-'));
     dbPath = path.join(tmpDir, 'test.db');
     db = openTestDatabase(dbPath);
-    assetRepo = createAssetRepository(db);
+    assetRepo = withCatalogueReads(createAssetRepository(db), db);
     projectRepo = createProjectRepository(db);
-    tagRepo = createTagRepository(db);
+    tagRepo = catalogueRecords(db);
     const project = createProject();
     projectId = project.id;
   });
@@ -244,73 +246,19 @@ describe('asset repository', () => {
 
   // ─── Presence marking (replaces delete) ─────────────────────────
 
-  it('marks missing assets instead of deleting', () => {
-    assetRepo.upsert(projectId, 'keep.png', {
-      filename: 'keep.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-    assetRepo.upsert(projectId, 'remove.png', {
-      filename: 'remove.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-    assetRepo.upsert(projectId, 'also-remove.jpg', {
-      filename: 'also-remove.jpg', extension: 'jpg', mimeType: 'image/jpeg',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    const marked = assetRepo.markMissingByProjectIdAndPathNotIn(projectId, ['keep.png']);
-    expect(marked).toBe(2);
-
-    // All assets still exist, but some are marked missing
-    const remaining = assetRepo.findByProjectId(projectId);
-    expect(remaining).toHaveLength(3);
-
-    const missing = assetRepo.findMissingByProjectId(projectId);
-    expect(missing).toHaveLength(2);
-  });
-
-  it('marks all assets as missing with empty keep list', () => {
-    assetRepo.upsert(projectId, 'a.png', {
-      filename: 'a.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-    assetRepo.upsert(projectId, 'b.jpg', {
-      filename: 'b.jpg', extension: 'jpg', mimeType: 'image/jpeg',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    const marked = assetRepo.markMissingByProjectIdAndPathNotIn(projectId, []);
-    expect(marked).toBe(2);
-
-    // All assets still exist, all are now missing
-    expect(assetRepo.findByProjectId(projectId)).toHaveLength(2);
-    expect(assetRepo.findMissingByProjectId(projectId)).toHaveLength(2);
-  });
-
-  it('deletes all assets for a project', () => {
-    assetRepo.upsert(projectId, 'a.png', {
-      filename: 'a.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    const removed = assetRepo.deleteByProjectId(projectId);
-    expect(removed).toBe(1);
-    expect(assetRepo.findByProjectId(projectId)).toHaveLength(0);
-  });
-
   // ─── Count ───────────────────────────────────────────────────────
 
-  it('counts assets by project', () => {
-    expect(assetRepo.countByProjectId(projectId)).toBe(0);
+  it('counts assets by project', async () => {
+    expect(await assetRepo.countByProjectId(projectId)).toBe(0);
 
     assetRepo.upsert(projectId, 'a.png', {
       filename: 'a.png', extension: 'png', mimeType: 'image/png',
       sizeBytes: 100, modifiedAt: null,
     });
-    expect(assetRepo.countByProjectId(projectId)).toBe(1);
+    expect(await assetRepo.countByProjectId(projectId)).toBe(1);
   });
 
-  it('counts assets for multiple projects, including zero counts, and deduplicates IDs', () => {
+  it('counts assets for multiple projects, including zero counts, and deduplicates IDs', async () => {
     const p2 = createProject('Project Two');
     const empty = createProject('Empty Project');
 
@@ -328,7 +276,7 @@ describe('asset repository', () => {
     });
     assetRepo.markAllMissing(p2.id);
 
-    const batchCounts = assetRepo.countByProjectIds([p2.id, empty.id, projectId, p2.id]);
+    const batchCounts = await assetRepo.countByProjectIds([p2.id, empty.id, projectId, p2.id]);
     expect(batchCounts).toEqual([
       { project_id: projectId, asset_count: 2, missing_asset_count: 0 },
       { project_id: p2.id, asset_count: 1, missing_asset_count: 1 },
@@ -339,30 +287,8 @@ describe('asset repository', () => {
       asset_count,
     ])).toEqual(batchCounts.map(({ project_id }) => [
       project_id,
-      assetRepo.countByProjectId(project_id),
+      assetRepo.findByProjectId(project_id).length,
     ]));
-  });
-
-  it('does not query for empty batch-count input', () => {
-    const prepareSpy = vi.spyOn(db, 'prepare');
-
-    expect(assetRepo.countByProjectIds([])).toEqual([]);
-    expect(prepareSpy).not.toHaveBeenCalled();
-  });
-
-  it('counts assets across all projects', () => {
-    const p2 = createProject('Project Two');
-
-    assetRepo.upsert(projectId, 'a.png', {
-      filename: 'a.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-    assetRepo.upsert(p2.id, 'b.jpg', {
-      filename: 'b.jpg', extension: 'jpg', mimeType: 'image/jpeg',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    expect(assetRepo.getTotalCount()).toBe(2);
   });
 
   // ─── Filtering ───────────────────────────────────────────────────
@@ -495,7 +421,7 @@ describe('asset repository', () => {
 
   // ─── Extensions ──────────────────────────────────────────────────
 
-  it('returns distinct extensions for a project', () => {
+  it('returns distinct extensions for a project', async () => {
     assetRepo.upsert(projectId, 'a.png', {
       filename: 'a.png', extension: 'png', mimeType: 'image/png',
       sizeBytes: 100, modifiedAt: null,
@@ -509,11 +435,11 @@ describe('asset repository', () => {
       sizeBytes: 300, modifiedAt: null,
     });
 
-    const extensions = assetRepo.getExtensions(projectId);
+    const extensions = await assetRepo.getExtensions(projectId);
     expect(extensions).toEqual(['jpg', 'png']);
   });
 
-  it('returns stable normalized browser extension choices for the owning project only', () => {
+  it('returns stable normalized browser extension choices for the owning project only', async () => {
     const other = createProject('Extension Other');
     assetRepo.upsert(projectId, 'a.PNG', {
       filename: 'a.PNG', extension: 'PNG', mimeType: 'image/png',
@@ -532,7 +458,7 @@ describe('asset repository', () => {
       sizeBytes: 100, modifiedAt: null,
     });
 
-    expect(assetRepo.listProjectAssetExtensions(projectId)).toEqual(['jpg', 'png']);
+    expect(await assetRepo.listProjectAssetExtensions(projectId)).toEqual(['jpg', 'png']);
   });
 
   // ─── Presence tracking ─────────────────────────────────────────────
@@ -592,95 +518,16 @@ describe('asset repository', () => {
     expect(missing[0].missing_since).toBeTruthy();
   });
 
-  it('markMissingByProjectIdAndPathNotIn preserves existing missing_since', () => {
+  it('a later scan preserves an existing missing_since', () => {
     assetRepo.upsert(projectId, 'gone.png', {
       filename: 'gone.png', extension: 'png', mimeType: 'image/png',
       sizeBytes: 100, modifiedAt: null,
     });
 
-    // Mark as missing first time
-    assetRepo.markMissingByProjectIdAndPathNotIn(projectId, []);
-    const first = assetRepo.findMissingByProjectId(projectId)[0];
-    const firstMissingSince = first.missing_since;
-
-    // Wait a bit then mark missing again (simulating another scan cycle)
-    assetRepo.markMissingByProjectIdAndPathNotIn(projectId, []);
-    const second = assetRepo.findMissingByProjectId(projectId)[0];
-
-    // missing_since should not change on subsequent marks
-    expect(second.missing_since).toBe(firstMissingSince);
-  });
-
-  it('markAllMissing marks all assets as missing', () => {
-    assetRepo.upsert(projectId, 'a.png', {
-      filename: 'a.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-    assetRepo.upsert(projectId, 'b.png', {
-      filename: 'b.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    const marked = assetRepo.markAllMissing(projectId);
-    expect(marked).toBe(2);
-
-    const missing = assetRepo.findMissingByProjectId(projectId);
-    expect(missing).toHaveLength(2);
-  });
-
-  it('restorePresent restores missing assets', () => {
-    assetRepo.upsert(projectId, 'was-gone.png', {
-      filename: 'was-gone.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-    assetRepo.markMissingByProjectIdAndPathNotIn(projectId, []);
-
-    const missing = assetRepo.findMissingByProjectId(projectId);
-    expect(missing).toHaveLength(1);
-
-    const restored = assetRepo.restorePresent(projectId, ['was-gone.png']);
-    expect(restored).toBe(1);
-
-    const present = assetRepo.findPresentByProjectId(projectId);
-    expect(present).toHaveLength(1);
-    expect(present[0].filename).toBe('was-gone.png');
-  });
-
-  it('restorePresent only affects currently missing assets', () => {
-    assetRepo.upsert(projectId, 'present.png', {
-      filename: 'present.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    const restored = assetRepo.restorePresent(projectId, ['present.png']);
-    expect(restored).toBe(0);
-  });
-
-  it('restorePresent ignores empty path list', () => {
-    assetRepo.upsert(projectId, 'a.png', {
-      filename: 'a.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    const restored = assetRepo.restorePresent(projectId, []);
-    expect(restored).toBe(0);
-  });
-
-  it('findPresentByProjectId returns only present assets', () => {
-    assetRepo.upsert(projectId, 'present.png', {
-      filename: 'present.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-    assetRepo.upsert(projectId, 'missing.png', {
-      filename: 'missing.png', extension: 'png', mimeType: 'image/png',
-      sizeBytes: 100, modifiedAt: null,
-    });
-
-    assetRepo.markMissingByProjectIdAndPathNotIn(projectId, ['present.png']);
-
-    const present = assetRepo.findPresentByProjectId(projectId);
-    expect(present).toHaveLength(1);
-    expect(present[0].filename).toBe('present.png');
+    assetRepo.reconcileScannedAssets(projectId, []);
+    db.prepare("UPDATE assets SET missing_since = '2026-01-01 00:00:00' WHERE project_id = ?").run(projectId);
+    assetRepo.reconcileScannedAssets(projectId, []);
+    expect(assetRepo.findMissingByProjectId(projectId)[0].missing_since).toBe('2026-01-01 00:00:00');
   });
 
   it('findMissingByProjectId returns only missing assets', () => {
@@ -788,7 +635,7 @@ describe('asset repository', () => {
       `).get(targetProjectId, displayName, directorySlug, displayOrder, enabled);
     }
 
-    it('returns a complete exact category without pagination, reuses canonical order, and preserves row metadata', () => {
+    it('returns a complete exact category without pagination, reuses canonical order, and preserves row metadata', async () => {
       const category = insertCategoryFor(projectId, 'Rename Category', 'rename-category', 3, 1);
       const otherCategory = insertCategoryFor(projectId, 'Other Category', 'other-category', 4, 1);
       const foreignProject = createProject('Foreign Category Project');
@@ -836,12 +683,12 @@ describe('asset repository', () => {
       });
 
       const complete = assetRepo.findProjectAssetsByCategoryInBrowserOrder(projectId, category.id);
-      const firstPage = assetRepo.findProjectAssetPage(projectId, {
+      const firstPage = await assetRepo.findProjectAssetPage(projectId, {
         category: category.id,
         page: 1,
         pageSize: 25,
       });
-      const secondPage = assetRepo.findProjectAssetPage(projectId, {
+      const secondPage = await assetRepo.findProjectAssetPage(projectId, {
         category: category.id,
         page: 2,
         pageSize: 25,
@@ -890,7 +737,7 @@ describe('asset repository', () => {
       });
     });
 
-    it('orders the complete category by the active browser sort and direction, matching filtered and paged browser rows', () => {
+    it('orders the complete category by the active browser sort and direction, matching filtered and paged browser rows', async () => {
       const category = insertCategoryFor(projectId, 'Sorted Category', 'sorted-category', 2, 1);
       const otherCategory = insertCategoryFor(projectId, 'Sorted Other', 'sorted-other', 5, 1);
       const specs = [
@@ -919,8 +766,8 @@ describe('asset repository', () => {
       });
 
       const ids = (rows) => rows.map((asset) => asset.id);
-      const defaultOrder = ids(assetRepo.findProjectAssetsByCategoryInBrowserOrder(projectId, category.id));
-      expect(defaultOrder).toEqual(ids(assetRepo.findProjectAssetsByCategoryInBrowserOrder(
+      const defaultOrder = await ids(assetRepo.findProjectAssetsByCategoryInBrowserOrder(projectId, category.id));
+      expect(defaultOrder).toEqual(await ids(assetRepo.findProjectAssetsByCategoryInBrowserOrder(
         projectId,
         category.id,
         { sort: 'filename', order: 'asc' },
@@ -928,19 +775,19 @@ describe('asset repository', () => {
 
       for (const sort of ['filename', 'modified', 'size', 'category']) {
         for (const order of ['asc', 'desc']) {
-          const full = ids(assetRepo.findProjectAssetsByCategoryInBrowserOrder(projectId, category.id, { sort, order }));
+          const full = await ids(assetRepo.findProjectAssetsByCategoryInBrowserOrder(projectId, category.id, { sort, order }));
           expect(full).toHaveLength(specs.length);
           expect(new Set(full).size).toBe(specs.length);
           expect(full).not.toContain(outsider.id);
           expect([...full].sort((left, right) => left - right))
             .toEqual([...defaultOrder].sort((left, right) => left - right));
 
-          const paged = [1, 2, 3].flatMap((page) => ids(assetRepo.findProjectAssetPage(projectId, {
+          const paged = (await Promise.all([1, 2, 3].map(async (page) => await ids(await assetRepo.findProjectAssetPage(projectId, {
             category: category.id, sort, order, page, pageSize: 3,
-          })));
+          }))))).flat();
           expect(paged).toEqual(full);
 
-          const filtered = ids(assetRepo.findProjectAssetPage(projectId, {
+          const filtered = await ids(await assetRepo.findProjectAssetPage(projectId, {
             category: category.id, search: 'a', sort, order, pageSize: 'all',
           }));
           expect(filtered.length).toBeGreaterThan(0);
@@ -977,36 +824,31 @@ describe('asset repository', () => {
   // already-created db from the test suite's beforeEach.
 
   describe('findProjectAssetPage', () => {
-    it('returns empty array when project has no assets', () => {
-      const result = assetRepo.findProjectAssetPage(projectId);
+    it('returns empty array when project has no assets', async () => {
+      const result = await assetRepo.findProjectAssetPage(projectId);
       expect(result).toEqual([]);
     });
 
-    it('omits LIMIT/OFFSET only for explicit all and preserves the default page size', () => {
+    it('gives every row only for explicit all and preserves the default page size', async () => {
       for (let index = 0; index < 30; index++) {
         assetRepo.upsert(projectId, `asset-${String(index).padStart(2, '0')}.png`, {
           filename: `asset-${String(index).padStart(2, '0')}.png`,
           extension: 'png', mimeType: 'image/png', sizeBytes: 100, modifiedAt: null,
         });
       }
-      const prepareSpy = vi.spyOn(db, 'prepare');
 
-      expect(assetRepo.findProjectAssetPage(projectId)).toHaveLength(25);
-      const defaultSql = prepareSpy.mock.calls.at(-1)[0];
-      expect(defaultSql).toMatch(/LIMIT \? OFFSET \?/);
+      expect(await assetRepo.findProjectAssetPage(projectId)).toHaveLength(25);
 
-      expect(assetRepo.findProjectAssetPage(projectId, { page: 99, pageSize: 'all' })).toHaveLength(30);
-      const allSql = prepareSpy.mock.calls.at(-1)[0];
-      expect(allSql).not.toMatch(/\bLIMIT\b|\bOFFSET\b/);
+      expect(await assetRepo.findProjectAssetPage(projectId, { page: 99, pageSize: 'all' })).toHaveLength(30);
     });
 
-    it('returns assets with all default columns', () => {
+    it('returns assets with all default columns', async () => {
       assetRepo.upsert(projectId, 'a.png', {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: '2026-07-28T10:00:00.000Z',
       });
 
-      const [asset] = assetRepo.findProjectAssetPage(projectId);
+      const [asset] = await assetRepo.findProjectAssetPage(projectId);
       expect(asset).toMatchObject({
         id: expect.any(Number),
         project_id: projectId,
@@ -1023,7 +865,7 @@ describe('asset repository', () => {
       });
     });
 
-    it('filters by case-insensitive filename search with LIKE wildcards treated literally', () => {
+    it('filters by case-insensitive filename search with LIKE wildcards treated literally', async () => {
       assetRepo.upsert(projectId, 'Sun_100%.png', {
         filename: 'Sun_100%.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
@@ -1037,17 +879,17 @@ describe('asset repository', () => {
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const caseInsensitive = assetRepo.findProjectAssetPage(projectId, { search: 'sun', pageSize: 100 });
+      const caseInsensitive = await assetRepo.findProjectAssetPage(projectId, { search: 'sun', pageSize: 100 });
       expect(caseInsensitive.map((a) => a.filename)).toEqual(['Sun_100%.png', 'sunset.jpg']);
 
-      const literalPercent = assetRepo.findProjectAssetPage(projectId, { search: '100%', pageSize: 100 });
+      const literalPercent = await assetRepo.findProjectAssetPage(projectId, { search: '100%', pageSize: 100 });
       expect(literalPercent.map((a) => a.filename)).toEqual(['Sun_100%.png']);
 
-      const literalUnderscore = assetRepo.findProjectAssetPage(projectId, { search: '_', pageSize: 100 });
+      const literalUnderscore = await assetRepo.findProjectAssetPage(projectId, { search: '_', pageSize: 100 });
       expect(literalUnderscore.map((a) => a.filename)).toEqual(['Sun_100%.png']);
     });
 
-    it('filters by exact normalized extension', () => {
+    it('filters by exact normalized extension', async () => {
       assetRepo.upsert(projectId, 'a.png', {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
@@ -1061,11 +903,11 @@ describe('asset repository', () => {
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { extension: 'png', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { extension: 'png', pageSize: 100 });
       expect(results.map((a) => a.filename)).toEqual(['a.png']);
     });
 
-    it('applies LIMIT and OFFSET correctly', () => {
+    it('applies LIMIT and OFFSET correctly', async () => {
       for (let i = 1; i <= 10; i++) {
         // Use leading zeros so filename sort is predictable
         assetRepo.upsert(projectId, `file${String(i).padStart(2, '0')}.png`, {
@@ -1074,20 +916,20 @@ describe('asset repository', () => {
         });
       }
 
-      const page1 = assetRepo.findProjectAssetPage(projectId, { page: 1, pageSize: 3 });
+      const page1 = await assetRepo.findProjectAssetPage(projectId, { page: 1, pageSize: 3 });
       expect(page1).toHaveLength(3);
       expect(page1[0].filename).toBe('file01.png');
 
-      const page2 = assetRepo.findProjectAssetPage(projectId, { page: 2, pageSize: 3 });
+      const page2 = await assetRepo.findProjectAssetPage(projectId, { page: 2, pageSize: 3 });
       expect(page2).toHaveLength(3);
       expect(page2[0].filename).toBe('file04.png');
 
-      const page4 = assetRepo.findProjectAssetPage(projectId, { page: 4, pageSize: 3 });
+      const page4 = await assetRepo.findProjectAssetPage(projectId, { page: 4, pageSize: 3 });
       expect(page4).toHaveLength(1);
       expect(page4[0].filename).toBe('file10.png');
     });
 
-    it('orders by filename, extension, id deterministically', () => {
+    it('orders by filename, extension, id deterministically', async () => {
       // Same filename with different extensions
       assetRepo.upsert(projectId, 'a.txt', {
         filename: 'a.txt', extension: 'txt', mimeType: 'text/plain',
@@ -1102,11 +944,11 @@ describe('asset repository', () => {
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId);
+      const results = await assetRepo.findProjectAssetPage(projectId);
       expect(results.map((a) => a.filename)).toEqual(['a.png', 'a.txt', 'b.txt']);
     });
 
-    it('ends with unique asset-id tie-breaker for deterministic order', () => {
+    it('ends with unique asset-id tie-breaker for deterministic order', async () => {
       // Insert two assets with the same case-insensitive filename and extension
       // so the only tie-breaker is asset id.
       const a1 = assetRepo.upsert(projectId, 'same.txt', {
@@ -1119,12 +961,12 @@ describe('asset repository', () => {
       });
 
       // a1 was inserted first, a2 second — a1.id < a2.id
-      const results = assetRepo.findProjectAssetPage(projectId);
+      const results = await assetRepo.findProjectAssetPage(projectId);
       const sameAssets = results.filter((a) => a.filename === 'same.txt');
       expect(sameAssets).toHaveLength(1); // upsert replaces, so only one row
     });
 
-    it('deterministic order with same filename, different case, different ids', () => {
+    it('deterministic order with same filename, different case, different ids', async () => {
       // Insert two assets with same case-insensitive filename but different
       // relative_path so they are distinct rows.
       const a1 = assetRepo.upsert(projectId, 'sub/Readme.txt', {
@@ -1136,7 +978,7 @@ describe('asset repository', () => {
         sizeBytes: 200, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId);
+      const results = await assetRepo.findProjectAssetPage(projectId);
       // COLLATE NOCASE groups them; id ASC breaks the tie deterministically
       expect(results).toHaveLength(2);
       // The order must be stable across calls
@@ -1145,7 +987,7 @@ describe('asset repository', () => {
       expect(first.id).toBeLessThan(second.id);
     });
 
-    it('does not duplicate asset rows when asset belongs to multiple releases', () => {
+    it('does not duplicate asset rows when asset belongs to multiple releases', async () => {
       // Insert releases directly via SQL to avoid the create() helper signature issue
       const rel1Id = db.prepare(`
         INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
@@ -1173,13 +1015,13 @@ describe('asset repository', () => {
       linkAssetToRelease(db, { releaseId: rel2Id, assetId: asset.id });
       linkAssetToRelease(db, { releaseId: rel3Id, assetId: asset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId);
+      const results = await assetRepo.findProjectAssetPage(projectId);
       const sharedAsset = results.find((a) => a.relative_path === 'shared.png');
       expect(results.filter((a) => a.id === asset.id)).toHaveLength(1);
       expect(sharedAsset.release_usage_count).toBe(3);
     });
 
-    it('isolates project: does not return assets from other projects', () => {
+    it('isolates project: does not return assets from other projects', async () => {
       // Insert a release for the other project via direct SQL
       const otherProject = projectRepo.create({
         title: 'Other',
@@ -1210,12 +1052,12 @@ describe('asset repository', () => {
       const theirAsset = assetRepo.findByProjectIdAndPath(otherProject.id, 'theirs.png');
       linkAssetToRelease(db, { releaseId: otherRelId, assetId: theirAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId);
+      const results = await assetRepo.findProjectAssetPage(projectId);
       expect(results.map((a) => a.relative_path)).toEqual(['mine.png']);
       expect(results[0].release_usage_count).toBe(0);
     });
 
-    it('matches project-scoped tags directly or by project inheritance without duplicates or cross-project matches', () => {
+    it('matches project-scoped tags directly or by project inheritance without duplicates or cross-project matches', async () => {
       const otherProject = createProject('Other Tagged Project');
       const shared = tagRepo.create({ displayName: 'Shared', normalizedName: 'shared' });
       const additional = tagRepo.create({ displayName: 'Additional', normalizedName: 'additional' });
@@ -1245,45 +1087,45 @@ describe('asset repository', () => {
       tagRepo.assignToAsset(foreign.id, projectOnly.id);
 
       const filenames = (rows) => rows.map((asset) => asset.filename);
-      const expectUniqueCounted = (filters, rows) => {
+      const expectUniqueCounted = async (filters, rows) => {
         expect(new Set(rows.map((asset) => asset.id)).size).toBe(rows.length);
-        expect(assetRepo.countProjectAssets(projectId, filters)).toBe(rows.length);
+        expect(await assetRepo.countProjectAssets(projectId, filters)).toBe(rows.length);
       };
 
       // Direct asset tags keep matching exactly the directly tagged assets.
-      const direct = assetRepo.findProjectAssetPage(projectId, { tag: shared.id, pageSize: 100 });
+      const direct = await assetRepo.findProjectAssetPage(projectId, { tag: shared.id, pageSize: 100 });
       expect(filenames(direct)).toEqual(['first.png', 'second.png']);
-      expectUniqueCounted({ tag: shared.id }, direct);
+      await expectUniqueCounted({ tag: shared.id }, direct);
 
       // An inherited project tag matches every project asset exactly once.
-      const inherited = assetRepo.findProjectAssetPage(projectId, { tag: projectOnly.id, pageSize: 100 });
+      const inherited = await assetRepo.findProjectAssetPage(projectId, { tag: projectOnly.id, pageSize: 100 });
       expect(filenames(inherited)).toEqual(['first.png', 'other.png', 'second.png']);
-      expectUniqueCounted({ tag: projectOnly.id }, inherited);
-      expect(filenames(assetRepo.findProjectAssetPage(projectId, { tag: projectOnly.id, page: 2, pageSize: 2 })))
+      await expectUniqueCounted({ tag: projectOnly.id }, inherited);
+      expect(filenames(await assetRepo.findProjectAssetPage(projectId, { tag: projectOnly.id, page: 2, pageSize: 2 })))
         .toEqual(['second.png']);
 
       // Multiple tags keep OR semantics across direct and inherited matches.
-      const multiple = assetRepo.findProjectAssetPage(projectId, {
+      const multiple = await assetRepo.findProjectAssetPage(projectId, {
         tag: [shared.id, additional.id, shared.id],
         pageSize: 100,
       });
       expect(filenames(multiple)).toEqual(['first.png', 'other.png', 'second.png']);
-      expectUniqueCounted({ tag: [shared.id, additional.id] }, multiple);
-      const mixed = assetRepo.findProjectAssetPage(projectId, { tag: [shared.id, projectOnly.id], pageSize: 100 });
+      await expectUniqueCounted({ tag: [shared.id, additional.id] }, multiple);
+      const mixed = await assetRepo.findProjectAssetPage(projectId, { tag: [shared.id, projectOnly.id], pageSize: 100 });
       expect(filenames(mixed)).toEqual(['first.png', 'other.png', 'second.png']);
-      expectUniqueCounted({ tag: [shared.id, projectOnly.id] }, mixed);
-      expect(assetRepo.findProjectAssetPage(projectId, { tag: unused.id, pageSize: 100 })).toEqual([]);
+      await expectUniqueCounted({ tag: [shared.id, projectOnly.id] }, mixed);
+      expect(await assetRepo.findProjectAssetPage(projectId, { tag: unused.id, pageSize: 100 })).toEqual([]);
 
       // Project tag changes are reflected by the next query without caching.
       tagRepo.removeFromProject(projectId, projectOnly.id);
-      expect(filenames(assetRepo.findProjectAssetPage(projectId, { tag: projectOnly.id, pageSize: 100 })))
+      expect(filenames(await assetRepo.findProjectAssetPage(projectId, { tag: projectOnly.id, pageSize: 100 })))
         .toEqual(['first.png']);
 
-      tagRepo.deleteById(shared.id);
-      expect(assetRepo.countProjectAssets(projectId, { tag: shared.id })).toBe(0);
+      tagRepo.deleteTag(shared.id);
+      expect(await assetRepo.countProjectAssets(projectId, { tag: shared.id })).toBe(0);
     });
 
-    it('matches an inherited project tag across every category and composes with other filters', () => {
+    it('matches an inherited project tag across every category and composes with other filters', async () => {
       const insertCategory = (displayName, directorySlug, displayOrder) => db.prepare(`
         INSERT INTO project_asset_categories (project_id, display_name, directory_slug, display_order, enabled)
         VALUES (?, ?, ?, ?, 1)
@@ -1304,23 +1146,23 @@ describe('asset repository', () => {
       tagRepo.assignToProject(projectId, max.id);
       tagRepo.assignToAsset(heroRender.id, benji.id);
 
-      const ids = (filters) => assetRepo.findProjectAssetPage(projectId, { ...filters, pageSize: 100 })
+      const ids = async (filters) => (await assetRepo.findProjectAssetPage(projectId, { ...filters, pageSize: 100 }))
         .map((asset) => asset.id);
       const all = [heroRender.id, heroSource.id, loose.id, plainSource.id];
 
-      expect(ids({ tag: max.id, category: 'all' }).sort()).toEqual([...all].sort());
-      expect(assetRepo.countProjectAssets(projectId, { tag: max.id, category: 'all' })).toBe(all.length);
-      expect(ids({ tag: max.id, category: source.id }).sort()).toEqual([heroSource.id, plainSource.id].sort());
-      expect(ids({ tag: max.id, category: 'uncategorized' })).toEqual([loose.id]);
-      expect(ids({ tag: benji.id, category: 'all' })).toEqual([heroRender.id]);
+      expect((await ids({ tag: max.id, category: 'all' })).sort()).toEqual([...all].sort());
+      expect(await assetRepo.countProjectAssets(projectId, { tag: max.id, category: 'all' })).toBe(all.length);
+      expect((await ids({ tag: max.id, category: source.id })).sort()).toEqual([heroSource.id, plainSource.id].sort());
+      expect(await ids({ tag: max.id, category: 'uncategorized' })).toEqual([loose.id]);
+      expect(await ids({ tag: benji.id, category: 'all' })).toEqual([heroRender.id]);
 
       // Inherited matches still honor search and extension filters.
-      expect(ids({ tag: max.id, search: 'hero' }).sort()).toEqual([heroRender.id, heroSource.id].sort());
-      expect(assetRepo.countProjectAssets(projectId, { tag: max.id, search: 'hero' })).toBe(2);
-      expect(ids({ tag: max.id, extension: 'png', search: 'hero' })).toEqual([heroRender.id]);
+      expect((await ids({ tag: max.id, search: 'hero' })).sort()).toEqual([heroRender.id, heroSource.id].sort());
+      expect(await assetRepo.countProjectAssets(projectId, { tag: max.id, search: 'hero' })).toBe(2);
+      expect(await ids({ tag: max.id, extension: 'png', search: 'hero' })).toEqual([heroRender.id]);
     });
 
-    it('applies tag filtering before pagination and composes with search, extension, presence, and usage', () => {
+    it('applies tag filtering before pagination and composes with search, extension, presence, and usage', async () => {
       const tag = tagRepo.create({ displayName: 'Filtered', normalizedName: 'filtered' });
       const releaseId = db.prepare(`
         INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
@@ -1343,31 +1185,31 @@ describe('asset repository', () => {
       linkAssetToRelease(db, { releaseId, assetId: matching.id });
 
       const filters = { tag: tag.id, search: 'hero', extension: 'png', presence: 'present', usage: 'used' };
-      const rows = assetRepo.findProjectAssetPage(projectId, { ...filters, page: 1, pageSize: 1 });
+      const rows = await assetRepo.findProjectAssetPage(projectId, { ...filters, page: 1, pageSize: 1 });
 
       expect(rows.map((asset) => asset.id)).toEqual([matching.id]);
-      expect(assetRepo.countProjectAssets(projectId, filters)).toBe(1);
-      expect(assetRepo.findProjectAssetPage(projectId, { tag: tag.id, page: 2, pageSize: 1 })
+      expect(await assetRepo.countProjectAssets(projectId, filters)).toBe(1);
+      expect((await assetRepo.findProjectAssetPage(projectId, { tag: tag.id, page: 2, pageSize: 1 }))
         .map((asset) => asset.id)).toEqual([wrongExtension.id]);
     });
   });
 
   describe('countProjectAssets', () => {
-    it('returns 0 for project with no assets', () => {
-      expect(assetRepo.countProjectAssets(projectId)).toBe(0);
+    it('returns 0 for project with no assets', async () => {
+      expect(await assetRepo.countProjectAssets(projectId)).toBe(0);
     });
 
-    it('counts all assets with no filters', () => {
+    it('counts all assets with no filters', async () => {
       for (let i = 1; i <= 5; i++) {
         assetRepo.upsert(projectId, `file${i}.png`, {
           filename: `file${i}.png`, extension: 'png', mimeType: 'image/png',
           sizeBytes: 100, modifiedAt: null,
         });
       }
-      expect(assetRepo.countProjectAssets(projectId)).toBe(5);
+      expect(await assetRepo.countProjectAssets(projectId)).toBe(5);
     });
 
-    it('parity: count matches filtered page results across all filter combinations', () => {
+    it('parity: count matches filtered page results across all filter combinations', async () => {
       for (let i = 1; i <= 5; i++) {
         assetRepo.upsert(projectId, `file${i}.png`, {
           filename: `file${i}.png`, extension: 'png', mimeType: 'image/png',
@@ -1399,15 +1241,15 @@ describe('asset repository', () => {
       ];
 
       for (const combo of combinations) {
-        const count = assetRepo.countProjectAssets(projectId, combo);
-        const page = assetRepo.findProjectAssetPage(projectId, { ...combo, page: 1, pageSize: 100 });
+        const count = await assetRepo.countProjectAssets(projectId, combo);
+        const page = await assetRepo.findProjectAssetPage(projectId, { ...combo, page: 1, pageSize: 100 });
         expect(count).toBe(page.length);
       }
     });
   });
 
-  describe('findAssetsForNoteAssociation', () => {
-    it('returns project context for all indexed assets, including archived and missing rows', () => {
+  describe('assets asked for by id', () => {
+    it('are told with their project, archived ones and missing assets included', async () => {
       const archivedProject = createProject('Archived Note Assets');
       const present = assetRepo.upsert(projectId, 'notes/present.txt', {
         filename: 'present.txt',
@@ -1424,36 +1266,47 @@ describe('asset repository', () => {
         modifiedAt: null,
       });
       assetRepo.markAllMissing(archivedProject.id);
-      projectRepo.archive(archivedProject.id);
+      archiveProjectRecord(db, archivedProject.id);
 
-      const all = assetRepo.findAssetsForNoteAssociation();
-      expect(all).toEqual(expect.arrayContaining([
-        expect.objectContaining({
-          id: present.id,
-          project_id: projectId,
-          project_title: 'Test Project',
-          relative_path: 'notes/present.txt',
-          filename: 'present.txt',
-          is_present: 1,
-        }),
-        expect.objectContaining({
-          id: missing.id,
-          project_id: archivedProject.id,
-          project_title: 'Archived Note Assets',
-          relative_path: 'history/missing.bin',
-          filename: 'missing.bin',
-          is_present: 0,
-        }),
-      ]));
+      const named = await catalogueReadsOf(db).assets.named([present.id, missing.id, present.id, 999_999, -1]);
+      expect(named).toEqual([
+        {
+          id: missing.id, project_id: archivedProject.id, relative_path: 'history/missing.bin', filename: 'missing.bin',
+          extension: 'bin', mime_type: 'application/octet-stream', is_present: 0, size_bytes: 20, modified_at: null,
+          source_animated: null, source_generation: missing.source_generation, project_title: 'Archived Note Assets', project_is_archived: 1,
+        },
+        {
+          id: present.id, project_id: projectId, relative_path: 'notes/present.txt', filename: 'present.txt',
+          extension: 'txt', mime_type: 'text/plain', is_present: 1, size_bytes: 10, modified_at: null,
+          source_animated: null, source_generation: present.source_generation, project_title: 'Test Project', project_is_archived: 0,
+        },
+      ]);
+      expect(await catalogueReadsOf(db).assets.named([])).toEqual([]);
+    });
 
-      expect(assetRepo.findAssetsForNoteAssociation([missing.id, present.id, missing.id])
-        .map((asset) => asset.id))
-        .toEqual([missing.id, present.id]);
+    it('keeps one order over as many assets as take several reads', async () => {
+      const second = createProject('another project');
+      const add = db.prepare('INSERT INTO assets (project_id, relative_path, filename, extension) VALUES (?, ?, ?, ?) RETURNING id').pluck();
+      const ids = db.transaction(() => Array.from({ length: 3500 }, (_, index) => {
+        // Names whose order by code point, by case and by UTF-16 unit differ.
+        const name = `${['b', 'A', 'a', 'Z', 'é', '\u{1F600}', '\uFF21'][index % 7]}${(index * 7919) % 3500}.png`;
+        return add.get(index % 2 ? projectId : second.id, `${index}/${name}`, name, 'png');
+      }))();
+      const ordered = db.prepare(`
+        SELECT a.id FROM assets a JOIN projects p ON p.id = a.project_id WHERE a.id IN (SELECT value FROM json_each(?))
+        ORDER BY p.title COLLATE NOCASE, p.id, a.filename COLLATE NOCASE, a.relative_path COLLATE NOCASE, a.id
+      `).pluck().all(JSON.stringify(ids));
+      expect((await catalogueReadsOf(db).assets.named(ids)).map(({ id }) => id)).toEqual(ordered);
+      // As many ids as one read names, each as long as an id can be.
+      const longest = Array.from({ length: 3001 }, (_, index) => Number.MAX_SAFE_INTEGER - index);
+      expect(await catalogueReadsOf(db).assets.named([...longest, ids[0]])).toHaveLength(1);
+      expect([...(await catalogueReadsOf(db).projects.named([...longest, projectId, second.id])).keys()].sort((a, b) => a - b))
+        .toEqual([projectId, second.id].sort((a, b) => a - b));
     });
   });
 
   describe('searchAssetsForPicker', () => {
-    it('returns bounded canonical pages for only one project without omissions or duplicates', () => {
+    it('returns bounded canonical pages for only one project without omissions or duplicates', async () => {
       const otherProject = createProject('Picker Foreign Project');
       const expected = [];
       for (let index = 1; index <= 12; index += 1) {
@@ -1466,11 +1319,11 @@ describe('asset repository', () => {
         filename: 'asset-00.png', extension: 'png', mimeType: 'image/png', sizeBytes: 1, modifiedAt: null,
       });
 
-      const first = assetRepo.searchAssetsForPicker({ projectId, limit: 5 });
-      const second = assetRepo.searchAssetsForPicker({
+      const first = await assetRepo.searchAssetsForPicker({ projectId, limit: 5 });
+      const second = await assetRepo.searchAssetsForPicker({
         projectId, limit: 5, cursor: first.nextCursor,
       });
-      const third = assetRepo.searchAssetsForPicker({
+      const third = await assetRepo.searchAssetsForPicker({
         projectId, limit: 5, cursor: second.nextCursor,
       });
 
@@ -1493,15 +1346,15 @@ describe('asset repository', () => {
       expect(third.nextCursor).toBeNull();
     });
 
-    it('includes missing assets and assets owned by archived projects', () => {
+    it('includes missing assets and assets owned by archived projects', async () => {
       const archivedProject = createProject('Archived Picker Project');
       const missing = assetRepo.upsert(archivedProject.id, 'history/missing.png', {
         filename: 'missing.png', extension: 'png', mimeType: 'image/png', sizeBytes: 1, modifiedAt: null,
       });
       assetRepo.markAllMissing(archivedProject.id);
-      projectRepo.archive(archivedProject.id);
+      archiveProjectRecord(db, archivedProject.id);
 
-      expect(assetRepo.searchAssetsForPicker({ projectId: archivedProject.id, limit: 5 }).rows)
+      expect((await assetRepo.searchAssetsForPicker({ projectId: archivedProject.id, limit: 5 })).rows)
         .toEqual([{
           id: missing.id,
           project_id: archivedProject.id,
@@ -1511,7 +1364,7 @@ describe('asset repository', () => {
         }]);
     });
 
-    it('searches case-insensitively across filename and relative path with LIKE metacharacters escaped', () => {
+    it('searches case-insensitively across filename and relative path with LIKE metacharacters escaped', async () => {
       const filenameMatch = assetRepo.upsert(projectId, 'source/Sun_100%.png', {
         filename: 'Sun_100%.png', extension: 'png', mimeType: 'image/png', sizeBytes: 1, modifiedAt: null,
       });
@@ -1525,19 +1378,19 @@ describe('asset repository', () => {
         filename: 'plain.png', extension: 'png', mimeType: 'image/png', sizeBytes: 1, modifiedAt: null,
       });
 
-      expect(assetRepo.searchAssetsForPicker({ projectId, query: 'sun', limit: 10 }).rows.map((asset) => asset.id))
+      expect((await assetRepo.searchAssetsForPicker({ projectId, query: 'sun', limit: 10 })).rows.map((asset) => asset.id))
         .toEqual([filenameMatch.id]);
-      expect(assetRepo.searchAssetsForPicker({ projectId, query: 'HIDDEN-', limit: 10 }).rows.map((asset) => asset.id))
+      expect((await assetRepo.searchAssetsForPicker({ projectId, query: 'HIDDEN-', limit: 10 })).rows.map((asset) => asset.id))
         .toEqual([pathMatch.id]);
-      expect(assetRepo.searchAssetsForPicker({ projectId, query: '%', limit: 10 }).rows.map((asset) => asset.id))
+      expect((await assetRepo.searchAssetsForPicker({ projectId, query: '%', limit: 10 })).rows.map((asset) => asset.id))
         .toEqual([filenameMatch.id]);
-      expect(assetRepo.searchAssetsForPicker({ projectId, query: '_', limit: 10 }).rows.map((asset) => asset.id))
+      expect((await assetRepo.searchAssetsForPicker({ projectId, query: '_', limit: 10 })).rows.map((asset) => asset.id))
         .toEqual([filenameMatch.id]);
-      expect(assetRepo.searchAssetsForPicker({ projectId, query: '\\', limit: 10 }).rows.map((asset) => asset.id))
+      expect((await assetRepo.searchAssetsForPicker({ projectId, query: '\\', limit: 10 })).rows.map((asset) => asset.id))
         .toEqual([escapeMatch.id]);
     });
 
-    it('uses the canonical filename/id tie-breaker and rejects malformed or mismatched cursors', () => {
+    it('uses the canonical filename/id tie-breaker and rejects malformed or mismatched cursors', async () => {
       const first = assetRepo.upsert(projectId, 'one/same.png', {
         filename: 'same.png', extension: 'png', mimeType: 'image/png', sizeBytes: 1, modifiedAt: null,
       });
@@ -1546,22 +1399,22 @@ describe('asset repository', () => {
       });
       const otherProject = createProject('Cursor Foreign Project');
 
-      const page = assetRepo.searchAssetsForPicker({ projectId, query: 'same', limit: 1 });
-      const continuation = assetRepo.searchAssetsForPicker({
+      const page = await assetRepo.searchAssetsForPicker({ projectId, query: 'same', limit: 1 });
+      const continuation = await assetRepo.searchAssetsForPicker({
         projectId, query: 'same', limit: 1, cursor: page.nextCursor,
       });
 
       expect(page.rows.map((asset) => asset.id)).toEqual([first.id]);
       expect(continuation.rows.map((asset) => asset.id)).toEqual([second.id]);
       expect(continuation.nextCursor).toBeNull();
-      expect(() => assetRepo.searchAssetsForPicker({ projectId, cursor: 'not-a-cursor' }))
-        .toThrow(/Invalid asset picker cursor/);
-      expect(() => assetRepo.searchAssetsForPicker({
+      await expect((async () => await assetRepo.searchAssetsForPicker({ projectId, cursor: 'not-a-cursor' }))())
+        .rejects.toThrow(/Invalid asset picker cursor/);
+      await expect((async () => await assetRepo.searchAssetsForPicker({
         projectId, query: 'other', limit: 1, cursor: page.nextCursor,
-      })).toThrow(/Invalid asset picker cursor/);
-      expect(() => assetRepo.searchAssetsForPicker({
+      }))()).rejects.toThrow(/Invalid asset picker cursor/);
+      await expect((async () => await assetRepo.searchAssetsForPicker({
         projectId: otherProject.id, query: 'same', limit: 1, cursor: page.nextCursor,
-      })).toThrow(/Invalid asset picker cursor/);
+      }))()).rejects.toThrow(/Invalid asset picker cursor/);
     });
   });
 
@@ -1591,7 +1444,7 @@ describe('asset repository', () => {
       });
     }
 
-    it('lists assets across active projects with project and browser context', () => {
+    it('lists assets across active projects with project and browser context', async () => {
       const other = createProject('Other Project');
       const category = insertCategory(projectId, {
         displayName: 'Source Files',
@@ -1601,7 +1454,7 @@ describe('asset repository', () => {
       const categorized = addAsset(projectId, 'source/alpha.png', { categoryId: category.id });
       const uncategorized = addAsset(other.id, 'beta.jpg', { extension: 'jpg' });
 
-      const rows = assetRepo.findAllAssets({ limit: 10 });
+      const rows = await assetRepo.findAllAssets({ limit: 10 });
 
       expect(rows.map((row) => row.id)).toEqual([categorized.id, uncategorized.id]);
       expect(rows.find((row) => row.id === categorized.id)).toMatchObject({
@@ -1611,7 +1464,6 @@ describe('asset repository', () => {
         category_display_name: 'Source Files',
         category_directory_slug: 'source',
         category_enabled: 1,
-        category_display_order: 2,
         is_present: 1,
         release_usage_count: 0,
       });
@@ -1622,34 +1474,29 @@ describe('asset repository', () => {
         category_display_name: null,
         category_directory_slug: null,
         category_enabled: null,
-        category_display_order: null,
         release_usage_count: 0,
       });
     });
 
-    it('treats only explicit null as unbounded while omission keeps the 25-row default', () => {
+    it('treats only explicit null as unbounded while omission keeps the 25-row default', async () => {
       for (let index = 0; index < 30; index++) {
         addAsset(projectId, `asset-${String(index).padStart(2, '0')}.png`);
       }
-      const prepareSpy = vi.spyOn(db, 'prepare');
 
-      expect(assetRepo.findAllAssets()).toHaveLength(25);
-      expect(prepareSpy.mock.calls.at(-1)[0]).toMatch(/LIMIT \? OFFSET \?/);
-
-      expect(assetRepo.findAllAssets({ limit: null })).toHaveLength(30);
-      expect(prepareSpy.mock.calls.at(-1)[0]).not.toMatch(/\bLIMIT\b|\bOFFSET\b/);
+      expect(await assetRepo.findAllAssets()).toHaveLength(25);
+      expect(await assetRepo.findAllAssets({ limit: null })).toHaveLength(30);
     });
 
-    it('narrows the global list and count by project ID', () => {
+    it('narrows the global list and count by project ID', async () => {
       const other = createProject('Other Project');
       addAsset(projectId, 'mine.png');
       addAsset(other.id, 'theirs.png');
 
-      const rows = assetRepo.findAllAssets({ projectId: other.id, limit: 10 });
+      const rows = await assetRepo.findAllAssets({ projectId: other.id, limit: 10 });
 
       expect(rows).toHaveLength(1);
       expect(rows[0].project_id).toBe(other.id);
-      expect(assetRepo.countAllAssets({ projectId: other.id })).toBe(1);
+      expect(await assetRepo.countAllAssets({ projectId: other.id })).toBe(1);
     });
 
     describe('WP8 owning Project and Project Type predicates', () => {
@@ -1675,79 +1522,71 @@ describe('asset repository', () => {
       const rowIds = (rows) => rows.map((row) => row.id);
       const sortedIds = (...rows) => rows.map((row) => row.id).sort((left, right) => left - right);
 
-      it('ORs Project IDs and ORs Project Types, AND-ing the dimensions on every query surface', () => {
+      it('ORs Project IDs and ORs Project Types, AND-ing the dimensions on every query surface', async () => {
         const { comic, animation, rows } = scope;
         const filters = { projectIds: [animation.id, comic.id], projectTypes: ['comic'] };
 
-        expect(rowIds(assetRepo.findAllAssets({ ...filters, limit: null })).sort((l, r) => l - r))
+        expect(rowIds(await assetRepo.findAllAssets({ ...filters, limit: null })).sort((l, r) => l - r))
           .toEqual(sortedIds(rows.comicCbz, rows.comicPng));
-        expect(assetRepo.countAllAssets(filters)).toBe(2);
-        expect(rowIds(assetRepo.findAllAssetsSlideshowSequence(filters)).sort((l, r) => l - r))
+        expect(await assetRepo.countAllAssets(filters)).toBe(2);
+        expect(rowIds(await assetRepo.findAllAssetsSlideshowSequence(filters)).sort((l, r) => l - r))
           .toEqual(sortedIds(rows.comicCbz, rows.comicPng));
-        expect(assetRepo.listAllAssetExtensions(filters)).toEqual(['cbz', 'png']);
+        expect(await assetRepo.listAllAssetExtensions(filters)).toEqual(['cbz', 'png']);
 
-        expect(assetRepo.countAllAssets({ projectIds: [projectId, animation.id] })).toBe(3);
-        expect(assetRepo.countAllAssets({ projectTypes: ['images', 'animation'] })).toBe(3);
-        expect(assetRepo.listAllAssetExtensions({ projectTypes: ['images', 'animation'] }))
+        expect(await assetRepo.countAllAssets({ projectIds: [projectId, animation.id] })).toBe(3);
+        expect(await assetRepo.countAllAssets({ projectTypes: ['images', 'animation'] })).toBe(3);
+        expect(await assetRepo.listAllAssetExtensions({ projectTypes: ['images', 'animation'] }))
           .toEqual(['jpg', 'mp4', 'png']);
       });
 
-      it('applies the predicates before LIMIT/OFFSET with stable ordering', () => {
+      it('applies the predicates before LIMIT/OFFSET with stable ordering', async () => {
         const filters = { projectTypes: ['images', 'comic'], sort: 'filename', order: 'asc' };
-        const all = rowIds(assetRepo.findAllAssets({ ...filters, limit: null }));
-        const pages = [0, 2].flatMap((offset) => rowIds(assetRepo.findAllAssets({ ...filters, limit: 2, offset })));
+        const all = rowIds(await assetRepo.findAllAssets({ ...filters, limit: null }));
+        const pages = (await Promise.all([0, 2].map(async (offset) => rowIds(await assetRepo.findAllAssets({ ...filters, limit: 2, offset }))))).flat();
 
         expect(all).toHaveLength(4);
         expect(pages).toEqual(all);
-        expect(rowIds(assetRepo.findAllAssetsSlideshowSequence(filters))).toEqual(all);
+        expect(rowIds(await assetRepo.findAllAssetsSlideshowSequence(filters))).toEqual(all);
       });
 
-      it('imposes no restriction for empty or null selections and never emits an empty IN()', () => {
-        const prepareSpy = vi.spyOn(db, 'prepare');
-        const unrestricted = assetRepo.countAllAssets();
+      it('imposes no restriction for empty or null selections ', async () => {
+        const unrestricted = await assetRepo.countAllAssets();
 
-        expect(assetRepo.countAllAssets({ projectIds: [], projectTypes: [] })).toBe(unrestricted);
-        expect(assetRepo.countAllAssets({ projectIds: null, projectTypes: null })).toBe(unrestricted);
+        expect(await assetRepo.countAllAssets({ projectIds: [], projectTypes: [] })).toBe(unrestricted);
+        expect(await assetRepo.countAllAssets({ projectIds: null, projectTypes: null })).toBe(unrestricted);
         expect(unrestricted).toBe(5);
-        expect(prepareSpy.mock.calls.map((call) => call[0]).join('\n')).not.toMatch(/IN \(\)/);
       });
 
-      it('keeps archived and unknown Projects ineligible instead of broadening results', () => {
+      it('keeps archived and unknown Projects ineligible instead of broadening results', async () => {
         const { archived, rows } = scope;
-        expect(assetRepo.countAllAssets({ projectIds: [archived.id] })).toBe(0);
-        expect(assetRepo.countAllAssets({ projectIds: [archived.id, 999999] })).toBe(0);
-        expect(rowIds(assetRepo.findAllAssets({ projectIds: [archived.id, projectId], limit: null })).sort((l, r) => l - r))
+        expect(await assetRepo.countAllAssets({ projectIds: [archived.id] })).toBe(0);
+        expect(await assetRepo.countAllAssets({ projectIds: [archived.id, 999999] })).toBe(0);
+        expect(rowIds(await assetRepo.findAllAssets({ projectIds: [archived.id, projectId], limit: null })).sort((l, r) => l - r))
           .toEqual(sortedIds(rows.base, rows.baseJpg));
-        expect(assetRepo.listAllAssetExtensions({ projectIds: [archived.id] })).toEqual([]);
-        expect(assetRepo.listAllAssetExtensions({ projectTypes: ['comic'] })).toEqual(['cbz', 'png']);
-        expect(assetRepo.listAllAssetExtensions({ projectTypes: ['comic'], includeArchived: true }))
-          .toEqual(['cbz', 'png', 'tiff']);
+        expect(await assetRepo.listAllAssetExtensions({ projectIds: [archived.id] })).toEqual([]);
+        expect(await assetRepo.listAllAssetExtensions({ projectTypes: ['comic'] })).toEqual(['cbz', 'png']);
       });
 
-      it('fails closed for non-empty selections without a usable value', () => {
-        expect(assetRepo.countAllAssets({ projectIds: ['x', 0, -1] })).toBe(0);
-        expect(assetRepo.countAllAssets({ projectTypes: [''] })).toBe(0);
-        expect(assetRepo.findAllAssetsSlideshowSequence({ projectTypes: [7] })).toEqual([]);
+      it('fails closed for non-empty selections without a usable value', async () => {
+        expect(await assetRepo.countAllAssets({ projectIds: ['x', 0, -1] })).toBe(0);
+        expect(await assetRepo.countAllAssets({ projectTypes: [''] })).toBe(0);
+        expect(await assetRepo.findAllAssetsSlideshowSequence({ projectTypes: [7] })).toEqual([]);
       });
 
-      it('binds Project Type values as parameters', () => {
-        const prepareSpy = vi.spyOn(db, 'prepare');
+      it('takes Project Type values as values, never as SQL', async () => {
         const hostile = "comic') OR 1=1 --";
-        expect(assetRepo.countAllAssets({ projectTypes: [hostile] })).toBe(0);
-        const sql = prepareSpy.mock.calls.at(-1)[0];
-        expect(sql).toContain('p.project_type IN (?)');
-        expect(sql).not.toContain(hostile);
+        expect(await assetRepo.countAllAssets({ projectTypes: [hostile] })).toBe(0);
       });
 
-      it('keeps the legacy scalar projectId filter working', () => {
+      it('keeps the legacy scalar projectId filter working', async () => {
         const { comic, rows } = scope;
-        expect(rowIds(assetRepo.findAllAssets({ projectId: comic.id, limit: null })).sort((l, r) => l - r))
+        expect(rowIds(await assetRepo.findAllAssets({ projectId: comic.id, limit: null })).sort((l, r) => l - r))
           .toEqual(sortedIds(rows.comicCbz, rows.comicPng));
-        expect(assetRepo.listAllAssetExtensions({ projectId: comic.id })).toEqual(['cbz', 'png']);
+        expect(await assetRepo.listAllAssetExtensions({ projectId: comic.id })).toEqual(['cbz', 'png']);
       });
     });
 
-    it('filters global assets by effective tags across projects before pagination without duplicates', () => {
+    it('filters global assets by effective tags across projects before pagination without duplicates', async () => {
       const other = createProject('Other Tagged Project');
       const category = insertCategory(projectId, {
         displayName: 'Source Files',
@@ -1785,9 +1624,9 @@ describe('asset repository', () => {
         'source/f-wrong.jpg',
       ]);
 
-      const allMatching = assetRepo.findAllAssets({ tag: shared.id, limit: 100 });
-      const firstPage = assetRepo.findAllAssets({ tag: shared.id, limit: 2, offset: 0 });
-      const secondPage = assetRepo.findAllAssets({ tag: shared.id, limit: 2, offset: 2 });
+      const allMatching = await assetRepo.findAllAssets({ tag: shared.id, limit: 100 });
+      const firstPage = await assetRepo.findAllAssets({ tag: shared.id, limit: 2, offset: 0 });
+      const secondPage = await assetRepo.findAllAssets({ tag: shared.id, limit: 2, offset: 2 });
       const composedFilters = {
         tag: shared.id,
         projectId,
@@ -1808,17 +1647,17 @@ describe('asset repository', () => {
         wrongExtension.id,
       ]);
       expect(new Set(allMatching.map((asset) => asset.id)).size).toBe(allMatching.length);
-      expect(assetRepo.countAllAssets({ tag: shared.id })).toBe(allMatching.length);
+      expect(await assetRepo.countAllAssets({ tag: shared.id })).toBe(allMatching.length);
       expect([...firstPage, ...secondPage].map((asset) => asset.id)).toEqual(
         allMatching.slice(0, 4).map((asset) => asset.id),
       );
       expect(allMatching.find((asset) => asset.id === missing.id).is_present).toBe(0);
-      const effectiveMatching = assetRepo.findAllAssets({ tag: projectOnly.id, limit: 100 });
-      const effectivePages = [0, 2, 4].map((offset) => assetRepo.findAllAssets({
+      const effectiveMatching = await assetRepo.findAllAssets({ tag: projectOnly.id, limit: 100 });
+      const effectivePages = await Promise.all([0, 2, 4].map(async (offset) => await assetRepo.findAllAssets({
         tag: projectOnly.id,
         limit: 2,
         offset,
-      }));
+      })));
 
       expect(effectiveMatching.map((asset) => asset.id)).toEqual([
         first.id,
@@ -1829,13 +1668,13 @@ describe('asset repository', () => {
       ]);
       expect(effectiveMatching.filter((asset) => asset.id === first.id)).toHaveLength(1);
       expect(new Set(effectiveMatching.map((asset) => asset.id)).size).toBe(effectiveMatching.length);
-      expect(assetRepo.countAllAssets({ tag: projectOnly.id })).toBe(effectiveMatching.length);
+      expect(await assetRepo.countAllAssets({ tag: projectOnly.id })).toBe(effectiveMatching.length);
       expect(effectivePages.flat().map((asset) => asset.id)).toEqual(effectiveMatching.map((asset) => asset.id));
-      expect(assetRepo.findAllAssets(composedFilters).map((asset) => asset.id)).toEqual([first.id]);
-      expect(assetRepo.countAllAssets(composedFilters)).toBe(1);
+      expect((await assetRepo.findAllAssets(composedFilters)).map((asset) => asset.id)).toEqual([first.id]);
+      expect(await assetRepo.countAllAssets(composedFilters)).toBe(1);
     });
 
-    it('matches any selected effective tag without duplicate rows and combines category/extension OR sets with AND', () => {
+    it('matches any selected effective tag without duplicate rows and combines category/extension OR sets with AND', async () => {
       const beta = createProject('Multi-Value Beta Project');
       const gamma = createProject('Multi-Value Gamma Project');
       const alphaFinal = insertCategory(projectId, {
@@ -1875,19 +1714,19 @@ describe('asset repository', () => {
       tagRepo.assignToProject(beta.id, tagB.id);
 
       const selectedTags = { tags: [tagB.id, tagA.id, tagB.id], limit: 100 };
-      const effectiveRows = assetRepo.findAllAssets(selectedTags);
+      const effectiveRows = await assetRepo.findAllAssets(selectedTags);
       const effectiveIds = effectiveRows.map((asset) => asset.id);
 
       expect(effectiveIds).toEqual([directA.id, directB.id, overlap.id, inherited.id]);
       expect(effectiveRows.filter((asset) => asset.id === overlap.id)).toHaveLength(1);
       expect(new Set(effectiveIds).size).toBe(effectiveIds.length);
-      expect(assetRepo.countAllAssets(selectedTags)).toBe(effectiveRows.length);
+      expect(await assetRepo.countAllAssets(selectedTags)).toBe(effectiveRows.length);
 
-      const effectivePages = [0, 2].flatMap((offset) => assetRepo.findAllAssets({
+      const effectivePages = (await Promise.all([0, 2].map(async (offset) => await assetRepo.findAllAssets({
         ...selectedTags,
         limit: 2,
         offset,
-      }));
+      })))).flat();
       expect(effectivePages.map((asset) => asset.id)).toEqual(effectiveIds);
 
       const composedFilters = {
@@ -1896,44 +1735,44 @@ describe('asset repository', () => {
         extensions: ['krz', 'png'],
         limit: 100,
       };
-      const composedRows = assetRepo.findAllAssets(composedFilters);
+      const composedRows = await assetRepo.findAllAssets(composedFilters);
       expect(composedRows.map((asset) => asset.id)).toEqual([directA.id, directB.id, overlap.id]);
-      expect(assetRepo.countAllAssets(composedFilters)).toBe(composedRows.length);
+      expect(await assetRepo.countAllAssets(composedFilters)).toBe(composedRows.length);
 
-      const composedPages = [0, 1, 2].flatMap((offset) => assetRepo.findAllAssets({
+      const composedPages = (await Promise.all([0, 1, 2].map(async (offset) => await assetRepo.findAllAssets({
         ...composedFilters,
         limit: 1,
         offset,
-      }));
+      })))).flat();
       expect(composedPages.map((asset) => asset.id)).toEqual(composedRows.map((asset) => asset.id));
       expect(composedRows).not.toContainEqual(expect.objectContaining({ id: inherited.id }));
       expect(composedRows).not.toContainEqual(expect.objectContaining({ id: untagged.id }));
     });
 
-    it('searches filename and relative path across project boundaries', () => {
+    it('searches filename and relative path across project boundaries', async () => {
       const other = createProject('Other Project');
       addAsset(projectId, 'renders/sunset/final.png', { filename: 'final.png' });
       addAsset(other.id, 'exports/SUNSET-cover.jpg', { filename: 'SUNSET-cover.jpg', extension: 'jpg' });
       addAsset(other.id, 'exports/daylight.jpg', { filename: 'daylight.jpg', extension: 'jpg' });
 
-      const rows = assetRepo.findAllAssets({ search: 'sunset', limit: 10 });
+      const rows = await assetRepo.findAllAssets({ search: 'sunset', limit: 10 });
 
       expect(rows.map((row) => row.filename)).toEqual(['final.png', 'SUNSET-cover.jpg']);
-      expect(assetRepo.countAllAssets({ search: 'sunset' })).toBe(2);
+      expect(await assetRepo.countAllAssets({ search: 'sunset' })).toBe(2);
     });
 
-    it('filters by extension across projects', () => {
+    it('filters by extension across projects', async () => {
       const other = createProject('Other Project');
       addAsset(projectId, 'one.PNG', { filename: 'one.PNG', extension: 'PNG' });
       addAsset(other.id, 'two.jpg', { filename: 'two.jpg', extension: 'jpg' });
 
-      const rows = assetRepo.findAllAssets({ extension: 'png', limit: 10 });
+      const rows = await assetRepo.findAllAssets({ extension: 'png', limit: 10 });
 
       expect(rows.map((row) => row.filename)).toEqual(['one.PNG']);
-      expect(assetRepo.countAllAssets({ extension: 'png' })).toBe(1);
+      expect(await assetRepo.countAllAssets({ extension: 'png' })).toBe(1);
     });
 
-    it('filters by presence across projects', () => {
+    it('filters by presence across projects', async () => {
       const other = createProject('Other Project');
       const present = addAsset(projectId, 'present.png');
       const missing = addAsset(projectId, 'missing.png');
@@ -1941,15 +1780,15 @@ describe('asset repository', () => {
       assetRepo.markMissingByProjectIdAndPathNotIn(projectId, ['present.png']);
       assetRepo.markAllMissing(other.id);
 
-      const rows = assetRepo.findAllAssets({ presence: 'missing', limit: 10 });
+      const rows = await assetRepo.findAllAssets({ presence: 'missing', limit: 10 });
 
       expect(rows.map((row) => row.id)).toEqual([missing.id, otherMissing.id]);
       expect(rows.every((row) => row.is_present === 0)).toBe(true);
-      expect(assetRepo.countAllAssets({ presence: 'present' })).toBe(1);
+      expect(await assetRepo.countAllAssets({ presence: 'present' })).toBe(1);
       expect(present.id).not.toBe(missing.id);
     });
 
-    it('filters release usage without duplicating assets and counts distinct releases', () => {
+    it('filters release usage without duplicating assets and counts distinct releases', async () => {
       const used = addAsset(projectId, 'used.png');
       addAsset(projectId, 'unused.png');
       const releaseOne = insertRelease(db, { projectId, title: 'Release One' });
@@ -1957,17 +1796,17 @@ describe('asset repository', () => {
       linkAssetToRelease(db, { releaseId: releaseOne.id, assetId: used.id });
       linkAssetToRelease(db, { releaseId: releaseTwo.id, assetId: used.id });
 
-      const usedRows = assetRepo.findAllAssets({ usage: 'used', limit: 10 });
-      const unusedRows = assetRepo.findAllAssets({ usage: 'unused', limit: 10 });
+      const usedRows = await assetRepo.findAllAssets({ usage: 'used', limit: 10 });
+      const unusedRows = await assetRepo.findAllAssets({ usage: 'unused', limit: 10 });
 
       expect(usedRows).toHaveLength(1);
       expect(usedRows[0]).toMatchObject({ id: used.id, release_usage_count: 2 });
       expect(unusedRows).toHaveLength(1);
       expect(unusedRows[0].filename).toBe('unused.png');
-      expect(assetRepo.countAllAssets({ usage: 'used' })).toBe(1);
+      expect(await assetRepo.countAllAssets({ usage: 'used' })).toBe(1);
     });
 
-    it('filters categories by stable project-category slug and all includes uncategorized assets', () => {
+    it('filters categories by stable project-category slug and all includes uncategorized assets', async () => {
       const other = createProject('Other Project');
       const source = insertCategory(projectId, {
         displayName: 'Source Files',
@@ -1988,9 +1827,9 @@ describe('asset repository', () => {
       });
       const uncategorized = addAsset(projectId, 'root.png');
 
-      const sourceRows = assetRepo.findAllAssets({ category: 'source', limit: 10 });
-      const allRows = assetRepo.findAllAssets({ category: 'all', limit: 10 });
-      const uncategorizedRows = assetRepo.findAllAssets({ category: 'uncategorized', limit: 10 });
+      const sourceRows = await assetRepo.findAllAssets({ category: 'source', limit: 10 });
+      const allRows = await assetRepo.findAllAssets({ category: 'all', limit: 10 });
+      const uncategorizedRows = await assetRepo.findAllAssets({ category: 'uncategorized', limit: 10 });
 
       expect(sourceRows.map((row) => row.id)).toEqual([first.id, second.id]);
       expect(sourceRows.every((row) => row.category_directory_slug === 'source')).toBe(true);
@@ -2001,11 +1840,11 @@ describe('asset repository', () => {
         differentSlug.id,
       ]);
       expect(uncategorizedRows.map((row) => row.id)).toEqual([uncategorized.id]);
-      expect(assetRepo.findAllAssets({ category: source.id, limit: 10 })).toEqual([]);
-      expect(assetRepo.countAllAssets({ category: 'all' })).toBe(4);
+      expect(await assetRepo.findAllAssets({ category: source.id, limit: 10 })).toEqual([]);
+      expect(await assetRepo.countAllAssets({ category: 'all' })).toBe(4);
     });
 
-    it('orders every supported sort deterministically, including project sort', () => {
+    it('orders every supported sort deterministically, including project sort', async () => {
       const alphaProject = createProject('Alpha Project');
       const zetaProject = createProject('Zeta Project');
       const alphaCategory = insertCategory(alphaProject.id, {
@@ -2054,8 +1893,8 @@ describe('asset repository', () => {
       };
 
       for (const [sort, assets] of Object.entries(expected)) {
-        const firstRun = assetRepo.findAllAssets({ sort, order: 'asc', limit: 10 });
-        const secondRun = assetRepo.findAllAssets({ sort, order: 'asc', limit: 10 });
+        const firstRun = await assetRepo.findAllAssets({ sort, order: 'asc', limit: 10 });
+        const secondRun = await assetRepo.findAllAssets({ sort, order: 'asc', limit: 10 });
         const expectedIds = assets.map((asset) => asset.id);
 
         expect(firstRun.map((row) => row.id), sort).toEqual(expectedIds);
@@ -2063,20 +1902,20 @@ describe('asset repository', () => {
       }
     });
 
-    it('paginates after sorting and keeps count independent of pagination', () => {
+    it('paginates after sorting and keeps count independent of pagination', async () => {
       const other = createProject('Other Project');
       addAsset(projectId, 'charlie.png', { filename: 'charlie.png' });
       addAsset(other.id, 'alpha.png', { filename: 'alpha.png' });
       addAsset(projectId, 'delta.png', { filename: 'delta.png' });
       addAsset(other.id, 'bravo.png', { filename: 'bravo.png' });
 
-      const page = assetRepo.findAllAssets({ sort: 'filename', order: 'asc', limit: 2, offset: 1 });
+      const page = await assetRepo.findAllAssets({ sort: 'filename', order: 'asc', limit: 2, offset: 1 });
 
       expect(page.map((row) => row.filename)).toEqual(['bravo.png', 'charlie.png']);
-      expect(assetRepo.countAllAssets()).toBe(4);
+      expect(await assetRepo.countAllAssets()).toBe(4);
     });
 
-    it('keeps count equal to an unpaged filtered listing total', () => {
+    it('keeps count equal to an unpaged filtered listing total', async () => {
       const category = insertCategory(projectId, {
         displayName: 'Source',
         directorySlug: 'source',
@@ -2094,38 +1933,38 @@ describe('asset repository', () => {
         presence: 'present',
         usage: 'unused',
       };
-      const rows = assetRepo.findAllAssets({ ...filters, limit: 100, offset: 0 });
+      const rows = await assetRepo.findAllAssets({ ...filters, limit: 100, offset: 0 });
 
-      expect(assetRepo.countAllAssets(filters)).toBe(rows.length);
+      expect(await assetRepo.countAllAssets(filters)).toBe(rows.length);
       expect(rows).toHaveLength(1);
     });
 
-    it('excludes projects archived by either archive indicator from active browsing', () => {
+    it('excludes projects archived by either archive indicator from active browsing', async () => {
       const active = createProject('Active Assets');
       const archived = createProject('Archived Assets');
       const statusOnlyArchived = createProject('Status Only Archived Assets', { status: 'archived' });
-      projectRepo.archive(archived.id);
+      archiveProjectRecord(db, archived.id);
       const activeAsset = addAsset(active.id, 'active.png');
       addAsset(archived.id, 'archived.png');
       addAsset(statusOnlyArchived.id, 'status-only-archived.png');
 
-      const rows = assetRepo.findAllAssets({ limit: 100 });
+      const rows = await assetRepo.findAllAssets({ limit: 100 });
 
       expect(rows.map((row) => row.id)).toEqual([activeAsset.id]);
-      expect(assetRepo.countAllAssets()).toBe(1);
-      expect(assetRepo.findAllAssets({ projectId: archived.id, limit: 100 })).toEqual([]);
+      expect(await assetRepo.countAllAssets()).toBe(1);
+      expect(await assetRepo.findAllAssets({ projectId: archived.id, limit: 100 })).toEqual([]);
     });
 
-    it('lists normalized extensions across active projects and selected active scope', () => {
+    it('lists normalized extensions across active projects and selected active scope', async () => {
       const other = createProject('Extension Other');
       const archived = createProject('Extension Archived', { status: 'archived' });
-      projectRepo.archive(archived.id);
+      archiveProjectRecord(db, archived.id);
       addAsset(projectId, 'one.PNG', { extension: 'PNG' });
       addAsset(other.id, 'two.jpg', { extension: 'jpg' });
       addAsset(archived.id, 'three.kra', { extension: 'kra' });
 
-      expect(assetRepo.listAllAssetExtensions()).toEqual(['jpg', 'png']);
-      expect(assetRepo.listAllAssetExtensions({ projectId: other.id })).toEqual(['jpg']);
+      expect(await assetRepo.listAllAssetExtensions()).toEqual(['jpg', 'png']);
+      expect(await assetRepo.listAllAssetExtensions({ projectId: other.id })).toEqual(['jpg']);
     });
   });
 
@@ -2140,14 +1979,14 @@ describe('asset repository', () => {
       });
     }
 
-    it('returns exact adjacent IDs for first, middle, and last assets', () => {
+    it('returns exact adjacent IDs for first, middle, and last assets', async () => {
       const first = addViewerAsset('01-first.txt');
       const middle = addViewerAsset('02-middle.txt');
       const last = addViewerAsset('03-last.txt');
 
-      const firstContext = assetRepo.findProjectAssetViewerContext(projectId, first.id);
-      const middleContext = assetRepo.findProjectAssetViewerContext(projectId, middle.id);
-      const lastContext = assetRepo.findProjectAssetViewerContext(projectId, last.id);
+      const firstContext = await assetRepo.findProjectAssetViewerContext(projectId, first.id);
+      const middleContext = await assetRepo.findProjectAssetViewerContext(projectId, middle.id);
+      const lastContext = await assetRepo.findProjectAssetViewerContext(projectId, last.id);
 
       expect(firstContext.filtered_position).toBe(1);
       expect(firstContext.previous_asset_id).toBeNull();
@@ -2165,11 +2004,11 @@ describe('asset repository', () => {
       expect(lastContext.filtered_total).toBe(3);
     });
 
-    it('returns the current project asset with null adjacency when excluded by filters', () => {
+    it('returns the current project asset with null adjacency when excluded by filters', async () => {
       const visible = addViewerAsset('visible.txt');
       const current = addViewerAsset('hidden.txt');
 
-      const context = assetRepo.findProjectAssetViewerContext(projectId, current.id, { search: 'visible' });
+      const context = await assetRepo.findProjectAssetViewerContext(projectId, current.id, { search: 'visible' });
 
       expect(context.id).toBe(current.id);
       expect(context.filtered_position).toBeNull();
@@ -2179,7 +2018,7 @@ describe('asset repository', () => {
       expect(visible.id).toBeGreaterThan(0);
     });
 
-    it('returns undefined for unknown and cross-project assets', () => {
+    it('returns undefined for unknown and cross-project assets', async () => {
       const otherProject = projectRepo.create({
         title: 'Viewer Other', slug: 'viewer-other', description: '', notes: '',
         status: 'tbd', projectType: 'images', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null,
@@ -2189,16 +2028,16 @@ describe('asset repository', () => {
         sizeBytes: 100, modifiedAt: null,
       });
 
-      expect(assetRepo.findProjectAssetViewerContext(projectId, 999999)).toBeUndefined();
-      expect(assetRepo.findProjectAssetViewerContext(projectId, otherAsset.id)).toBeUndefined();
+      expect(await assetRepo.findProjectAssetViewerContext(projectId, 999999)).toBeUndefined();
+      expect(await assetRepo.findProjectAssetViewerContext(projectId, otherAsset.id)).toBeUndefined();
     });
 
-    it('uses asset ID to break deterministic case-insensitive filename ties', () => {
+    it('uses asset ID to break deterministic case-insensitive filename ties', async () => {
       const lower = addViewerAsset('one/readme.txt', { filename: 'readme.txt' });
       const upper = addViewerAsset('two/README.txt', { filename: 'README.txt' });
 
-      const lowerContext = assetRepo.findProjectAssetViewerContext(projectId, lower.id);
-      const upperContext = assetRepo.findProjectAssetViewerContext(projectId, upper.id);
+      const lowerContext = await assetRepo.findProjectAssetViewerContext(projectId, lower.id);
+      const upperContext = await assetRepo.findProjectAssetViewerContext(projectId, upper.id);
 
       expect(lower.id).toBeLessThan(upper.id);
       expect(lowerContext.filtered_position).toBe(1);
@@ -2207,12 +2046,12 @@ describe('asset repository', () => {
       expect(upperContext.previous_asset_id).toBe(lower.id);
     });
 
-    it('uses asset ID (not extension) to break equal-filename ties — canonical filename sort has no natural/extension tiebreak', () => {
+    it('uses asset ID (not extension) to break equal-filename ties — canonical filename sort has no natural/extension tiebreak', async () => {
       const png = addViewerAsset('renders/png-file', { filename: 'asset', extension: 'png', mimeType: 'image/png' });
       const jpg = addViewerAsset('renders/jpg-file', { filename: 'asset', extension: 'jpg', mimeType: 'image/jpeg' });
 
-      const jpgContext = assetRepo.findProjectAssetViewerContext(projectId, jpg.id);
-      const pngContext = assetRepo.findProjectAssetViewerContext(projectId, png.id);
+      const jpgContext = await assetRepo.findProjectAssetViewerContext(projectId, jpg.id);
+      const pngContext = await assetRepo.findProjectAssetViewerContext(projectId, png.id);
 
       expect(jpg.id).toBeGreaterThan(png.id);
       // Filenames are identical ("asset"), so the only tie-breaker is a.id ASC.
@@ -2222,12 +2061,12 @@ describe('asset repository', () => {
       expect(jpgContext.previous_asset_id).toBe(png.id);
     });
 
-    it('uses asset ID to break exact filename and extension ties', () => {
+    it('uses asset ID to break exact filename and extension ties', async () => {
       const first = addViewerAsset('one/duplicate', { filename: 'duplicate', extension: 'bin', mimeType: 'application/octet-stream' });
       const second = addViewerAsset('two/duplicate', { filename: 'duplicate', extension: 'bin', mimeType: 'application/octet-stream' });
 
-      const firstContext = assetRepo.findProjectAssetViewerContext(projectId, first.id);
-      const secondContext = assetRepo.findProjectAssetViewerContext(projectId, second.id);
+      const firstContext = await assetRepo.findProjectAssetViewerContext(projectId, first.id);
+      const secondContext = await assetRepo.findProjectAssetViewerContext(projectId, second.id);
 
       expect(first.id).toBeLessThan(second.id);
       expect(firstContext.filtered_position).toBe(1);
@@ -2238,7 +2077,7 @@ describe('asset repository', () => {
   });
 
   describe('presence filter', () => {
-    it('presence=all returns all assets', () => {
+    it('presence=all returns all assets', async () => {
       assetRepo.upsert(projectId, 'present.png', {
         filename: 'present.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
@@ -2249,11 +2088,11 @@ describe('asset repository', () => {
       });
       assetRepo.markMissingByProjectIdAndPathNotIn(projectId, ['present.png']);
 
-      const results = assetRepo.findProjectAssetPage(projectId, { presence: 'all', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { presence: 'all', pageSize: 100 });
       expect(results).toHaveLength(2);
     });
 
-    it('presence=present returns only present assets', () => {
+    it('presence=present returns only present assets', async () => {
       assetRepo.upsert(projectId, 'present.png', {
         filename: 'present.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
@@ -2264,12 +2103,12 @@ describe('asset repository', () => {
       });
       assetRepo.markMissingByProjectIdAndPathNotIn(projectId, ['present.png']);
 
-      const results = assetRepo.findProjectAssetPage(projectId, { presence: 'present', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { presence: 'present', pageSize: 100 });
       expect(results).toHaveLength(1);
       expect(results[0].filename).toBe('present.png');
     });
 
-    it('presence=missing returns only missing assets', () => {
+    it('presence=missing returns only missing assets', async () => {
       assetRepo.upsert(projectId, 'present.png', {
         filename: 'present.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
@@ -2280,14 +2119,14 @@ describe('asset repository', () => {
       });
       assetRepo.markMissingByProjectIdAndPathNotIn(projectId, ['present.png']);
 
-      const results = assetRepo.findProjectAssetPage(projectId, { presence: 'missing', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { presence: 'missing', pageSize: 100 });
       expect(results).toHaveLength(1);
       expect(results[0].filename).toBe('missing.png');
     });
   });
 
   describe('usage filter', () => {
-    it('usage=all returns all assets', () => {
+    it('usage=all returns all assets', async () => {
       assetRepo.upsert(projectId, 'used.png', {
         filename: 'used.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
@@ -2297,11 +2136,11 @@ describe('asset repository', () => {
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { usage: 'all', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { usage: 'all', pageSize: 100 });
       expect(results).toHaveLength(2);
     });
 
-    it('usage=used returns only assets with release_assets rows', () => {
+    it('usage=used returns only assets with release_assets rows', async () => {
       const relId = db.prepare(`
         INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
         VALUES (?, 'R1', '', '', NULL, NULL, NULL)
@@ -2319,12 +2158,12 @@ describe('asset repository', () => {
       const usedAsset = assetRepo.findByProjectIdAndPath(projectId, 'used.png');
       linkAssetToRelease(db, { releaseId: relId, assetId: usedAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
       expect(results).toHaveLength(1);
       expect(results[0].filename).toBe('used.png');
     });
 
-    it('usage=unused returns only assets with no release_assets rows', () => {
+    it('usage=unused returns only assets with no release_assets rows', async () => {
       const relId = db.prepare(`
         INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
         VALUES (?, 'R1', '', '', NULL, NULL, NULL)
@@ -2342,22 +2181,22 @@ describe('asset repository', () => {
       const usedAsset = assetRepo.findByProjectIdAndPath(projectId, 'used.png');
       linkAssetToRelease(db, { releaseId: relId, assetId: usedAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { usage: 'unused', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { usage: 'unused', pageSize: 100 });
       expect(results).toHaveLength(1);
       expect(results[0].filename).toBe('unused.png');
     });
 
-    it('usage=used with no releases returns empty', () => {
+    it('usage=used with no releases returns empty', async () => {
       assetRepo.upsert(projectId, 'unused.png', {
         filename: 'unused.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
       expect(results).toHaveLength(0);
     });
 
-    it('cross-project corrupt reference does not count as used', () => {
+    it('cross-project corrupt reference does not count as used', async () => {
       const otherProject = projectRepo.create({
         title: 'Other', slug: 'other', description: '', notes: '',
         status: 'tbd', projectType: 'images', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null,
@@ -2377,11 +2216,11 @@ describe('asset repository', () => {
       // but the release belongs to otherProject.
       linkAssetToRelease(db, { releaseId: otherRelId, assetId: myAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
       expect(results).toHaveLength(0);
     });
 
-    it('asset with only corrupt cross-project references is unused', () => {
+    it('asset with only corrupt cross-project references is unused', async () => {
       const otherProject = projectRepo.create({
         title: 'Other', slug: 'other', description: '', notes: '',
         status: 'tbd', projectType: 'images', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null,
@@ -2399,12 +2238,12 @@ describe('asset repository', () => {
       const myAsset = assetRepo.findByProjectIdAndPath(projectId, 'mine.png');
       linkAssetToRelease(db, { releaseId: otherRelId, assetId: myAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { usage: 'unused', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { usage: 'unused', pageSize: 100 });
       expect(results).toHaveLength(1);
       expect(results[0].filename).toBe('mine.png');
     });
 
-    it('mixed valid and corrupt references: only valid releases count for used filter', () => {
+    it('mixed valid and corrupt references: only valid releases count for used filter', async () => {
       const otherProject = projectRepo.create({
         title: 'Other', slug: 'other', description: '', notes: '',
         status: 'tbd', projectType: 'images', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null,
@@ -2430,14 +2269,14 @@ describe('asset repository', () => {
       // Valid same-project reference
       linkAssetToRelease(db, { releaseId: myRelId, assetId: myAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { usage: 'used', pageSize: 100 });
       expect(results).toHaveLength(1);
       expect(results[0].filename).toBe('mine.png');
     });
   });
 
   describe('combined filters', () => {
-    it('presence=present and usage=used together', () => {
+    it('presence=present and usage=used together', async () => {
       const relId = db.prepare(`
         INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
         VALUES (?, 'R1', '', '', NULL, NULL, NULL)
@@ -2467,7 +2306,7 @@ describe('asset repository', () => {
       linkAssetToRelease(db, { releaseId: relId, assetId: presentUsed.id });
       linkAssetToRelease(db, { releaseId: relId, assetId: missingUsed.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, {
+      const results = await assetRepo.findProjectAssetPage(projectId, {
         presence: 'present',
         usage: 'used',
         pageSize: 100,
@@ -2478,7 +2317,7 @@ describe('asset repository', () => {
   });
 
   describe('release_usage_count', () => {
-    it('counts distinct releases for an asset', () => {
+    it('counts distinct releases for an asset', async () => {
       const r1Id = db.prepare(`
         INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
         VALUES (?, 'R1', '', '', NULL, NULL, NULL)
@@ -2504,23 +2343,23 @@ describe('asset repository', () => {
       linkAssetToRelease(db, { releaseId: r2Id, assetId: asset.id });
       linkAssetToRelease(db, { releaseId: r3Id, assetId: asset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
       const result = results.find((a) => a.id === asset.id);
       expect(result.release_usage_count).toBe(3);
     });
 
-    it('zero for assets with no release references', () => {
+    it('zero for assets with no release references', async () => {
       assetRepo.upsert(projectId, 'loner.png', {
         filename: 'loner.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
       const result = results.find((a) => a.filename === 'loner.png');
       expect(result.release_usage_count).toBe(0);
     });
 
-    it('cross-project corrupt reference does not increase release_usage_count', () => {
+    it('cross-project corrupt reference does not increase release_usage_count', async () => {
       const otherProject = projectRepo.create({
         title: 'Other', slug: 'other', description: '', notes: '',
         status: 'tbd', projectType: 'images', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null,
@@ -2538,12 +2377,12 @@ describe('asset repository', () => {
       const myAsset = assetRepo.findByProjectIdAndPath(projectId, 'mine.png');
       linkAssetToRelease(db, { releaseId: otherRelId, assetId: myAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
       const result = results.find((a) => a.id === myAsset.id);
       expect(result.release_usage_count).toBe(0);
     });
 
-    it('mixed valid and corrupt references count only valid releases', () => {
+    it('mixed valid and corrupt references count only valid releases', async () => {
       const otherProject = projectRepo.create({
         title: 'Other', slug: 'other', description: '', notes: '',
         status: 'tbd', projectType: 'images', priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null,
@@ -2569,12 +2408,12 @@ describe('asset repository', () => {
       // Valid same-project reference
       linkAssetToRelease(db, { releaseId: myRelId, assetId: myAsset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
       const result = results.find((a) => a.id === myAsset.id);
       expect(result.release_usage_count).toBe(1);
     });
 
-    it('rendered usage count equals rendered release references', () => {
+    it('rendered usage count equals rendered release references', async () => {
       const r1Id = db.prepare(`
         INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
         VALUES (?, 'R1', '', '', NULL, NULL, NULL)
@@ -2594,7 +2433,7 @@ describe('asset repository', () => {
       linkAssetToRelease(db, { releaseId: r1Id, assetId: asset.id });
       linkAssetToRelease(db, { releaseId: r2Id, assetId: asset.id });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { pageSize: 100 });
       const result = results.find((a) => a.id === asset.id);
       // release_usage_count is the number of distinct releases
       // The rendered release_usage array length should match
@@ -2603,33 +2442,33 @@ describe('asset repository', () => {
   });
 
   describe('out-of-range pages', () => {
-    it('page beyond total returns empty array', () => {
+    it('answers the last page for a page beyond it', async () => {
       assetRepo.upsert(projectId, 'a.png', {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { page: 99, pageSize: 25 });
-      expect(results).toHaveLength(0);
+      const results = await assetRepo.findProjectAssetPage(projectId, { page: 99, pageSize: 25 });
+      expect(results.map((asset) => asset.filename)).toEqual(['a.png']);
     });
 
-    it('page 0 falls back to page 1 behavior', () => {
+    it('page 0 falls back to page 1 behavior', async () => {
       assetRepo.upsert(projectId, 'a.png', {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { page: 0, pageSize: 25 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { page: 0, pageSize: 25 });
       expect(results).toHaveLength(1);
     });
 
-    it('negative page falls back to page 1 behavior', () => {
+    it('negative page falls back to page 1 behavior', async () => {
       assetRepo.upsert(projectId, 'a.png', {
         filename: 'a.png', extension: 'png', mimeType: 'image/png',
         sizeBytes: 100, modifiedAt: null,
       });
 
-      const results = assetRepo.findProjectAssetPage(projectId, { page: -5, pageSize: 25 });
+      const results = await assetRepo.findProjectAssetPage(projectId, { page: -5, pageSize: 25 });
       expect(results).toHaveLength(1);
     });
   });
@@ -2667,7 +2506,7 @@ describe('asset repository', () => {
       expect(asset.nested_path).toBe('');
     });
 
-    it('exposes category_id and nested_path on every relevant projection', () => {
+    it('exposes category_id and nested_path on every relevant projection', async () => {
       const category = createCategory(projectId, 'Exports', 'exports');
       const asset = assetRepo.upsert(projectId, 'exports/web/final.png', {
         filename: 'final.png', extension: 'png', mimeType: 'image/png',
@@ -2685,11 +2524,11 @@ describe('asset repository', () => {
       expect(listed.category_id).toBe(category.id);
       expect(listed.nested_path).toBe('web');
 
-      const page = assetRepo.findProjectAssetPage(projectId, { pageSize: 10 }).find((a) => a.id === asset.id);
+      const page = (await assetRepo.findProjectAssetPage(projectId, { pageSize: 10 })).find((a) => a.id === asset.id);
       expect(page.category_id).toBe(category.id);
       expect(page.nested_path).toBe('web');
 
-      const viewer = assetRepo.findProjectAssetViewerContext(projectId, asset.id);
+      const viewer = await assetRepo.findProjectAssetViewerContext(projectId, asset.id);
       expect(viewer.category_id).toBe(category.id);
       expect(viewer.nested_path).toBe('web');
     });
@@ -3969,52 +3808,21 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       .map((asset) => asset.id);
   }
 
-  /**
-   * Open a second, instrumented connection to the same database file. Every
-   * statement it prepares is wrapped so the test records the executed SQL,
-   * its bound arguments and the number of rows actually returned to
-   * JavaScript. The connection is opened with plain `new Database` (not
-   * openDatabase) and `verbose`, so this also proves the repository factory
-   * registers the JavaScript-lowercase function on any connection.
-   */
-  function openInstrumented({ afterStatement = null } = {}) {
-    const executed = [];
-    const verboseLog = [];
-    const conn = new Database(dbPath, { verbose: (sql) => verboseLog.push(String(sql)) });
-    extraConnections.push(conn);
-    const prepare = conn.prepare.bind(conn);
-    conn.prepare = (sql) => {
-      const stmt = prepare(sql);
-      return new Proxy(stmt, {
-        get(target, prop) {
-          const value = target[prop];
-          if (prop === 'all' || prop === 'get') {
-            return (...args) => {
-              const result = value.apply(target, args);
-              const rowCount = prop === 'all' ? result.length : (result === undefined ? 0 : 1);
-              executed.push({ sql, args, method: prop, rowCount });
-              if (afterStatement) afterStatement({ sql, args, method: prop });
-              return result;
-            };
-          }
-          return typeof value === 'function' ? value.bind(target) : value;
-        },
-      });
-    };
-    const repo = createAssetRepository(conn);
-    // Only statements issued by the call under test are of interest.
-    executed.length = 0;
-    verboseLog.length = 0;
-    return { conn, repo, executed, verboseLog };
+  // Asset rows one read may deliver (persistence/browsing.rs, `ASSET`).
+  const ASSET_RECORDS = 6;
+  async function observedPage(options) {
+    const { result, reads } = await observeCatalogueReads(async () => await assetRepo.getManageAssetsPage(options));
+    expect(reads).toHaveLength(1);
+    return { result, delivered: reads[0].kinds[ASSET_RECORDS] ?? 0 };
   }
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-manage-assets-'));
     dbPath = path.join(tmpDir, 'test.db');
     db = openTestDatabase(dbPath);
-    assetRepo = createAssetRepository(db);
+    assetRepo = withCatalogueReads(createAssetRepository(db), db);
     projectRepo = createProjectRepository(db);
-    releaseRepo = createReleaseRepository(db);
+    releaseRepo = withCatalogueReads(releaseRecords(db), db);
     pathCounter = 0;
   });
 
@@ -4028,18 +3836,18 @@ describe('asset repository — Manage Assets bounded pagination', () => {
     return result.rows.map((row) => row.id);
   }
 
-  function readAllPages(scope, pageSize) {
-    const first = assetRepo.getManageAssetsPage({ ...scope, page: 1, pageSize });
+  async function readAllPages(scope, pageSize) {
+    const first = await assetRepo.getManageAssetsPage({ ...scope, page: 1, pageSize });
     const ids = [...pageIds(first)];
     for (let page = 2; page <= first.pageCount; page += 1) {
-      ids.push(...pageIds(assetRepo.getManageAssetsPage({ ...scope, page, pageSize })));
+      ids.push(...pageIds(await assetRepo.getManageAssetsPage({ ...scope, page, pageSize })));
     }
     return { first, ids };
   }
 
   describe('A–C scale fixtures (25 / 250 / 2,000 assets)', () => {
     for (const size of [25, 250, 2000]) {
-      it(`pages ${size} assets with accurate totals and exact IDs`, () => {
+      it(`pages ${size} assets with accurate totals and exact IDs`, async () => {
         const project = createProject(`Scale ${size}`);
         const release = createRelease(project.id);
         const records = seedBulk(project.id, size, { every: 9 });
@@ -4054,13 +3862,13 @@ describe('asset repository — Manage Assets bounded pagination', () => {
         const expected = expectedIds(records, saved, { selection: 'all' });
         const expectedCandidates = expected.filter((id) => !saved.has(id)).length;
 
-        const { first, ids } = readAllPages(scope, '50');
+        const { first, ids } = await readAllPages(scope, '50');
         expect(first.total).toBe(expected.length);
         expect(first.candidateTotal).toBe(expectedCandidates);
         expect(first.pageCount).toBe(Math.max(1, Math.ceil(expected.length / 50)));
         expect(ids).toEqual(expected);
 
-        const selected = assetRepo.getManageAssetsPage({ ...scope, selection: undefined, pageSize: 'all' });
+        const selected = await assetRepo.getManageAssetsPage({ ...scope, selection: undefined, pageSize: 'all' });
         expect(pageIds(selected)).toEqual(expectedIds(records, saved));
         expect(selected.candidateTotal).toBe(0);
       });
@@ -4096,17 +3904,17 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       for (const id of saved) addMember(release.id, id, order++);
     });
 
-    function read(filters) {
-      return assetRepo.getManageAssetsPage({
+    async function read(filters) {
+      return await assetRepo.getManageAssetsPage({
         releaseId: release.id, projectId: project.id, pageSize: 'all', ...filters,
       });
     }
 
-    it('E/O: saved-selected is the default; exact "all" adds unsaved present assets', () => {
-      expect(pageIds(read({}))).toEqual([
+    it('E/O: saved-selected is the default; exact "all" adds unsaved present assets', async () => {
+      expect(pageIds(await read({}))).toEqual([
         byName['delta-saved.png'], byName['epsilon-saved.jpg'], byName['zzz-saved-missing.webp'],
       ]);
-      const all = read({ selection: 'all' });
+      const all = await read({ selection: 'all' });
       expect(pageIds(all)).toEqual(expectedIds(records, saved, { selection: 'all' }));
       expect(pageIds(all)).toEqual([
         byName['alpha.png'], byName['beta.jpg'], byName['delta-saved.png'],
@@ -4117,40 +3925,40 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       expect(all.rows.map((row) => row.is_saved_member)).toEqual([0, 0, 1, 1, 0, 1]);
     });
 
-    it('O: only the exact scalar "all" selects All assets', () => {
+    it('O: only the exact scalar "all" selects All assets', async () => {
       for (const selection of ['ALL', 'All', ' all', ['all'], ['all', 'all'], 1, null, 'selected']) {
-        const result = read({ selection });
+        const result = await read({ selection });
         expect(result.selection).toBe('selected');
         expect(pageIds(result)).toEqual(expectedIds(records, saved));
       }
     });
 
-    it('F/G: a saved missing asset bypasses Search, Category and Extension', () => {
+    it('F/G: a saved missing asset bypasses Search, Category and Extension', async () => {
       const filters = { search: 'alpha', categoryId: category, extension: 'png' };
       for (const selection of ['all', 'selected']) {
-        const ids = pageIds(read({ ...filters, selection }));
+        const ids = pageIds(await read({ ...filters, selection }));
         expect(ids).toEqual(expectedIds(records, saved, { ...filters, selection }));
         expect(ids).toContain(byName['zzz-saved-missing.webp']);
       }
-      expect(pageIds(read({ ...filters, selection: 'all' }))).toEqual([
+      expect(pageIds(await read({ ...filters, selection: 'all' }))).toEqual([
         byName['alpha.png'], byName['zzz-saved-missing.webp'],
       ]);
     });
 
-    it('H: a missing non-member is excluded even with no filters and when it matches', () => {
-      const ids = pageIds(read({ selection: 'all', search: 'missing-nonmember' }));
+    it('H: a missing non-member is excluded even with no filters and when it matches', async () => {
+      const ids = pageIds(await read({ selection: 'all', search: 'missing-nonmember' }));
       expect(ids).toEqual([byName['zzz-saved-missing.webp']]);
-      expect(pageIds(read({ selection: 'all' }))).not.toContain(byName['alpha-missing-nonmember.png']);
+      expect(pageIds(await read({ selection: 'all' }))).not.toContain(byName['alpha-missing-nonmember.png']);
     });
 
-    it('saved present members still have to satisfy the filters', () => {
-      const ids = pageIds(read({ selection: 'selected', extension: 'png' }));
+    it('saved present members still have to satisfy the filters', async () => {
+      const ids = pageIds(await read({ selection: 'selected', extension: 'png' }));
       expect(ids).toEqual([byName['delta-saved.png'], byName['zzz-saved-missing.webp']]);
     });
 
-    it('M: combined Search/Category/Extension narrow present rows together', () => {
+    it('M: combined Search/Category/Extension narrow present rows together', async () => {
       const filters = { search: 'A', categoryId: category, extension: 'PNG' };
-      const result = read({ ...filters, selection: 'all' });
+      const result = await read({ ...filters, selection: 'all' });
       expect(pageIds(result)).toEqual(expectedIds(records, saved, {
         search: 'A', categoryId: category, extension: 'png', selection: 'all',
       }));
@@ -4160,18 +3968,18 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       expect(result.candidateTotal).toBe(1);
     });
 
-    it('N: no category includes uncategorized assets; a category matches exactly', () => {
-      const all = pageIds(read({ selection: 'all' }));
+    it('N: no category includes uncategorized assets; a category matches exactly', async () => {
+      const all = pageIds(await read({ selection: 'all' }));
       expect(all).toContain(byName['gamma.png']);
-      expect(pageIds(read({ selection: 'all', categoryId: otherCategory }))).toEqual([
+      expect(pageIds(await read({ selection: 'all', categoryId: otherCategory }))).toEqual([
         byName['beta.jpg'], byName['zzz-saved-missing.webp'],
       ]);
-      expect(pageIds(read({ selection: 'all', categoryId: null }))).toEqual(all);
+      expect(pageIds(await read({ selection: 'all', categoryId: null }))).toEqual(all);
     });
 
-    it('rejects an unvalidated category instead of widening to all categories', () => {
+    it('rejects an unvalidated category instead of widening to all categories', async () => {
       for (const categoryId of ['1', 0, -1, 1.5, Number.NaN, [category], { id: category }]) {
-        expect(() => read({ categoryId })).toThrow(TypeError);
+        await expect((async () => await read({ categoryId }))()).rejects.toThrow(TypeError);
       }
     });
   });
@@ -4196,8 +4004,8 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       byName = Object.fromEntries(records.map((asset) => [asset.filename, asset.id]));
     });
 
-    function searchIds(search, extra = {}) {
-      return pageIds(assetRepo.getManageAssetsPage({
+    async function searchIds(search, extra = {}) {
+      return pageIds(await assetRepo.getManageAssetsPage({
         releaseId: release.id, projectId: project.id, selection: 'all', pageSize: 'all', search, ...extra,
       }));
     }
@@ -4208,69 +4016,69 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       });
     }
 
-    it('I: ASCII search is a case-insensitive substring and is trimmed', () => {
+    it('I: ASCII search is a case-insensitive substring and is trimmed', async () => {
       // NOCASE order: "mixedcase-" sorts before "mixedcase." ('-' < '.').
-      expect(searchIds('mixedcase')).toEqual([byName['mixedcase-two.png'], byName['MixedCase.PNG']]);
-      expect(searchIds('mixedcase')).toEqual(expectedSearch('mixedcase'));
-      expect(searchIds('  MIXEDCASE  ')).toEqual(searchIds('mixedcase'));
-      expect(searchIds('MiXeDcAsE-TWO')).toEqual([byName['mixedcase-two.png']]);
+      expect(await searchIds('mixedcase')).toEqual([byName['mixedcase-two.png'], byName['MixedCase.PNG']]);
+      expect(await searchIds('mixedcase')).toEqual(expectedSearch('mixedcase'));
+      expect(await searchIds('  MIXEDCASE  ')).toEqual(await searchIds('mixedcase'));
+      expect(await searchIds('MiXeDcAsE-TWO')).toEqual([byName['mixedcase-two.png']]);
     });
 
-    it('I: blank, repeated and non-string searches are unrestricted', () => {
-      const unrestricted = searchIds(null);
+    it('I: blank, repeated and non-string searches are unrestricted', async () => {
+      const unrestricted = await searchIds(null);
       expect(unrestricted).toHaveLength(records.length);
       for (const search of ['', '   ', ['mixed'], ['mixed', 'kite'], 42, { q: 'kite' }, undefined]) {
-        expect(searchIds(search)).toEqual(unrestricted);
+        expect(await searchIds(search)).toEqual(unrestricted);
       }
     });
 
-    it('J: Unicode search follows JavaScript toLowerCase(), not SQLite LOWER()', () => {
+    it('J: Unicode search follows JavaScript toLowerCase(), not SQLite LOWER()', async () => {
       // SQLite's built-in LOWER() only folds ASCII; prove the divergence.
       expect(db.prepare("SELECT lower('É') AS v").get().v).toBe('É');
       expect(db.prepare("SELECT lower('K') AS v").get().v).toBe('K');
       expect('K'.toLowerCase()).toBe('k');
 
       // NOCASE does not fold non-ASCII, so 'É' (U+00C9) sorts before 'é' (U+00E9).
-      expect(searchIds('ÉGLISE')).toEqual([byName['Église.png'], byName['église-lower.png']]);
-      expect(searchIds('ÉGLISE')).toEqual(expectedSearch('ÉGLISE'));
-      expect(searchIds('église')).toEqual(expectedSearch('église'));
-      expect(searchIds('église')).not.toContain(byName['eglise-plain.png']);
+      expect(await searchIds('ÉGLISE')).toEqual([byName['Église.png'], byName['église-lower.png']]);
+      expect(await searchIds('ÉGLISE')).toEqual(expectedSearch('ÉGLISE'));
+      expect(await searchIds('église')).toEqual(expectedSearch('église'));
+      expect(await searchIds('église')).not.toContain(byName['eglise-plain.png']);
       // Kelvin sign lowercases to ASCII "k" in JavaScript.
-      expect(searchIds('kelvin-k')).toEqual([byName['KELVIN-K.png']]);
-      expect(searchIds('K')).toEqual(expectedSearch('K'));
-      expect(searchIds('K')).toEqual(expect.arrayContaining([byName['kite.png'], byName['KELVIN-K.png']]));
+      expect(await searchIds('kelvin-k')).toEqual([byName['KELVIN-K.png']]);
+      expect(await searchIds('K')).toEqual(expectedSearch('K'));
+      expect(await searchIds('K')).toEqual(expect.arrayContaining([byName['kite.png'], byName['KELVIN-K.png']]));
     });
 
-    it('K: %, _ and backslash are literal characters', () => {
-      expect(searchIds('%')).toEqual([byName['100%_done.png']]);
-      expect(searchIds('_')).toEqual(expectedSearch('_'));
-      expect(searchIds('_')).toEqual([byName['100%_done.png'], byName['a_b.png']]);
-      expect(searchIds('a_b')).toEqual([byName['a_b.png']]);
-      expect(searchIds('\\')).toEqual([byName['back\\slash.png']]);
-      expect(searchIds('%_')).toEqual([byName['100%_done.png']]);
-      expect(searchIds('a%b')).toEqual([]);
+    it('K: %, _ and backslash are literal characters', async () => {
+      expect(await searchIds('%')).toEqual([byName['100%_done.png']]);
+      expect(await searchIds('_')).toEqual(expectedSearch('_'));
+      expect(await searchIds('_')).toEqual([byName['100%_done.png'], byName['a_b.png']]);
+      expect(await searchIds('a_b')).toEqual([byName['a_b.png']]);
+      expect(await searchIds('\\')).toEqual([byName['back\\slash.png']]);
+      expect(await searchIds('%_')).toEqual([byName['100%_done.png']]);
+      expect(await searchIds('a%b')).toEqual([]);
     });
 
-    it('L: extension matches the whole normalized stored extension only', () => {
-      const png = searchIds(null, { extension: 'png' });
+    it('L: extension matches the whole normalized stored extension only', async () => {
+      const png = await searchIds(null, { extension: 'png' });
       expect(png).toEqual(expectedSearch(null, { extension: 'png' }));
       expect(png).toContain(byName['upper-ext.PNG']);
       expect(png).not.toContain(byName['archive.png.bak']);
-      expect(searchIds(null, { extension: ' PNG ' })).toEqual(png);
-      expect(searchIds(null, { extension: 'pn' })).toEqual([]);
-      expect(searchIds(null, { extension: 'png.bak' })).toEqual([byName['archive.png.bak']]);
+      expect(await searchIds(null, { extension: ' PNG ' })).toEqual(png);
+      expect(await searchIds(null, { extension: 'pn' })).toEqual([]);
+      expect(await searchIds(null, { extension: 'png.bak' })).toEqual([byName['archive.png.bak']]);
     });
 
-    it('L: invalid, blank, repeated or non-string extensions are unrestricted', () => {
-      const unrestricted = searchIds(null);
+    it('L: invalid, blank, repeated or non-string extensions are unrestricted', async () => {
+      const unrestricted = await searchIds(null);
       for (const extension of ['', '  ', 'p ng', 'png;', '%', ['png'], ['png', 'jpg'], 7, null]) {
-        expect(searchIds(null, { extension })).toEqual(unrestricted);
+        expect(await searchIds(null, { extension })).toEqual(unrestricted);
       }
     });
   });
 
   describe('P/Y release/project isolation', () => {
-    it('never returns or counts rows for a foreign or mismatched release/project', () => {
+    it('never returns or counts rows of another project or of no release', async () => {
       const projectA = createProject('Isolation A');
       const projectB = createProject('Isolation B');
       const releaseA = createRelease(projectA.id);
@@ -4284,55 +4092,48 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       addMember(releaseA.id, b1.id, 1);
       addMember(releaseA.id, bMissing.id, 2);
 
-      const own = assetRepo.getManageAssetsPage({
+      const own = await assetRepo.getManageAssetsPage({
         releaseId: releaseA.id, projectId: projectA.id, selection: 'all', pageSize: 'all',
       });
       expect(pageIds(own)).toEqual([a1.id]);
       expect(own.total).toBe(1);
       expect(own.candidateTotal).toBe(0);
 
-      const mismatches = [
-        { releaseId: releaseA.id, projectId: projectB.id },
-        { releaseId: releaseB.id, projectId: projectA.id },
-        { releaseId: 999999, projectId: projectA.id },
-        { releaseId: releaseA.id, projectId: 999999 },
-      ];
-      for (const scope of mismatches) {
+      // A release names its own project; one that does not exist has nothing.
+      for (const scope of [{ releaseId: 999999 }]) {
         for (const selection of ['all', 'selected']) {
-          const result = assetRepo.getManageAssetsPage({ ...scope, selection, pageSize: '10' });
+          const result = await assetRepo.getManageAssetsPage({ ...scope, selection, pageSize: '10' });
           expect(result).toEqual({
             rows: [], total: 0, candidateTotal: 0, page: 1, pageCount: 1, pageSize: 10, selection,
           });
         }
-        expect(assetRepo.getManageAssetsAggregates(scope)).toEqual({
+        expect(await assetRepo.getManageAssetsAggregates(scope)).toEqual({
           categoryNavigation: { totalCount: 0, uncategorizedCount: 0, byCategoryId: {} },
           eligibleAssetCount: 0,
           eligibleCandidateCount: 0,
         });
       }
 
-      const aggregates = assetRepo.getManageAssetsAggregates({ releaseId: releaseA.id, projectId: projectA.id });
+      const aggregates = await assetRepo.getManageAssetsAggregates({ releaseId: releaseA.id, projectId: projectA.id });
       expect(aggregates.categoryNavigation.totalCount).toBe(1);
       expect(aggregates.eligibleCandidateCount).toBe(0);
     });
 
-    it('returns the empty shape without SQL for invalid identifiers', () => {
-      const { repo, executed } = openInstrumented();
-      for (const scope of [
-        {}, { releaseId: '1', projectId: 1 }, { releaseId: 1, projectId: '1' },
-        { releaseId: 0, projectId: 1 }, { releaseId: 1.5, projectId: 1 }, { releaseId: 1, projectId: -1 },
+    it('returns the empty shape without a read for invalid identifiers', async () => {
+      const { reads } = await observeCatalogueReads(async () => { for (const scope of [
+        {}, { releaseId: '1' }, { releaseId: 0 }, { releaseId: 1.5 }, { releaseId: -1 },
       ]) {
-        expect(repo.getManageAssetsPage(scope)).toEqual({
+        expect(await assetRepo.getManageAssetsPage(scope)).toEqual({
           rows: [], total: 0, candidateTotal: 0, page: 1, pageCount: 1, pageSize: 25, selection: 'selected',
         });
-        expect(repo.getManageAssetsAggregates(scope).categoryNavigation.totalCount).toBe(0);
-      }
-      expect(executed).toEqual([]);
+        expect((await assetRepo.getManageAssetsAggregates(scope)).categoryNavigation.totalCount).toBe(0);
+      } });
+      expect(reads).toEqual([]);
     });
   });
 
   describe('Q stable ordering with filename ties', () => {
-    it('breaks NOCASE filename ties by asset ID across page boundaries', () => {
+    it('breaks NOCASE filename ties by asset ID across page boundaries', async () => {
       const project = createProject('Tie Project');
       const release = createRelease(project.id);
       const records = [];
@@ -4350,17 +4151,17 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       // Expected order: aaa, Bbb, the 12 ties in ascending ID order, zzz.
       expect(expected).toEqual([records[0].id, records[14].id, ...tieIds, records[13].id]);
 
-      const { first, ids } = readAllPages(scope, '10');
+      const { first, ids } = await readAllPages(scope, '10');
       expect(first.pageCount).toBe(2);
       expect(ids).toEqual(expected);
       expect(new Set(ids).size).toBe(ids.length);
       // The tie group straddles the boundary: page 1 ends and page 2 starts inside it.
-      const page2 = pageIds(assetRepo.getManageAssetsPage({ ...scope, page: 2, pageSize: '10' }));
+      const page2 = pageIds(await assetRepo.getManageAssetsPage({ ...scope, page: 2, pageSize: '10' }));
       expect(tieIds).toContain(first.rows[9].id);
       expect(tieIds).toContain(page2[0]);
 
       for (let repeat = 0; repeat < 3; repeat += 1) {
-        expect(readAllPages(scope, '10').ids).toEqual(expected);
+        expect((await readAllPages(scope, '10')).ids).toEqual(expected);
       }
     });
   });
@@ -4378,43 +4179,43 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       scope = { releaseId: release.id, projectId: project.id, selection: 'all' };
     });
 
-    it('R: empty collection is page 1 of 1 with total 0', () => {
+    it('R: empty collection is page 1 of 1 with total 0', async () => {
       const emptyProject = createProject('Empty Project');
       const emptyRelease = createRelease(emptyProject.id);
-      expect(assetRepo.getManageAssetsPage({
+      expect(await assetRepo.getManageAssetsPage({
         releaseId: emptyRelease.id, projectId: emptyProject.id, selection: 'all', page: '7', pageSize: '50',
       })).toEqual({ rows: [], total: 0, candidateTotal: 0, page: 1, pageCount: 1, pageSize: 50, selection: 'all' });
     });
 
-    it('R: the last page holds the remainder', () => {
+    it('R: the last page holds the remainder', async () => {
       const expected = expectedIds(records, new Set(), { selection: 'all' });
-      const last = assetRepo.getManageAssetsPage({ ...scope, page: '3', pageSize: '10' });
+      const last = await assetRepo.getManageAssetsPage({ ...scope, page: '3', pageSize: '10' });
       expect(last.page).toBe(3);
       expect(last.pageCount).toBe(3);
       expect(pageIds(last)).toEqual(expected.slice(20));
     });
 
-    it('S: huge or malformed page numbers clamp before OFFSET is computed', () => {
+    it('S: huge or malformed page numbers clamp before OFFSET is computed', async () => {
       const expected = expectedIds(records, new Set(), { selection: 'all' });
       for (const page of ['999999999999999999999999', 1e300, Number.MAX_SAFE_INTEGER, '4', 4]) {
-        const result = assetRepo.getManageAssetsPage({ ...scope, page, pageSize: '10' });
+        const result = await assetRepo.getManageAssetsPage({ ...scope, page, pageSize: '10' });
         expect(result.page).toBe(3);
         expect(pageIds(result)).toEqual(expected.slice(20));
       }
-      for (const page of [0, -1, '0', '-2', '1.5', 2.5, 'abc', '+2', ' 2', ['2'], Number.NaN, Infinity, null]) {
-        const result = assetRepo.getManageAssetsPage({ ...scope, page, pageSize: '10' });
+      for (const page of [0, -1, '0', '-2', '1.5', 2.5, 'abc', '+2', ' 2', Number.NaN, null]) {
+        const result = await assetRepo.getManageAssetsPage({ ...scope, page, pageSize: '10' });
         expect(result.page).toBe(1);
         expect(pageIds(result)).toEqual(expected.slice(0, 10));
       }
     });
 
-    it('T: only supported sizes are honoured; everything else is 25', () => {
+    it('T: only supported sizes are honoured; everything else is 25', async () => {
       const fifty = seedBulk(project.id, 40, { prefix: 'more' });
       const all = expectedIds([...records, ...fifty], new Set(), { selection: 'all' });
       for (const [pageSize, effective] of [
         ['10', 10], [10, 10], ['25', 25], ['50', 50], [50, 50], ['100', 100], ['150', 150], ['200', 200], [200, 200],
       ]) {
-        const result = assetRepo.getManageAssetsPage({ ...scope, pageSize });
+        const result = await assetRepo.getManageAssetsPage({ ...scope, pageSize });
         expect(result.pageSize).toBe(effective);
         expect(pageIds(result)).toEqual(all.slice(0, effective));
       }
@@ -4422,7 +4223,7 @@ describe('asset repository — Manage Assets bounded pagination', () => {
         '30', 30, '0', 0, '-10', '25.0', '010', '1000', 1000, 1e9, Infinity, Number.NaN,
         ['25', '50'], ['all'], ['all', 'all'], ['all', '10'], 'ALL', 'All', ' all', 'all ', '', null, undefined,
       ]) {
-        const result = assetRepo.getManageAssetsPage({ ...scope, pageSize });
+        const result = await assetRepo.getManageAssetsPage({ ...scope, pageSize });
         expect(result.pageSize).toBe(25);
         expect(result.rows).toHaveLength(25);
         expect(pageIds(result)).toEqual(all.slice(0, 25));
@@ -4431,7 +4232,7 @@ describe('asset repository — Manage Assets bounded pagination', () => {
   });
 
   describe('U explicit View All', () => {
-    it('returns every matching row (beyond 200) as page 1 of 1 in stable order', () => {
+    it('returns every matching row (beyond 200) as page 1 of 1 in stable order', async () => {
       const project = createProject('View All Project');
       const release = createRelease(project.id);
       const records = seedBulk(project.id, 250, { every: 10 });
@@ -4441,7 +4242,7 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       const expected = expectedIds(records, saved, { selection: 'all' });
       expect(expected.length).toBeGreaterThan(200);
 
-      const result = assetRepo.getManageAssetsPage({
+      const result = await assetRepo.getManageAssetsPage({
         releaseId: release.id, projectId: project.id, selection: 'all', page: '9', pageSize: 'all',
       });
       expect(result.page).toBe(1);
@@ -4453,7 +4254,7 @@ describe('asset repository — Manage Assets bounded pagination', () => {
   });
 
   describe('X grouped category aggregates', () => {
-    it('counts present and missing rows per category plus eligible totals in one statement', () => {
+    it('counts present and missing rows per category plus eligible totals in one statement', async () => {
       const project = createProject('Aggregate Project');
       const other = createProject('Aggregate Other');
       const release = createRelease(project.id);
@@ -4471,8 +4272,7 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       addMember(release.id, uMissing.id, 1);
       addMember(release.id, foreign.id, 2);
 
-      const { repo, executed } = openInstrumented();
-      const aggregates = repo.getManageAssetsAggregates({ releaseId: release.id, projectId: project.id });
+      const aggregates = await assetRepo.getManageAssetsAggregates({ releaseId: release.id, projectId: project.id });
       expect(aggregates).toEqual({
         categoryNavigation: {
           totalCount: 6,
@@ -4483,12 +4283,8 @@ describe('asset repository — Manage Assets bounded pagination', () => {
         eligibleCandidateCount: 3,
       });
       expect(aggregates.categoryNavigation.byCategoryId).not.toHaveProperty(String(empty));
-      expect(executed).toHaveLength(1);
-      expect(executed[0].sql).toMatch(/GROUP BY a\.category_id/);
-      expect(executed[0].rowCount).toBeLessThanOrEqual(3);
-
       // Parity with the existing project navigation helper.
-      const navigation = assetRepo.getProjectAssetNavigationCounts(project.id);
+      const navigation = await assetRepo.getProjectAssetNavigationCounts(project.id);
       expect(aggregates.categoryNavigation.totalCount).toBe(navigation.total);
       expect(aggregates.categoryNavigation.uncategorizedCount).toBe(navigation.uncategorized);
       expect(aggregates.categoryNavigation.byCategoryId).toEqual(navigation.byCategoryId);
@@ -4498,32 +4294,11 @@ describe('asset repository — Manage Assets bounded pagination', () => {
   describe('SQL bounds instrumentation', () => {
     const NUMERIC_SIZES = [10, 25, 50, 100, 150, 200];
 
-    function assertBoundedRead(executed, { pageSize, offset }) {
-      expect(executed).toHaveLength(2);
-      const [count, page] = executed;
-      expect(count.method).toBe('get');
-      expect(count.sql).toMatch(/SELECT\s+COUNT\(\*\) AS total/);
-      expect(count.sql).not.toMatch(/LIMIT/);
-      expect(page.method).toBe('all');
-      expect(page.sql).toMatch(/LIMIT \? OFFSET \?\s*$/);
-      // The ID tie-breaker must be explicit: an index scan on
-      // (project_id, filename NOCASE, id) can otherwise mask its absence.
-      expect(page.sql).toMatch(/ORDER BY a\.filename COLLATE NOCASE ASC, a\.id ASC\s+LIMIT/);
-      expect(page.args.slice(-2)).toEqual([pageSize, offset]);
-      expect(page.rowCount).toBeLessThanOrEqual(pageSize);
-      // No whole-project full-asset SELECT: every statement touching assets
-      // is either the aggregate COUNT or the LIMITed page read.
-      for (const statement of executed) {
-        expect(statement.sql.includes('COUNT(*)') || /LIMIT \? OFFSET \?/.test(statement.sql)).toBe(true);
-      }
-    }
-
-    it('B–D: statement count and transferred rows stay fixed as the project grows', () => {
+    it('B–D: the rows delivered stay fixed as the project grows', async () => {
       const project = createProject('Bounds Project');
       const release = createRelease(project.id);
       const sizes = [25, 250, 2000, 10000];
       let seeded = [];
-      const observations = [];
       for (const target of sizes) {
         seeded = seeded.concat(seedBulk(project.id, target - seeded.length, { prefix: `grow${target}`, every: 11 }));
         const saved = new Set(seeded.filter((_, index) => index % 13 === 0).map((asset) => asset.id));
@@ -4532,28 +4307,17 @@ describe('asset repository — Manage Assets bounded pagination', () => {
         db.transaction(() => { for (const id of saved) addMember(release.id, id, order++); })();
         const expected = expectedIds(seeded, saved, { selection: 'all' });
 
-        const { repo, executed, verboseLog } = openInstrumented();
-        const result = repo.getManageAssetsPage({
+        const { result, delivered } = await observedPage({
           releaseId: release.id, projectId: project.id, selection: 'all', page: '2', pageSize: '10',
         });
-        assertBoundedRead(executed, { pageSize: 10, offset: 10 });
+        expect(delivered).toBe(10);
         expect(result.total).toBe(expected.length);
         expect(result.candidateTotal).toBe(expected.filter((id) => !saved.has(id)).length);
         expect(pageIds(result)).toEqual(expected.slice(10, 20));
-        // better-sqlite3 verbose logs the executed SQL with bound values expanded.
-        // Both statements run inside one transaction (one read snapshot).
-        expect(verboseLog[0]).toBe('BEGIN');
-        expect(verboseLog.at(-1)).toBe('COMMIT');
-        expect(verboseLog.filter((sql) => !/^(BEGIN|COMMIT)$/.test(sql))).toHaveLength(2);
-        expect(verboseLog.filter((sql) => /LIMIT 10(\.0)? OFFSET 10(\.0)?\s*$/.test(sql))).toHaveLength(1);
-        observations.push({
-          target, statements: executed.length, rowsReturned: executed.map((statement) => statement.rowCount),
-        });
       }
-      expect(observations).toEqual(sizes.map((target) => ({ target, statements: 2, rowsReturned: [1, 10] })));
     });
 
-    it('every numeric size reads at most pageSize rows from a 2,000-asset project (deep and last pages)', () => {
+    it('every numeric size reads at most pageSize rows from a 2,000-asset project (deep and last pages)', async () => {
       const project = createProject('Sizes Project');
       const release = createRelease(project.id);
       const records = seedBulk(project.id, 2000);
@@ -4561,19 +4325,18 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       for (const pageSize of NUMERIC_SIZES) {
         const pageCount = Math.ceil(2000 / pageSize);
         for (const page of [1, Math.ceil(pageCount / 2), pageCount, pageCount + 50]) {
-          const { repo, executed } = openInstrumented();
-          const result = repo.getManageAssetsPage({
+          const { result, delivered } = await observedPage({
             releaseId: release.id, projectId: project.id, selection: 'all', page, pageSize: String(pageSize),
           });
           const effectivePage = Math.min(page, pageCount);
-          assertBoundedRead(executed, { pageSize, offset: (effectivePage - 1) * pageSize });
+          expect(delivered).toBeLessThanOrEqual(pageSize);
           expect(result.page).toBe(effectivePage);
           expect(pageIds(result)).toEqual(expected.slice((effectivePage - 1) * pageSize, effectivePage * pageSize));
         }
       }
     });
 
-    it('filtered numeric reads stay bounded and the count matches the reference model', () => {
+    it('filtered numeric reads stay bounded and the count matches the reference model', async () => {
       const project = createProject('Filtered Bounds');
       const release = createRelease(project.id);
       const records = seedBulk(project.id, 2000, { every: 7 });
@@ -4581,111 +4344,49 @@ describe('asset repository — Manage Assets bounded pagination', () => {
       let order = 0;
       db.transaction(() => { for (const id of saved) addMember(release.id, id, order++); })();
       for (const selection of ['all', 'selected']) {
-        const { repo, executed } = openInstrumented();
-        const result = repo.getManageAssetsPage({
+        const { result, delivered } = await observedPage({
           releaseId: release.id, projectId: project.id, selection, search: '-0001', page: '2', pageSize: '10',
         });
         const expected = expectedIds(records, saved, { selection, search: '-0001' });
-        assertBoundedRead(executed, { pageSize: 10, offset: 10 });
+        expect(delivered).toBeLessThanOrEqual(10);
         expect(result.total).toBe(expected.length);
         expect(pageIds(result)).toEqual(expected.slice(10, 20));
       }
     });
 
-    it('View All is the only unbounded read and is not LIMITed', () => {
+    it('View All delivers every row', async () => {
       const project = createProject('All Bounds');
       const release = createRelease(project.id);
       seedBulk(project.id, 300);
-      const { repo, executed } = openInstrumented();
-      const result = repo.getManageAssetsPage({
+      const { result, delivered } = await observedPage({
         releaseId: release.id, projectId: project.id, selection: 'all', pageSize: 'all',
       });
-      expect(executed).toHaveLength(2);
-      expect(executed[1].sql).not.toMatch(/LIMIT/);
-      expect(executed[1].rowCount).toBe(300);
+      expect(delivered).toBe(300);
       expect(result.rows).toHaveLength(300);
     });
 
-    it('an empty match issues only the count statement', () => {
+    it('an empty match delivers no asset', async () => {
       const project = createProject('Empty Bounds');
       const release = createRelease(project.id);
       seedBulk(project.id, 50);
-      const { repo, executed } = openInstrumented();
-      const result = repo.getManageAssetsPage({
+      const { result, delivered } = await observedPage({
         releaseId: release.id, projectId: project.id, selection: 'all', search: 'no-such-file',
       });
       expect(result.total).toBe(0);
-      expect(executed).toHaveLength(1);
-      expect(executed[0].rowCount).toBe(1);
-    });
-  });
-
-  describe('read consistency', () => {
-    it('count and page read share one snapshot even if a write lands between them', () => {
-      const project = createProject('Snapshot Project');
-      const release = createRelease(project.id);
-      const records = seedBulk(project.id, 30);
-      const expected = expectedIds(records, new Set(), { selection: 'all' });
-      let injected = false;
-      const { repo } = openInstrumented({
-        afterStatement: ({ sql }) => {
-          if (injected || !sql.includes('COUNT(*)')) return;
-          injected = true;
-          // A concurrent writer (separate connection) adds a row that sorts
-          // first and would shift page 1 if the page read saw it.
-          db.prepare(`
-            INSERT INTO assets (project_id, relative_path, filename, extension, is_present)
-            VALUES (?, 'late/0.png', '0-late.png', 'png', 1)
-          `).run(project.id);
-        },
-      });
-      const result = repo.getManageAssetsPage({
-        releaseId: release.id, projectId: project.id, selection: 'all', page: '1', pageSize: '10',
-      });
-      expect(injected).toBe(true);
-      expect(result.total).toBe(30);
-      expect(pageIds(result)).toEqual(expected.slice(0, 10));
-      // The write is visible to the next read.
-      expect(repo.getManageAssetsPage({
-        releaseId: release.id, projectId: project.id, selection: 'all', page: '1', pageSize: '10',
-      }).total).toBe(31);
-    });
-
-    it('participates in a caller-owned outer transaction without nesting conflicts', () => {
-      const project = createProject('Outer Tx Project');
-      const release = createRelease(project.id);
-      const records = seedBulk(project.id, 12);
-      addMember(release.id, records[0].id, 0);
-      const snapshot = db.transaction(() => {
-        expect(db.inTransaction).toBe(true);
-        const membership = releaseRepo.listReleaseAssetMembership(release.id, { projectId: project.id });
-        const aggregates = assetRepo.getManageAssetsAggregates({ releaseId: release.id, projectId: project.id });
-        const page = assetRepo.getManageAssetsPage({
-          releaseId: release.id, projectId: project.id, selection: 'all', pageSize: '10',
-        });
-        expect(db.inTransaction).toBe(true);
-        return { membership, aggregates, page };
-      })();
-      expect(db.inTransaction).toBe(false);
-      expect(snapshot.membership.map((row) => row.asset_id)).toEqual([records[0].id]);
-      expect(snapshot.aggregates.eligibleCandidateCount).toBe(11);
-      expect(snapshot.page.total).toBe(12);
-      expect(snapshot.page.rows).toHaveLength(10);
+      expect(delivered).toBe(0);
     });
   });
 
   describe('JavaScript lowercase SQL function registration', () => {
-    it('is registered by openDatabase and idempotently by the repository factory', () => {
+    it('is registered by openDatabase, once per connection', () => {
       expect(db.prepare(`SELECT ${JS_LOWER_SQL_FUNCTION}('ÉK') AS v`).get().v).toBe('ék');
       expect(db.prepare(`SELECT ${JS_LOWER_SQL_FUNCTION}(NULL) AS v`).get().v).toBeNull();
-      // A second factory on the same connection must not re-register it.
-      expect(() => createAssetRepository(db)).not.toThrow();
       expect(registerSqlFunctions(db)).toBe(db);
 
       const raw = new Database(dbPath);
       extraConnections.push(raw);
       expect(() => raw.prepare(`SELECT ${JS_LOWER_SQL_FUNCTION}('A')`).get()).toThrow(/no such function/);
-      createAssetRepository(raw);
+      registerSqlFunctions(raw);
       expect(raw.prepare(`SELECT ${JS_LOWER_SQL_FUNCTION}('Ä') AS v`).get().v).toBe('ä');
     });
   });

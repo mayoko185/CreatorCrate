@@ -10,12 +10,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { getLocalTodayIso } from '../src/util/date.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
+import { releaseRecords, signatureRecords } from './helpers/release-records.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 function countTags(html, tag) {
   const re = new RegExp(`<${tag}[\\s>]`, 'g');
@@ -179,18 +183,18 @@ describe('dashboard HTTP composition', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  function seedPrimaryImage(projectId, filename = 'cover.png') {
+  async function seedPrimaryImage(projectId, filename = 'cover.png') {
     const project = db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(projectId);
     const projectDir = resolveProjectDir(projectsRoot, project.project_dir);
     fs.writeFileSync(path.join(projectDir, filename), 'content');
     app.locals.assetScanner.scanProjectAssets(projectId);
     const asset = app.locals.assetScanner.repository.findByProjectId(projectId)[0];
-    app.locals.projectPrimaryImageService.setPrimaryImage(projectId, asset.id);
+    await primaryImagesOf(db).setPrimaryImage(projectId, asset.id);
     return asset;
   }
 
   function tagProjectNsfw(projectId) {
-    const tag = app.locals.tagService.createTag({ name: 'NSFW' });
+    const tag = catalogueRecords(db).createTag({ name: 'NSFW' });
     db.prepare('INSERT INTO project_tags (project_id, tag_id) VALUES (?, ?)').run(projectId, tag.id);
   }
 
@@ -536,7 +540,7 @@ describe('dashboard HTTP composition', () => {
       addMissingSelectedAsset(projectId, soonId, 'soon-missing.txt');
 
       for (const [preference, time] of [['12h', '1:05 PM'], ['24h', '13:05']]) {
-        app.locals.clockFormatSettingsService.setClockFormat(preference);
+        savedSettingsOf(db).setClockFormat(preference);
         const res = await app.testAgent.get('/').expect(200);
         expect(extractReleaseRow(res.text, todayId)).toContain(`<span class="dashboard-date-block-time">${time}</span>`);
       }
@@ -619,7 +623,7 @@ describe('dashboard HTTP composition', () => {
 
   describe('Projects table', () => {
     it('uses real table semantics, catalogue badges, asset counts, and next-release states', async () => {
-      app.locals.projectOptionCatalogueService.addOption('status', { name: 'Editorial Review', color: '#123456' });
+      catalogueRecords(db).addOption('status', { name: 'Editorial Review', color: '#123456' });
       const editorialId = await createProject(app, { title: 'Editorial Project', status: 'editorial-review', projectType: 'comic' });
       const mixedId = await createProject(app, { title: 'Mixed Project', status: 'ready' });
       const lateId = insertRelease(db, mixedId, { title: 'Mixed Late', plannedDate: addDays(today, -2) });
@@ -661,13 +665,13 @@ describe('dashboard HTTP composition', () => {
     });
 
     it('renders disabled status filter toggles for every non-archived catalogue status, including zero counts', async () => {
-      app.locals.projectOptionCatalogueService.addOption('status', { name: 'Editorial Review', color: '#123456' });
+      catalogueRecords(db).addOption('status', { name: 'Editorial Review', color: '#123456' });
       await createProject(app, { title: 'Ready Tab Project', status: 'ready' });
 
       const res = await app.testAgent.get('/').expect(200);
       const tabs = res.text.match(/<div class="dashboard-status-tabs"[\s\S]*?<\/div>/)?.[0] || '';
       const values = [...tabs.matchAll(/data-dashboard-status-filter="([^"]+)"/g)].map((match) => match[1]);
-      const catalogue = app.locals.projectOptionCatalogueService.getStatusCatalogue()
+      const catalogue = catalogueRecords(db).getStatusCatalogue()
         .map(({ value }) => value).filter((value) => value !== 'archived');
 
       expect(tabs).toContain('role="group" aria-label="Filter projects by status"');
@@ -720,7 +724,7 @@ describe('dashboard HTTP composition', () => {
 
   describe('title popovers', () => {
     it('renders the Calendar release card for release titles with record-valid actions', async () => {
-      app.locals.clockFormatSettingsService.setClockFormat('12h');
+      savedSettingsOf(db).setClockFormat('12h');
       const projectId = await createProject(app, { title: 'Popover Project' });
       const plannedId = insertRelease(db, projectId, { title: 'Planned <One>', plannedDate: addDays(today, 2), plannedTime: '18:05' });
       db.prepare('UPDATE releases SET notes = ? WHERE id = ?').run('Remember & check', plannedId);
@@ -748,7 +752,7 @@ describe('dashboard HTTP composition', () => {
     });
 
     it('renders a project-only card for project titles wherever they appear', async () => {
-      app.locals.projectOptionCatalogueService.addOption('status', { name: 'Editorial Review', color: '#123456' });
+      catalogueRecords(db).addOption('status', { name: 'Editorial Review', color: '#123456' });
       const projectId = await createProject(app, { title: 'Card Project', status: 'editorial-review', projectType: 'comic' });
       const releaseId = insertRelease(db, projectId, { title: 'Card Release', plannedDate: addDays(today, 3) });
       addMissingSelectedAsset(projectId, releaseId, 'card.txt');
@@ -840,11 +844,11 @@ describe('dashboard HTTP composition', () => {
   describe('NSFW thumbnail blur', () => {
     it('blurs NSFW-tagged project thumbnails across regions only while the global filter is enabled', async () => {
       const projectId = await createProject(app, { title: 'Spicy Project' });
-      seedPrimaryImage(projectId);
+      await seedPrimaryImage(projectId);
       tagProjectNsfw(projectId);
       const releaseId = insertRelease(db, projectId, { title: 'Spicy Release', plannedDate: addDays(today, 2) });
 
-      app.locals.nsfwFilterSettingsService.setEnabled(true);
+      catalogueRecords(db).setNsfwFilter(true);
       const enabled = await app.testAgent.get('/').expect(200);
       const enabledRow = extractReleaseRow(enabled.text, releaseId);
       const enabledProject = extractProjectRow(enabled.text, projectId);
@@ -856,7 +860,7 @@ describe('dashboard HTTP composition', () => {
       expect(enabledProject).toContain('class="calendar-release-info-image project-image--nsfw-blurred');
       expect(enabled.text).not.toContain('id="projects-nsfw-toggle"');
 
-      app.locals.nsfwFilterSettingsService.setEnabled(false);
+      catalogueRecords(db).setNsfwFilter(false);
       const disabled = await app.testAgent.get('/').expect(200);
       expect(extractReleaseRow(disabled.text, releaseId)).toContain('class="dashboard-thumb-image"');
       expect(disabled.text).not.toContain('project-image--nsfw-blurred');
@@ -865,8 +869,8 @@ describe('dashboard HTTP composition', () => {
 
   describe('New Project dialog hosting', () => {
     it('renders one closed native New Project dialog with the standalone form defaults', async () => {
-      app.locals.pageDefaultsService.saveDefault('new_project', 'status', 'ready');
-      app.locals.tagService.createTag({ name: 'Dashboard dialog tag' });
+      pageDefaultsOf(db).saveDefault('new_project', 'status', 'ready');
+      catalogueRecords(db).createTag({ name: 'Dashboard dialog tag' });
 
       const [dashboard, standalone] = await Promise.all([
         app.testAgent.get('/').expect(200),
@@ -1011,8 +1015,8 @@ describe('dashboard HTTP composition', () => {
       await createProject(app, { title: 'Option Project Two' });
       const archivedId = await createProject(app, { title: 'Option Archived Project' });
       db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(archivedId);
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-      app.locals.releaseSignatureSettingsService.add({ name: 'Dashboard Signature', body: 'Thanks!' });
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
+      signatureRecords(db).add({ name: 'Dashboard Signature', body: 'Thanks!' });
 
       const [dashboard, releases] = await Promise.all([
         app.testAgent.get('/').expect(200),
@@ -1033,7 +1037,7 @@ describe('dashboard HTTP composition', () => {
 
     it('creates exactly one release from a valid Dashboard submission and opens its detail page', async () => {
       const projectId = await createProject(app, { title: 'Dashboard Create Project' });
-      app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+      releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
 
       const res = await postRelease({
         projectId: String(projectId),
@@ -1142,7 +1146,7 @@ describe('dashboard HTTP composition', () => {
 
     it('starts the calendar strip on the saved Calendar week start', async () => {
       for (const [weekStart, weekday] of [['sunday', 0], ['monday', 1]]) {
-        app.locals.pageDefaultsService.saveDefault('calendar', 'weekStart', weekStart);
+        pageDefaultsOf(db).saveDefault('calendar', 'weekStart', weekStart);
         const res = await app.testAgent.get('/').expect(200);
         const firstDate = res.text.match(/<li class="dashboard-strip-day[^"]*" data-date="(\d{4}-\d{2}-\d{2})">/)?.[1];
 

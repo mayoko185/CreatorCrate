@@ -11,11 +11,12 @@ import { createNativeRestoreDouble } from '../helpers/native-restore-double.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { makeZip } from '../helpers/zip-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { savedSettingsOf } from '../helpers/saved-settings.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // Cross-host integration qualification of the unified viewer
 // against the COMPILED production client (a scratch Vite build in a temporary
@@ -46,7 +47,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 let runtime;
 let comicCacheRoot;
 let compiledManifest;
@@ -82,7 +83,7 @@ test.beforeAll(async () => {
   server = (await import('node:http')).createServer(appContext.handleRequest).listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterAll(async () => {
@@ -168,9 +169,9 @@ async function createFixture() {
   const idIn = (projectId) => (name) => String(db.prepare('SELECT id FROM assets WHERE project_id = ? AND relative_path = ?')
     .get(projectId, name)?.id);
   const id = idIn(a.id);
-  const mixed = releaseService.createReleaseWithSelectedAssets(a.id, { title: `Mixed ${n}` },
+  const mixed = releases.create(a.id, { title: `Mixed ${n}` },
     ['02-landscape.jpg', '01-portrait.png', 'clip.mp4', 'book.cbz', '05-paint.kra'].map((name) => Number(id(name))));
-  const second = releaseService.createReleaseWithSelectedAssets(a.id, { title: `Second ${n}` },
+  const second = releases.create(a.id, { title: `Second ${n}` },
     ['01-portrait.png', dup].map((name) => Number(id(name))));
   return {
     a: String(a.id),
@@ -1051,7 +1052,7 @@ test('existing installation retains policy, publications, identities and browser
   };
   const priorMeta = db.prepare('SELECT * FROM app_meta ORDER BY key').all();
   try {
-    app.locals.projectImageSettingsService.saveValidated(policy);
+    savedSettingsOf(db).setImageSettings(policy);
     for (const [key, value] of Object.entries({
       'page_defaults.project_assets.view': 'grid', 'page_defaults.project_assets.grid_style': 'cropped',
       'page_defaults.asset_viewer.view': 'list', 'page_defaults.asset_viewer.grid_style': 'uncropped',
@@ -1132,7 +1133,7 @@ test('existing installation retains policy, publications, identities and browser
       await expect(page.locator('.asset-grid').first()).toHaveAttribute('data-grid-style', style);
     }
     expect(await storage()).toEqual(stored);
-    expect(app.locals.projectImageSettingsService.getPolicy()).toEqual({
+    expect(savedSettingsOf(db).getImagePolicy()).toEqual({
       thumbnail: { format: 'png', webpQuality: 63, maxDimension: 128 },
       preview: { format: 'png', webpQuality: 79, maxDimension: 640 },
     });
@@ -1164,7 +1165,7 @@ test('a restored application serves the compiled viewer with retained image and 
   // Resolve the current graph even if a later assertion fails, so teardown owns the live DB.
   db = appContext.db;
   app = appContext.app;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
   expect(restored.status()).toBe(302);
   expect(restored.headers().location).toBe('/settings/backups?notice=restore_success');
   expect(db).not.toBe(retired);

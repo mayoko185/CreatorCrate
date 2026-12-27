@@ -12,7 +12,7 @@ import express from 'express';
 import request from 'supertest';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
@@ -21,10 +21,11 @@ import {
 } from '../src/services/note-creation-operations.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf, TEST_PASSWORD, TEST_USERNAME } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { ageCreationOperations } from './helpers/native-creation-ledger-double.js';
+import { noteServiceOf } from './helpers/note-records.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
 const EVIDENCE_DIR = process.env.CREATION_ID04_EVIDENCE_DIR || null;
 
@@ -74,7 +75,6 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
   let appDataRoot;
   let databasePath;
   let db;
-  let clock;
   let control;
   let app;
   let agent;
@@ -88,7 +88,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
     const opts = {
       appDataRoot,
       authentication: installationAuthentication(auth ? PEPPER : appDataRoot),
-      creationOperationNow: () => clock,
+      creationOperationNow: () => Date.now(),
       creationOperationIntegrationRouter: responseDropper(control),
     };
     if (auth) opts.authConfig = AUTH_CONFIG;
@@ -134,8 +134,8 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
     .set('X-CSRF-Token', token).set('Idempotency-Key', ticket).send({});
   const recover = (operationType, scope, operationId, { as = agent, token = csrf } = {}) => as.post('/creation-operations/recover')
     .set('X-CSRF-Token', token).send({ operationType, scope, operationId });
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-04 injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-04 injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id04-http-'));
@@ -145,12 +145,11 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     databasePath = path.join(appDataRoot, 'creatorcrate.db');
     db = openTestDatabase(databasePath);
-    clock = T0;
     control = { dropNext: null };
     app = makeApp();
     ({ agent, csrfToken: csrf } = await authenticate(app));
-    book = app.locals.bookService.createBook({ title: 'Lore Book' });
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Lore Chapter' });
+    book = shelfOf(app).createBook({ title: 'Lore Book' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Lore Chapter' });
     hostProject = insertProject(db, 'Host Project');
     otherProject = insertProject(db, 'Other Project');
   });
@@ -213,7 +212,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
     });
 
     it('Chapter Page: one Note appended within the Chapter; replay does not reorder or append', async () => {
-      const existing = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Existing' });
+      const existing = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Existing' });
       const op = await issue(PAGE, `chapter:${chapter.id}`);
       const body = { chapterId: String(chapter.id), title: 'Chapter page', content: 'x' };
       const first = await postPage(op.ticket, body).expect(201);
@@ -226,7 +225,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       const replay = await postPage(op.ticket, body).expect(200);
       expect(replay.body.page.id).toBe(pageId);
       expect(graph()).toEqual(snapshot);
-      expect(activityCount()).toBe(2);
+      expect(activityCount()).toBe(1);
       recordEvidence('A-chapter', { operation: opRow(op.operationId), graph: snapshot });
     });
 
@@ -250,7 +249,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       expect(snapshot.noteAssets).toEqual([{ note_id: noteId, asset_id: a }, { note_id: noteId, asset_id: b }]);
       // A new Note gets no project-specific rank: it follows the ranked ones in hierarchy order.
       expect(snapshot.relatedOrder).toBe(0);
-      expect(app.locals.noteService.listRelatedNotesForProject(hostProject).notes.map((n) => n.id)).toEqual([noteId]);
+      expect((await noteServiceOf(db).listRelatedNotesForProject(hostProject)).notes.map((n) => n.id)).toEqual([noteId]);
       const replay = await postProject(op.ticket, hostProject, body).expect(200);
       expect(replay.headers['idempotency-replayed']).toBe('true');
       expect(replay.body.page.id).toBe(noteId);
@@ -485,12 +484,12 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
   it('G — eligibility is re-checked at execution; refusals write nothing and are definitive', async () => {
     const asset = insertAsset(db, hostProject, 'g.png');
     // Parent deleted after admission (admitted by a rolled-back attempt).
-    const doomed = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Doomed' });
+    const doomed = shelfOf(app).createChapter({ bookId: book.id, title: 'Doomed' });
     const op1 = await issue(PAGE, `chapter:${doomed.id}`);
     injectFailure('g_hold', 'AFTER INSERT ON note_creation_operations');
     await postPage(op1.ticket, { chapterId: String(doomed.id), title: 'Late' }).expect(500);
     removeFailure('g_hold');
-    app.locals.chapterService.deleteChapter(doomed.id);
+    shelfOf(app).deleteChapter(doomed.id);
     const before = graph();
     const refused = await postPage(op1.ticket, { chapterId: String(doomed.id), title: 'Late' });
     expect(refused.status).toBe(422);
@@ -529,7 +528,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
     const blank = await postPage(op4.ticket, { bookId: String(book.id), title: '   ' });
     expect(blank.status).toBe(422);
     expect(blank.body).toMatchObject({ errors: { title: 'Title is required.' }, creation: { fields: { title: 'Title is required.' } } });
-    const otherBook = app.locals.bookService.createBook({ title: 'Other Book' });
+    const otherBook = shelfOf(app).createBook({ title: 'Other Book' });
     const op5 = await issue(PROJECT_NOTE, `project:${hostProject}`);
     const mismatch = await postProject(op5.ticket, hostProject, { title: 'M', targetContainer: `chapter:${chapter.id}`, bookId: String(otherBook.id) });
     expect(mismatch.status).toBe(422);
@@ -620,7 +619,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       const body = { bookId: String(book.id), title: 'Deleted later' };
       const created = await postPage(op.ticket, body).expect(201);
       const pageId = created.body.page.id;
-      app.locals.noteService.deleteNote(pageId);
+      pagesOf(app).deleteNote(pageId);
       expect(count('note_creation_operations')).toBe(0);
       const replay = await postPage(op.ticket, body).expect(200);
       expect(replay.body).toMatchObject({ message: 'This Page was created, but it has since been deleted.', creation: { disposition: 'committed', result: { state: 'deleted' } } });
@@ -628,13 +627,13 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       expect(count('notes')).toBe(0);
       // A rebuild-style sequence reset lets another Page take the same id.
       db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'notes'").run(pageId - 1);
-      const impostor = app.locals.noteService.createNote({ bookId: book.id, title: 'Unrelated' });
+      const impostor = pagesOf(app).createNote({ bookId: book.id, title: 'Unrelated' });
       expect(impostor.id).toBe(pageId);
       const again = await postPage(op.ticket, body).expect(200);
       expect(again.body.creation.result).toEqual({ state: 'deleted' });
       expect((await status(op.ticket).expect(200)).body.creation.result).toEqual({ state: 'deleted' });
       // The same holds for a keyed impostor with its own operation.
-      app.locals.noteService.deleteNote(impostor.id);
+      pagesOf(app).deleteNote(impostor.id);
       db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'notes'").run(pageId - 1);
       const op2 = await issue(PAGE, `book:${book.id}`);
       const keyedImpostor = await postPage(op2.ticket, { bookId: String(book.id), title: 'Keyed impostor' }).expect(201);
@@ -649,20 +648,20 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       const body = { chapterId: String(chapter.id), title: 'Undone', content: 'Keep\r\nme' };
       const created = await postPage(op.ticket, body).expect(201);
       const pageId = created.body.page.id;
-      const noteService = app.locals.noteService;
+      const noteService = noteServiceOf(db);
       const ownerKey = 'b'.repeat(64);
       const deletionId = 'a'.repeat(64);
-      noteService.deleteNoteWithUndo(pageId, { deletionId, ownerKey });
+      await noteService.deleteNoteWithUndo(pageId, { deletionId, ownerKey });
       expect((await postPage(op.ticket, body).expect(200)).body.creation.result).toEqual({ state: 'deleted' });
-      const verifiedReceipt = noteService.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      noteService.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt });
+      const verifiedReceipt = await noteService.issueNoteDeletionUndoAction(deletionId, { ownerKey });
+      await noteService.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt });
       expect(db.prepare('SELECT note_id, operation_id FROM note_creation_operations').all()).toEqual([{ note_id: pageId, operation_id: op.operationId }]);
       const replay = await postPage(op.ticket, body).expect(200);
       expect(replay.body.page).toMatchObject({ id: pageId, title: 'Undone' });
       expect(noteRow(pageId).content).toBe('Keep\r\nme');
       expect(count('notes')).toBe(1);
       // Ordinary editing keeps the identity.
-      noteService.updateNote(pageId, { title: 'Renamed', content: 'Edited' });
+      await noteService.updateNote(pageId, { title: 'Renamed', content: 'Edited' });
       expect((await postPage(op.ticket, body).expect(200)).body.page).toMatchObject({ id: pageId, title: 'Renamed' });
     });
   });
@@ -674,10 +673,10 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       await postPage(op.ticket, body).expect(201);
       const before = graph();
       // Another operator (same installation): the ticket and its receipt are concealed.
-      const { orchestrator } = graphCreation(app, { database: db, installation: PEPPER, now: () => clock });
+      const { orchestrator } = graphCreation(app, { database: db, installation: PEPPER, now: () => Date.now() });
       const otherOwner = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'someone-else' } });
       expect(orchestrator.status({ ticket: op.ticket, ownerKey: otherOwner })).toEqual({ disposition: 'not-found' });
-      expect(orchestrator.deliver({ ticket: op.ticket, ownerKey: otherOwner, operationType: PAGE, scope: `book:${book.id}`, input: body }))
+      expect(orchestrator.verifyNativeDelivery({ ticket: op.ticket, ownerKey: otherOwner, operationType: PAGE, scope: `book:${book.id}`, input: body }))
         .toEqual({ disposition: 'not-found' });
       expect(orchestrator.recover({ ownerKey: otherOwner, operationType: PAGE, scope: `book:${book.id}`, operationId: op.operationId }))
         .toEqual({ disposition: 'not-found' });
@@ -739,7 +738,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       injectFailure('k_hold', 'AFTER INSERT ON note_creation_operations');
       await postPage(op.ticket, body).expect(500);
       removeFailure('k_hold');
-      clock = T0 + 8 * DAY;
+      ageCreationOperations(db, 8 * DAY);
       await postPage(op.ticket, body).expect(201);
       const expired = await postPage(unused.ticket, { chapterId: String(chapter.id), title: 'Slow' });
       expect(expired.status).toBe(410);
@@ -753,7 +752,7 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       const keptPage = await postPage(kept.ticket, { bookId: String(book.id), title: 'Kept' }).expect(201);
       const deleted = await issue(PAGE, `book:${book.id}`);
       const deletedPage = await postPage(deleted.ticket, { bookId: String(book.id), title: 'Deleted' }).expect(201);
-      app.locals.noteService.deleteNote(deletedPage.body.page.id);
+      pagesOf(app).deleteNote(deletedPage.body.page.id);
       const accepted = await issue(PAGE, `book:${book.id}`);
       injectFailure('k_restore', 'AFTER INSERT ON note_creation_operations');
       await postPage(accepted.ticket, { bookId: String(book.id), title: 'In flight' }).expect(500);

@@ -53,6 +53,16 @@ export function registerSqlFunctions(db) {
 const CREATION_GENERATION_SQL = "SELECT value FROM app_meta WHERE key = 'creation_operation_generation'";
 const CANONICAL_GENERATION = /^[0-9a-f]{32}$/;
 
+/** The creation generation of the database open on `db`, or null for one without a readable one. */
+export function databaseGeneration(db) {
+  try {
+    const recorded = db.prepare(CREATION_GENERATION_SQL).pluck().get();
+    return CANONICAL_GENERATION.test(recorded) ? recorded : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Confirms, reading only, that the database open on `db` is the one whose
  * creation generation is `generation`.

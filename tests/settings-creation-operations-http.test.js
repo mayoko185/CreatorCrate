@@ -22,7 +22,7 @@ import { installationAuthentication } from './helpers/native-authentication-doub
 import { openTestDatabase } from './helpers/database.js';
 
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
+const T0 = Date.now();
 const TAGS_URL = '/settings/tags';
 const CATEGORIES_URL = '/settings/asset-categories';
 
@@ -76,8 +76,8 @@ describe('ID-07.2b Settings Tag and Default Asset category creation', () => {
   const postCategory = (ticket, entries = [['displayName', 'Sketches'], ['directorySlug', 'sketches'], ['enabled', '0'], ['enabled', '1']]) =>
     send(CATEGORIES_URL, ticket, form(entries));
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.2b injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.2b injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id072b-http-'));

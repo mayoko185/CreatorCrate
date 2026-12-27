@@ -39,12 +39,11 @@ import { createAssetRepository } from '/app/src/data/asset-repository.js';
 import { createAssetCategoryRepository } from '/app/src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '/app/src/data/asset-browser-preference-repository.js';
 import { createAppMetaRepository } from '/app/src/data/app-meta-repository.js';
-import { createProjectPageDefaultRepository } from '/app/src/data/project-page-default-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
 import { createProjectPrimaryImageRepository } from '/app/src/data/project-primary-image-repository.js';
 import { createAssetCategoryService } from '/app/src/services/asset-category-service.js';
 import { createProjectService } from '/app/src/services/project-service.js';
-import { createProjectOptionCatalogueService } from '/app/src/services/project-option-catalogue-service.js';
+import { createProjectOptionCatalogueReader } from '/app/src/services/project-option-catalogue-reader.js';
 import { createPreviewCategorySettingsService } from '/app/src/services/preview-category-settings-service.js';
 import { createAssetScanner } from '/app/src/services/asset-scanner.js';
 import { createProjectOperationCoordinator } from '/app/src/services/project-operation-coordinator.js';
@@ -213,15 +212,13 @@ async function main() {
   const projectService = createProjectService(db, PROJECTS, {
     assetCategoryService,
     assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-    projectOptionCatalogueService: createProjectOptionCatalogueService({
-      db, appMetaRepository, projectRepository: projects, projectPageDefaultRepository: createProjectPageDefaultRepository(db),
-    }),
+    projectOptionCatalogueService: createProjectOptionCatalogueReader({ appMetaRepository }),
   });
   const scanner = createAssetScanner(db, PROJECTS, {
     projectService,
     assetCategoryService,
     projectOperationCoordinator: coordinator,
-    previewCategorySettingsService: createPreviewCategorySettingsService({ appMetaRepository, assetCategoryService }),
+    previewCategorySettingsService: createPreviewCategorySettingsService({ settings: appMetaRepository }),
     projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
     projectDirectoryOwnershipRepository: ownership,
     nativePendingPaths: pendingPaths,
@@ -421,7 +418,7 @@ async function main() {
     && assets.findByProjectIdAndPath(project.id, 'shared.png')?.is_present === 1);
 
   console.log('== archived restrictions at dispatch');
-  projectService.archive(project.id);
+  db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(project.id);
   const archivedCheck = await recovery.checkAgain(project.id);
   check('Check again on the archived project withholds the native pass',
     archivedCheck.state === 'succeeded' && archivedCheck.result.native_pass === 'withheld_archived');

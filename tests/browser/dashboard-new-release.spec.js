@@ -6,6 +6,8 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords, signatureRecords } from '../helpers/release-records.js';
+import { socialPrepRecords } from '../helpers/social-prep-records.js';
 
 async function withDashboardApp(run) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-dashboard-new-release-'));
@@ -17,8 +19,8 @@ async function withDashboardApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-    const signature = app.locals.releaseSignatureSettingsService
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
+    const signature = signatureRecords(db)
       .add({ name: 'Dashboard Signature', body: 'Signed from the Dashboard' }).entries[0];
     const projects = app.locals.projectService;
     projects.create({ title: 'First Dashboard Project' });
@@ -213,7 +215,7 @@ test('Dashboard New Release opens the established dialog, validates in place, an
     expect(created[0]).toMatchObject({
       project_id: projectId, planned_date: null, planned_time: null, description: 'Signed from the Dashboard',
     });
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(created[0].id)
+    expect(socialPrepRecords(db).listPlatformsByReleaseId(created[0].id)
       .filter((row) => row.is_selected === 1).map((row) => row.platform).sort()).toEqual(['bluesky', 'x']);
     const view = feedback.getByRole('link', { name: 'View Release' });
     await expect(view).toHaveAttribute('href', `/releases/${created[0].id}`);

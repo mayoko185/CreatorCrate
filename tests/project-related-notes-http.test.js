@@ -2,10 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
+import { noteServiceOf } from './helpers/note-records.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -79,8 +80,8 @@ describe('Project Detail Related Notes', () => {
     };
     db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(ids.gone);
 
-    const book = app.locals.bookService.createBook({ title: 'Lore' });
-    const create = (input) => app.locals.noteService.createNote({ bookId: book.id, content: '', ...input });
+    const book = shelfOf(app).createBook({ title: 'Lore' });
+    const create = (input) => pagesOf(app).createNote({ bookId: book.id, content: '', ...input });
     const notes = {
       direct: create({ title: 'Direct Page', content: '# Direct Page\n\nPlain **bold** text.', projectIds: [project.id] }),
       asset: create({ title: 'Asset Page', content: 'Asset _notes_.', assetIds: [ids.image, ids.foreign] }),
@@ -108,7 +109,7 @@ describe('Project Detail Related Notes', () => {
     expect(html.indexOf('</section>', html.indexOf('project-detail-hero'))).toBeLessThan(related);
 
     const ids = cards(html).map((item) => Number(item.match(/data-project-related-note="(\d+)"/)[1]));
-    const expectedOrder = app.locals.noteService.listRelatedNotesForProject(f.project.id).notes.map((n) => n.id);
+    const expectedOrder = (await noteServiceOf(db).listRelatedNotesForProject(f.project.id)).notes.map((n) => n.id);
     expect(ids).toEqual(expectedOrder);
     expect(new Set(ids)).toEqual(new Set([f.notes.direct.id, f.notes.asset.id, f.notes.both.id]));
     expect(region(html)).not.toContain('Other Only');
@@ -194,14 +195,14 @@ describe('Project Detail Related Notes', () => {
 
   it('renders the complete sanitized Markdown Page hidden by default, with escaped plain text', async () => {
     const project = app.locals.projectService.create({ title: 'Safety', status: 'tbd' });
-    const book = app.locals.bookService.createBook({ title: 'Safety Book' });
+    const book = shelfOf(app).createBook({ title: 'Safety Book' });
     const longContent = [
       ...Array.from({ length: 40 }, (_, i) => `Paragraph ${i} ${'word '.repeat(30)}`),
       '| A | B |\n| --- | --- |\n| one | two |',
       '```js\nconst wide = 1;\n```',
       'Final paragraph marker.',
     ].join('\n\n');
-    const unsafe = app.locals.noteService.createNote({
+    const unsafe = pagesOf(app).createNote({
       bookId: book.id,
       title: '<img src=x onerror=alert(1)> Title',
       content: [
@@ -213,8 +214,8 @@ describe('Project Detail Related Notes', () => {
       ].join('\n'),
       projectIds: [project.id],
     });
-    const long = app.locals.noteService.createNote({ bookId: book.id, title: 'Long', content: longContent, projectIds: [project.id] });
-    const empty = app.locals.noteService.createNote({ bookId: book.id, title: 'Empty', content: '   ', projectIds: [project.id] });
+    const long = pagesOf(app).createNote({ bookId: book.id, title: 'Long', content: longContent, projectIds: [project.id] });
+    const empty = pagesOf(app).createNote({ bookId: book.id, title: 'Empty', content: '   ', projectIds: [project.id] });
 
     const html = (await agent.get(`/projects/${project.id}`).expect(200)).text;
     const unsafeCard = card(html, unsafe.id);

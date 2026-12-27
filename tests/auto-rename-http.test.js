@@ -5,9 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { buildAutoRenamePlanRenderModel } from '../src/routes/assets.js';
 import { projectImagePolicyFingerprint, projectImagePresentationPolicy } from '../src/services/project-image-policy.js';
 import { AUTO_RENAME_ERROR_CODES, createAutoRenameService } from '../src/services/auto-rename-service.js';
@@ -19,6 +18,7 @@ import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { preferencesOf } from './helpers/saved-settings.js';
 
 describe('category-scoped Auto Rename HTTP integration', () => {
   let db;
@@ -238,7 +238,7 @@ describe('category-scoped Auto Rename HTTP integration', () => {
 
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     assetRepository = createAssetRepository(db);
-    preferenceRepository = createAssetBrowserPreferenceRepository(db);
+    preferenceRepository = preferencesOf(db);
     const authentication = installationAuthentication(appDataRoot);
     app = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },

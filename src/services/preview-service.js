@@ -573,7 +573,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     projectDirectoryOwnershipRepository: ownershipRepository, nativePendingPaths,
   });
   const imageSettings = projectImageSettingsService || createProjectImageSettingsService({
-    appMetaRepository: createAppMetaRepository(db),
+    settings: createAppMetaRepository(db),
     sourceAnimationService: sourceAnimation,
   });
   const currentPolicy = () => imageSettings.getPolicy();

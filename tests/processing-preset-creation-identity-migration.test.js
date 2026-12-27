@@ -8,10 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createProcessingPresetCreationIdentityRecorder,
-  createProcessingPresetCreationResultReader,
-} from '../src/data/processing-preset-creation-identity.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -51,30 +47,26 @@ describe('migration 058 — processing preset creation identity', () => {
     expect(files.at(-4)).toBe('057_add_project_option_creation_operations.sql');
     db = openMigratedDatabase(path.join(tmpDir, 'upgrade.db'), copyBefore(path.join(tmpDir, 'pre-058')));
     insertPreset(db, 'Kept');
-    const before = db.prepare('SELECT * FROM processing_presets ORDER BY id').all();
+    const before = db.prepare('SELECT * FROM processing_presets WHERE system_key IS NULL ORDER BY id').all();
     db = migrateDatabase(db);
-    expect(db.prepare('SELECT * FROM processing_presets ORDER BY id').all()).toEqual(before);
+    expect(db.prepare('SELECT * FROM processing_presets WHERE system_key IS NULL ORDER BY id').all()).toEqual(before);
     expect(rows()).toEqual([]);
     expect(db.prepare('SELECT filename FROM schema_migrations WHERE filename >= ? ORDER BY filename').pluck().all(MIGRATION))
       .toEqual([MIGRATION, '059_add_processing_preset_import_batches.sql', '060_add_social_prep_creation_operations.sql']);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('constrains, freezes and cascades identity rows; the reader trusts only the pairing', () => {
+  it('constrains, freezes and cascades identity rows', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
-    const recorder = createProcessingPresetCreationIdentityRecorder(db);
-    const reader = createProcessingPresetCreationResultReader(db);
-    const id = Number(insertPreset(db, 'Keyed'));
-    recorder.record(id, OP_A);
-    expect(rows()).toEqual([{ preset_id: id, operation_id: OP_A }]);
-    expect(reader.findCreatedPreset(id, OP_A)).toMatchObject({ id, display_name: 'Keyed', operation_type: 'convert' });
-    expect(reader.findCreatedPreset(id, OP_B)).toBeUndefined();
-    // One row per preset, one preset per operation, both shapes checked.
-    expect(() => recorder.record(id, OP_B)).toThrow(/UNIQUE|PRIMARY/);
-    const other = Number(insertPreset(db, 'Other'));
-    expect(() => recorder.record(other, OP_A)).toThrow(/UNIQUE/);
-    expect(() => recorder.record(9999, OP_B)).toThrow(/FOREIGN KEY/);
     const insert = db.prepare('INSERT INTO processing_preset_creation_operations (preset_id, operation_id) VALUES (?, ?)');
+    const id = Number(insertPreset(db, 'Keyed'));
+    insert.run(id, OP_A);
+    expect(rows()).toEqual([{ preset_id: id, operation_id: OP_A }]);
+    // One row per preset, one preset per operation, both shapes checked.
+    expect(() => insert.run(id, OP_B)).toThrow(/UNIQUE|PRIMARY/);
+    const other = Number(insertPreset(db, 'Other'));
+    expect(() => insert.run(other, OP_A)).toThrow(/UNIQUE/);
+    expect(() => insert.run(9999, OP_B)).toThrow(/FOREIGN KEY/);
     expect(() => insert.run(other, 'AB'.repeat(16))).toThrow(/CHECK/);
     expect(() => insert.run(other, 'ab'.repeat(15))).toThrow(/CHECK/);
     expect(() => insert.run(String(other), OP_B)).not.toThrow();
@@ -84,11 +76,11 @@ describe('migration 058 — processing preset creation identity', () => {
     // Rename and settings edits keep the identity; Delete cascades it away and
     // a new preset under the reused id is not the original.
     db.prepare("UPDATE processing_presets SET display_name = 'Renamed' WHERE id = ?").run(id);
-    expect(reader.findCreatedPreset(id, OP_A)).toMatchObject({ display_name: 'Renamed' });
+    expect(rows().find((row) => row.preset_id === id)).toEqual({ preset_id: id, operation_id: OP_A });
     db.prepare('DELETE FROM processing_presets WHERE id = ?').run(other);
     db.prepare('DELETE FROM processing_presets WHERE id = ?').run(id);
     expect(rows()).toEqual([]);
     expect(Number(insertPreset(db, 'Keyed'))).toBe(id);
-    expect(reader.findCreatedPreset(id, OP_A)).toBeUndefined();
+    expect(rows()).toEqual([]);
   });
 });

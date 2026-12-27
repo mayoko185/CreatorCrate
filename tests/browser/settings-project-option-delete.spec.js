@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 function insertProject(db, { slug, status = 'tbd', projectType = 'images' }) {
   return db.prepare(`
@@ -35,7 +36,7 @@ test('WP-E3A context-aware Project option deletion and stale-state reconciliatio
       { appName: 'CreatorCrate', db, projectsRoot },
       { appDataRoot, authentication },
     );
-    const service = app.locals.projectOptionCatalogueService;
+    const service = catalogueRecords(db);
     for (const [kind, name] of [
       ['projectType', 'Unused Type'],
       ['status', 'Used Status'],

@@ -19,9 +19,9 @@ import {
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { signatureRecords } from './helpers/release-records.js';
 
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
 const SIGNATURES_URL = '/settings/release-signatures';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -69,8 +69,8 @@ describe('ID-07.2a Release signature creation (keyed POST /settings/release-sign
     return req.send(body);
   };
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.2a injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id072a-http-'));
@@ -82,14 +82,13 @@ describe('ID-07.2a Release signature creation (keyed POST /settings/release-sign
       appDataRoot,
       authConfig: AUTH_CONFIG,
       authentication: installationAuthentication(PEPPER),
-      creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));
     // An existing signature and a default, so ordering and default are observable.
-    const seeded = app.locals.releaseSignatureSettingsService.add({ name: 'Existing', body: 'Old' });
+    const seeded = signatureRecords(db).add({ name: 'Existing', body: 'Old' });
     existingId = seeded.entries[0].id;
-    app.locals.releaseSignatureSettingsService.setDefault(existingId);
+    signatureRecords(db).setDefault(existingId);
   });
 
   afterEach(() => {

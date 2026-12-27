@@ -14,7 +14,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
@@ -73,12 +73,14 @@ async function withStandalone(page, run) {
       app(req, res);
     }).listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Alpha Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    noteService.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
-    noteService.createNote({ bookId: book.id, title: 'Existing Direct Page' });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
+    noteRecords.createNote({ bookId: book.id, title: 'Existing Direct Page' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const errors = [];
     const requests = [];
@@ -106,7 +108,7 @@ async function withStandalone(page, run) {
         gate = { arrive, wait };
         return { arrived, release };
       },
-      app, db, origin, page, project, book, chapter, noteService, requests, errors, createDialog, panel,
+      app, db, origin, page, project, book, chapter, noteRecords, requests, errors, createDialog, panel,
       action: (name) => panel().getByRole('button', { name, exact: true }),
       link: (name) => panel().getByRole('link', { name, exact: true }),
       newPath: (host) => (host === 'Chapter' ? `/notes/new?chapterId=${chapter.id}` : `/notes/new?bookId=${book.id}`),
@@ -392,9 +394,9 @@ test('A4-F2: a committed original edited since, and one deleted since, are prese
       }
     });
     const [edited, deleted] = documents;
-    t.noteService.updateNote(edited.id, { title: 'Edited later', content: 'Changed afterwards' });
+    t.noteRecords.updateNote(edited.id, { title: 'Edited later', content: 'Changed afterwards' });
     const editedRevisions = t.revisions(edited.id);
-    t.noteService.deleteNote(deleted.id);
+    t.noteRecords.deleteNote(deleted.id);
     const before = graph(t, host);
 
     await openEnhanced(t, url, { content: edited.html });
@@ -463,11 +465,11 @@ test('A4-F2: a retained accepted native form verifies the original under its rec
       await p.goto(url);
       await fillNative(p, FIRST, BODY);
       await preparedDocument(p);
-      t.db.exec("CREATE TEMP TRIGGER wp04af3_fail BEFORE INSERT ON note_creation_operations BEGIN SELECT RAISE(ABORT, 'held'); END");
+      t.db.exec("CREATE TRIGGER wp04af3_fail BEFORE INSERT ON note_creation_operations BEGIN SELECT RAISE(ABORT, 'held'); END");
       const answer = p.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/notes');
       await create(p).click();
       retained = await (await answer).text();
-      t.db.exec('DROP TRIGGER temp.wp04af3_fail');
+      t.db.exec('DROP TRIGGER wp04af3_fail');
     });
     expect(retained).toMatch(/data-native-creation-mode="retained"/);
     const k1 = graph(t, host).receipts[0].operation_id;

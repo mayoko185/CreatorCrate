@@ -1,4 +1,3 @@
-import { RETRY_AFTER_MAX_MS } from '../release-notification-service.js';
 import { accepted, hasControlCharacters, permanentFailure, transientFailure } from './shared.js';
 
 /** Overall deadline for one HTTP delivery attempt, enforced by aborting the request. */
@@ -60,6 +59,8 @@ function parseImfFixdate(value) {
   return date.getTime();
 }
 
+/** The longest a provider's Retry-After is taken for; Core applies the same bound. */
+const RETRY_AFTER_MAX_MS = 60 * 60 * 1000;
 const RETRY_AFTER_MAX_SECONDS_DIGITS = String(Math.ceil(RETRY_AFTER_MAX_MS / 1000)).length;
 
 /**

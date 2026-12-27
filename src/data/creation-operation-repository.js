@@ -218,30 +218,11 @@ export function createCreationOperationRepository(db) {
   function stmts() {
     statements ??= {
       generation: db.prepare(`SELECT ${CURRENT_GENERATION_SQL} AS generation`).pluck(),
-      insert: db.prepare(`
-        INSERT INTO creation_operations
-          (operation_id, generation, owner_key, operation_type, target_scope, state,
-           issued_at, admission_deadline, updated_at)
-        SELECT @operationId, @generation, @ownerKey, @operationType, @targetScope, 'issued',
-          @issuedAt, @admissionDeadline, @issuedAt
-        WHERE ${CURRENT_GENERATION_SQL} = @generation
-        RETURNING ${COLUMNS}`),
       findOwned: db.prepare(`SELECT ${COLUMNS} FROM creation_operations
         WHERE operation_id = ? AND generation = ? AND owner_key = ?`),
       findForIdentity: db.prepare(`SELECT ${COLUMNS} FROM creation_operations WHERE ${IDENTITY_GUARD}`),
-      listForOwnerScope: db.prepare(`SELECT ${COLUMNS} FROM creation_operations
-        WHERE owner_key = @ownerKey AND operation_type = @operationType AND target_scope = @targetScope
-        ORDER BY issued_at DESC, operation_id ASC LIMIT @limit`),
       findOwnedById: db.prepare(`SELECT ${COLUMNS} FROM creation_operations
         WHERE operation_id = ? AND owner_key = ?`),
-      // ID-03: admitted-but-unresolved operations of one owner scope, listed
-      // apart from the recency window so that many recent unused tickets or
-      // receipts can never push them out of recovery. Served by the
-      // owner-scope index (owner, type, scope, issued_at) in reverse order.
-      listUnresolvedForOwnerScope: db.prepare(`SELECT ${COLUMNS} FROM creation_operations
-        WHERE owner_key = @ownerKey AND operation_type = @operationType AND target_scope = @targetScope
-          AND state = 'accepted' AND generation = ${CURRENT_GENERATION_SQL}
-        ORDER BY issued_at DESC, operation_id ASC LIMIT @limit`),
       bind: db.prepare(`UPDATE creation_operations
         SET state = 'accepted', fingerprint_version = @fingerprintVersion,
             payload_fingerprint = @payloadFingerprint, accepted_at = @now, updated_at = @now
@@ -313,25 +294,6 @@ export function createCreationOperationRepository(db) {
     },
 
     /**
-     * Insert a new issued operation in the current generation.
-     * @returns {{ status: 'issued', operation } | { status: 'generation-fenced', operation: null }}
-     * Throws on invalid input or an operation id collision (a 128-bit random
-     * id collision is a programming error, never a recoverable state).
-     */
-    insertIssued({ issuedAt, admissionDeadline, ...identity }) {
-      const params = {
-        ...requireIdentity(identity),
-        issuedAt: requireTimestamp(issuedAt, 'issuedAt'),
-        admissionDeadline: requireTimestamp(admissionDeadline, 'admissionDeadline'),
-      };
-      if (params.admissionDeadline <= params.issuedAt) fail('admissionDeadline must follow issuedAt.');
-      const row = stmts().insert.get(params);
-      return row
-        ? { status: 'issued', operation: mapRow(row) }
-        : { status: 'generation-fenced', operation: null };
-    },
-
-    /**
      * The operation with this id and generation, only when it belongs to
      * `ownerKey`; otherwise null (another owner's operation is
      * indistinguishable from an absent one).
@@ -353,15 +315,6 @@ export function createCreationOperationRepository(db) {
         fail('Operation lookup identity is invalid.');
       }
       return mapRow(stmts().findOwnedById.get(operationId, ownerKey));
-    },
-
-    /** ID-03: current-generation accepted operations of one owner scope, newest first. */
-    listOwnerScopeUnresolved({ ownerKey, operationType, targetScope, limit = 20 }) {
-      if (!isCreationOwnerKey(ownerKey) || !isCreationOperationType(operationType) || !isCreationTargetScope(targetScope)) {
-        fail('Owner scope is invalid.');
-      }
-      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail('limit must be between 1 and 100.');
-      return stmts().listUnresolvedForOwnerScope.all({ ownerKey, operationType, targetScope, limit }).map(mapRow);
     },
 
     /**
@@ -414,15 +367,6 @@ export function createCreationOperationRepository(db) {
       requireTimestamp(now, 'now');
       const { accepted, unused } = stmts().countAttention.get({ ownerKey, operationType, targetScope, now });
       return { accepted, unused };
-    },
-
-    /** Most recent operations of one owner for one type and target scope. */
-    listOwnerScopeOperations({ ownerKey, operationType, targetScope, limit = 20 }) {
-      if (!isCreationOwnerKey(ownerKey) || !isCreationOperationType(operationType) || !isCreationTargetScope(targetScope)) {
-        fail('Owner scope is invalid.');
-      }
-      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) fail('limit must be between 1 and 100.');
-      return stmts().listForOwnerScope.all({ ownerKey, operationType, targetScope, limit }).map(mapRow);
     },
 
     /**

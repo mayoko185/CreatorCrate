@@ -151,8 +151,10 @@ export function createShutdownHandler({
       message: 'CreatorCrate shutdown requested.',
     });
     automaticProjectScanScheduler.stop();
-    // Release notifications: no new cycles, test sends, or lane work; sends
-    // already in flight drain below (bounded by the transports' timeouts).
+    // Release notifications: no new cycles, claims, test sends or lane work.
+    // Sends already in flight, their settlement and the return of claims
+    // nothing was sent for drain below, within the same retirement deadline as
+    // everything else; a claim it cuts off is Core's to recover by its lease.
     releaseNotificationScheduler?.stop();
     appContext.releaseNotificationRuntime?.stop();
     try {
@@ -176,6 +178,8 @@ export function createShutdownHandler({
         event: 'runtime.shutdown.completed',
         message: 'CreatorCrate shutdown completed.',
       });
+      // At most four records are under way, and nothing waits behind them.
+      await applicationLogger.waitForIdle?.();
       // Close whichever connection is currently active — a live restore may
       // have replaced the startup handle with a new one by now.
       retireDatabase(appContext.db);
@@ -430,6 +434,11 @@ export async function main() {
     },
   }, db);
   const applicationLogger = appContext.app.locals.applicationLogger;
+  // The logger drops what comes while its few operations are under way, and a
+  // start says more in one go than that: each step waits for what was logged
+  // before it, so that every start leaves its whole record.
+  const settleLog = async () => { await applicationLogger.waitForIdle?.(); };
+  await settleLog();
   applicationLogger.info({
     kind: 'diagnostic',
     subsystem: 'runtime',
@@ -437,6 +446,7 @@ export async function main() {
     message: 'Database migrations completed.',
   });
   reportComicRuntimeStart(comicStart, applicationLogger);
+  await settleLog();
 
   if (config.releaseNotifications.baseUrlInvalid) {
     // The value itself is never logged; notifications are sent without links.
@@ -449,6 +459,7 @@ export async function main() {
   }
 
   await runInitialWatermarkScan(appContext, console, applicationLogger);
+  await settleLog();
 
   const server = http.createServer();
   let viteServer;

@@ -1,11 +1,11 @@
 /**
- * Phase 1: configurable asset categories.
+ * Two independent tables: the default categories (asset_category_defaults) and
+ * those of projects (project_asset_categories). Copying defaults into a
+ * project produces independent rows; there is no live relationship back to the
+ * defaults, so no later change of a default affects a project's category.
  *
- * Two independent tables — global defaults (asset_category_defaults) and
- * project-owned categories (project_asset_categories). Copying defaults into
- * a project produces independent rows; there is no live relationship back to
- * the defaults afterward, so later edits/reorders/deletes of a default never
- * affect already-copied project categories.
+ * The defaults are only read here, by the scan and by a project's creation.
+ * CreatorCrate Core changes them (persistence/default_categories.rs).
  */
 
 const DEFAULT_COLUMNS = ['id', 'display_name', 'directory_slug', 'display_order', 'enabled', 'created_at', 'updated_at'];
@@ -24,40 +24,6 @@ export class AssetCategoryError extends Error {
 
 export function createAssetCategoryRepository(db) {
   const listDefaultsStmt = db.prepare(`${SELECT_DEFAULTS} ORDER BY display_order ASC, id ASC`);
-  const insertDefaultStmt = db.prepare(`
-    INSERT INTO asset_category_defaults (display_name, directory_slug, display_order, enabled)
-    VALUES (?, ?, ?, ?)
-    RETURNING ${DEFAULT_COLUMNS.join(', ')}
-  `);
-  const updateDefaultNameSlugStmt = db.prepare(`
-    UPDATE asset_category_defaults
-    SET display_name = ?, directory_slug = ?, updated_at = datetime('now')
-    WHERE id = ?
-    RETURNING ${DEFAULT_COLUMNS.join(', ')}
-  `);
-  // WP11C-F7: the details save with its stale-write precondition. One
-  // statement compares the row with the saved details the request was based
-  // on and writes only when they still match, so nothing can commit between
-  // the comparison and the write. BINARY: a change of case elsewhere is a
-  // change (the slug index itself is NOCASE).
-  const updateDefaultNameSlugIfUnchangedStmt = db.prepare(`
-    UPDATE asset_category_defaults
-    SET display_name = ?, directory_slug = ?, updated_at = datetime('now')
-    WHERE id = ? AND display_name = ? COLLATE BINARY AND directory_slug = ? COLLATE BINARY
-    RETURNING ${DEFAULT_COLUMNS.join(', ')}
-  `);
-  const setDefaultEnabledStmt = db.prepare(`
-    UPDATE asset_category_defaults
-    SET enabled = ?, updated_at = datetime('now')
-    WHERE id = ?
-    RETURNING ${DEFAULT_COLUMNS.join(', ')}
-  `);
-  const shiftDefaultOrdersStmt = db.prepare(`
-    UPDATE asset_category_defaults
-    SET display_order = display_order + ?
-  `);
-  const deleteDefaultStmt = db.prepare('DELETE FROM asset_category_defaults WHERE id = ?');
-  const findDefaultByIdStmt = db.prepare(`${SELECT_DEFAULTS} WHERE id = ?`);
   const listEnabledDefaultsOrderedStmt = db.prepare(
     `${SELECT_DEFAULTS} WHERE enabled = 1 ORDER BY display_order ASC, id ASC`
   );
@@ -75,9 +41,6 @@ export function createAssetCategoryRepository(db) {
 
   const findProjectCategoryByIdStmt = db.prepare(
     `${SELECT_PROJECT_CATEGORIES} WHERE project_id = ? AND id = ?`
-  );
-  const findProjectCategoryByIdAnyProjectStmt = db.prepare(
-    `${SELECT_PROJECT_CATEGORIES} WHERE id = ?`
   );
   const insertProjectCategoryWithEnabledStmt = db.prepare(`
     INSERT INTO project_asset_categories (project_id, display_name, directory_slug, display_order, enabled)
@@ -203,78 +166,6 @@ export function createAssetCategoryRepository(db) {
     return listProjectCategoriesStmt.all(projectId);
   });
 
-  const reorderDefaultsTx = db.transaction((orderedIds) => {
-    const current = listDefaultsStmt.all();
-    const currentIds = current.map((row) => row.id);
-
-    if (!Array.isArray(orderedIds)) {
-      throw new AssetCategoryError('Global category reorder input must be an array.', { code: 'INVALID_INPUT' });
-    }
-
-    if (orderedIds.length !== currentIds.length) {
-      throw new AssetCategoryError(
-        `Reorder sequence length ${orderedIds.length} does not match current default count ${currentIds.length}.`,
-        { code: 'INVALID_SEQUENCE_LENGTH' }
-      );
-    }
-
-    const seen = new Set();
-    for (const id of orderedIds) {
-      if (!Number.isSafeInteger(id) || id <= 0) {
-        throw new AssetCategoryError(`Invalid default category ID: ${id}.`, { code: 'INVALID_ID' });
-      }
-      if (seen.has(id)) {
-        throw new AssetCategoryError(`Duplicate default category ID: ${id}.`, { code: 'DUPLICATE_ID' });
-      }
-      seen.add(id);
-    }
-
-    const currentSet = new Set(currentIds);
-    for (const id of orderedIds) {
-      if (!currentSet.has(id)) {
-        throw new AssetCategoryError(`Default category ID ${id} does not exist.`, { code: 'UNKNOWN_ID' });
-      }
-    }
-
-    if (orderedIds.length > 0) {
-      // Move every current position outside the final non-negative range
-      // first. This keeps the operation valid if a unique order constraint is
-      // added later; direct swaps could otherwise collide mid-update.
-      const minDisplayOrder = Math.min(...current.map((row) => row.display_order));
-      const temporaryOffset = Math.max(1, current.length + 1 - minDisplayOrder);
-      const shifted = shiftDefaultOrdersStmt.run(temporaryOffset);
-      if (shifted.changes !== current.length) {
-        throw new AssetCategoryError(
-          `Reorder preparation affected ${shifted.changes} rows, expected ${current.length}.`,
-          { code: 'UPDATE_CHANGES_MISMATCH' }
-        );
-      }
-
-      const whenClauses = orderedIds.map(() => 'WHEN ? THEN ?').join(' ');
-      const idPlaceholders = orderedIds.map(() => '?').join(', ');
-      const setFinalOrderStmt = db.prepare(`
-        UPDATE asset_category_defaults
-        SET display_order = CASE id ${whenClauses} ELSE display_order END
-        WHERE id IN (${idPlaceholders})
-      `);
-      const finalOrderParams = [];
-      for (let i = 0; i < orderedIds.length; i++) {
-        finalOrderParams.push(orderedIds[i], i);
-      }
-      finalOrderParams.push(...orderedIds);
-
-      const finalized = setFinalOrderStmt.run(...finalOrderParams);
-      if (finalized.changes !== current.length) {
-        throw new AssetCategoryError(
-          `Reorder finalization affected ${finalized.changes} rows, expected ${current.length}.`,
-          { code: 'UPDATE_CHANGES_MISMATCH' }
-        );
-      }
-    }
-
-    return listDefaultsStmt.all();
-  });
-
   const copyEnabledDefaultsTx = db.transaction((projectId) => {
     const enabledDefaults = listEnabledDefaultsOrderedStmt.all();
     const inserted = [];
@@ -288,47 +179,6 @@ export function createAssetCategoryRepository(db) {
   return {
     listDefaults() {
       return listDefaultsStmt.all();
-    },
-
-    findDefaultById(id) {
-      return findDefaultByIdStmt.get(id);
-    },
-
-    addDefault({ displayName, directorySlug, displayOrder, enabled }) {
-      return insertDefaultStmt.get(displayName, directorySlug, displayOrder, enabled ? 1 : 0);
-    },
-
-    updateDefaultNameSlug(id, { displayName, directorySlug }) {
-      return updateDefaultNameSlugStmt.get(displayName, directorySlug, id);
-    },
-
-    /**
-     * WP11C-F7: writes the name and slug only while the row still holds
-     * `expected` (the saved details the request was based on). Returns the
-     * updated row, or undefined when the row is gone or no longer matches;
-     * nothing is written then.
-     */
-    updateDefaultNameSlugIfUnchanged(id, { displayName, directorySlug }, expected) {
-      return updateDefaultNameSlugIfUnchangedStmt.get(
-        displayName, directorySlug, id, expected.displayName, expected.directorySlug,
-      );
-    },
-
-    setDefaultEnabled(id, enabled) {
-      return setDefaultEnabledStmt.get(enabled ? 1 : 0, id);
-    },
-
-    /**
-     * Persist a complete reorder of global defaults. `orderedIds` must be
-     * an exact permutation of the current default IDs; positions are
-     * rewritten to contiguous 0..n-1 values in the given order.
-     */
-    reorderDefaults(orderedIds) {
-      return reorderDefaultsTx(orderedIds);
-    },
-
-    deleteDefault(id) {
-      return deleteDefaultStmt.run(id).changes > 0;
     },
 
     listProjectCategories(projectId) {
@@ -355,15 +205,6 @@ export function createAssetCategoryRepository(db) {
      */
     findProjectCategoryById(projectId, categoryId) {
       return findProjectCategoryByIdStmt.get(projectId, categoryId);
-    },
-
-    /**
-     * Find a project-owned category by its globally unique row ID without
-     * applying a project scope. This is read-only ownership diagnostics for
-     * callers that must distinguish a missing category from a foreign one.
-     */
-    findProjectCategoryByIdAnyProject(categoryId) {
-      return findProjectCategoryByIdAnyProjectStmt.get(categoryId);
     },
 
     /**

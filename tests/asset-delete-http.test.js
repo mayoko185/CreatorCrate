@@ -10,6 +10,8 @@ import { createProjectOperationCoordinator } from '../src/services/project-opera
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 // WP10A3-B: the existing single-asset Delete route answers the Edit Asset
 // dialog's enhanced submission (Accept: application/json) as JSON, with the
@@ -54,7 +56,7 @@ describe('asset Delete — enhanced JSON', () => {
     fixtureCount += 1;
     const project = app.locals.projectService.create({ title: `Delete ${fixtureCount}`, status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
-    const wip = categories.list(project.id).find((c) => c.directory_slug === 'wip')
+    const wip = categories.listForReorder(project.id).find((c) => c.directory_slug === 'wip')
       || categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     const directory = path.join(projectsRoot, project.project_dir);
     fs.mkdirSync(path.join(directory, 'wip'), { recursive: true });
@@ -436,8 +438,8 @@ describe('asset Delete — enhanced JSON', () => {
       const draft = insertRelease(f.projectId, 'Draft');
       linkReleaseAsset(draft, f.hero);
       linkReleaseAsset(draft, f.other);
-      app.locals.projectPrimaryImageService.setPrimaryImage(f.projectId, f.hero);
-      const tag = app.locals.tagService.createTag({ name: 'Delete Tag' });
+      await primaryImagesOf(db).setPrimaryImage(f.projectId, f.hero);
+      const tag = catalogueRecords(db).createTag({ name: 'Delete Tag' });
       db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(f.hero, tag.id);
       db.prepare('INSERT INTO asset_tags (asset_id, tag_id) VALUES (?, ?)').run(f.other, tag.id);
       expect(assetCount(f.projectId)).toBe(2);
@@ -446,7 +448,7 @@ describe('asset Delete — enhanced JSON', () => {
 
       expect(assetCount(f.projectId)).toBe(1);
       expect(releaseAssetIds(draft)).toEqual([f.other]);
-      expect(app.locals.projectPrimaryImageService.getPrimaryImage(f.projectId)?.id ?? null).toBeNull();
+      expect((await primaryImagesOf(db).getPrimaryImage(f.projectId))?.id ?? null).toBeNull();
       expect(db.prepare('SELECT asset_id FROM asset_tags WHERE tag_id = ?').all(tag.id).map((r) => r.asset_id)).toEqual([f.other]);
       const page = await agent.get(`/projects/${f.projectId}/assets?category=all`).expect(200);
       expect(page.text).not.toContain('hero.png');

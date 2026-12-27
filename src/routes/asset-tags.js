@@ -3,6 +3,7 @@ import {
   AssetNotFoundError,
   AssetTagReviewInvalidError,
   AssetTagSetStaleError,
+  AssetTagsArchivedError,
   AssetTagValidationError,
   TagNotFoundError,
   assetTagReviewToken,
@@ -10,12 +11,14 @@ import {
 } from '../services/asset-tag-service.js';
 import { buildAssetViewerTagFailureRenderModel } from './assets.js';
 import { isEnhancedAssetRequest } from './project-assets-shared.js';
+import { asyncRoute } from './async-route.js';
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
 
 // Stable codes for the enhanced (Accept: application/json) Edit Asset tag save.
-// Every refusal below is decided before replaceAssetTags changes anything (the
-// stale tag-set check inside its transaction, before the first write), so
-// its outcome is 'refused'. An unexpected error cannot say whether the atomic
-// replacement committed, so it reports 'unknown' and claims neither.
+// Every refusal below is decided before anything changes (by CreatorCrate Core
+// inside the replacement's own transaction, before its first write), so its
+// outcome is 'refused'. A replacement whose commit could not be confirmed
+// reports 'unknown' and claims neither.
 export const ASSET_TAG_SAVE_ERROR_CODES = Object.freeze({
   ASSET_NOT_FOUND: 'ASSET_NOT_FOUND',
   PROJECT_ARCHIVED: 'PROJECT_ARCHIVED',
@@ -36,6 +39,7 @@ export const TAG_REVIEW_FIELD = 'tagReview';
 const ASSET_TAGS_SAVED_MESSAGE = 'Asset tags updated.';
 const ASSET_MISSING_MESSAGE = 'This asset no longer exists in this project.';
 const ARCHIVED_MESSAGE = 'This project is archived and read-only. Asset tag assignments cannot be changed.';
+const NOTHING_CHANGED_MESSAGE = 'Nothing was changed. Please try again.';
 const TAG_NOT_FOUND_MESSAGE = 'One or more selected tags no longer exists. Refresh and try again.';
 const TAG_REVIEW_INVALID_MESSAGE = 'This tag selection could not be checked against the saved tags, so it was not saved. Reload the page and try again.';
 const TAG_SET_STALE_MESSAGE = 'The saved tags changed after this selection was reviewed, so it was not saved. Review the saved tags, then save again.';
@@ -195,10 +199,10 @@ function sendTagSaveJsonError(res, status, code, message, {
   });
 }
 
-// The assignments the atomic replacement returned: the set now stored, in the
-// service's display order. Only these are reported as saved.
-function buildTagSaveJson(project, asset, resultingTags) {
-  const tags = resultingTags.map(toTagView);
+// The committed replacement stored exactly `savedTags`, the submitted set in
+// the catalogue's order. Only these are reported as saved.
+function buildTagSaveJson(project, asset, savedTags) {
+  const tags = savedTags.map(toTagView);
   const tagIds = tags.map((tag) => tag.id);
   return {
     status: 'success',
@@ -208,8 +212,8 @@ function buildTagSaveJson(project, asset, resultingTags) {
     assetId: asset.id,
     tagIds,
     tags,
-    // The reviewed-state witness of the set this save stored (read inside its
-    // own transaction): what a next save from this page must carry.
+    // The reviewed-state witness of the set this save stored: what a next save
+    // from this page must carry.
     tagReview: assetTagReviewToken({ projectId: project.id, assetId: asset.id, tagIds }),
     // The viewer's tag chips and its tag-filtered navigation are server
     // rendered; the page re-reads them with a GET of the Asset detail URL.
@@ -217,18 +221,21 @@ function buildTagSaveJson(project, asset, resultingTags) {
   };
 }
 
-function loadAssetPageData(workflowQueryService, projectId, assetId) {
-  return workflowQueryService.getProjectAssetViewer(projectId, assetId);
+async function loadAssetPageData(workflowQueryService, projectId, assetId) {
+  return await workflowQueryService.getProjectAssetViewer(projectId, assetId);
 }
 
-function renderAssetTagsPage(req, res, data, {
+async function renderAssetTagsPage(req, res, data, {
   appName,
   status = 200,
   errors = {},
   submittedTagIds,
 } = {}) {
-  const tags = getTagService(req).listTags().map(toTagView);
-  const assignedTags = getAssetTagService(req).listAssetTags(data.asset.id).map(toTagView);
+  const [catalogue, assigned] = await Promise.all([
+    getTagService(req).listTags(), getAssetTagService(req).listAssetTags(data.asset.id),
+  ]);
+  const tags = catalogue.map(toTagView);
+  const assignedTags = assigned.map(toTagView);
   const selectedTagIds = submittedTagIds === undefined
     ? assignedTags.map((tag) => String(tag.id))
     : submittedTagIds;
@@ -270,7 +277,7 @@ async function renderAssetTagsPageOrNext(req, res, next, data, options = {}) {
         ...renderModel,
       });
     }
-    renderAssetTagsPage(req, res, data, options);
+    await renderAssetTagsPage(req, res, data, options);
   } catch (err) {
     if (err instanceof AssetNotFoundError) return next(createNotFound());
     return next(err);
@@ -298,7 +305,7 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
 
   // `res` is passed only by the enhanced save, which is told that the record
   // is gone (or belongs to another project) as JSON instead of a 404 page.
-  function loadOr404(req, next, res = null) {
+  async function loadOr404(req, next, res = null) {
     const refuseMissing = () => {
       if (res) sendTagSaveJsonError(res, 404, ASSET_TAG_SAVE_ERROR_CODES.ASSET_NOT_FOUND, ASSET_MISSING_MESSAGE);
       else next(createNotFound());
@@ -308,7 +315,7 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
     const assetId = parseId(req.params.assetId);
     if (projectId === null || assetId === null) return refuseMissing();
 
-    const data = loadAssetPageData(workflowQueryService, projectId, assetId);
+    const data = await loadAssetPageData(workflowQueryService, projectId, assetId);
     if (!data) return refuseMissing();
     return data;
   }
@@ -318,8 +325,8 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
   // document stays mounted. The submitted set is complete: a form with no
   // tagIds field (nothing checked) replaces the assignments with an empty set,
   // exactly as the native form always has.
-  function handleEnhancedTagSave(req, res) {
-    const data = loadOr404(req, null, res);
+  async function handleEnhancedTagSave(req, res) {
+    const data = await loadOr404(req, null, res);
     if (!data) return undefined;
 
     if (isArchivedProject(data.project)) {
@@ -344,12 +351,23 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
       });
     }
 
-    let resultingTags;
+    let savedTags;
     try {
-      resultingTags = getAssetTagService(req).replaceAssetTags(data.asset.id, parsed.tagIds, { expectedReview: review });
+      // Read before the save: once it is committed, nothing that can fail is
+      // left between it and its answer.
+      const submitted = new Set(parsed.tagIds);
+      savedTags = (await getTagService(req).listTags()).filter((tag) => submitted.has(tag.id));
+      await getAssetTagService(req).replaceAssetTags({
+        projectId: data.project.id, assetId: data.asset.id, tagIds: parsed.tagIds, expectedReview: review,
+      });
     } catch (err) {
       if (err instanceof AssetNotFoundError) {
         return sendTagSaveJsonError(res, 404, ASSET_TAG_SAVE_ERROR_CODES.ASSET_NOT_FOUND, ASSET_MISSING_MESSAGE);
+      }
+      if (err instanceof AssetTagsArchivedError) {
+        return sendTagSaveJsonError(res, 409, ASSET_TAG_SAVE_ERROR_CODES.PROJECT_ARCHIVED, ARCHIVED_MESSAGE, {
+          errors: { tagIds: ARCHIVED_MESSAGE },
+        });
       }
       // Decided inside the replacement transaction, before any assignment
       // changed: the newer saved set is untouched.
@@ -379,32 +397,27 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
         });
       }
       // No detail leaves the server: the message is fixed and the outcome open.
+      const outcome = err instanceof CatalogueChangeError && err.disposition === 'not_performed' ? 'refused' : 'unknown';
       return sendTagSaveJsonError(
         res,
         500,
         ASSET_TAG_SAVE_ERROR_CODES.TAG_SAVE_FAILED,
-        'The asset tag save could not be confirmed.',
-        { outcome: 'unknown' },
+        outcome === 'refused' ? `The asset tags could not be saved. ${NOTHING_CHANGED_MESSAGE}` : 'The asset tag save could not be confirmed.',
+        { outcome },
       );
     }
-
-    // The transaction found no asset row (deleted after the ownership read)
-    // and returned before changing anything.
-    if (!Array.isArray(resultingTags)) {
-      return sendTagSaveJsonError(res, 404, ASSET_TAG_SAVE_ERROR_CODES.ASSET_NOT_FOUND, ASSET_MISSING_MESSAGE);
-    }
-    return res.json(buildTagSaveJson(data.project, data.asset, resultingTags));
+    return res.json(buildTagSaveJson(data.project, data.asset, savedTags));
   }
 
-  router.get('/:projectId/assets/:assetId/tags', (req, res, next) => {
-    const data = loadOr404(req, next);
+  router.get('/:projectId/assets/:assetId/tags', asyncRoute(async (req, res, next) => {
+    const data = await loadOr404(req, next);
     if (!data) return;
     return renderAssetTagsPageOrNext(req, res, next, data, { appName }).catch(next);
-  });
+  }));
 
-  router.post('/:projectId/assets/:assetId/tags', (req, res, next) => {
-    if (isEnhancedAssetRequest(req)) return handleEnhancedTagSave(req, res);
-    const data = loadOr404(req, next);
+  router.post('/:projectId/assets/:assetId/tags', asyncRoute(async (req, res, next) => {
+    if (isEnhancedAssetRequest(req)) return await handleEnhancedTagSave(req, res);
+    const data = await loadOr404(req, next);
     if (!data) return;
     const assetEditSubmission = isAssetEditSubmission(req);
     const failureOptions = { appName, assetEditSubmission, workflowQueryService };
@@ -438,11 +451,21 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
     }
 
     try {
-      getAssetTagService(req).replaceAssetTags(data.asset.id, parsed.tagIds, { expectedReview: review });
-      const editQuery = assetEditSubmission ? '&edit=1' : '';
-      return res.redirect(`/projects/${data.project.id}/assets/${data.asset.id}?notice=asset_tags_updated${editQuery}`);
+      await getAssetTagService(req).replaceAssetTags({
+        projectId: data.project.id, assetId: data.asset.id, tagIds: parsed.tagIds, expectedReview: review,
+      });
     } catch (err) {
       if (err instanceof AssetNotFoundError) return next(createNotFound());
+      if (err instanceof AssetTagsArchivedError) {
+        // Gone since: `loadOr404` has answered.
+        const current = await loadOr404(req, next);
+        if (!current) return;
+        return renderAssetTagsPageOrNext(req, res, next, current, {
+          ...failureOptions,
+          status: 409,
+          errors: { tagIds: ARCHIVED_MESSAGE },
+        });
+      }
       // Refused before anything changed; the page shows the saved set now
       // (and its fresh witness) with the submitted selection kept as a draft.
       if (err instanceof AssetTagSetStaleError || err instanceof AssetTagReviewInvalidError) {
@@ -472,7 +495,9 @@ export function createAssetTagsRouter({ appName, workflowQueryService } = {}) {
       }
       return next(err);
     }
-  });
+    const editQuery = assetEditSubmission ? '&edit=1' : '';
+    return res.redirect(`/projects/${data.project.id}/assets/${data.asset.id}?notice=asset_tags_updated${editQuery}`);
+  }));
 
   return router;
 }

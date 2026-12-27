@@ -34,7 +34,7 @@ import {
   readProjectOwnershipMarker,
   serializeProjectOwnershipMarker,
 } from '../src/storage/project-ownership-marker.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { snapshotTree, substituteProjectRoot } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -78,7 +78,7 @@ describe('PM-1C2A explicit project ownership recovery', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
     coordinator = createProjectOperationCoordinator();
@@ -174,7 +174,7 @@ describe('PM-1C2A explicit project ownership recovery', () => {
       assetCategoryService,
       projectOperationCoordinator: coordinator,
       previewCategorySettingsService: createPreviewCategorySettingsService({
-        appMetaRepository: createAppMetaRepository(db),
+        settings: createAppMetaRepository(db),
         assetCategoryService,
       }),
       projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),

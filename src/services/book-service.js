@@ -1,24 +1,19 @@
-import { BookError } from '../data/book-repository.js';
-import { BookContentError } from '../data/book-content-repository.js';
+/**
+ * The Books of the Notes shelf as their pages use them: read, retitled,
+ * ordered, given another order of their contents and deleted. CreatorCrate
+ * Core reads and changes them and alone decides
+ * (native/creatorcrate-native/src/persistence/books.rs); this service words
+ * its answers and refusals as the Notes routes always have. A Book without a
+ * cover upload is created by a keyed operation (book-creation-operations.js).
+ *
+ * A Book saved together with an uploaded cover is the exception: the managed
+ * image and the record are one transaction of this process
+ * (book-primary-image-service.js), so everything of that save, its checks
+ * included, uses this process's own `bookRepository`.
+ */
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 
 export const BOOK_TITLE_MAX = 200;
-
-const REORDER_VALIDATION_CODES = new Set([
-  'INVALID_INPUT',
-  'INVALID_SEQUENCE_LENGTH',
-  'DUPLICATE_ID',
-  'UNKNOWN_ID',
-  'INVALID_ID',
-]);
-
-const BOOK_CONTENT_REORDER_VALIDATION_CODES = new Set([
-  'INVALID_INPUT',
-  'INVALID_SEQUENCE_LENGTH',
-  'DUPLICATE_ITEM',
-  'UNKNOWN_ITEM',
-  'INVALID_ID',
-  'INVALID_ITEM_TYPE',
-]);
 
 export class BookValidationError extends Error {
   constructor(errors) {
@@ -38,19 +33,10 @@ export class BookNotFoundError extends Error {
 
 export class BookNotEmptyError extends Error {
   constructor(id) {
-    super(`Book ${id} cannot be deleted while it contains chapters.`);
+    super(`Book ${id} cannot be deleted while it contains Chapters or Pages.`);
     this.name = 'BookNotEmptyError';
     this.status = 409;
     this.code = 'BOOK_NOT_EMPTY';
-  }
-}
-
-export class BookOperationError extends Error {
-  constructor(message, { cause } = {}) {
-    super(message, cause === undefined ? undefined : { cause });
-    this.name = 'BookOperationError';
-    this.status = 500;
-    this.code = 'BOOK_OPERATION_FAILED';
   }
 }
 
@@ -95,79 +81,71 @@ function normalizeTitle(value, errors, fallback = undefined) {
   return title;
 }
 
-function throwValidationIfNeeded(errors) {
-  if (Object.keys(errors).length > 0) {
-    throw new BookValidationError(errors);
-  }
+function normalizeInput(input, existingTitle = undefined) {
+  assertPlainObject(input, 'input');
+  const errors = {};
+  const title = normalizeTitle(input.title, errors, existingTitle);
+  if (Object.keys(errors).length > 0) throw new BookValidationError(errors);
+  return { title };
 }
 
-function isBookRepositoryError(error) {
-  return error instanceof BookError;
-}
-
-function isBookContentRepositoryError(error) {
-  return error instanceof BookContentError;
+// A Book's contents as Core read them, one entry with its Chapter and Pages
+// after another. What the contents name is there and the Book's own, or the
+// stored hierarchy is damaged and nothing is shown of it.
+function presentContents(bookId, entries) {
+  const broken = (code, message) => new BookContentIntegrityError(message, { code });
+  return entries.map(({ type, id, sort_order: sortOrder, chapter, pages }) => {
+    if (type === 'chapter') {
+      if (!chapter) throw broken('CONTENT_ITEM_NOT_FOUND', `Book ${bookId} references missing Chapter ${id}.`);
+      if (chapter.book_id !== bookId) {
+        throw broken('CONTENT_BOOK_MISMATCH', `Chapter ${id} belongs to Book ${chapter.book_id}, not Book ${bookId}.`);
+      }
+      return { type, id, sortOrder, chapter, pages };
+    }
+    if (type !== 'page') {
+      throw broken('CONTENT_ITEM_TYPE_INVALID', `Book ${bookId} contains an invalid content item type: ${type}.`);
+    }
+    const [page] = pages;
+    if (!page) throw broken('CONTENT_ITEM_NOT_FOUND', `Book ${bookId} references missing Page ${id}.`);
+    if (page.book_id !== bookId) {
+      throw broken('CONTENT_BOOK_MISMATCH', `Page ${id} belongs to Book ${page.book_id}, not Book ${bookId}.`);
+    }
+    if (page.chapter_id !== null) {
+      throw broken('CONTENT_PAGE_NOT_DIRECT', `Page ${id} is not a direct Page in Book ${bookId}.`);
+    }
+    return { type, id, sortOrder, page };
+  });
 }
 
 /**
  * @param {object} deps
- * @param {object} deps.bookRepository
- * @param {object} deps.bookContentRepository
- * @param {object} deps.chapterRepository
- * @param {object} deps.noteRepository
- * @param {object} [deps.bookPrimaryImageService] Required only for managed-cover saves.
+ * @param {object} deps.reads - Core's Book reads (catalogue-client.js)
+ * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
+ * @param {object} deps.bookRepository - for saves with an uploaded cover
+ * @param {object} [deps.bookPrimaryImageService] - likewise
  * @param {object} [deps.applicationLogger]
  */
 export function createBookService({
+  reads,
+  changes,
   bookRepository,
-  bookContentRepository,
-  chapterRepository,
-  noteRepository,
   bookPrimaryImageService,
   applicationLogger = null,
 } = {}) {
+  if (typeof reads?.contents !== 'function' || typeof changes?.updateBook !== 'function') {
+    throw new Error('createBookService requires the Core Book reads and changes.');
+  }
   if (!bookRepository) {
     throw new Error('createBookService requires a bookRepository dependency.');
   }
-  if (!bookContentRepository) {
-    throw new Error('createBookService requires a bookContentRepository dependency.');
-  }
-  if (!chapterRepository) {
-    throw new Error('createBookService requires a chapterRepository dependency.');
-  }
-  if (!noteRepository) {
-    throw new Error('createBookService requires a noteRepository dependency.');
-  }
 
-  function requireBook(id) {
+  function requireStoredBook(id) {
     assertPositiveIntegerId(id);
     const book = bookRepository.findById(id);
     if (!book) {
       throw new BookNotFoundError(id);
     }
     return book;
-  }
-
-  function normalizeInput(input, existingTitle = undefined) {
-    assertPlainObject(input, 'input');
-    const errors = {};
-    const title = normalizeTitle(input.title, errors, existingTitle);
-    throwValidationIfNeeded(errors);
-    return { title };
-  }
-
-  function validateReorderInput(orderedIds) {
-    if (!Array.isArray(orderedIds)) {
-      throw new BookValidationError({ orderedIds: 'orderedIds must be an array.' });
-    }
-
-    if (orderedIds.some((id) => typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)) {
-      throw new BookValidationError({ orderedIds: 'Book IDs must be positive integers.' });
-    }
-  }
-
-  function unexpectedRepositoryError(error) {
-    return new BookOperationError('Book operation could not be completed.', { cause: error });
   }
 
   function logActivity(event, context) {
@@ -184,122 +162,74 @@ export function createBookService({
     }
   }
 
-  function listBookContents(bookId) {
-    requireBook(bookId);
-    const memberships = bookContentRepository.listForBook(bookId);
-    const contents = [];
-
-    for (const membership of memberships) {
-      const itemId = membership.item_id;
-      if (membership.item_type === 'chapter') {
-        const chapter = chapterRepository.findById(itemId);
-        if (!chapter) {
-          throw new BookContentIntegrityError(
-            `Book ${bookId} references missing Chapter ${itemId}.`,
-            { code: 'CONTENT_ITEM_NOT_FOUND' },
-          );
-        }
-        if (chapter.book_id !== bookId) {
-          throw new BookContentIntegrityError(
-            `Chapter ${itemId} belongs to Book ${chapter.book_id}, not Book ${bookId}.`,
-            { code: 'CONTENT_BOOK_MISMATCH' },
-          );
-        }
-
-        contents.push({
-          type: 'chapter',
-          id: itemId,
-          sortOrder: membership.sort_order,
-          chapter,
-          pages: noteRepository.listForChapter(chapter.id),
-        });
-        continue;
-      }
-
-      if (membership.item_type === 'page') {
-        const page = noteRepository.findById(itemId);
-        if (!page) {
-          throw new BookContentIntegrityError(
-            `Book ${bookId} references missing Page ${itemId}.`,
-            { code: 'CONTENT_ITEM_NOT_FOUND' },
-          );
-        }
-        if (page.book_id !== bookId) {
-          throw new BookContentIntegrityError(
-            `Page ${itemId} belongs to Book ${page.book_id}, not Book ${bookId}.`,
-            { code: 'CONTENT_BOOK_MISMATCH' },
-          );
-        }
-        if (page.chapter_id !== null) {
-          throw new BookContentIntegrityError(
-            `Page ${itemId} is not a direct Page in Book ${bookId}.`,
-            { code: 'CONTENT_PAGE_NOT_DIRECT' },
-          );
-        }
-
-        contents.push({
-          type: 'page',
-          id: itemId,
-          sortOrder: membership.sort_order,
-          page,
-        });
-        continue;
-      }
-
-      throw new BookContentIntegrityError(
-        `Book ${bookId} contains an invalid content item type: ${membership.item_type}.`,
-        { code: 'CONTENT_ITEM_TYPE_INVALID' },
-      );
+  // What Core decided about the Book `id`, a refusal as this service's own.
+  async function decided(id, change) {
+    try {
+      return await change;
+    } catch (cause) {
+      if (!(cause instanceof CatalogueChangeRefusal)) throw cause;
+      if (cause.code === 'BOOK_NOT_FOUND') throw new BookNotFoundError(id);
+      if (cause.code === 'BOOK_NOT_EMPTY') throw new BookNotEmptyError(id);
+      throw new BookValidationError(cause.fields ?? { general: 'The Book was not changed.' });
     }
+  }
 
-    return contents;
+  async function getBookContents(id) {
+    assertPositiveIntegerId(id);
+    const { book, entries, unplaced } = await reads.contents(id);
+    if (!book) throw new BookNotFoundError(id);
+    return { book, contents: presentContents(id, entries), unplaced };
   }
 
   return {
-    listBooks() {
-      return bookRepository.list();
+    listBooks: () => reads.list(),
+
+    /** Every Book with its Chapters, one snapshot: `[{ book, chapters }]`. */
+    listBooksWithChapters: () => reads.withChapters(),
+
+    async getBook(id) {
+      assertPositiveIntegerId(id);
+      const book = await reads.find(id);
+      if (!book) throw new BookNotFoundError(id);
+      return book;
     },
 
-    getBook(id) {
-      return requireBook(id);
+    /**
+     * A Book and its contents, one snapshot: `{ book, contents, unplaced }`.
+     * Its Pages carry no text (`getPageTexts`); `unplaced` counts the Chapters
+     * and Pages that have no place in the contents, which a sound Book has none of.
+     */
+    getBookContents,
+
+    async listBookContents(id) {
+      return (await getBookContents(id)).contents;
     },
 
-    listBookContents,
+    /** The texts of those of `pageIds` the Book holds, by Page id. */
+    async getPageTexts(id, pageIds) {
+      assertPositiveIntegerId(id);
+      return reads.pageTexts(id, pageIds);
+    },
 
-    reorderBookContents(bookId, orderedItems) {
-      requireBook(bookId);
-      try {
-        const reordered = bookContentRepository.reorder(bookId, orderedItems);
-        if (reordered.changed) {
-          logActivity('book.content.reordered', { bookId, affectedCount: reordered.length });
-        }
-        return reordered;
-      } catch (error) {
-        if (isBookContentRepositoryError(error)
-          && BOOK_CONTENT_REORDER_VALIDATION_CODES.has(error.code)) {
-          throw new BookValidationError({
-            orderedItems: 'Book content order must contain every current item exactly once.',
-          });
-        }
-        if (isBookContentRepositoryError(error)) {
-          throw unexpectedRepositoryError(error);
-        }
-        throw error;
+    /** `{ count, changed }`, here and below. */
+    async reorderBookContents(bookId, orderedItems) {
+      assertPositiveIntegerId(bookId);
+      if (!Array.isArray(orderedItems) || !orderedItems.every((item) => (
+        ['chapter', 'page'].includes(item?.type) && Number.isSafeInteger(item.id) && item.id > 0
+      ))) {
+        throw new BookValidationError({ orderedItems: 'Book content order must contain every current item exactly once.' });
       }
+      const ordered = await decided(bookId, changes.reorderBookContents(bookId, orderedItems));
+      if (ordered.changed) logActivity('book.content.reordered', { bookId, affectedCount: ordered.count });
+      return ordered;
     },
 
     validateCreateBook(input) {
       return normalizeInput(input);
     },
 
-    createBook(input) {
-      const created = bookRepository.create(normalizeInput(input));
-      logActivity('book.created', { bookId: created.id });
-      return created;
-    },
-
-    // ID-07.1a: the `book.created` activity of a keyed creation, recorded by
-    // the route after the delivery that itself committed.
+    // The `book.created` activity of a keyed creation, recorded by the route
+    // after the delivery that itself committed.
     recordBookCreatedActivity(book) {
       logActivity('book.created', { bookId: book.id });
     },
@@ -316,7 +246,7 @@ export function createBookService({
     updateBookWithManagedPrimaryImage(id, input, managedAssetId, options = {}) {
       let changed = false;
       const updated = bookPrimaryImageService.saveBookWithManagedPrimaryImage(() => {
-        const existing = requireBook(id);
+        const existing = requireStoredBook(id);
         const saved = bookRepository.update(id, normalizeInput(input, existing.title));
         if (!saved) throw new BookNotFoundError(id);
         changed = saved.title !== existing.title;
@@ -327,61 +257,36 @@ export function createBookService({
     },
 
     validateUpdateBook(id, input) {
-      return normalizeInput(input, requireBook(id).title);
+      return normalizeInput(input, requireStoredBook(id).title);
     },
 
-    updateBook(id, input) {
-      const existing = requireBook(id);
-      const updated = bookRepository.update(id, normalizeInput(input, existing.title));
-      if (!updated) {
-        throw new BookNotFoundError(id);
-      }
-      if (updated.title !== existing.title) logActivity('book.updated', { bookId: updated.id });
-      return updated;
+    /** The Book as it is saved; without a submitted title it keeps its own. */
+    async updateBook(id, input) {
+      assertPositiveIntegerId(id);
+      assertPlainObject(input, 'input');
+      const { record, changed } = await decided(id, changes.updateBook(id, input.title));
+      if (changed) logActivity('book.updated', { bookId: record.id });
+      return record;
     },
 
-    reorderBooks(orderedIds) {
-      validateReorderInput(orderedIds);
-      try {
-        const reordered = bookRepository.reorder(orderedIds);
-        if (reordered.changed) {
-          logActivity('book.reordered', { affectedCount: reordered.length });
-        }
-        return reordered;
-      } catch (error) {
-        if (isBookRepositoryError(error) && REORDER_VALIDATION_CODES.has(error.code)) {
-          throw new BookValidationError({
-            orderedIds: 'Book order must contain every current book exactly once.',
-          });
-        }
-        if (isBookRepositoryError(error)) {
-          throw unexpectedRepositoryError(error);
-        }
-        throw error;
+    async reorderBooks(orderedIds) {
+      if (!Array.isArray(orderedIds)) {
+        throw new BookValidationError({ orderedIds: 'orderedIds must be an array.' });
       }
+      if (orderedIds.some((id) => typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0)) {
+        throw new BookValidationError({ orderedIds: 'Book IDs must be positive integers.' });
+      }
+      const ordered = await decided(null, changes.reorderBooks(orderedIds));
+      if (ordered.changed) logActivity('book.reordered', { affectedCount: ordered.count });
+      return ordered;
     },
 
-    deleteBook(id) {
-      requireBook(id);
-      try {
-        const deleted = bookRepository.deleteAndCompact(id);
-        if (!deleted) {
-          throw new BookNotFoundError(id);
-        }
-        logActivity('book.deleted', { bookId: id });
-        return deleted;
-      } catch (error) {
-        if (error instanceof BookNotFoundError) {
-          throw error;
-        }
-        if (isBookRepositoryError(error) && error.code === 'NOT_EMPTY') {
-          throw new BookNotEmptyError(id);
-        }
-        if (isBookRepositoryError(error)) {
-          throw unexpectedRepositoryError(error);
-        }
-        throw error;
-      }
+    /** The deleted Book, as it was. */
+    async deleteBook(id) {
+      assertPositiveIntegerId(id);
+      const { record } = await decided(id, changes.deleteBook(id));
+      logActivity('book.deleted', { bookId: id });
+      return record;
     },
   };
 }

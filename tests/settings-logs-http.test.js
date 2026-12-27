@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
+import { once } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from './helpers/app.js';
+import { createApp, logsOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
-import { ApplicationLogRepositoryError } from '../src/data/application-log-repository.js';
 import { openTestDatabase } from './helpers/database.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
 
 const APP_NAME = 'CreatorCrate';
 
@@ -40,7 +42,7 @@ describe('settings — logs HTTP', () => {
   let app;
   let agent;
   let csrfToken;
-  let repository;
+  let logs;
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-settings-logs-'));
@@ -48,11 +50,11 @@ describe('settings — logs HTTP', () => {
     fs.mkdirSync(projectsRoot);
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     app = createApp({ appName: APP_NAME, db, projectsRoot }, { authConfig: AUTH_CONFIG });
-    repository = app.locals.applicationLogRepository;
+    logs = logsOf(app);
     ({ agent, csrfToken } = await authenticate(app));
-    // Authentication is intentionally logged; reset the direct repository fixture
-    // so each viewer assertion starts with only the records it creates.
-    repository.clear();
+    // Authentication is intentionally logged; each viewer assertion starts
+    // with only the records it creates.
+    logs.clear();
   });
 
   afterEach(() => {
@@ -62,7 +64,7 @@ describe('settings — logs HTTP', () => {
   });
 
   function insertLog(overrides = {}) {
-    return repository.insert({
+    return logs.insert({
       occurredAtMs: 1_000,
       level: 'info',
       kind: 'activity',
@@ -261,7 +263,7 @@ describe('settings — logs HTTP', () => {
       ['12h', '2024-06-01 1:05:42 PM EDT'],
       ['24h', '2024-06-01 13:05:42 EDT'],
     ]) {
-      app.locals.clockFormatSettingsService.setClockFormat(clockFormat);
+      savedSettingsOf(db).setClockFormat(clockFormat);
       const res = await agent.get('/settings/logs').expect(200);
       expect(res.text).toContain('data-logs-timezone="America/New_York"');
       expect(res.text).toContain(`data-logs-clock-format="${clockFormat}"`);
@@ -376,7 +378,7 @@ describe('settings — logs HTTP', () => {
     expect(clearFilters).toContain('href="/settings/logs?pageSize=25"');
     expect(clearFilters).not.toContain('level=');
     expect(clearFilters).not.toContain('page=');
-    expect(app.locals.pageDefaultsService.resolve('logs', 'pageSize')).toBe('50');
+    expect(pageDefaultsOf(db).resolve('logs', 'pageSize')).toBe('50');
   });
 
   it('handles invalid filters and page inputs without errors or query reflection', async () => {
@@ -609,7 +611,8 @@ describe('settings — logs HTTP', () => {
     expect(confirmation.text).toContain('name="_csrf"');
 
     await agent.post('/settings/logs/clear').type('form').send({}).expect(403);
-    expect(repository.findPage().map((entry) => entry.event)).toContain('to.clear');
+    await agent.post('/settings/logs/clear').type('form').send({ _csrf: 'f'.repeat(64) }).expect(403);
+    expect(logs.findPage().map((entry) => entry.event)).toEqual(['to.clear']);
   });
 
   it('renders Clear Logs with the shared destructive dialog structure and progressive fallback', async () => {
@@ -646,7 +649,7 @@ describe('settings — logs HTTP', () => {
       .expect(302);
 
     expect(clear.headers.location).toBe('/settings/logs?notice=logging_cleared');
-    const rows = repository.findPage();
+    const rows = logs.findPage();
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       level: 'info',
@@ -664,7 +667,7 @@ describe('settings — logs HTTP', () => {
   });
 
 
-  it('redirects after a successful clear when the activity logger throws', async () => {
+  it('leaves the marker of a clear to Core, whatever the application logger does', async () => {
     const loggedEntries = [];
     const projectsRoot = path.join(tmpDir, 'projects');
     app = createApp({ appName: APP_NAME, db, projectsRoot }, {
@@ -674,8 +677,7 @@ describe('settings — logs HTTP', () => {
           loggedEntries.push(entry);
           throw new Error('injected logging failure');
         },
-        rebindRepository() {},
-        prune() {},
+        record: async () => false,
       },
     });
     ({ agent, csrfToken } = await authenticate(app));
@@ -691,41 +693,30 @@ describe('settings — logs HTTP', () => {
       .expect(302);
 
     expect(response.headers.location).toBe('/settings/logs?notice=logging_cleared');
-    expect(repository.count()).toBe(0);
-    expect(loggedEntries).toEqual([
-      expect.objectContaining({
-        event: 'logging.cleared',
-        kind: 'activity',
-        subsystem: 'settings',
-        message: 'Application logs cleared.',
-        context: { deletedCount: 2 },
-      }),
-    ]);
+    expect(logs.findPage()).toEqual([expect.objectContaining({ event: 'logging.cleared', context_json: '{"deletedCount":2}' })]);
+    expect(loggedEntries).toEqual([]);
   });
 
   it('applies bounded time presets server-side and preserves them through pagination', async () => {
-    const nowMs = 10_000_000;
-    const now = vi.spyOn(Date, 'now').mockReturnValue(nowMs);
-    try {
-      insertLog({ occurredAtMs: nowMs - 60 * 60 * 1000 - 1, level: 'warn', event: 'outside-hour' });
-      insertLog({ occurredAtMs: nowMs - 60 * 60 * 1000, level: 'warn', event: 'at-hour-boundary' });
-      insertLog({ occurredAtMs: nowMs - 1, level: 'error', event: 'recent-error' });
+    // The range begins when Core reads; its exact beginning is tested there.
+    const nowMs = Date.now();
+    const minutes = (count) => nowMs - count * 60 * 1000;
+    insertLog({ occurredAtMs: minutes(61), level: 'warn', event: 'outside-hour' });
+    insertLog({ occurredAtMs: minutes(55), level: 'warn', event: 'within-hour' });
+    insertLog({ occurredAtMs: nowMs, level: 'error', event: 'recent-error' });
 
-      const filtered = await agent.get('/settings/logs?time=hour&level=warn').expect(200);
-      expect(filtered.text).toContain('at-hour-boundary');
-      expect(filtered.text).not.toContain('outside-hour');
-      expect(filtered.text).not.toContain('recent-error');
-      expectLogFilterChecked(filtered.text, 'time', 'hour');
+    const filtered = await agent.get('/settings/logs?time=hour&level=warn').expect(200);
+    expect(filtered.text).toContain('within-hour');
+    expect(filtered.text).not.toContain('outside-hour');
+    expect(filtered.text).not.toContain('recent-error');
+    expectLogFilterChecked(filtered.text, 'time', 'hour');
 
-      for (let index = 0; index <= 50; index += 1) {
-        insertLog({ occurredAtMs: nowMs - index, level: 'warn', subsystem: 'time-page', event: 'time-page-' + index });
-      }
-      const paged = await agent.get('/settings/logs?time=day&level=warn&subsystem=time-page').expect(200);
-      expect(paged.text).toContain('level=warn&amp;subsystem=time-page&amp;time=day&amp;pageSize=50&amp;page=2');
-      await agent.get('/settings/logs?time=invalid').expect(200);
-    } finally {
-      now.mockRestore();
+    for (let index = 0; index <= 50; index += 1) {
+      insertLog({ occurredAtMs: nowMs - index, level: 'warn', subsystem: 'time-page', event: 'time-page-' + index });
     }
+    const paged = await agent.get('/settings/logs?time=day&level=warn&subsystem=time-page').expect(200);
+    expect(paged.text).toContain('level=warn&amp;subsystem=time-page&amp;time=day&amp;pageSize=50&amp;page=2');
+    await agent.get('/settings/logs?time=invalid').expect(200);
   });
 
   it('persists global Logs defaults and applies them to a bare no-JavaScript navigation', async () => {
@@ -757,9 +748,9 @@ describe('settings — logs HTTP', () => {
     expectLogFilterChecked(bare.text, 'pageSize', '25');
     expect(bare.text).toContain('data-logs-timezone="America/New_York"');
     expect(bare.text).toContain('data-logs-auto-refresh-enabled="false"');
-    expect(app.locals.pageDefaultsService.resolve('logs', 'pageSize')).toBe('25');
-    expect(app.locals.pageDefaultsService.resolve('logs', 'timezone')).toBe('America/New_York');
-    expect(repository.findPage().some((entry) => entry.event === 'settings.logs_defaults.updated')).toBe(true);
+    expect(pageDefaultsOf(db).resolve('logs', 'pageSize')).toBe('25');
+    expect(pageDefaultsOf(db).resolve('logs', 'timezone')).toBe('America/New_York');
+    expect(logs.count({ event: 'settings.logs_defaults.updated' })).toBe(1);
   });
 
   it('lets an explicit item count override the saved default without changing it', async () => {
@@ -786,7 +777,7 @@ describe('settings — logs HTTP', () => {
     const explicit = await agent.get('/settings/logs?pageSize=100').expect(200);
     expect(explicit.text).toContain('Page 1 of 1');
     expectLogFilterChecked(explicit.text, 'pageSize', '100');
-    expect(app.locals.pageDefaultsService.resolve('logs', 'pageSize')).toBe('25');
+    expect(pageDefaultsOf(db).resolve('logs', 'pageSize')).toBe('25');
   });
 
   it('lets explicit query filters override saved Logs defaults without changing the saved values', async () => {
@@ -811,7 +802,7 @@ describe('settings — logs HTTP', () => {
     expect(explicit.text).toContain('explicit.warn');
     expect(explicit.text).not.toContain('saved.error');
     expectLogFilterChecked(explicit.text, 'level', 'warn');
-    expect(app.locals.pageDefaultsService.resolve('logs', 'level')).toBe('error');
+    expect(pageDefaultsOf(db).resolve('logs', 'level')).toBe('error');
   });
 
   it('rejects invalid or stale Logs default subsystem values safely', async () => {
@@ -852,7 +843,7 @@ describe('settings — logs HTTP', () => {
     const secondPage = await agent.get('/settings/logs?page=2').expect(200);
     expect(secondPage.text).toContain('data-logs-auto-refresh-enabled="false"');
     expect(secondPage.text).toContain('data-logs-auto-refresh-preference="true"');
-    expect(app.locals.pageDefaultsService.resolve('logs', 'autoRefresh')).toBe('enabled');
+    expect(pageDefaultsOf(db).resolve('logs', 'autoRefresh')).toBe('enabled');
     const firstPage = await agent.get('/settings/logs').expect(200);
     expect(firstPage.text).toContain('data-logs-auto-refresh-enabled="true"');
   });
@@ -925,7 +916,7 @@ describe('settings — logs HTTP', () => {
       expect(cleared.text).toContain('saved.error');
       expect(cleared.text).toContain('other.warn');
       expect(cleared.text).toContain('  Level: Any level (not filtered)');
-      expect(app.locals.pageDefaultsService.resolve('logs', 'level')).toBe('error');
+      expect(pageDefaultsOf(db).resolve('logs', 'level')).toBe('error');
     });
 
     it('rejects invalid or unsupported filter input instead of broadening the export', async () => {
@@ -938,6 +929,8 @@ describe('settings — logs HTTP', () => {
         'level=error&level=warn',
         'level[x]=error',
         'timezone=UTC',
+        'autoRefresh=enabled',
+        'autoRefresh=',
         'unexpected=1',
       ];
 
@@ -958,9 +951,9 @@ describe('settings — logs HTTP', () => {
     });
 
     it('returns a distinguishable controlled error when too many records match', async () => {
-      vi.spyOn(repository, 'forEachExportRecord').mockImplementation(() => {
-        throw new ApplicationLogRepositoryError('Too many rows in application_logs.', { code: 'EXPORT_LIMIT_EXCEEDED' });
-      });
+      db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50001)
+        INSERT INTO application_logs (occurred_at_ms, level, kind, subsystem, event, message, context_json)
+        SELECT i, 'info', 'activity', 's', 'e', 'm', '{}' FROM n`).run();
 
       const res = await agent.get('/settings/logs/export').set('Accept', 'application/json').expect(422);
 
@@ -972,17 +965,8 @@ describe('settings — logs HTTP', () => {
 
     it('returns a distinguishable controlled error when the TXT output exceeds 20 MiB', async () => {
       const chunk = 'word '.repeat(399).trim();
-      const context = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [`note${index}`, chunk]));
-      vi.spyOn(repository, 'forEachExportRecord').mockImplementation((_filters, visit) => {
-        for (let index = 0; index < 200; index += 1) {
-          visit({
-            id: index + 1, occurred_at_ms: 1_000, level: 'info', kind: 'activity', subsystem: 'settings',
-            event: 'big.event', message: chunk, project_id: null, correlation_id: null,
-            context_json: JSON.stringify(context),
-          }, index);
-        }
-        return { count: 200 };
-      });
+      const context = Object.fromEntries(Array.from({ length: 8 }, (_, index) => [`note${index}`, chunk]));
+      db.transaction(() => { for (let index = 0; index < 1_350; index += 1) insertLog({ event: 'big.event', message: chunk, context }); })();
 
       const res = await agent.get('/settings/logs/export').set('Accept', 'application/json').expect(422);
 
@@ -992,8 +976,13 @@ describe('settings — logs HTTP', () => {
     });
 
     it('hides unexpected failure details behind a controlled server error', async () => {
-      const secret = 'SQLITE_CORRUPT: /srv/creatorcrate/data/creatorcrate.db SELECT * FROM application_logs';
-      vi.spyOn(repository, 'forEachExportRecord').mockImplementation(() => { throw new Error(secret); });
+      const entries = [];
+      app = createApp({ appName: APP_NAME, db, projectsRoot: path.join(tmpDir, 'projects') }, {
+        authConfig: AUTH_CONFIG, applicationLogger: { info() {}, warn() {}, error(entry) { entries.push(entry); }, record: async () => false },
+      });
+      ({ agent } = await authenticate(app));
+      // What Core then tells names its statement and what it did not find.
+      db.exec('ALTER TABLE application_logs RENAME COLUMN context_json TO private_column');
 
       const json = await agent.get('/settings/logs/export').set('Accept', 'application/json').expect(500);
       expect(json.body).toEqual({
@@ -1004,13 +993,52 @@ describe('settings — logs HTTP', () => {
       expectNoAttachment(json);
 
       const html = await agent.get('/settings/logs/export').expect(500);
-      for (const leaked of ['SQLITE_CORRUPT', '/srv/creatorcrate', 'SELECT', 'application_logs']) {
+      for (const leaked of ['no such column', 'context_json', 'SELECT', 'application_logs']) {
         expect(html.text).not.toContain(leaked);
       }
       expectNoAttachment(html);
-      vi.restoreAllMocks();
-      expect(repository.findPage().some((entry) => entry.event === 'logging.export_failed')).toBe(true);
+      expect(entries.map(({ event }) => event)).toEqual(['logging.export_failed', 'logging.export_failed']);
     });
+
+    it('sends as it comes, ends an export whose client left and gives its place back', async () => {
+      const chunk = 'word '.repeat(399).trim();
+      db.transaction(() => { for (let index = 0; index < 6_000; index += 1) insertLog({ occurredAtMs: index + 1, event: `large.${index}`, message: chunk }); })();
+      const server = app.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const cookie = agent.jar.getCookies({ path: '/', domain: '127.0.0.1', secure: false, script: false }).toValueString();
+      const open = () => new Promise((resolve, reject) => {
+        const asked = http.get({ port: server.address().port, host: '127.0.0.1', path: '/settings/logs/export', headers: { cookie, accept: 'application/json' }, agent: false }, resolve);
+        asked.on('error', reject);
+      });
+      try {
+        // Two that are not read stay open, and take no third with them.
+        const held = [await open(), await open()];
+        for (const response of held) {
+          expect(response.statusCode).toBe(200);
+          response.on('error', () => {});
+          response.pause();
+        }
+        expect(Number(held[0].headers['content-length'])).toBeGreaterThan(12_000_000);
+        const third = await open();
+        expect([third.statusCode, third.headers['content-disposition']]).toEqual([503, undefined]);
+        expect(JSON.parse((await third.toArray()).join('')).code).toBe('EXPORT_BUSY');
+        // Every other page is still served meanwhile.
+        await agent.get('/settings/logs').expect(200);
+
+        for (const response of held) response.destroy();
+        let whole;
+        await vi.waitFor(async () => {
+          whole = await open();
+          if (whole.statusCode !== 200) { whole.resume(); throw new Error('still busy'); }
+        }, { timeout: 5_000, interval: 50 });
+        const text = Buffer.concat(await whole.toArray());
+        expect(text.length).toBe(Number(whole.headers['content-length']));
+        expect(text.toString('utf8').match(/^Event: large\.\d+$/gm)).toHaveLength(6_000);
+      } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => { server.close(resolve); });
+      }
+    }, 60_000);
 
     it('requires authentication and respects the maintenance boundary', async () => {
       insertLog({ event: 'protected.event' });

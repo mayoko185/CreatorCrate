@@ -15,32 +15,38 @@ export class ReleaseNotificationLanePausedError extends Error {
  * promises reject with ReleaseNotificationLanePausedError); the task already
  * running is left to finish and waitForIdle() resolves once it has.
  *
- * A task's optional `onDrop` runs synchronously when it is refused or dropped
- * instead of started. Leaving the queue is the single hand-off point: pump()
- * starts an entry synchronously as it shifts it, and pause() drops only
- * entries still queued, so each task either starts or has onDrop called,
- * never both.
+ * A task's optional `onDrop` is called when it is refused or dropped instead
+ * of started. Leaving the queue is the single hand-off point: pump() starts an
+ * entry synchronously as it shifts it, and pause() drops only entries still
+ * queued, so each task either starts or has onDrop called, never both. What
+ * `onDrop` returns is waited for like a running task: the lane is not idle
+ * before it has settled, so nothing that follows a drain can overtake it.
  */
 export function createReleaseNotificationLane() {
   const queue = [];
+  const dropping = new Set();
   let running = null;
   let admitting = true;
   let idleWaiters = [];
 
+  const idle = () => !running && queue.length === 0 && dropping.size === 0;
+
   function settleIdle() {
-    if (running || queue.length > 0) return;
+    if (!idle()) return;
     const waiters = idleWaiters;
     idleWaiters = [];
     for (const resolve of waiters) resolve();
   }
 
+  // A drop hook's failure must not keep other tasks from being dropped, nor
+  // the lane from ever being idle again.
   function drop(entry) {
-    try {
-      entry.onDrop?.();
-    } catch {
-      // A drop hook failure must not keep other tasks from being dropped.
-    }
-    entry.reject(new ReleaseNotificationLanePausedError());
+    const dropped = (async () => { await entry.onDrop?.(); })().catch(() => {}).finally(() => {
+      dropping.delete(dropped);
+      entry.reject(new ReleaseNotificationLanePausedError());
+      settleIdle();
+    });
+    dropping.add(dropped);
   }
 
   function pump() {
@@ -68,8 +74,8 @@ export function createReleaseNotificationLane() {
           return;
         }
         queue.push(entry);
-        // Start on a microtask so a caller's synchronous work (e.g. a whole
-        // scheduler cycle) finishes before the first send begins.
+        // Start on a microtask so a caller's synchronous work finishes before
+        // the first send begins.
         queueMicrotask(pump);
       });
     },
@@ -88,13 +94,11 @@ export function createReleaseNotificationLane() {
       return admitting;
     },
 
-    /** No task running and none waiting. */
-    isIdle() {
-      return !running && queue.length === 0;
-    },
+    /** No task running, none waiting and none still being dropped. */
+    isIdle: idle,
 
     waitForIdle() {
-      if (!running && queue.length === 0) return Promise.resolve();
+      if (idle()) return Promise.resolve();
       return new Promise((resolve) => { idleWaiters.push(resolve); });
     },
   };

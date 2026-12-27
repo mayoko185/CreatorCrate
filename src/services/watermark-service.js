@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import sharp from 'sharp';
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import { resolveContainedAssetPath } from '../storage/asset-file.js';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -63,17 +64,23 @@ function normalizeDisplayName(value) {
  * available only for transitional processing compatibility; the HTTP resource
  * surface is read-only and all filesystem source reconciliation is driven by
  * scanWatermarks().
+ *
+ * What a Watermark's file is needed for (discovery, storage, replacement,
+ * deletion, preview and processing) reads and writes its record here, beside
+ * the file. The catalogue as such (`listWatermarks`, `getWatermark`) and a
+ * Watermark's name are read and changed by CreatorCrate Core: `reads` and
+ * `changes` are its processing reads and catalogue changes.
  */
 export function createWatermarkService({
   repository,
   projectsRoot,
   storageRoot,
+  reads = null,
+  changes = null,
   sharpImplementation = sharp,
 } = {}) {
   if (!repository
     || typeof repository.findById !== 'function'
-    || typeof repository.list !== 'function'
-    || typeof repository.listSourceRecords !== 'function'
     || typeof repository.reconcileSources !== 'function') {
     throw new Error('createWatermarkService requires a watermark repository.');
   }
@@ -389,11 +396,23 @@ export function createWatermarkService({
     }
   }
 
-  function requireRecord(id) {
+  function requireId(id) {
     if (!isPositiveId(id)) {
       throw new WatermarkServiceError('watermarkId must be a positive integer.', { code: 'INVALID_WATERMARK_ID' });
     }
+  }
+
+  function requireRecord(id) {
+    requireId(id);
     const record = repository.findById(id);
+    if (!record) throw new WatermarkServiceError('Watermark not found.', { code: 'WATERMARK_NOT_FOUND' });
+    return record;
+  }
+
+  // The Watermark as the catalogue tells it.
+  async function catalogued(id) {
+    requireId(id);
+    const record = await reads.watermark(id);
     if (!record) throw new WatermarkServiceError('Watermark not found.', { code: 'WATERMARK_NOT_FOUND' });
     return record;
   }
@@ -449,14 +468,12 @@ export function createWatermarkService({
         : { ...summary, failed: 0 };
     },
 
-    listWatermarks() {
-      return repository.listSourceRecords()
-        .filter((record) => record.source_present === 1)
-        .map(publicSourceRecord);
+    async listWatermarks() {
+      return (await reads.watermarks()).map(publicSourceRecord);
     },
 
-    getWatermark(id) {
-      const record = requireRecord(id);
+    async getWatermark(id) {
+      const record = await catalogued(id);
       if (record.source_relative_path) {
         if (record.source_present !== 1) {
           throw new WatermarkServiceError('Watermark not found.', { code: 'WATERMARK_NOT_FOUND' });
@@ -518,15 +535,17 @@ export function createWatermarkService({
       }
     },
 
-    renameWatermark(id, displayName) {
-      requireRecord(id);
+    async renameWatermark(id, displayName) {
+      requireId(id);
+      if (typeof displayName !== 'string') normalizeDisplayName(displayName);
       try {
-        const record = repository.rename(id, normalizeDisplayName(displayName));
-        if (!record) throw new WatermarkServiceError('Watermark not found.', { code: 'WATERMARK_NOT_FOUND' });
-        return publicRecord(record);
-      } catch (error) {
-        mapRepositoryError(error);
+        await changes.renameWatermark(id, displayName);
+      } catch (cause) {
+        if (!(cause instanceof CatalogueChangeRefusal)) throw cause;
+        const [message = 'The Watermark was not renamed.'] = Object.values(cause.fields ?? {});
+        throw new WatermarkServiceError(message, { code: cause.code, cause });
       }
+      return publicRecord(await catalogued(id));
     },
 
     async replaceWatermark(id, { pngBytes } = {}) {

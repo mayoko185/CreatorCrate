@@ -3,10 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { writeArchiveFile } from './archive-processing.js';
+import { BOOK_PAGE_PREVIEW_DEFAULTS } from './book-page-preview-settings-service.js';
 import {
   BOOK_TRANSFER_LIMITS,
   isBookTransferUncompressedSizeAllowed,
 } from './book-transfer-limits.js';
+import { CatalogueReadError } from '../native/catalogue-client.js';
+import { refusesAuthority } from '../native/request-authority.js';
 import { ManagedMediaError } from './managed-media-service.js';
 import { buildDerivativePipeline, IMAGE_DERIVATIVE_CONFIG } from './preview-service.js';
 import {
@@ -18,9 +21,6 @@ import {
 export const BOOK_EXPORT_FORMAT = 'creatorcrate-books';
 export const BOOK_EXPORT_VERSION = 1;
 export const BOOK_EXPORT_MANIFEST = 'creatorcrate-books.json';
-
-const DEFAULT_PREVIEW_MODE = 'random';
-const DEFAULT_RANDOM_COUNT = 5;
 
 export class BookExportError extends Error {
   constructor(message, { code, status = 500, cause } = {}) {
@@ -89,236 +89,105 @@ function mediaExtension(mimeType) {
   return extension;
 }
 
-function projectLocator(row) {
-  return {
-    slug: row.project_slug,
-    title: row.project_title,
-    projectType: row.project_type,
-  };
-}
+// What Core tells of a Book it cannot tell whole.
+const DAMAGE = Object.freeze({
+  contents: 'A selected Book has an inconsistent root hierarchy.',
+  pages: 'A selected Book has Pages outside its canonical hierarchy.',
+  projects: 'A retained Page revision has invalid Project associations.',
+  assets: 'A retained Page revision has invalid Asset associations.',
+  preview: 'A selected preview Page is outside its Book.',
+});
 
-function assetLocator(row) {
-  return {
-    project: projectLocator(row),
-    relativePath: row.relative_path,
-    filename: row.filename,
-    extension: row.extension,
-    mimeType: row.mime_type,
-  };
-}
-
-function parseRevisionIds(payload, label) {
-  let ids;
-  try { ids = JSON.parse(payload); } catch { ids = null; }
-  if (!Array.isArray(ids) || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
-    throw exportError(`A retained Page revision has invalid ${label}.`, 'EXPORT_INTEGRITY_ERROR', 500);
+// Where the cover of a Book comes from, with what tells whether that is still
+// the same when the archive is complete.
+function coverSourceOf(cover) {
+  if (!cover) return null;
+  if (cover.managedAssetId !== null) {
+    if (!cover.managedMimeType) throw coverUnavailableError();
+    return { kind: 'managed_asset', internalId: cover.managedAssetId };
   }
-  return [...new Set(ids)].sort((left, right) => left - right);
-}
-
-function associationLocators(ids, findRow, toLocator) {
-  const locators = [];
-  let unresolvedCount = 0;
-  for (const id of ids) {
-    const row = findRow(id);
-    if (row) locators.push(toLocator(row));
-    else unresolvedCount += 1;
-  }
-  return { locators, unresolvedCount };
-}
-
-function currentAssociations(projectRows, assetRows) {
+  const { locator } = cover;
+  if (!locator.project.slug || !locator.relativePath) throw coverUnavailableError();
   return {
-    projects: projectRows.map(projectLocator),
-    assets: assetRows.map(assetLocator),
-    unresolvedProjectCount: 0,
-    unresolvedAssetCount: 0,
+    kind: 'project_asset',
+    internalProjectId: cover.projectId,
+    internalAssetId: cover.assetId,
+    sourceAuthority: {
+      relativePath: locator.relativePath,
+      sizeBytes: cover.sizeBytes,
+      modifiedAt: cover.modifiedAt,
+      isPresent: cover.isPresent,
+    },
+    locator,
   };
 }
 
-function snapshotFactory(db) {
-  const listBooks = db.prepare('SELECT id, title, sort_order, created_at, updated_at FROM books ORDER BY sort_order ASC, id ASC');
-  const listChapters = db.prepare('SELECT id, book_id, title, sort_order, created_at, updated_at FROM chapters WHERE book_id = ? ORDER BY sort_order ASC, id ASC');
-  const listPages = db.prepare('SELECT id, book_id, chapter_id, title, content, sort_order, created_at, updated_at FROM notes WHERE book_id = ? ORDER BY id ASC');
-  const listRootContents = db.prepare('SELECT item_type, item_id, sort_order FROM book_contents WHERE book_id = ? ORDER BY sort_order ASC');
-  const listRevisions = db.prepare(`SELECT id, note_id, title, content, project_ids_json, asset_ids_json,
-    source_updated_at, created_at FROM note_revisions WHERE note_id = ? ORDER BY id DESC`);
-  const getPreviewSettings = db.prepare('SELECT mode, random_count FROM book_page_preview_settings WHERE book_id = ?');
-  const listSelectedPreviews = db.prepare('SELECT page_id FROM book_page_preview_pages WHERE book_id = ? ORDER BY page_id ASC');
-  const getCover = db.prepare(`
-    SELECT selection.asset_id, selection.managed_asset_id,
-      managed.mime_type AS managed_mime_type,
-      asset.project_id, asset.relative_path, asset.filename, asset.extension, asset.mime_type,
-      asset.size_bytes, asset.modified_at, asset.is_present,
-      project.slug AS project_slug, project.title AS project_title, project.project_type
-    FROM book_primary_images AS selection
-    LEFT JOIN managed_assets AS managed ON managed.id = selection.managed_asset_id
-    LEFT JOIN assets AS asset ON asset.id = selection.asset_id
-    LEFT JOIN projects AS project ON project.id = asset.project_id
-    WHERE selection.book_id = ?
-  `);
-  const listPageProjects = db.prepare(`
-    SELECT project.slug AS project_slug, project.title AS project_title, project.project_type
-    FROM note_projects AS link JOIN projects AS project ON project.id = link.project_id
-    WHERE link.note_id = ? ORDER BY link.project_id ASC
-  `);
-  const listPageAssets = db.prepare(`
-    SELECT project.slug AS project_slug, project.title AS project_title, project.project_type,
-      asset.relative_path, asset.filename, asset.extension, asset.mime_type
-    FROM note_assets AS link
-    JOIN assets AS asset ON asset.id = link.asset_id
-    JOIN projects AS project ON project.id = asset.project_id
-    WHERE link.note_id = ? ORDER BY link.asset_id ASC
-  `);
-  const findProject = db.prepare('SELECT slug AS project_slug, title AS project_title, project_type FROM projects WHERE id = ?');
-  const findAsset = db.prepare(`
-    SELECT project.slug AS project_slug, project.title AS project_title, project.project_type,
-      asset.relative_path, asset.filename, asset.extension, asset.mime_type
-    FROM assets AS asset JOIN projects AS project ON project.id = asset.project_id
-    WHERE asset.id = ?
-  `);
-
-  return db.transaction((requestedIds) => {
-    const requested = new Set(requestedIds);
-    const books = listBooks.all().filter((book) => requested.has(book.id));
-    if (books.length !== requested.size) {
-      throw exportError('One or more requested Books no longer exist.', 'BOOK_NOT_FOUND', 404);
-    }
-
-    return books.map((book, bookIndex) => {
-      const bookKey = `book-${bookIndex + 1}`;
-      const chapters = listChapters.all(book.id);
-      const pages = listPages.all(book.id);
-      const rootRows = listRootContents.all(book.id);
-      const chapterById = new Map(chapters.map((chapter) => [chapter.id, chapter]));
-      const pageById = new Map(pages.map((page) => [page.id, page]));
-      const expectedRootKeys = new Set([
-        ...chapters.map((chapter) => `chapter:${chapter.id}`),
-        ...pages.filter((page) => page.chapter_id === null).map((page) => `page:${page.id}`),
-      ]);
-      const rootKeys = rootRows.map((row) => `${row.item_type}:${row.item_id}`);
-      if (rootKeys.length !== expectedRootKeys.size || new Set(rootKeys).size !== rootKeys.length
-        || rootKeys.some((key) => !expectedRootKeys.has(key))) {
-        throw exportError('A selected Book has an inconsistent root hierarchy.', 'EXPORT_INTEGRITY_ERROR', 500);
-      }
-
-      const orderedPages = [];
-      for (const root of rootRows) {
-        if (root.item_type === 'page') {
-          const page = pageById.get(root.item_id);
-          if (!page || page.chapter_id !== null) {
-            throw exportError('A selected Book has an inconsistent Page hierarchy.', 'EXPORT_INTEGRITY_ERROR', 500);
-          }
-          orderedPages.push(page);
-          continue;
-        }
-        const chapter = chapterById.get(root.item_id);
-        if (!chapter) {
-          throw exportError('A selected Book has an inconsistent Chapter hierarchy.', 'EXPORT_INTEGRITY_ERROR', 500);
-        }
-        orderedPages.push(...pages.filter((page) => page.chapter_id === chapter.id)
-          .sort((left, right) => left.sort_order - right.sort_order || left.id - right.id));
-      }
-      if (orderedPages.length !== pages.length || new Set(orderedPages.map((page) => page.id)).size !== pages.length) {
-        throw exportError('A selected Book has Pages outside its canonical hierarchy.', 'EXPORT_INTEGRITY_ERROR', 500);
-      }
-
-      const chapterKeys = new Map(chapters.map((chapter, index) => [chapter.id, `chapter-${index + 1}`]));
-      const pageKeys = new Map(orderedPages.map((page, index) => [page.id, `page-${index + 1}`]));
-      const exportedPages = orderedPages.map((page) => ({
-        key: pageKeys.get(page.id),
-        chapterKey: page.chapter_id === null ? null : chapterKeys.get(page.chapter_id),
+// A Book as the manifest has it, everything in it named by keys of its own.
+function exportedBook(book, index) {
+  const chapterKeys = new Map(book.chapters.map(({ id }, at) => [id, `chapter-${at + 1}`]));
+  const pageKeys = new Map();
+  const pages = [];
+  const pagesOfChapter = new Map();
+  for (const entry of book.entries) {
+    const chapterKey = entry.type === 'chapter' ? chapterKeys.get(entry.id) : null;
+    const keys = entry.pages.map((page) => {
+      const key = `page-${pages.length + 1}`;
+      pageKeys.set(page.id, key);
+      pages.push({
+        key,
+        chapterKey,
         title: page.title,
         rawMarkdown: page.content,
-        createdAt: page.created_at,
-        updatedAt: page.updated_at,
-        associations: currentAssociations(listPageProjects.all(page.id), listPageAssets.all(page.id)),
-        revisions: listRevisions.all(page.id).map((revision, revisionIndex) => {
-          const revisionProjects = associationLocators(
-            parseRevisionIds(revision.project_ids_json, 'Project associations'),
-            (id) => findProject.get(id), projectLocator,
-          );
-          const revisionAssets = associationLocators(
-            parseRevisionIds(revision.asset_ids_json, 'Asset associations'),
-            (id) => findAsset.get(id), assetLocator,
-          );
-          return {
-            key: `revision-${revisionIndex + 1}`,
-            title: revision.title,
-            rawMarkdown: revision.content,
-            sourceUpdatedAt: revision.source_updated_at,
-            createdAt: revision.created_at,
-            associations: {
-              projects: revisionProjects.locators,
-              assets: revisionAssets.locators,
-              unresolvedProjectCount: revisionProjects.unresolvedCount,
-              unresolvedAssetCount: revisionAssets.unresolvedCount,
-            },
-          };
-        }),
-      }));
-
-      const previewRow = getPreviewSettings.get(book.id);
-      const selectedPageKeys = listSelectedPreviews.all(book.id).map(({ page_id: pageId }) => {
-        const key = pageKeys.get(pageId);
-        if (!key) throw exportError('A selected preview Page is outside its Book.', 'EXPORT_INTEGRITY_ERROR', 500);
-        return key;
+        createdAt: page.createdAt,
+        updatedAt: page.updatedAt,
+        associations: page.associations,
+        revisions: page.revisions.map((revision, at) => ({
+          key: `revision-${at + 1}`,
+          title: revision.title,
+          rawMarkdown: revision.content,
+          sourceUpdatedAt: revision.sourceUpdatedAt,
+          createdAt: revision.createdAt,
+          associations: revision.associations,
+        })),
       });
-
-      const coverRow = getCover.get(book.id);
-      let coverSource = null;
-      if (coverRow?.managed_asset_id != null) {
-        if (!coverRow.managed_mime_type) throw exportError('A required Book cover is unavailable.', 'COVER_UNAVAILABLE', 409);
-        coverSource = { kind: 'managed_asset', internalId: coverRow.managed_asset_id };
-      } else if (coverRow?.asset_id != null) {
-        if (!coverRow.project_slug || !coverRow.relative_path) {
-          throw exportError('A required Book cover is unavailable.', 'COVER_UNAVAILABLE', 409);
-        }
-        coverSource = {
-          kind: 'project_asset',
-          internalProjectId: coverRow.project_id,
-          internalAssetId: coverRow.asset_id,
-          sourceAuthority: {
-            relativePath: coverRow.relative_path,
-            sizeBytes: coverRow.size_bytes,
-            modifiedAt: coverRow.modified_at,
-            isPresent: coverRow.is_present,
-          },
-          locator: assetLocator(coverRow),
-        };
-      }
-
-      return {
-        internalBookId: book.id,
-        coverSource,
-        manifest: {
-          key: bookKey,
-          title: book.title,
-          createdAt: book.created_at,
-          updatedAt: book.updated_at,
-          rootContents: rootRows.map((row) => ({
-            type: row.item_type,
-            key: row.item_type === 'chapter' ? chapterKeys.get(row.item_id) : pageKeys.get(row.item_id),
-          })),
-          chapters: chapters.map((chapter) => ({
-            key: chapterKeys.get(chapter.id),
-            title: chapter.title,
-            createdAt: chapter.created_at,
-            updatedAt: chapter.updated_at,
-            pageKeys: orderedPages.filter((page) => page.chapter_id === chapter.id)
-              .map((page) => pageKeys.get(page.id)),
-          })),
-          pages: exportedPages,
-          previewSettings: {
-            mode: previewRow?.mode ?? DEFAULT_PREVIEW_MODE,
-            randomCount: previewRow?.random_count ?? DEFAULT_RANDOM_COUNT,
-            selectedPageKeys,
-          },
-          cover: { kind: 'none' },
-        },
-      };
+      return key;
     });
-  });
+    if (entry.type === 'chapter') pagesOfChapter.set(entry.id, keys);
+  }
+  return {
+    internalBookId: book.id,
+    coverSource: coverSourceOf(book.cover),
+    manifest: {
+      key: `book-${index + 1}`,
+      title: book.title,
+      createdAt: book.createdAt,
+      updatedAt: book.updatedAt,
+      rootContents: book.entries.map(({ type, id }) => ({ type, key: type === 'chapter' ? chapterKeys.get(id) : pageKeys.get(id) })),
+      chapters: book.chapters.map((chapter) => ({
+        key: chapterKeys.get(chapter.id),
+        title: chapter.title,
+        createdAt: chapter.createdAt,
+        updatedAt: chapter.updatedAt,
+        pageKeys: pagesOfChapter.get(chapter.id),
+      })),
+      pages,
+      previewSettings: {
+        mode: book.preview?.mode ?? BOOK_PAGE_PREVIEW_DEFAULTS.mode,
+        randomCount: book.preview?.randomCount ?? BOOK_PAGE_PREVIEW_DEFAULTS.randomCount,
+        selectedPageKeys: book.selectedPageIds.map((id) => pageKeys.get(id)),
+      },
+      cover: { kind: 'none' },
+    },
+  };
+}
+
+// A read of the Books that could not be made. One of too many is told as
+// such: they could not be exported either.
+function readError(cause) {
+  if (cause.code === 'read_snapshot_too_large') {
+    return exportError('The selected Books hold too much to be exported at once. Select fewer Books.', cause.code, cause.status, cause);
+  }
+  return exportError(cause.message, cause.code, cause.status, cause);
 }
 
 function preparedContentLength(prepared) {
@@ -358,13 +227,27 @@ function cleanupDirectory(directory) {
   if (directory) fs.rmSync(directory, { recursive: true, force: true });
 }
 
-export function createBookExportService({ db, managedMediaService, mediaService,
+export function createBookExportService({ reads, managedMediaService, mediaService,
   tempRoot = os.tmpdir(), archiveWriter = writeArchiveFile } = {}) {
-  if (!db || typeof db.transaction !== 'function') throw new Error('createBookExportService requires a database dependency.');
+  if (typeof reads?.exported !== 'function') throw new Error('createBookExportService requires the Core Book reads.');
   if (!managedMediaService || typeof managedMediaService.resolveSource !== 'function') {
     throw new Error('createBookExportService requires managed-media source resolution.');
   }
-  const captureSnapshot = snapshotFactory(db);
+
+  // Everything the archive holds of the Books but their covers, one snapshot.
+  async function captureSnapshot(requestedIds) {
+    let told;
+    try { told = await reads.exported(requestedIds); }
+    catch (cause) {
+      if (refusesAuthority(cause)) throw cause;
+      throw cause instanceof CatalogueReadError ? readError(cause) : exportAssemblyError(cause);
+    }
+    if (told.existing !== requestedIds.length) {
+      throw exportError('One or more requested Books no longer exist.', 'BOOK_NOT_FOUND', 404);
+    }
+    if (told.damage !== null) throw exportError(DAMAGE[told.damage], 'EXPORT_INTEGRITY_ERROR', 500);
+    return told.books.map(exportedBook);
+  }
 
   async function resolveCover(exportedBook, maximumProjectCoverBytes) {
     const source = exportedBook.coverSource;
@@ -411,12 +294,7 @@ export function createBookExportService({ db, managedMediaService, mediaService,
   return Object.freeze({
     async createExport(bookIds) {
       const requestedIds = assertRequestedIds(bookIds);
-      let snapshot;
-      try { snapshot = captureSnapshot(requestedIds); }
-      catch (cause) {
-        if (cause instanceof BookExportError) throw cause;
-        throw exportAssemblyError(cause);
-      }
+      const snapshot = await captureSnapshot(requestedIds);
 
       const coverEntries = [];
       let coverBytes = 0;
@@ -437,12 +315,12 @@ export function createBookExportService({ db, managedMediaService, mediaService,
       }
 
       let verification;
-      try { verification = captureSnapshot(requestedIds); }
+      try { verification = await captureSnapshot(requestedIds); }
       catch (cause) {
         if (isVerificationSourceStateError(cause)) {
           throw exportError('The selected Books changed during export. Please try again.', 'EXPORT_CHANGED', 409, cause);
         }
-        throw exportAssemblyError(cause);
+        throw cause;
       }
       const stableSnapshot = snapshot.map(({ manifest, ...row }) => ({ ...row, manifest: { ...manifest, cover: { kind: 'none' } } }));
       if (JSON.stringify(stableSnapshot) !== JSON.stringify(verification)) {

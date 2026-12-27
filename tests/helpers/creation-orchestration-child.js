@@ -5,7 +5,7 @@
 //   exit-inside-transaction  step B dies after partial domain writes
 //   exit-after-commit        step B commits, process ends before responding
 import Database from 'better-sqlite3';
-import { createCreationOperationRepository } from '../../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './creation-ledger.js';
 import { createWidgetAdapter, WIDGET_TYPE } from './creation-fixture-domain.js';
 import { createCreationServiceDouble, createIssuingOrchestrator } from './native-authentication-double.js';
 

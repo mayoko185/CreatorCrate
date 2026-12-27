@@ -6,18 +6,16 @@ import path from 'node:path';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
-import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
+import { createGeneratedArtifactRepository } from './helpers/generated-artifacts.js';
 import { createWatermarkRepository } from '../src/data/watermark-repository.js';
-import { createWatermarkScaleMapRepository } from '../src/data/watermark-scale-map-repository.js';
 import { createWatermarkService } from '../src/services/watermark-service.js';
-import { createWatermarkScaleMapService } from '../src/services/watermark-scale-map-service.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import {
   AssetProcessingError,
   createAssetProcessingService as createAssetProcessingServiceRaw,
@@ -36,12 +34,13 @@ import { inspectSourceAnimation } from '../src/services/source-animation.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
+import { loggerTo } from './helpers/application-logs.js';
 import { processingRecoveryEvidenceDependencies, mutationGroups, unresolvedEvidence } from './helpers/processing-recovery-evidence.js';
 import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
 import { stagingWorkspaces, stageNames, stageArtifact } from './helpers/processing-staging.js';
 import * as ownedPathContent from '../src/services/owned-path-content.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingConfigurationOf, processingServicesOf } from './helpers/processing-configuration.js';
 
 function createAssetProcessingService(dependencies) {
   const service = createAssetProcessingServiceRaw({
@@ -651,7 +650,7 @@ describe('watermark asset processing', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create(projectInput());
     projectDir = resolveProjectDir(projectsRoot, project.project_dir);
@@ -1678,13 +1677,9 @@ describe('watermark asset processing', () => {
     })).rejects.toMatchObject({ code: 'OUTPUT_DESTINATION_CONFLICT' });
   });
 
-  it('uses the canonical scale map during Apply and ignores a historical request ID', async () => {
-    const scaleMapRepository = createWatermarkScaleMapRepository(db);
-    const scaleMapService = createWatermarkScaleMapService({ repository: scaleMapRepository });
-    const canonicalId = Number(db.prepare(`
-      INSERT INTO watermark_scale_maps (display_name, system_key, definition_json)
-      VALUES ('Reference', 'reference-watermark-scale-map', '{"100x60":0.35,"default":0.1}')
-    `).run().lastInsertRowid);
+  it('applies the canonical scale map its accepted plan was made with and ignores a historical request ID', async () => {
+    const scaleMapService = processingServicesOf(db).scaleMaps;
+    await scaleMapService.replaceScaleMap({ '100x60': 0.35, default: 0.1 });
     const historicalId = Number(db.prepare(`
       INSERT INTO watermark_scale_maps (display_name, definition_json)
       VALUES ('Historical map', '{"100x60":0.9,"default":0.1}')
@@ -1693,17 +1688,33 @@ describe('watermark asset processing', () => {
       ...processingRecoveryEvidenceDependencies(db),
       projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
       projectRepository, assetRepository, generatedArtifactRepository, assetCategoryService, projectsRoot,
-      projectOperationCoordinator: coordinator, watermarkPath, watermarkRoot: tmpDir, scaleMapService,
+      projectOperationCoordinator: coordinator, watermarkPath, watermarkRoot: tmpDir,
     });
-    const first = await writeIndexedImage('Final/managed-scale-a.png', { width: 100, height: 60 });
-    const second = await writeIndexedImage('Final/managed-scale-b.png', { width: 100, height: 60 });
-
-    await expect(managedService.watermarkAssets(project.id, [first.id], {
-      mode: 'custom', outputFormat: 'png', deleteSource: false, scaleMapId: canonicalId,
-    })).resolves.toMatchObject({ status: 'completed', generatedCount: 1 });
-    await expect(managedService.watermarkAssets(project.id, [second.id], {
+    const planner = createAssetProcessingPlanner({
+      projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
+      scopeService: createAssetProcessingScopeService({ projectRepository, assetRepository }),
+      projectRepository, assetRepository, generatedArtifactRepository, assetCategoryService, projectsRoot,
+      watermarkPath, watermarkRoot: tmpDir, scaleMapService,
+    });
+    const images = [];
+    for (const name of ['a', 'b', 'c']) images.push(await writeIndexedImage(`Final/managed-scale-${name}.png`, { width: 100, height: 60 }));
+    const planned = async (asset) => (await planner.planWatermark(project.id, { type: 'selected', assetIds: [asset.id] }, {
       mode: 'custom', outputFormat: 'png', deleteSource: false, scaleMapId: historicalId,
-    })).resolves.toMatchObject({ status: 'completed', generatedCount: 1 });
+    })).options;
+    const applied = async (asset, options) => {
+      const result = await managedService.watermarkAssets(project.id, [asset.id], options);
+      expect(result).toMatchObject({ status: 'completed', generatedCount: 1 });
+      const output = db.prepare('SELECT relative_path FROM assets WHERE generated_source_asset_id = ?').pluck().get(asset.id);
+      return fs.readFileSync(path.join(projectDir, output));
+    };
+
+    const accepted = [await planned(images[0]), await planned(images[1])];
+    expect(accepted[0].scaleMap).toEqual({ '100x60': 0.35, default: 0.1 });
+    const before = await applied(images[0], accepted[0]);
+    // The map changes between the acceptance of the second and its execution.
+    await scaleMapService.replaceScaleMap({ default: 0.8 });
+    expect((await applied(images[1], accepted[1])).equals(before)).toBe(true);
+    expect((await applied(images[2], await planned(images[2]))).equals(before)).toBe(false);
     expect(db.prepare('SELECT definition_json FROM watermark_scale_maps WHERE id = ?').get(historicalId))
       .toEqual({ definition_json: '{"100x60":0.9,"default":0.1}' });
   });
@@ -2682,9 +2693,7 @@ describe('watermark asset processing', () => {
 
     it('caps logged entries while keeping each distinct failure kind', async () => {
       const inserted = [];
-      const applicationLogger = createApplicationLogger({
-        repository: { insert: (record) => inserted.push(record), prune: () => {} },
-      });
+      const applicationLogger = loggerTo((record) => inserted.push(record));
       await failWithForeignOccupants(['cap-a', 'cap-b', 'cap-c', 'cap-d', 'cap-e', 'cap-f'], applicationLogger);
 
       expect(inserted).toHaveLength(1);
@@ -4368,9 +4377,7 @@ describe('watermark asset processing', () => {
       const VALIDATION_EVENT = 'processing.watermark.validation.failed';
       const withRealLogger = () => {
         const records = [];
-        const applicationLogger = createApplicationLogger({
-          repository: { insert: (record) => records.push(record), prune: () => {} },
-        });
+        const applicationLogger = loggerTo((record) => records.push(record));
         processingService = createConfiguredService(watermarkPath, tmpDir, coordinator, { applicationLogger });
         return records;
       };
@@ -6558,12 +6565,12 @@ describe('watermark asset processing', () => {
   });
 
   it('plans the native Watermark job with the existing rules, leaving out skipped outputs', async () => {
-    const globalService = createWatermarkService({ repository: watermarkRepository, projectsRoot });
+    const globalService = createWatermarkService({ repository: watermarkRepository, projectsRoot, ...processingConfigurationOf(db) });
     const logo = path.join(projectsRoot, 'watermarks', 'brand', 'logo.png');
     fs.mkdirSync(path.dirname(logo), { recursive: true });
     fs.writeFileSync(logo, await makeWatermark());
     await globalService.scanWatermarks();
-    const watermarkId = globalService.listWatermarks()[0].id;
+    const watermarkId = (await globalService.listWatermarks())[0].id;
     const service = createConfiguredService(undefined, undefined, coordinator, { watermarkService: globalService });
     const a = await writeIndexedImage('Final/a.png');
     const b = await writeIndexedImage('Final/b.tif', { format: 'tiff' });
@@ -6658,12 +6665,12 @@ describe('watermark asset processing', () => {
   });
 
   it('presents complete, partial and skipped results of native Watermark rounds and replans their outputs', async () => {
-    const globalService = createWatermarkService({ repository: watermarkRepository, projectsRoot });
+    const globalService = createWatermarkService({ repository: watermarkRepository, projectsRoot, ...processingConfigurationOf(db) });
     const logo = path.join(projectsRoot, 'watermarks', 'logo.png');
     fs.mkdirSync(path.dirname(logo), { recursive: true });
     fs.writeFileSync(logo, await makeWatermark());
     await globalService.scanWatermarks();
-    const watermarkId = globalService.listWatermarks()[0].id;
+    const watermarkId = (await globalService.listWatermarks())[0].id;
     const service = createConfiguredService(undefined, undefined, coordinator, { watermarkService: globalService });
     const a = await writeIndexedImage('Final/a.png');
     const options = (overwrite) => ({
@@ -6801,6 +6808,7 @@ describe('watermark asset processing', () => {
 
   it('uses global Watermark IDs for planning, cross-project apply, and archive provenance', async () => {
     const globalService = createWatermarkService({
+      ...processingConfigurationOf(db),
       repository: watermarkRepository,
       projectsRoot,
     });
@@ -6808,7 +6816,7 @@ describe('watermark asset processing', () => {
     fs.mkdirSync(path.dirname(globalPath), { recursive: true });
     fs.writeFileSync(globalPath, await makeWatermark());
     await globalService.scanWatermarks();
-    const global = globalService.listWatermarks().find((candidate) => candidate.relativePath === 'branding.png');
+    const global = (await globalService.listWatermarks()).find((candidate) => candidate.relativePath === 'branding.png');
     expect(global).toBeDefined();
 
     const source = await writeIndexedImage('Final/global.png');
@@ -6905,6 +6913,7 @@ describe('watermark asset processing', () => {
 
   it('re-resolves the global source during apply and rejects stale or missing source bytes', async () => {
     const globalService = createWatermarkService({
+      ...processingConfigurationOf(db),
       repository: watermarkRepository,
       projectsRoot,
     });
@@ -6912,7 +6921,7 @@ describe('watermark asset processing', () => {
     fs.mkdirSync(path.dirname(globalPath), { recursive: true });
     fs.writeFileSync(globalPath, await makeWatermark());
     await globalService.scanWatermarks();
-    const global = globalService.listWatermarks().find((candidate) => candidate.relativePath === 'stale.png');
+    const global = (await globalService.listWatermarks()).find((candidate) => candidate.relativePath === 'stale.png');
     const source = await writeIndexedImage('Final/stale-source.png');
     const globalProcessingService = createAssetProcessingService({
       ...processingRecoveryEvidenceDependencies(db),
@@ -6967,6 +6976,7 @@ describe('watermark asset processing', () => {
 
   it('does not treat historical project-local provenance as global ownership', async () => {
     const globalService = createWatermarkService({
+      ...processingConfigurationOf(db),
       repository: watermarkRepository,
       projectsRoot,
     });
@@ -6974,7 +6984,7 @@ describe('watermark asset processing', () => {
     fs.mkdirSync(path.dirname(globalPath), { recursive: true });
     fs.writeFileSync(globalPath, await makeWatermark());
     await globalService.scanWatermarks();
-    const global = globalService.listWatermarks().find((candidate) => candidate.relativePath === 'ownership.png');
+    const global = (await globalService.listWatermarks()).find((candidate) => candidate.relativePath === 'ownership.png');
     const source = await writeIndexedImage('Final/ownership.png');
     const globalProcessingService = createAssetProcessingService({
       ...processingRecoveryEvidenceDependencies(db),

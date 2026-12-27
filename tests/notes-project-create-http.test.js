@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
+import { noteServiceOf } from './helpers/note-records.js';
 import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
@@ -66,8 +67,8 @@ describe('POST /notes/projects/:projectId (Project Detail Create Page)', () => {
 
     projectId = insertProject(db, 'Host Project');
     otherProjectId = insertProject(db, 'Other Project');
-    book = app.locals.bookService.createBook({ title: 'Lore Book' });
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Lore Chapter' });
+    book = shelfOf(app).createBook({ title: 'Lore Book' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Lore Chapter' });
   });
 
   afterEach(() => {
@@ -128,10 +129,10 @@ describe('POST /notes/projects/:projectId (Project Detail Create Page)', () => {
         values: { title: '', content: '' },
       });
       expect(page.url).toBe(`/notes/${page.id}`);
-      const stored = app.locals.noteService.getNote(page.id);
+      const stored = pagesOf(app).getNote(page.id);
       expect(stored).toMatchObject({ book_id: book.id, chapter_id: null, content: '# Heading\n\nBody' });
       expect(linkedProjects(page.id)).toEqual([projectId]);
-      expect(app.locals.bookService.listBookContents(book.id)
+      expect(shelfOf(app).listBookContents(book.id)
         .filter((item) => item.type === 'page').map((item) => item.id)).toEqual([page.id]);
     });
 
@@ -147,7 +148,7 @@ describe('POST /notes/projects/:projectId (Project Detail Create Page)', () => {
       expect(response.body.page.assetIds.slice().sort((a, b) => a - b)).toEqual([first, second]);
       expect(linkedProjects(id)).toEqual([projectId]);
       expect(linkedAssets(id)).toEqual([first, second].sort((a, b) => a - b));
-      expect(app.locals.noteService.getNote(id)).toMatchObject({ book_id: book.id, chapter_id: chapter.id });
+      expect(pagesOf(app).getNote(id)).toMatchObject({ book_id: book.id, chapter_id: chapter.id });
     });
 
     it('accepts an Asset whose physical file is missing', async () => {
@@ -161,7 +162,7 @@ describe('POST /notes/projects/:projectId (Project Detail Create Page)', () => {
 
     it('appears in the Project read model through its direct Project connection', async () => {
       const response = await postJson(projectId, { title: 'Direct', targetContainer: `book:${book.id}` }, 201);
-      const { notes } = app.locals.noteService.listRelatedNotesForProject(projectId);
+      const { notes } = await noteServiceOf(db).listRelatedNotesForProject(projectId);
       expect(notes.map((note) => note.id)).toContain(response.body.page.id);
     });
   });
@@ -310,7 +311,7 @@ describe('POST /notes/projects/:projectId (Project Detail Create Page)', () => {
     });
 
     it('refuses a Chapter location paired with another Book through the service hierarchy check', async () => {
-      const otherBook = app.locals.bookService.createBook({ title: 'Other Book' });
+      const otherBook = shelfOf(app).createBook({ title: 'Other Book' });
       const before = counts();
       const response = await postJson(projectId, {
         title: 'Mismatch', targetContainer: `chapter:${chapter.id}`, bookId: String(otherBook.id),
@@ -405,14 +406,14 @@ describe('POST /notes/projects/:projectId (Project Detail Create Page)', () => {
     // failure injected after the Page row is written proves nothing partial
     // is left behind.
     it('rolls back nothing-partial on an unexpected failure', async () => {
-      db.exec("CREATE TEMP TRIGGER wp04a3_fail BEFORE INSERT ON note_projects BEGIN SELECT RAISE(ABORT, 'WP04A-3 injected failure'); END");
+      db.exec("CREATE TRIGGER wp04a3_fail BEFORE INSERT ON note_projects BEGIN SELECT RAISE(ABORT, 'WP04A-3 injected failure'); END");
       const before = counts();
       try {
         const response = await postJson(projectId, { title: 'Boom', targetContainer: `book:${book.id}` }, 500);
         expect(response.body).toMatchObject({ status: 'error', code: 'CREATION_NOT_COMMITTED' });
         expect(JSON.stringify(response.body)).not.toMatch(/injected|SQLITE/);
       } finally {
-        db.exec('DROP TRIGGER temp.wp04a3_fail');
+        db.exec('DROP TRIGGER wp04a3_fail');
       }
       expect(counts()).toEqual(before);
     });

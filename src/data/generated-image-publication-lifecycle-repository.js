@@ -111,6 +111,11 @@ export function createGeneratedImagePublicationLifecycleRepository(db, { now = (
     return next;
   }
 
+  // Each of these reads before it writes and is run as `immediate`, and so is
+  // `transaction` for its callers: CreatorCrate Core writes this database from
+  // another process, and SQLite refuses a transaction that began with a read at
+  // once (SQLITE_BUSY) where one that takes the write lock first waits for the
+  // busy timeout.
   const initializeTx = db.transaction(() => {
     let record;
     try { record = read(); } catch (error) {
@@ -170,7 +175,7 @@ export function createGeneratedImagePublicationLifecycleRepository(db, { now = (
      * Return the durable record, creating the one-time upgrade pass when none
      * exists and replacing an untrusted record with a regeneration record.
      */
-    initialize: () => initializeTx(),
+    initialize: () => initializeTx.immediate(),
 
     /** True once the normalized tables are the publication index. */
     isPublicationIndexReady() {
@@ -186,15 +191,15 @@ export function createGeneratedImagePublicationLifecycleRepository(db, { now = (
      * install result may downgrade it). Returns the new record, or null when
      * the pass no longer expects this asset (already committed, or ended).
      */
-    commitStep: (assetId, outcome, install = null) => commitStepTx(assetId, outcome, install),
+    commitStep: (assetId, outcome, install = null) => commitStepTx.immediate(assetId, outcome, install),
 
     /** Mark the upgrade pass complete (idempotent). */
-    complete: () => completeTx(),
+    complete: () => completeTx.immediate(),
 
-    markRepairRequired: () => setRepairRequiredTx(true),
-    clearRepairRequired: () => setRepairRequiredTx(false),
+    markRepairRequired: () => setRepairRequiredTx.immediate(true),
+    clearRepairRequired: () => setRepairRequiredTx.immediate(false),
 
     /** Run `fn` in one transaction (a savepoint when nested). */
-    transaction: (fn) => db.transaction(fn)(),
+    transaction: (fn) => db.transaction(fn).immediate(),
   };
 }

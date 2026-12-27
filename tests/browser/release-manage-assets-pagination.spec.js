@@ -8,8 +8,9 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseServiceOf } from '../helpers/release-core.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // WP16 Release Manage Assets pagination in real Chromium: the filter-only
 // dialog's Page size and the Assets per page control beside pagination are
@@ -27,7 +28,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 
 test.beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-manage-pagination-'));
@@ -47,7 +48,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterAll(async () => {
@@ -64,7 +65,7 @@ test.afterAll(async () => {
 async function createRelease(title, { extraImages = [] } = {}) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const projectDir = path.join(projectsRoot, project.project_dir);
@@ -78,7 +79,7 @@ async function createRelease(title, { extraImages = [] } = {}) {
   app.locals.assetScanner.scanProjectAssets(project.id);
   const ids = Object.fromEntries(db.prepare('SELECT filename, id FROM assets WHERE project_id = ?')
     .all(project.id).map((row) => [row.filename, String(row.id)]));
-  const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: `${title} Release` },
+  const release = releases.create(project.id, { title: `${title} Release` },
     SAVED.map((filename) => Number(ids[filename])));
   db.prepare('UPDATE release_assets SET role = ? WHERE release_id = ? AND asset_id = ?')
     .run('primary', release.id, Number(ids[SAVED[0]]));
@@ -1323,8 +1324,8 @@ test('R8: history - Clear pending -> Back owns the filters; Clear entry restored
 // honoured now; anything else is the default 25 for the query, the metadata,
 // both controls and every navigation composed from it. The address of a
 // direct load is not rewritten (no extra history entry); Back to it renders 25.
-const effectiveIds = (f, query) => releaseService
-  .getReleaseAssetManagementPage(f.releaseId, query).assetPage.map((asset) => String(asset.id));
+const effectiveIds = async (f, query) => (await releaseServiceOf(db).getReleaseAssetManagementPage(f.releaseId, query))
+  .assetPage.map((asset) => String(asset.id));
 const sizeOrDefault = (searchParams) => searchParams.get('pageSize') ?? '25';
 const nextFrame = (page) => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
 
@@ -1337,8 +1338,8 @@ for (const raw of ['7', '15']) {
     const total = TOTAL + NEEDLES.length;
     const requests = trackRequests(page, f.releaseId);
     const c = controls(page);
-    const firstPage = effectiveIds(f, { selection: 'all', pageSize: '25' });
-    const secondPage = effectiveIds(f, { selection: 'all', pageSize: '25', page: '2' });
+    const firstPage = await effectiveIds(f, { selection: 'all', pageSize: '25' });
+    const secondPage = await effectiveIds(f, { selection: 'all', pageSize: '25', page: '2' });
     expect(firstPage).toHaveLength(25);
     expect(secondPage).toHaveLength(total - 25);
 
@@ -1419,7 +1420,7 @@ test('P3-C4: repeated, malformed and oversized sizes render 25; supported sizes 
   const f = await createRelease('C4 Catalogue', { extraImages: NEEDLES });
   const total = TOTAL + NEEDLES.length;
   const c = controls(page);
-  const firstPage = effectiveIds(f, { selection: 'all', pageSize: '25' });
+  const firstPage = await effectiveIds(f, { selection: 'all', pageSize: '25' });
 
   for (const query of ['pageSize=50&pageSize=10', 'pageSize=999999', 'pageSize=abc', 'pageSize=ALL', 'pageSize=010', 'pageSize=0']) {
     await page.goto(`${baseURL}${assetsPath(f)}?selection=all&${query}`);
@@ -1433,7 +1434,7 @@ test('P3-C4: repeated, malformed and oversized sizes render 25; supported sizes 
     await expectSize(page, size);
     const expected = size === 'all' ? total : Math.min(Number(size), total);
     await expect(c.region.locator('.asset-list-item'), size).toHaveCount(expected);
-    expect(await regionAssetIds(page), size).toEqual(effectiveIds(f, { selection: 'all', pageSize: size }));
+    expect(await regionAssetIds(page), size).toEqual(await effectiveIds(f, { selection: 'all', pageSize: size }));
   }
   expect(pageErrors).toEqual([]);
 });

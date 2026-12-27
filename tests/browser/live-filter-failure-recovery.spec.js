@@ -8,8 +8,8 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // A failed enhanced filter GET stays on the invoking document in real Chromium:
 // results, requested controls and drafts survive, and Retry repeats only a GET.
@@ -46,10 +46,10 @@ test.beforeAll(async () => {
 
   const project = app.locals.projectService.create({ title: 'Filter failure project', status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
-  const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+  const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
   fs.mkdirSync(categoryDir, { recursive: true });
   for (const [index, filename] of FILES.entries()) {
@@ -58,8 +58,8 @@ test.beforeAll(async () => {
   }
   app.locals.assetScanner.scanProjectAssets(project.id);
   const assetIds = db.prepare('SELECT id FROM assets WHERE project_id = ? ORDER BY filename').all(project.id).map((row) => row.id);
-  const releaseService = createReleaseService({ db });
-  const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: 'Filter failure release' }, assetIds);
+  const releases = releaseRecords(db);
+  const release = releases.create(project.id, { title: 'Filter failure release' }, assetIds);
   db.prepare('UPDATE releases SET planned_date = ? WHERE id = ?').run(`${MONTH}-10`, release.id);
   fixture = { projectId: project.id, categoryId: category.id, categoryDir, releaseId: release.id, assetIds };
 });

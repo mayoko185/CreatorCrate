@@ -4,10 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import sharp from 'sharp';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 // WP10A2: the four existing Project/Book primary-image routes answer the Edit
 // Asset dialog's enhanced submission (Accept: application/json) as JSON, with
@@ -65,8 +66,8 @@ describe('asset primary-image actions — enhanced JSON', () => {
     .type('form')
     .send(body);
 
-  const projectPrimary = (projectId) => app.locals.projectPrimaryImageService.getPrimaryImage(projectId)?.id ?? null;
-  const bookPrimary = (bookId) => app.locals.bookPrimaryImageService.getPrimaryImage(bookId)?.id ?? null;
+  const projectPrimary = async (projectId) => (await primaryImagesOf(db).getPrimaryImage(projectId))?.id ?? null;
+  const bookPrimary = (bookId) => shelfOf(app).coverOf(bookId)?.id ?? null;
   const tagRows = () => db.prepare('SELECT * FROM asset_tags ORDER BY asset_id, tag_id').all();
   const assetRow = (id) => db.prepare('SELECT * FROM assets WHERE id = ?').get(id);
   const archive = (projectId) => agent.post(`/projects/${projectId}/archive`).type('form').send({ _csrf: csrfToken }).expect(302);
@@ -105,7 +106,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
         refreshRequired: true,
       });
       expect(set).toHaveBeenCalledExactlyOnceWith(fixture.projectId, first);
-      expect(projectPrimary(fixture.projectId)).toBe(first);
+      expect(await projectPrimary(fixture.projectId)).toBe(first);
       expect(tagRows()).toEqual(tagsBefore);
       expect(assetRow(first)).toEqual(rowBefore);
     });
@@ -114,13 +115,13 @@ describe('asset primary-image actions — enhanced JSON', () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
       const second = fixture.assetId('second.png');
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, first);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
 
       await postJson(`/projects/${fixture.projectId}/assets/${second}/primary-image`, { _csrf: csrfToken }).expect(200);
-      expect(projectPrimary(fixture.projectId)).toBe(second);
+      expect(await projectPrimary(fixture.projectId)).toBe(second);
       const again = await postJson(`/projects/${fixture.projectId}/assets/${second}/primary-image`, { _csrf: csrfToken }).expect(200);
       expect(again.body.primaryImage).toEqual({ projectId: fixture.projectId, assetId: second });
-      expect(projectPrimary(fixture.projectId)).toBe(second);
+      expect(await projectPrimary(fixture.projectId)).toBe(second);
     });
 
     it('refuses missing, malformed and cross-project identities as JSON 404 without a selection', async () => {
@@ -144,8 +145,8 @@ describe('asset primary-image actions — enhanced JSON', () => {
           message: code === 'PROJECT_NOT_FOUND' ? 'This project no longer exists.' : 'This asset no longer exists in this project.',
         });
       }
-      expect(projectPrimary(owner.projectId)).toBeNull();
-      expect(projectPrimary(other.projectId)).toBeNull();
+      expect(await projectPrimary(owner.projectId)).toBeNull();
+      expect(await projectPrimary(other.projectId)).toBeNull();
     });
 
     it('refuses an unsupported source and a missing-at-scan asset', async () => {
@@ -163,7 +164,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
       markMissing(fixture, 'first.png');
       const missing = await postJson(`/projects/${fixture.projectId}/assets/${first}/primary-image`, { _csrf: csrfToken }).expect(409);
       expect(missing.body).toEqual(expect.objectContaining({ code: 'ASSET_MISSING', outcome: 'refused' }));
-      expect(projectPrimary(fixture.projectId)).toBeNull();
+      expect(await projectPrimary(fixture.projectId)).toBeNull();
     });
 
     it('refuses an archived project before any selection change', async () => {
@@ -174,7 +175,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
       expect(response.body).toEqual({
         status: 'error', code: 'PROJECT_ARCHIVED', outcome: 'refused', message: 'This project is archived and read-only.',
       });
-      expect(projectPrimary(fixture.projectId)).toBeNull();
+      expect(await projectPrimary(fixture.projectId)).toBeNull();
     });
 
     it('rejects a bad or missing CSRF token and an unauthenticated request before the service', async () => {
@@ -190,7 +191,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
       expect([401, 403]).toContain(anonymous.status);
       expect(anonymous.body).toEqual(expect.objectContaining({ status: 'error' }));
       expect(set).not.toHaveBeenCalled();
-      expect(projectPrimary(fixture.projectId)).toBeNull();
+      expect(await projectPrimary(fixture.projectId)).toBeNull();
     });
 
     it('answers a database failure with a safe 500 whose outcome is unknown', async () => {
@@ -226,10 +227,38 @@ describe('asset primary-image actions — enhanced JSON', () => {
   });
 
   describe('B. Project Remove', () => {
+    it('rejects a bad or missing CSRF token and an unauthenticated request, clearing nothing', async () => {
+      const fixture = await createProject();
+      const first = fixture.assetId('first.png');
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
+      const clear = vi.spyOn(app.locals.projectPrimaryImageService, 'clearPrimaryImage');
+      const route = `/projects/${fixture.projectId}/assets/${first}/primary-image/remove`;
+
+      expect((await postJson(route, { _csrf: 'deliberately-invalid-csrf-token' }).expect(403)).body)
+        .toEqual(expect.objectContaining({ status: 'error' }));
+      await postJson(route, {}).expect(403);
+      await agent.post(route).type('form').send({}).expect(403);
+      expect([401, 403]).toContain((await request(app).post(route).set('Accept', 'application/json').type('form').send({})).status);
+      expect(clear).not.toHaveBeenCalled();
+      expect(await projectPrimary(fixture.projectId)).toBe(first);
+    });
+
+    it('asks this process for no statement of the project or its selection', async () => {
+      const fixture = await createProject();
+      const first = fixture.assetId('first.png');
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
+      const repositories = [app.locals.projectPrimaryImageRepository, app.locals.projectService.repository, app.locals.assetScanner.repository];
+      const asked = repositories.flatMap((repository) => Object.keys(repository)
+        .filter((name) => typeof repository[name] === 'function').map((name) => [name, vi.spyOn(repository, name)]));
+      await postJson(`/projects/${fixture.projectId}/assets/${first}/primary-image/remove`, { _csrf: csrfToken }).expect(200);
+      expect(asked.filter(([, spy]) => spy.mock.calls.length > 0).map(([name]) => name)).toEqual([]);
+      expect(await projectPrimary(fixture.projectId)).toBeNull();
+    });
+
     it('removes the displayed asset’s selection once and confirms its absence', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, first);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
       const clear = vi.spyOn(app.locals.projectPrimaryImageService, 'clearPrimaryImage');
 
       const response = await postJson(`/projects/${fixture.projectId}/assets/${first}/primary-image/remove`, {
@@ -247,16 +276,16 @@ describe('asset primary-image actions — enhanced JSON', () => {
       });
       // The displayed asset is the expected selection.
       expect(clear).toHaveBeenCalledExactlyOnceWith(fixture.projectId, first);
-      expect(projectPrimary(fixture.projectId)).toBeNull();
+      expect(await projectPrimary(fixture.projectId)).toBeNull();
     });
 
     it('refuses a stale removal and leaves the newer selection in place', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
       const second = fixture.assetId('second.png');
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, first);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
       // Another tab changes the selection after this Remove form was rendered.
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, second);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, second);
 
       const response = await postJson(`/projects/${fixture.projectId}/assets/${first}/primary-image/remove`, {
         _csrf: csrfToken,
@@ -265,7 +294,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
         status: 'error', code: 'STALE_CLEAR', outcome: 'refused',
         message: 'The primary image changed before it could be removed.',
       });
-      expect(projectPrimary(fixture.projectId)).toBe(second);
+      expect(await projectPrimary(fixture.projectId)).toBe(second);
     });
 
     it('refuses a removal when no primary image is selected', async () => {
@@ -275,13 +304,13 @@ describe('asset primary-image actions — enhanced JSON', () => {
         _csrf: csrfToken,
       }).expect(409);
       expect(response.body.code).toBe('STALE_CLEAR');
-      expect(projectPrimary(fixture.projectId)).toBeNull();
+      expect(await projectPrimary(fixture.projectId)).toBeNull();
     });
 
     it('refuses missing identities and an archived project', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, first);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
       expect((await postJson(`/projects/999999/assets/${first}/primary-image/remove`, { _csrf: csrfToken }).expect(404)).body.code)
         .toBe('PROJECT_NOT_FOUND');
       expect((await postJson(`/projects/${fixture.projectId}/assets/999999/primary-image/remove`, { _csrf: csrfToken }).expect(409)).body.code)
@@ -290,22 +319,22 @@ describe('asset primary-image actions — enhanced JSON', () => {
       await archive(fixture.projectId);
       const archived = await postJson(`/projects/${fixture.projectId}/assets/${first}/primary-image/remove`, { _csrf: csrfToken }).expect(409);
       expect(archived.body).toEqual(expect.objectContaining({ code: 'PROJECT_ARCHIVED', outcome: 'refused' }));
-      expect(projectPrimary(fixture.projectId)).toBe(first);
+      expect(await projectPrimary(fixture.projectId)).toBe(first);
     });
 
     it('keeps the native redirect and stale re-render', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
       const second = fixture.assetId('second.png');
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, first);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
       const native = await agent.post(`/projects/${fixture.projectId}/assets/${first}/primary-image/remove`)
         .type('form').send({ _csrf: csrfToken }).expect(302);
       expectNativeRedirect(native, fixture, first, 'primary-image-removed');
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, second);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, second);
       const stale = await agent.post(`/projects/${fixture.projectId}/assets/${first}/primary-image/remove`)
         .type('form').send({ _csrf: csrfToken }).expect(409);
       expect(stale.text).toContain('The primary image changed before it could be removed.');
-      expect(projectPrimary(fixture.projectId)).toBe(second);
+      expect(await projectPrimary(fixture.projectId)).toBe(second);
     });
   });
 
@@ -313,8 +342,8 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('sets the chosen Book once and answers with the Book and stored asset', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const book = app.locals.bookService.createBook({ title: 'Json Book' });
-      const other = app.locals.bookService.createBook({ title: 'Other Json Book' });
+      const book = shelfOf(app).createBook({ title: 'Json Book' });
+      const other = shelfOf(app).createBook({ title: 'Other Json Book' });
       const set = vi.spyOn(app.locals.bookPrimaryImageService, 'setPrimaryImage');
       const tagsBefore = tagRows();
 
@@ -335,14 +364,14 @@ describe('asset primary-image actions — enhanced JSON', () => {
       expect(set).toHaveBeenCalledExactlyOnceWith(book.id, first);
       expect(bookPrimary(book.id)).toBe(first);
       expect(bookPrimary(other.id)).toBeNull();
-      expect(projectPrimary(fixture.projectId)).toBeNull();
+      expect(await projectPrimary(fixture.projectId)).toBeNull();
       expect(tagRows()).toEqual(tagsBefore);
     });
 
     it('allows an eligible asset of an archived project, as the Book service does', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const book = app.locals.bookService.createBook({ title: 'Archived Source Book' });
+      const book = shelfOf(app).createBook({ title: 'Archived Source Book' });
       await archive(fixture.projectId);
 
       const response = await postJson(`/projects/${fixture.projectId}/assets/${first}/book-primary-image`, {
@@ -357,8 +386,8 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('sets two different Books independently and repeats a Set harmlessly', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const one = app.locals.bookService.createBook({ title: 'Book One' });
-      const two = app.locals.bookService.createBook({ title: 'Book Two' });
+      const one = shelfOf(app).createBook({ title: 'Book One' });
+      const two = shelfOf(app).createBook({ title: 'Book Two' });
       for (const book of [one, two, one]) {
         await postJson(`/projects/${fixture.projectId}/assets/${first}/book-primary-image`, {
           _csrf: csrfToken, bookId: String(book.id),
@@ -372,7 +401,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
       const fixture = await createProject(['first.png', 'clip.webm']);
       const other = await createProject(['other.png']);
       const first = fixture.assetId('first.png');
-      const book = app.locals.bookService.createBook({ title: 'Guarded Book' });
+      const book = shelfOf(app).createBook({ title: 'Guarded Book' });
       const set = vi.spyOn(app.locals.bookPrimaryImageService, 'setPrimaryImage');
       const route = `/projects/${fixture.projectId}/assets/${first}/book-primary-image`;
 
@@ -410,7 +439,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('rejects CSRF failures before the service', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const book = app.locals.bookService.createBook({ title: 'Csrf Book' });
+      const book = shelfOf(app).createBook({ title: 'Csrf Book' });
       const set = vi.spyOn(app.locals.bookPrimaryImageService, 'setPrimaryImage');
       await postJson(`/projects/${fixture.projectId}/assets/${first}/book-primary-image`, {
         _csrf: 'deliberately-invalid-csrf-token', bookId: String(book.id),
@@ -425,7 +454,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('keeps the native redirect', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const book = app.locals.bookService.createBook({ title: 'Native Book' });
+      const book = shelfOf(app).createBook({ title: 'Native Book' });
       const native = await agent.post(`/projects/${fixture.projectId}/assets/${first}/book-primary-image`)
         .type('form').send({ _csrf: csrfToken, bookId: String(book.id) }).expect(302);
       expectNativeRedirect(native, fixture, first, 'book-primary-image-set');
@@ -438,10 +467,10 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('removes only the named Book’s selection once and confirms its absence', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const one = app.locals.bookService.createBook({ title: 'Remove One' });
-      const two = app.locals.bookService.createBook({ title: 'Remove Two' });
-      await app.locals.bookPrimaryImageService.setPrimaryImage(one.id, first);
-      await app.locals.bookPrimaryImageService.setPrimaryImage(two.id, first);
+      const one = shelfOf(app).createBook({ title: 'Remove One' });
+      const two = shelfOf(app).createBook({ title: 'Remove Two' });
+      shelfOf(app).selectCover(one.id, first);
+      shelfOf(app).selectCover(two.id, first);
       const clear = vi.spyOn(app.locals.bookPrimaryImageService, 'clearPrimaryImage');
 
       const response = await postJson(`/projects/${fixture.projectId}/assets/${first}/book-primary-image/remove`, {
@@ -467,9 +496,9 @@ describe('asset primary-image actions — enhanced JSON', () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
       const second = fixture.assetId('second.png');
-      const book = app.locals.bookService.createBook({ title: 'Stale Book' });
-      await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, first);
-      await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, second);
+      const book = shelfOf(app).createBook({ title: 'Stale Book' });
+      shelfOf(app).selectCover(book.id, first);
+      shelfOf(app).selectCover(book.id, second);
 
       const response = await postJson(`/projects/${fixture.projectId}/assets/${first}/book-primary-image/remove`, {
         _csrf: csrfToken, bookId: String(book.id),
@@ -484,8 +513,8 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('refuses a missing Book and answers an operational failure safely', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const book = app.locals.bookService.createBook({ title: 'Failure Book' });
-      await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, first);
+      const book = shelfOf(app).createBook({ title: 'Failure Book' });
+      shelfOf(app).selectCover(book.id, first);
       const route = `/projects/${fixture.projectId}/assets/${first}/book-primary-image/remove`;
 
       expect((await postJson(route, { _csrf: csrfToken, bookId: '999999' }).expect(404)).body.code).toBe('BOOK_NOT_FOUND');
@@ -507,15 +536,15 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('allows removal for an archived project asset and keeps the native redirect', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const book = app.locals.bookService.createBook({ title: 'Archived Remove Book' });
-      await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, first);
+      const book = shelfOf(app).createBook({ title: 'Archived Remove Book' });
+      shelfOf(app).selectCover(book.id, first);
       await archive(fixture.projectId);
       await postJson(`/projects/${fixture.projectId}/assets/${first}/book-primary-image/remove`, {
         _csrf: csrfToken, bookId: String(book.id),
       }).expect(200);
       expect(bookPrimary(book.id)).toBeNull();
 
-      await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, first);
+      shelfOf(app).selectCover(book.id, first);
       const native = await agent.post(`/projects/${fixture.projectId}/assets/${first}/book-primary-image/remove`)
         .type('form').send({ _csrf: csrfToken, bookId: String(book.id) }).expect(302);
       expectNativeRedirect(native, fixture, first, 'book-primary-image-removed');
@@ -527,8 +556,8 @@ describe('asset primary-image actions — enhanced JSON', () => {
     it('renders the saved selection on the always-present primary-image regions', async () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
-      const one = app.locals.bookService.createBook({ title: 'Marker One' });
-      const two = app.locals.bookService.createBook({ title: 'Marker Two' });
+      const one = shelfOf(app).createBook({ title: 'Marker One' });
+      const two = shelfOf(app).createBook({ title: 'Marker Two' });
       const url = `/projects/${fixture.projectId}/assets/${first}`;
 
       let page = await agent.get(url).expect(200);
@@ -536,9 +565,9 @@ describe('asset primary-image actions — enhanced JSON', () => {
       expect(page.text).toContain('data-asset-viewer-region="book-primary-image" data-book-primary-image-book-ids=""');
       expect(page.text).toContain('data-asset-viewer-region="book-primary-image-usages"');
 
-      await app.locals.projectPrimaryImageService.setPrimaryImage(fixture.projectId, first);
-      await app.locals.bookPrimaryImageService.setPrimaryImage(one.id, first);
-      await app.locals.bookPrimaryImageService.setPrimaryImage(two.id, first);
+      await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
+      shelfOf(app).selectCover(one.id, first);
+      shelfOf(app).selectCover(two.id, first);
       page = await agent.get(url).expect(200);
       expect(page.text).toContain('data-primary-image-selected="true"');
       const ids = page.text.match(/data-book-primary-image-book-ids="([^"]*)"/)[1].split(',').map(Number).sort((a, b) => a - b);
@@ -547,9 +576,9 @@ describe('asset primary-image actions — enhanced JSON', () => {
 
       // A missing asset with a retained selection keeps its regions (now empty of forms).
       markMissing(fixture, 'first.png');
-      await app.locals.projectPrimaryImageService.clearPrimaryImage(fixture.projectId, first);
-      await app.locals.bookPrimaryImageService.clearPrimaryImage(one.id, first);
-      await app.locals.bookPrimaryImageService.clearPrimaryImage(two.id, first);
+      await primaryImagesOf(db).clearPrimaryImage(fixture.projectId, first);
+      shelfOf(app).clearCover(one.id);
+      shelfOf(app).clearCover(two.id);
       page = await agent.get(url).expect(200);
       expect(page.text).toContain('data-asset-viewer-region="project-primary-image" data-primary-image-selected="false"');
       expect(page.text).not.toContain('asset-primary-image-section');

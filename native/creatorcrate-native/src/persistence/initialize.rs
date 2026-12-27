@@ -37,13 +37,19 @@
 //! earlier shape is upgraded by the existing upgrade ([`schema::upgrade`]);
 //! anything else is refused unchanged.
 //!
+//! **Reference data.** The system presets and the reference Watermark scale
+//! map are established once for each version of them, in a transaction of
+//! their own ([`super::presets::establish_reference`]), so a database that is
+//! new, that an earlier release wrote or that a Restore staged holds them
+//! before it is admitted.
+//!
 //! Initialization publishes no readiness and holds no lock beyond its own
 //! transactions: its caller owns the installation exclusively while it runs
 //! and admits the database only after it succeeded. A failure after some
 //! migrations committed leaves them committed, as the application's
 //! contract does; nothing else marks the database as uninitialized.
 
-mod catalogue;
+pub(super) mod catalogue;
 pub mod functions;
 pub(crate) mod inventory;
 pub mod report;
@@ -135,6 +141,8 @@ pub enum InitializeError {
     /// The candidate schema is absent without authority to install it,
     /// incompatible, or its installation or upgrade failed.
     Candidate(PersistenceError),
+    /// The system presets or the reference scale map could not be established.
+    Reference(PersistenceError),
     /// The Store did not admit the initialized database.
     Admission(PersistenceError),
 }
@@ -149,6 +157,7 @@ impl InitializeError {
             Self::Migration { .. } => "migration",
             Self::Generation(_) => "generation",
             Self::Candidate(_) => "candidate",
+            Self::Reference(_) => "reference",
             Self::Admission(_) => "admission",
         }
     }
@@ -175,6 +184,7 @@ impl fmt::Display for InitializeError {
             Self::Migration { filename, error } => write!(f, "migration \"{filename}\" failed: {}", Sqlite(error)),
             Self::Generation(error) => write!(f, "generation: {}", Persistence(error)),
             Self::Candidate(error) => write!(f, "candidate schema: {}", Persistence(error)),
+            Self::Reference(error) => write!(f, "reference data: {}", Persistence(error)),
             Self::Admission(error) => write!(f, "store admission: {}", Persistence(error)),
         }
     }
@@ -188,6 +198,7 @@ impl InitializeError {
             | Self::Database(PersistenceError::Sqlite(error))
             | Self::Generation(PersistenceError::Sqlite(error))
             | Self::Candidate(PersistenceError::Sqlite(error))
+            | Self::Reference(PersistenceError::Sqlite(error))
             | Self::Admission(PersistenceError::Sqlite(error)) => Some(error),
             _ => None,
         }
@@ -251,6 +262,7 @@ pub fn initialize(
     inventory::require_recorded(&self::recorded(&conn)?)?;
     let generation = super::read_generation(&conn).map_err(InitializeError::Generation)?;
     let candidate = establish_candidate(&mut conn, &generation, installation)?;
+    super::presets::establish_reference(&mut conn, &generation).map_err(InitializeError::Reference)?;
     conn.close()
         .map_err(|(_, error)| InitializeError::Database(error.into()))?;
     Store::open_expecting(database, &generation)

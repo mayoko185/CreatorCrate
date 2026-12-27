@@ -8,8 +8,9 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 /*
  * WP10b follow-up F5 — the Project Assets toolbar Grid/List links are rendered
@@ -64,10 +65,10 @@ async function createProject(title, files) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   const categoryId = (slug) => {
-    if (!categories.list(project.id).some((candidate) => candidate.directory_slug === slug)) {
+    if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === slug)) {
       categories.add(project.id, { displayName: slug.toUpperCase(), directorySlug: slug });
     }
-    return categories.list(project.id).find((candidate) => candidate.directory_slug === slug).id;
+    return categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === slug).id;
   };
   const fileOf = (file) => path.join(projectsRoot, project.project_dir, file.category || 'final', file.name);
   for (const [index, file] of files.entries()) {
@@ -81,11 +82,11 @@ async function createProject(title, files) {
     .all(project.id).map((row) => [row.filename, row.id]));
   const tagIds = {};
   for (const file of files.filter((candidate) => candidate.tag)) {
-    tagIds[file.tag] ||= app.locals.tagService.createTag({ name: `${title} ${file.tag}` }).id;
-    app.locals.assetTagService.replaceAssetTags(ids[file.name], [tagIds[file.tag]]);
+    tagIds[file.tag] ||= catalogueRecords(db).createTag({ name: `${title} ${file.tag}` }).id;
+    catalogueRecords(db).replaceAssetTags(ids[file.name], [tagIds[file.tag]]);
   }
   const used = files.filter((file) => file.used).map((file) => ids[file.name]);
-  if (used.length) createReleaseService({ db }).createReleaseWithSelectedAssets(project.id, { title: `${title} Release` }, used);
+  if (used.length) releaseRecords(db).create(project.id, { title: `${title} Release` }, used);
   const missing = files.filter((file) => file.missing);
   if (missing.length) {
     missing.forEach((file) => fs.rmSync(fileOf(file), { force: true }));

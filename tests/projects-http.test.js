@@ -7,8 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
-import { createReleaseRepository } from '../src/data/release-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
@@ -25,6 +24,10 @@ import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.
 import { makeZip } from './helpers/zip-fixture.js';
 import { parseProjectFilterIds } from '../src/routes/projects.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
+import { releaseRecords } from './helpers/release-records.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
   const original = await importOriginal();
@@ -34,7 +37,7 @@ vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
 });
 
 const imageFingerprint = (db) => projectImagePolicyFingerprint(
-  createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(db) }).getPolicy(),
+  createProjectImageSettingsService({ settings: createAppMetaRepository(db) }).getPolicy(),
 );
 const PROJECTS_TEMPLATE_PATH = fileURLToPath(new URL('../src/views/projects/index.njk', import.meta.url));
 const LEGACY_NEW_PROJECT_PRIORITY_KEY = 'page_defaults.new_project.priority';
@@ -443,7 +446,7 @@ describe('project HTTP workflow', () => {
       ['12h', '1:05:09 PM', '2:06:10 PM', '3:07:11 PM', '4:08:12 PM'],
       ['24h', '13:05:09', '14:06:10', '15:07:11', '16:08:12'],
     ]) {
-      app.locals.clockFormatSettingsService.setClockFormat(preference);
+      savedSettingsOf(db).setClockFormat(preference);
       const html = (await agent.get(`/projects/${projectId}`).expect(200)).text;
       const details = html.match(/<section class="project-detail-info project-detail-section">[\s\S]*?<\/section>/)?.[0] || '';
       const releaseItem = extractReleaseItem(extractReleaseList(html), releaseId);
@@ -474,7 +477,7 @@ describe('project HTTP workflow', () => {
       ['12h', '1:05:09 PM', '2:06:10 PM', '4:08:12 PM'],
       ['24h', '13:05:09', '14:06:10', '16:08:12'],
     ]) {
-      app.locals.clockFormatSettingsService.setClockFormat(preference);
+      savedSettingsOf(db).setClockFormat(preference);
       const gridCard = extractProjectCard((await agent.get('/projects').expect(200)).text, projectId);
       const listRow = extractProjectListRow((await agent.get('/projects?view=list').expect(200)).text, projectId);
       const releaseItem = extractProjectReleaseItem(gridCard, releaseId);
@@ -489,13 +492,13 @@ describe('project HTTP workflow', () => {
   });
 
   function saveProjectDefault(option, value) {
-    return app.locals.pageDefaultsService.saveDefault('projects', option, value);
+    return pageDefaultsOf(db).saveDefault('projects', option, value);
   }
 
   // WP10b: Save / Reset defaults are fenced on the durable `projects`
   // defaults generation (a missing or stale generation is a 409 conflict).
   function withProjectsDefaultsGeneration(body) {
-    const generation = String(app.locals.pageDefaultsService.getMutationGeneration('projects'));
+    const generation = String(pageDefaultsOf(db).getMutationGeneration('projects'));
     if (typeof body === 'string') return `${body}${body ? '&' : ''}defaultsGeneration=${generation}`;
     return { ...body, defaultsGeneration: generation };
   }
@@ -510,7 +513,7 @@ describe('project HTTP workflow', () => {
   }
 
   function saveNewProjectDefault(option, value) {
-    return app.locals.pageDefaultsService.saveDefault('new_project', option, value);
+    return pageDefaultsOf(db).saveDefault('new_project', option, value);
   }
 
   function writeStoredNewProjectDefault(option, value) {
@@ -530,13 +533,13 @@ describe('project HTTP workflow', () => {
     `).run(LEGACY_NEW_PROJECT_PRIORITY_KEY, value);
   }
 
-  function seedPrimaryImage(projectId, filename = 'cover.png') {
+  async function seedPrimaryImage(projectId, filename = 'cover.png') {
     const project = db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(projectId);
     const projectDir = resolveProjectDir(projectsRoot, project.project_dir);
     fs.writeFileSync(path.join(projectDir, filename), 'content');
     app.locals.assetScanner.scanProjectAssets(projectId);
     const asset = app.locals.assetScanner.repository.findByProjectId(projectId)[0];
-    app.locals.projectPrimaryImageService.setPrimaryImage(projectId, asset.id);
+    await primaryImagesOf(db).setPrimaryImage(projectId, asset.id);
     return asset;
   }
 
@@ -553,7 +556,7 @@ describe('project HTTP workflow', () => {
       filename: 'cover.webp', extension: 'webp', mimeType: 'image/webp',
       sizeBytes: stat.size, modifiedAt: stat.mtime.toISOString(),
     });
-    app.locals.projectPrimaryImageService.setPrimaryImage(projectId, asset.id);
+    await primaryImagesOf(db).setPrimaryImage(projectId, asset.id);
     const meta = createAppMetaRepository(db);
     meta.setValue('images.preview.format', 'png');
     meta.setValue('images.preview.webp_quality', '52');
@@ -562,7 +565,7 @@ describe('project HTTP workflow', () => {
     const learned = createAssetRepository(db).findById(asset.id);
     expect(learned.source_animated).toBe(0);
     const revision = buildAssetRevisionToken(learned,
-      projectImagePolicyFingerprint(app.locals.projectImageSettingsService.getPolicy(), learned));
+      projectImagePolicyFingerprint(savedSettingsOf(db).getImagePolicy(), learned));
     expect(first).toContain(`/projects/${projectId}/assets/${asset.id}/preview?v=${revision}`);
 
     meta.setValue('images.preview.webp_quality', '71');
@@ -578,7 +581,7 @@ describe('project HTTP workflow', () => {
     ]));
     app.locals.assetScanner.scanProjectAssets(projectId);
     const asset = app.locals.assetScanner.repository.findByProjectId(projectId)[0];
-    await app.locals.projectPrimaryImageService.setPrimaryImage(projectId, asset.id);
+    await primaryImagesOf(db, { previewProbe: app.locals.previewService.inspectKritaPreviewSource }).setPrimaryImage(projectId, asset.id);
     return asset;
   }
 
@@ -609,7 +612,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('WP10b renders one Projects Filters & Defaults dialog with three sections and the exact footer', async () => {
-    app.locals.tagService.createTag({ name: 'Projects Defaults Tag' });
+    catalogueRecords(db).createTag({ name: 'Projects Defaults Tag' });
     const response = await agent.get('/projects').expect(200);
     const filterActions = response.text.match(/<div class="project-filter-actions(?: [^"]*)?">[\s\S]*?<\/div>/)?.[0] || '';
     const filterLink = filterActions.match(/<a class="[^"]*\bproject-filter-control\b[^"]*"[\s\S]*?data-dialog-open="projects-filter-dialog"[\s\S]*?<\/a>/)?.[0];
@@ -728,7 +731,7 @@ describe('project HTTP workflow', () => {
     expect(extractProjectsDialog(partial.text)).toContain('2 of 7 defaults saved.');
 
     for (const option of ['gridStyle', 'sort', 'status', 'projectType', 'tag']) {
-      saveProjectDefault(option, app.locals.pageDefaultsService.getFallback('projects', option));
+      saveProjectDefault(option, pageDefaultsOf(db).getFallback('projects', option));
     }
     const all = await agent.get('/projects?sort=created').expect(200);
     expect(projectsAuthority(all.text).savedKeys).toHaveLength(7);
@@ -736,7 +739,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('renders the persisted enabled NSFW state in the Projects control', async () => {
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    catalogueRecords(db).setNsfwFilter(true);
 
     const response = await agent.get('/projects').expect(200);
     const nsfwForm = response.text.match(/<form method="post" action="\/projects\/nsfw-filter"[\s\S]*?<\/form>/)?.[0] || '';
@@ -790,7 +793,7 @@ describe('project HTTP workflow', () => {
       .expect(302);
 
     expect(response.headers.location).toBe(returnTo);
-    expect(app.locals.nsfwFilterSettingsService.isEnabled()).toBe(true);
+    expect(savedSettingsOf(db).isEnabled()).toBe(true);
   });
 
   it('falls back to /projects for an unsafe NSFW return URL', async () => {
@@ -854,8 +857,8 @@ describe('project HTTP workflow', () => {
   });
 
   it('WP2 saves complete multivalue Projects filter defaults and restores them on default navigation', async () => {
-    const firstTag = app.locals.tagService.createTag({ name: 'WP2 First' });
-    const secondTag = app.locals.tagService.createTag({ name: 'WP2 Second' });
+    const firstTag = catalogueRecords(db).createTag({ name: 'WP2 First' });
+    const secondTag = catalogueRecords(db).createTag({ name: 'WP2 Second' });
     const tagIds = [firstTag.id, secondTag.id].sort((a, b) => a - b).map(String);
 
     const saved = await agent
@@ -902,7 +905,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('F2 keeps singleton multivalue selections through a failed then corrected non-JSON Projects defaults post', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'F2 Singleton Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'F2 Singleton Tag' });
     const tagId = String(tag.id);
     const read = (option) => db.prepare('SELECT value FROM app_meta WHERE key = ?')
       .get(PAGE_DEFAULT_DEFINITIONS.projects[option].key)?.value;
@@ -936,7 +939,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('WP2 resolves legacy scalar Projects filter defaults as one-value selections without rewriting them', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'WP2 Legacy Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'WP2 Legacy Tag' });
     writeStoredProjectDefault('status', 'planned');
     writeStoredProjectDefault('projectType', 'comic');
     writeStoredProjectDefault('tag', String(tag.id));
@@ -1047,7 +1050,7 @@ describe('project HTTP workflow', () => {
 
     const backToGrid = await agent.get('/projects?view=grid').expect(200);
     expect(backToGrid.text).toContain('<ul class="project-grid" data-grid-style="cropped">');
-    expect(app.locals.pageDefaultsService.resolve('projects', 'gridStyle')).toBe('cropped');
+    expect(pageDefaultsOf(db).resolve('projects', 'gridStyle')).toBe('cropped');
   });
 
   it('R2: renders Grid style visible for the effective Grid View and hidden for List (saved or explicit)', async () => {
@@ -1099,7 +1102,7 @@ describe('project HTTP workflow', () => {
       .expect(422);
 
     expect(response.body.errors.gridStyle).toContain('stretched');
-    expect(app.locals.pageDefaultsService.resolve('projects', 'gridStyle')).toBe('cropped');
+    expect(pageDefaultsOf(db).resolve('projects', 'gridStyle')).toBe('cropped');
   });
 
   it('scopes Cropped square previews to the media link without clipping information cards', async () => {
@@ -1140,7 +1143,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('keeps the normal Projects defaults POST fallback and rejects missing CSRF', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Redirect Projects Default Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Redirect Projects Default Tag' });
     const fallback = await agent
       .post('/projects/defaults')
       .type('form')
@@ -1190,8 +1193,8 @@ describe('project HTTP workflow', () => {
   });
 
   it('renders status and tag standard multiselects with checked values', async () => {
-    const firstTag = app.locals.tagService.createTag({ name: 'First Project Filter Tag' });
-    const secondTag = app.locals.tagService.createTag({ name: 'Second Project Filter Tag' });
+    const firstTag = catalogueRecords(db).createTag({ name: 'First Project Filter Tag' });
+    const secondTag = catalogueRecords(db).createTag({ name: 'Second Project Filter Tag' });
 
     const res = await agent
       .get(`/projects?status=planned&status=ready&tag=${secondTag.id}&tag=${firstTag.id}`)
@@ -1318,8 +1321,8 @@ describe('project HTTP workflow', () => {
   });
 
   it.each([false, true])('Projects Reset restores current defaults (changed after rendering: %s)', async (changeDefaults) => {
-    const originalTag = app.locals.tagService.createTag({ name: 'Original Reset Default' });
-    const currentTag = app.locals.tagService.createTag({ name: 'Current Reset Default' });
+    const originalTag = catalogueRecords(db).createTag({ name: 'Original Reset Default' });
+    const currentTag = catalogueRecords(db).createTag({ name: 'Current Reset Default' });
     await createProject({ title: 'Reset Existing Project', status: 'planned' });
     saveProjectDefault('status', 'ready');
     saveProjectDefault('projectType', 'comic');
@@ -1376,7 +1379,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('explicit All selections remain neutral without reapplying saved filter defaults', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Reset Filter Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Reset Filter Tag' });
     const projectId = await createProject({ title: 'Reset Filter Project', status: 'planned' });
     saveProjectDefault('status', 'ready');
     saveProjectDefault('projectType', 'comic');
@@ -1446,7 +1449,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('redirects a bare request to valid saved Projects defaults', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Bare Projects Default Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Bare Projects Default Tag' });
     saveProjectDefault('view', 'list');
     saveProjectDefault('sort', 'title');
     saveProjectDefault('order', 'asc');
@@ -1501,7 +1504,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('keeps explicit Projects filter query precedence without injecting omitted saved defaults', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Explicit Projects Default Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Explicit Projects Default Tag' });
     saveProjectDefault('status', 'ready');
     saveProjectDefault('projectType', 'comic');
     writeStoredProjectDefault('tag', String(tag.id));
@@ -1564,8 +1567,8 @@ describe('project HTTP workflow', () => {
       status: 'planned',
     });
 
-    seedPrimaryImage(availableId);
-    const unavailableAsset = seedPrimaryImage(unavailableId, 'unavailable.png');
+    await seedPrimaryImage(availableId);
+    const unavailableAsset = await seedPrimaryImage(unavailableId, 'unavailable.png');
     db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(unavailableAsset.id);
 
     const res = await agent.get('/projects').expect(200);
@@ -1696,16 +1699,16 @@ describe('project HTTP workflow', () => {
   });
 
   it('limits archived List information cards to Open and lists tags and recent releases', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'List Card Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'List Card Tag' });
     const archivedId = await createProject({ title: 'Archived List Project', status: 'ready' });
-    app.locals.projectTagService.replaceProjectTags(archivedId, [tag.id]);
+    catalogueRecords(db).replaceProjectTags(archivedId, [tag.id]);
     const releaseId = db.prepare(`
       INSERT INTO releases (project_id, title, planned_date, planned_time)
       VALUES (?, 'List Card Release', '2026-03-01', '14:30')
       RETURNING id
     `).get(archivedId).id;
     db.prepare("UPDATE projects SET status = 'archived', archived_at = '2026-01-02 00:00:00' WHERE id = ?").run(archivedId);
-    app.locals.clockFormatSettingsService.setClockFormat('12h');
+    savedSettingsOf(db).setClockFormat('12h');
 
     const list = await agent.get('/projects?view=list&status=archived').expect(200);
     const row = extractProjectListRow(list.text, archivedId);
@@ -1799,20 +1802,20 @@ describe('project HTTP workflow', () => {
       VALUES (?, 'Clock Card Release', '2025-06-15', '13:05')`).run(projectId);
 
     for (const [preference, visible] of [['12h', '1:05 PM'], ['24h', '13:05']]) {
-      app.locals.clockFormatSettingsService.setClockFormat(preference);
+      savedSettingsOf(db).setClockFormat(preference);
       const html = (await agent.get('/projects').expect(200)).text;
       expect(extractProjectCard(html, projectId)).toContain(`planned 2025-06-15 ${visible}`);
     }
   });
 
   it('passes the NSFW setting to sensitive primary images on Projects list and detail surfaces', async () => {
-    const nsfwTag = app.locals.tagService.createTag({ name: 'NSFW' });
+    const nsfwTag = catalogueRecords(db).createTag({ name: 'NSFW' });
     const nsfwProjectId = await createProject({ title: 'NSFW Project', status: 'ready' });
     const safeProjectId = await createProject({ title: 'Safe Project', status: 'ready' });
-    seedPrimaryImage(nsfwProjectId);
-    seedPrimaryImage(safeProjectId, 'safe.png');
-    app.locals.projectTagService.replaceProjectTags(nsfwProjectId, [nsfwTag.id]);
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    await seedPrimaryImage(nsfwProjectId);
+    await seedPrimaryImage(safeProjectId, 'safe.png');
+    catalogueRecords(db).replaceProjectTags(nsfwProjectId, [nsfwTag.id]);
+    catalogueRecords(db).setNsfwFilter(true);
 
     const grid = await agent.get('/projects').expect(200);
     const nsfwGridCard = extractProjectCard(grid.text, nsfwProjectId);
@@ -1834,7 +1837,7 @@ describe('project HTTP workflow', () => {
     expect(detailInfo).toMatch(/<section\b[^>]*class="[^"]*\bproject-detail-info\b[^"]*"/);
     expect(detailInfo).not.toContain('project-image--nsfw-blurred');
 
-    app.locals.nsfwFilterSettingsService.setEnabled(false);
+    catalogueRecords(db).setNsfwFilter(false);
 
     const disabledDetail = await agent.get(`/projects/${nsfwProjectId}`).expect(200);
     const disabledDetailMedia = disabledDetail.text.match(/<div\b[^>]*class="[^"]*\bproject-detail-media\b[^"]*"[^>]*>[\s\S]*?<\/div>/)?.[0] || '';
@@ -1843,11 +1846,11 @@ describe('project HTTP workflow', () => {
   });
 
   it('recognizes a differently cased NSFW project tag for blur decisions', async () => {
-    const equivalentTag = app.locals.tagService.createTag({ name: 'nSfW' });
+    const equivalentTag = catalogueRecords(db).createTag({ name: 'nSfW' });
     const projectId = await createProject({ title: 'Equivalent NSFW Project', status: 'ready' });
-    seedPrimaryImage(projectId);
-    app.locals.projectTagService.replaceProjectTags(projectId, [equivalentTag.id]);
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    await seedPrimaryImage(projectId);
+    catalogueRecords(db).replaceProjectTags(projectId, [equivalentTag.id]);
+    catalogueRecords(db).setNsfwFilter(true);
 
     const grid = await agent.get('/projects').expect(200);
     expect(extractProjectCard(grid.text, projectId)).toMatch(
@@ -1942,10 +1945,10 @@ describe('project HTTP workflow', () => {
 
 
   it('passes Tag and Search query state to the rendered listing', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'HTTP filter tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'HTTP filter tag' });
     const matchingId = await createProject({ title: 'HTTP query match' });
     await createProject({ title: 'HTTP query other' });
-    app.locals.projectTagService.replaceProjectTags(matchingId, [tag.id]);
+    catalogueRecords(db).replaceProjectTags(matchingId, [tag.id]);
 
     const response = await agent.get(`/projects?search=query&tag=${tag.id}`).expect(200);
     const matchingCard = extractProjectCard(response.text, matchingId);
@@ -1956,10 +1959,10 @@ describe('project HTTP workflow', () => {
   });
 
   it('normalizes empty, malformed, nonexistent, and deleted tag values to the unfiltered state', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Safe Filter Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Safe Filter Tag' });
     const taggedId = await createProject({ title: 'Safe Tagged Project', status: 'planned' });
     await createProject({ title: 'Safe Untagged Project', status: 'planned' });
-    app.locals.projectTagService.replaceProjectTags(taggedId, [tag.id]);
+    catalogueRecords(db).replaceProjectTags(taggedId, [tag.id]);
 
     for (const rawTag of ['', '0', '-1', 'not-a-tag', '1.5', '999999']) {
       const response = await agent
@@ -1972,7 +1975,7 @@ describe('project HTTP workflow', () => {
       expect(extractTagFilter(response.text)).not.toContain(`value="${tag.id}" checked`);
     }
 
-    app.locals.tagService.deleteTag(tag.id);
+    catalogueRecords(db).deleteTag(tag.id);
     const deleted = await agent
       .get(`/projects?tag=${tag.id}&status=planned&view=list`)
       .expect(200);
@@ -2050,7 +2053,7 @@ describe('project HTTP workflow', () => {
     const SEVEN = ['view', 'gridStyle', 'sort', 'order', 'status', 'projectType', 'tag'];
     const read = (option) => db.prepare('SELECT value FROM app_meta WHERE key = ?')
       .get(PAGE_DEFAULT_DEFINITIONS.projects[option].key)?.value;
-    const generation = () => app.locals.pageDefaultsService.getMutationGeneration('projects');
+    const generation = () => pageDefaultsOf(db).getMutationGeneration('projects');
     const saveBody = (overrides = {}) => ({
       view: 'list',
       gridStyle: 'cropped',
@@ -2087,8 +2090,8 @@ describe('project HTTP workflow', () => {
 
     it('saves exactly the seven settings once, with a correlated acknowledgement and post-commit authority', async () => {
       const otherPages = {
-        assetViewer: app.locals.pageDefaultsService.saveDefault('assetViewer', 'sort', 'size'),
-        releases: app.locals.pageDefaultsService.saveDefault('releases', 'order', 'desc'),
+        assetViewer: pageDefaultsOf(db).saveDefault('assetViewer', 'sort', 'size'),
+        releases: pageDefaultsOf(db).saveDefault('releases', 'order', 'desc'),
       };
       expect(otherPages).toBeDefined();
       const response = await agent
@@ -2115,8 +2118,8 @@ describe('project HTTP workflow', () => {
       const keys = db.prepare("SELECT key FROM app_meta WHERE key LIKE 'page_defaults.projects.%'").all()
         .map((row) => row.key).sort();
       expect(keys).toEqual(SEVEN.map((option) => PAGE_DEFAULT_DEFINITIONS.projects[option].key).sort());
-      expect(app.locals.pageDefaultsService.resolve('assetViewer', 'sort')).toBe('size');
-      expect(app.locals.pageDefaultsService.resolve('releases', 'order')).toBe('desc');
+      expect(pageDefaultsOf(db).resolve('assetViewer', 'sort')).toBe('size');
+      expect(pageDefaultsOf(db).resolve('releases', 'order')).toBe('desc');
     });
 
     it('fences Save on the defaults generation: a missing or stale generation writes nothing (409)', async () => {
@@ -2168,13 +2171,13 @@ describe('project HTTP workflow', () => {
     it('Reset defaults deletes only the seven Projects keys and keeps the temporary Projects/Search context', async () => {
       const projectId = await createProject({ title: 'Scoped Defaults Owner' });
       for (const option of SEVEN) {
-        saveProjectDefault(option, app.locals.pageDefaultsService.getFallback('projects', option));
+        saveProjectDefault(option, pageDefaultsOf(db).getFallback('projects', option));
       }
       saveProjectDefault('view', 'list');
-      app.locals.pageDefaultsService.saveDefault('assetViewer', 'sort', 'size');
-      app.locals.pageDefaultsService.saveDefault('projectAssets', 'sort', 'modified');
-      app.locals.pageDefaultsService.saveProjectDefault('projectAssets', 'order', 'desc', undefined, { projectId });
-      app.locals.pageDefaultsService.saveDefault('new_project', 'status', 'tbd');
+      pageDefaultsOf(db).saveDefault('assetViewer', 'sort', 'size');
+      pageDefaultsOf(db).saveDefault('projectAssets', 'sort', 'modified');
+      pageDefaultsOf(db).saveProjectDefault('projectAssets', 'order', 'desc', undefined, { projectId });
+      pageDefaultsOf(db).saveDefault('new_project', 'status', 'tbd');
       const unrelated = db.prepare("SELECT key, value FROM app_meta WHERE key NOT LIKE 'page_defaults.projects.%' AND key != 'page_defaults_generation.projects' ORDER BY key").all();
 
       const response = await agent
@@ -2219,7 +2222,7 @@ describe('project HTTP workflow', () => {
       expect(read('sort')).toBe('title');
 
       // A no-op Reset (nothing saved) still advances the generation.
-      app.locals.pageDefaultsService.resetGlobalPageDefaults('projects');
+      pageDefaultsOf(db).resetGlobalPageDefaults('projects');
       const noop = await agent.post('/projects/defaults/reset').set('Accept', 'application/json').type('form')
         .send({ _csrf: csrfToken, defaultsGeneration: '1', defaultsOperation: 'op-noop' })
         .expect(200);
@@ -2359,10 +2362,10 @@ describe('project HTTP workflow', () => {
       const comicPlanned = await createProject({ title: 'Compose Comic Planned', status: 'planned', projectType: 'comic' });
       const wallpaperReady = await createProject({ title: 'Compose Wallpaper Ready', status: 'ready', projectType: 'wallpaper' });
       const otherComicReady = await createProject({ title: 'Compose Other Comic', status: 'ready', projectType: 'comic' });
-      const tag = app.locals.tagService.createTag({ name: 'Compose Tag' });
-      app.locals.projectTagService.replaceProjectTags(comicReady, [tag.id]);
-      app.locals.projectTagService.replaceProjectTags(wallpaperReady, [tag.id]);
-      app.locals.projectTagService.replaceProjectTags(otherComicReady, [tag.id]);
+      const tag = catalogueRecords(db).createTag({ name: 'Compose Tag' });
+      catalogueRecords(db).replaceProjectTags(comicReady, [tag.id]);
+      catalogueRecords(db).replaceProjectTags(wallpaperReady, [tag.id]);
+      catalogueRecords(db).replaceProjectTags(otherComicReady, [tag.id]);
       const selection = `project=${comicReady}&project=${comicPlanned}&project=${wallpaperReady}`;
 
       const all = await agent.get(`/projects?${selection}&sort=title&order=asc`).expect(200);
@@ -2583,10 +2586,10 @@ describe('project HTTP workflow', () => {
   });
 
   it('normalizes project view state and preserves allowed query values', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'View State Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'View State Tag' });
     for (let i = 0; i < 26; i += 1) {
       const projectId = await createProject({ title: `View State ${String(i).padStart(2, '0')}`, status: 'planned' });
-      app.locals.projectTagService.replaceProjectTags(projectId, [tag.id]);
+      catalogueRecords(db).replaceProjectTags(projectId, [tag.id]);
     }
 
     const list = await agent.get(`/projects?status=planned&tag=${tag.id}&sort=title&order=asc&view=list&unknown=discarded`).expect(200);
@@ -2624,15 +2627,15 @@ describe('project HTTP workflow', () => {
     saveProjectDefault('sort', 'title');
     saveProjectDefault('order', 'asc');
 
-    const firstTag = app.locals.tagService.createTag({ name: 'Repeated First Tag' });
-    const secondTag = app.locals.tagService.createTag({ name: 'Repeated Second Tag' });
+    const firstTag = catalogueRecords(db).createTag({ name: 'Repeated First Tag' });
+    const secondTag = catalogueRecords(db).createTag({ name: 'Repeated Second Tag' });
     for (let i = 0; i < 26; i += 1) {
       const projectId = await createProject({
         title: `Repeated State ${String(i).padStart(2, '0')}`,
         status: i % 2 === 0 ? 'planned' : 'ready',
         projectType: i % 2 === 0 ? 'images' : 'comic',
       });
-      app.locals.projectTagService.replaceProjectTags(projectId, [firstTag.id, secondTag.id]);
+      catalogueRecords(db).replaceProjectTags(projectId, [firstTag.id, secondTag.id]);
     }
 
     const redirect = await agent
@@ -2659,8 +2662,8 @@ describe('project HTTP workflow', () => {
 
 
   it('new-project form renders with available tags and no selected tags', async () => {
-    const alpha = app.locals.tagService.createTag({ name: 'Form Alpha' });
-    const beta = app.locals.tagService.createTag({ name: 'Form Beta' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Form Alpha' });
+    const beta = catalogueRecords(db).createTag({ name: 'Form Beta' });
 
     const res = await agent.get('/projects/new').expect(200);
     const form = res.text.match(/<form id="project-form"[^>]*>[\s\S]*?<\/form>/)?.[0] || '';
@@ -2712,7 +2715,7 @@ describe('project HTTP workflow', () => {
 
   it('renders one closed native New Project dialog with host returnTo and standalone defaults', async () => {
     saveNewProjectDefault('status', 'ready');
-    app.locals.tagService.createTag({ name: 'Projects dialog tag' });
+    catalogueRecords(db).createTag({ name: 'Projects dialog tag' });
 
     const [projects, standalone] = await Promise.all([
       agent.get('/projects').expect(200),
@@ -2800,8 +2803,8 @@ describe('project HTTP workflow', () => {
   });
 
   it('creates the submitted project and tags with a detail PRG', async () => {
-    const alpha = app.locals.tagService.createTag({ name: 'Create Alpha' });
-    const beta = app.locals.tagService.createTag({ name: 'Create Beta' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Create Alpha' });
+    const beta = catalogueRecords(db).createTag({ name: 'Create Beta' });
 
     const res = await agent
       .post('/projects')
@@ -2830,7 +2833,7 @@ describe('project HTTP workflow', () => {
       project_type: 'comic',
       patreon_url: 'https://example.com/project',
     });
-    const assigned = app.locals.projectTagService.listProjectTags(id).map((tag) => tag.id);
+    const assigned = catalogueRecords(db).listProjectTags(id).map((tag) => tag.id);
     expect(assigned).toEqual([alpha.id, beta.id]);
   });
 
@@ -2852,7 +2855,7 @@ describe('project HTTP workflow', () => {
 
     it('creates the project once with its tags and answers with a View Project target and fresh defaults', async () => {
       saveNewProjectDefault('status', 'ready');
-      const alpha = app.locals.tagService.createTag({ name: 'Dialog Create Alpha' });
+      const alpha = catalogueRecords(db).createTag({ name: 'Dialog Create Alpha' });
       const create = vi.spyOn(app.locals.projectService, 'create');
 
       try {
@@ -2869,7 +2872,7 @@ describe('project HTTP workflow', () => {
         expect(create).toHaveBeenCalledTimes(1);
         const row = db.prepare('SELECT id, status, project_type FROM projects WHERE title = ?').get('Dialog Created Project');
         expect(row).toMatchObject({ status: 'planned', project_type: 'comic' });
-        expect(app.locals.projectTagService.listProjectTags(row.id).map((tag) => tag.id)).toEqual([alpha.id]);
+        expect(catalogueRecords(db).listProjectTags(row.id).map((tag) => tag.id)).toEqual([alpha.id]);
         expect(res.body).toEqual({
           status: 'success',
           message: 'Project “Dialog Created Project” created.',
@@ -2901,8 +2904,8 @@ describe('project HTTP workflow', () => {
     });
 
     it('returns a stale tag as a Tags field error', async () => {
-      const stale = app.locals.tagService.createTag({ name: 'Dialog Stale Tag' });
-      app.locals.tagService.deleteTag(stale.id);
+      const stale = catalogueRecords(db).createTag({ name: 'Dialog Stale Tag' });
+      catalogueRecords(db).deleteTag(stale.id);
 
       const res = await postDialogCreate({ title: 'Dialog Stale Tag Project', status: 'tbd', tagIds: [stale.id] }).expect(422);
 
@@ -2943,11 +2946,11 @@ describe('project HTTP workflow', () => {
     const projectRow = (id) => db.prepare(
       'SELECT title, description, notes, status, project_type, patreon_url, project_dir FROM projects WHERE id = ?',
     ).get(id);
-    const projectTagIds = (id) => app.locals.projectTagService.listProjectTags(id).map((tag) => tag.id);
+    const projectTagIds = (id) => catalogueRecords(db).listProjectTags(id).map((tag) => tag.id);
 
     it('serves the authoritative edit model as uncached JSON while HTML keeps the deep-link redirect', async () => {
-      const alpha = app.locals.tagService.createTag({ name: 'Edit Model Alpha' });
-      const beta = app.locals.tagService.createTag({ name: 'Edit Model Beta' });
+      const alpha = catalogueRecords(db).createTag({ name: 'Edit Model Alpha' });
+      const beta = catalogueRecords(db).createTag({ name: 'Edit Model Beta' });
       const id = await createProject({ title: 'Edit Model Project' });
       await postDialogEdit(id, {
         title: 'Edit Model Project', notes: 'Model notes', status: 'tbd', tagIds: [beta.id],
@@ -2993,8 +2996,8 @@ describe('project HTTP workflow', () => {
     });
 
     it('saves metadata, status, tags and the folder rename once and answers with the saved model', async () => {
-      const alpha = app.locals.tagService.createTag({ name: 'Edit Save Alpha' });
-      const beta = app.locals.tagService.createTag({ name: 'Edit Save Beta' });
+      const alpha = catalogueRecords(db).createTag({ name: 'Edit Save Alpha' });
+      const beta = catalogueRecords(db).createTag({ name: 'Edit Save Beta' });
       const id = await createProject({ title: 'Edit Save Original' });
       const oldDir = resolveProjectDir(projectsRoot, projectRow(id).project_dir);
       const update = vi.spyOn(app.locals.projectService, 'update');
@@ -3055,8 +3058,8 @@ describe('project HTTP workflow', () => {
       expect(invalid.body.errors.patreonUrl).toBe('Project link must be a valid absolute HTTP or HTTPS URL.');
       expect(invalid.body.values).toBeUndefined();
 
-      const stale = app.locals.tagService.createTag({ name: 'Edit Stale Tag' });
-      app.locals.tagService.deleteTag(stale.id);
+      const stale = catalogueRecords(db).createTag({ name: 'Edit Stale Tag' });
+      catalogueRecords(db).deleteTag(stale.id);
       const staleRes = await postDialogEdit(id, { title: 'Edit Invalid Renamed', status: 'tbd', tagIds: [stale.id] }).expect(422);
       expect(staleRes.body.errors.tagIds).toBe('One or more selected tags no longer exists. Refresh and try again.');
       expect(projectRow(id)).toEqual(before);
@@ -3091,8 +3094,8 @@ describe('project HTTP workflow', () => {
     });
 
     it('compensates a failed folder rename and reports it without backend detail', async () => {
-      const original = app.locals.tagService.createTag({ name: 'Edit Rollback Original' });
-      const replacement = app.locals.tagService.createTag({ name: 'Edit Rollback Replacement' });
+      const original = catalogueRecords(db).createTag({ name: 'Edit Rollback Original' });
+      const replacement = catalogueRecords(db).createTag({ name: 'Edit Rollback Replacement' });
       const id = await createProject({ title: 'Edit Rollback Original' });
       await postDialogEdit(id, { title: 'Edit Rollback Original', status: 'tbd', tagIds: [original.id] }).expect(200);
       const before = projectRow(id);
@@ -3186,10 +3189,10 @@ describe('project HTTP workflow', () => {
   });
 
   it('create with a stale deleted tag returns 422 without creating the project', async () => {
-    const alpha = app.locals.tagService.createTag({ name: 'Stale Create Alpha' });
-    const beta = app.locals.tagService.createTag({ name: 'Stale Create Beta' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Stale Create Alpha' });
+    const beta = catalogueRecords(db).createTag({ name: 'Stale Create Beta' });
 
-    app.locals.tagService.deleteTag(alpha.id);
+    catalogueRecords(db).deleteTag(alpha.id);
 
     const beforeCount = db.prepare('SELECT COUNT(*) AS count FROM projects').get().count;
     const res = await agent
@@ -3213,18 +3216,17 @@ describe('project HTTP workflow', () => {
   });
 
   it('atomically rejects a tag deleted after pre-validation without leaving a project', async () => {
-    const staleTag = app.locals.tagService.createTag({ name: 'Race Create Stale' });
-    const retainedTag = app.locals.tagService.createTag({ name: 'Race Create Retained' });
+    const staleTag = catalogueRecords(db).createTag({ name: 'Race Create Stale' });
+    const retainedTag = catalogueRecords(db).createTag({ name: 'Race Create Retained' });
     const beforeCount = db.prepare('SELECT COUNT(*) AS count FROM projects').get().count;
     const expectedId = db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS id FROM projects').get().id;
     const expectedRoot = path.join(projectsRoot, formatProjectDirName(expectedId, 'race-create-project'));
     const listTags = vi.spyOn(app.locals.tagService, 'listTags');
-    const deleteTag = vi.spyOn(app.locals.tagService, 'deleteTag');
     const originalCreate = app.locals.projectService.create.bind(app.locals.projectService);
     const create = vi.spyOn(app.locals.projectService, 'create');
 
     create.mockImplementation((input, options) => {
-      app.locals.tagService.deleteTag(staleTag.id);
+      catalogueRecords(db).deleteTag(staleTag.id);
       return originalCreate.call(app.locals.projectService, input, options);
     });
 
@@ -3240,11 +3242,10 @@ describe('project HTTP workflow', () => {
         .expect(422);
 
       expect(create).toHaveBeenCalledTimes(1);
-      expect(listTags.mock.results[0].value).toEqual(expect.arrayContaining([
+      expect(await listTags.mock.results[0].value).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: staleTag.id }),
       ]));
       expect(listTags.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[0]);
-      expect(deleteTag.mock.invocationCallOrder[0]).toBeGreaterThan(create.mock.invocationCallOrder[0]);
       expect(db.prepare('SELECT COUNT(*) AS count FROM projects').get().count).toBe(beforeCount);
       expect(db.prepare('SELECT COUNT(*) AS count FROM project_tags').get().count).toBe(0);
       expect(fs.existsSync(expectedRoot)).toBe(false);
@@ -3260,13 +3261,12 @@ describe('project HTTP workflow', () => {
       expect(tagsField).toContain('aria-invalid="true"');
     } finally {
       create.mockRestore();
-      deleteTag.mockRestore();
       listTags.mockRestore();
     }
   });
 
   it('rerenders a rejected create with its submitted field values, tags, and semantic errors', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Retry tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Retry tag' });
     const beforeCount = db.prepare('SELECT COUNT(*) AS count FROM projects').get().count;
     const res = await agent
       .post('/projects')
@@ -3295,7 +3295,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('rerenders a rejected invocation in its validated Projects dialog', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Projects retry tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Projects retry tag' });
     const returnTo = '/projects?search=needle&status=planned&sort=title&order=asc&view=list&page=3#projects-list';
 
     const res = await agent
@@ -3559,7 +3559,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('edit dialog renders from the normal project detail page', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Edit Current Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Edit Current Tag' });
     const createRes = await agent
       .post('/projects')
       .send('title=Editable+Project')
@@ -3796,7 +3796,7 @@ describe('project HTTP workflow', () => {
   });
 
   it.each([undefined, 'invalid-token'])('rejects update without a valid CSRF token (%s) without mutation', async (token) => {
-    const tag = app.locals.tagService.createTag({ name: 'CSRF Update Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'CSRF Update Tag' });
     const createRes = await agent
       .post('/projects')
       .send('title=CSRF+Update+Project')
@@ -3833,14 +3833,14 @@ describe('project HTTP workflow', () => {
       expect(db.prepare(
         'SELECT title, description, notes, status, project_type, patreon_url FROM projects WHERE id = ?',
       ).get(id)).toEqual(before);
-      expect(app.locals.projectTagService.listProjectTags(id).map((assigned) => assigned.id)).toEqual([tag.id]);
+      expect(catalogueRecords(db).listProjectTags(id).map((assigned) => assigned.id)).toEqual([tag.id]);
     } finally {
       update.mockRestore();
     }
   });
 
   it('rejects a malformed project update ID before calling the service or mutating state', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Malformed Project ID Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Malformed Project ID Tag' });
     const createRes = await agent
       .post('/projects')
       .send('title=Malformed+Project+ID')
@@ -3862,14 +3862,14 @@ describe('project HTTP workflow', () => {
 
       expect(update).not.toHaveBeenCalled();
       expect(app.locals.projectService.findById(id)).toEqual(before);
-      expect(app.locals.projectTagService.listProjectTags(id).map((assigned) => assigned.id)).toEqual([tag.id]);
+      expect(catalogueRecords(db).listProjectTags(id).map((assigned) => assigned.id)).toEqual([tag.id]);
     } finally {
       update.mockRestore();
     }
   });
 
   it('returns 404 for an unknown project update without mutating an existing project', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Unknown Project ID Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Unknown Project ID Tag' });
     const createRes = await agent
       .post('/projects')
       .send('title=Known+Project')
@@ -3888,13 +3888,13 @@ describe('project HTTP workflow', () => {
       .expect(404);
 
     expect(app.locals.projectService.findById(id)).toEqual(before);
-    expect(app.locals.projectTagService.listProjectTags(id).map((assigned) => assigned.id)).toEqual([tag.id]);
+    expect(catalogueRecords(db).listProjectTags(id).map((assigned) => assigned.id)).toEqual([tag.id]);
   });
 
   it('edit replaces existing tag assignments with the submitted set', async () => {
-    const alpha = app.locals.tagService.createTag({ name: 'Edit Alpha' });
-    const beta = app.locals.tagService.createTag({ name: 'Edit Beta' });
-    const gamma = app.locals.tagService.createTag({ name: 'Edit Gamma' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Edit Alpha' });
+    const beta = catalogueRecords(db).createTag({ name: 'Edit Beta' });
+    const gamma = catalogueRecords(db).createTag({ name: 'Edit Gamma' });
     const createRes = await agent
       .post('/projects')
       .send('title=Tag+Edit')
@@ -3903,7 +3903,7 @@ describe('project HTTP workflow', () => {
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .expect(302);
     const id = Number(createRes.headers.location.replace('/projects/', ''));
-    app.locals.projectTagService.replaceProjectTags(id, [alpha.id, beta.id]);
+    catalogueRecords(db).replaceProjectTags(id, [alpha.id, beta.id]);
     const routeLevelReplace = vi.spyOn(app.locals.projectTagService, 'replaceProjectTags');
 
     try {
@@ -3918,7 +3918,7 @@ describe('project HTTP workflow', () => {
         .expect(302);
 
       expect(routeLevelReplace).not.toHaveBeenCalled();
-      const assigned = app.locals.projectTagService.listProjectTags(id).map((tag) => tag.id);
+      const assigned = catalogueRecords(db).listProjectTags(id).map((tag) => tag.id);
       expect(assigned).toHaveLength(2);
       expect(assigned).not.toContain(alpha.id);
       expect(assigned).toContain(beta.id);
@@ -3929,7 +3929,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('edit with no tags clears existing assignments', async () => {
-    const alpha = app.locals.tagService.createTag({ name: 'Edit Clear' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Edit Clear' });
     const createRes = await agent
       .post('/projects')
       .send('title=Tag+Clear')
@@ -3938,7 +3938,7 @@ describe('project HTTP workflow', () => {
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .expect(302);
     const id = Number(createRes.headers.location.replace('/projects/', ''));
-    app.locals.projectTagService.replaceProjectTags(id, [alpha.id]);
+    catalogueRecords(db).replaceProjectTags(id, [alpha.id]);
 
     await agent
       .post(createRes.headers.location)
@@ -3948,12 +3948,12 @@ describe('project HTTP workflow', () => {
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .expect(302);
 
-    const assigned = app.locals.projectTagService.listProjectTags(id);
+    const assigned = catalogueRecords(db).listProjectTags(id);
     expect(assigned).toHaveLength(0);
   });
 
   it('rejects malformed edit tag IDs before calling the update service or mutating project state', async () => {
-    const tag = app.locals.tagService.createTag({ name: 'Malformed Edit Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Malformed Edit Tag' });
     const createRes = await agent
       .post('/projects')
       .send('title=Malformed+Tag+Edit')
@@ -3985,7 +3985,7 @@ describe('project HTTP workflow', () => {
         description: '',
         status: 'tbd',
       });
-      expect(app.locals.projectTagService.listProjectTags(id).map((assigned) => assigned.id))
+      expect(catalogueRecords(db).listProjectTags(id).map((assigned) => assigned.id))
         .toEqual([tag.id]);
 
       const dialog = res.text.match(/<dialog id="project-edit-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -4004,9 +4004,9 @@ describe('project HTTP workflow', () => {
   });
 
   it('rolls back project fields and tags when a tag is deleted after edit pre-validation', async () => {
-    const originalTag = app.locals.tagService.createTag({ name: 'Race Edit Original' });
-    const staleTag = app.locals.tagService.createTag({ name: 'Race Edit Stale' });
-    const retainedTag = app.locals.tagService.createTag({ name: 'Race Edit Retained' });
+    const originalTag = catalogueRecords(db).createTag({ name: 'Race Edit Original' });
+    const staleTag = catalogueRecords(db).createTag({ name: 'Race Edit Stale' });
+    const retainedTag = catalogueRecords(db).createTag({ name: 'Race Edit Retained' });
     const createRes = await agent
       .post('/projects')
       .send('title=Race+Tag+Edit')
@@ -4017,12 +4017,11 @@ describe('project HTTP workflow', () => {
       .expect(302);
     const id = Number(createRes.headers.location.replace('/projects/', ''));
     const listTags = vi.spyOn(app.locals.tagService, 'listTags');
-    const deleteTag = vi.spyOn(app.locals.tagService, 'deleteTag');
     const originalUpdate = app.locals.projectService.update.bind(app.locals.projectService);
     const update = vi.spyOn(app.locals.projectService, 'update');
 
     update.mockImplementation((projectId, input, options) => {
-      app.locals.tagService.deleteTag(staleTag.id);
+      catalogueRecords(db).deleteTag(staleTag.id);
       return originalUpdate(projectId, input, options);
     });
 
@@ -4039,11 +4038,10 @@ describe('project HTTP workflow', () => {
         .expect(422);
 
       expect(update).toHaveBeenCalledTimes(1);
-      expect(listTags.mock.results[0].value).toEqual(expect.arrayContaining([
+      expect(await listTags.mock.results[0].value).toEqual(expect.arrayContaining([
         expect.objectContaining({ id: staleTag.id }),
       ]));
       expect(listTags.mock.invocationCallOrder[0]).toBeLessThan(update.mock.invocationCallOrder[0]);
-      expect(deleteTag.mock.invocationCallOrder[0]).toBeGreaterThan(update.mock.invocationCallOrder[0]);
       expect(res.headers.location).toBeUndefined();
       expect(res.text).toContain('One or more selected tags no longer exists. Refresh and try again.');
 
@@ -4053,7 +4051,7 @@ describe('project HTTP workflow', () => {
         status: 'tbd',
         project_type: 'images',
       });
-      expect(app.locals.projectTagService.listProjectTags(id).map((assigned) => assigned.id))
+      expect(catalogueRecords(db).listProjectTags(id).map((assigned) => assigned.id))
         .toEqual([originalTag.id]);
 
       const dialog = res.text.match(/<dialog id="project-edit-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -4066,15 +4064,14 @@ describe('project HTTP workflow', () => {
       expectProjectFormStructure(dialog, { tagError: true });
     } finally {
       update.mockRestore();
-      deleteTag.mockRestore();
       listTags.mockRestore();
     }
   });
 
   it('edit with a stale deleted tag returns 422 without mutating the project or its tags', async () => {
-    const alpha = app.locals.tagService.createTag({ name: 'Stale Edit Alpha' });
-    const beta = app.locals.tagService.createTag({ name: 'Stale Edit Beta' });
-    const gamma = app.locals.tagService.createTag({ name: 'Stale Edit Gamma' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Stale Edit Alpha' });
+    const beta = catalogueRecords(db).createTag({ name: 'Stale Edit Beta' });
+    const gamma = catalogueRecords(db).createTag({ name: 'Stale Edit Gamma' });
 
     const createRes = await agent
       .post('/projects')
@@ -4084,9 +4081,9 @@ describe('project HTTP workflow', () => {
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .expect(302);
     const id = Number(createRes.headers.location.replace('/projects/', ''));
-    app.locals.projectTagService.replaceProjectTags(id, [alpha.id, beta.id]);
+    catalogueRecords(db).replaceProjectTags(id, [alpha.id, beta.id]);
 
-    app.locals.tagService.deleteTag(alpha.id);
+    catalogueRecords(db).deleteTag(alpha.id);
 
     const res = await agent
       .post(createRes.headers.location)
@@ -4149,8 +4146,8 @@ describe('project HTTP workflow', () => {
   });
 
   it('rerenders a blank title with scoped submitted values and no mutation', async () => {
-    const persistedTag = app.locals.tagService.createTag({ name: 'Persisted Edit Tag' });
-    const submittedTag = app.locals.tagService.createTag({ name: 'Submitted Edit Tag' });
+    const persistedTag = catalogueRecords(db).createTag({ name: 'Persisted Edit Tag' });
+    const submittedTag = catalogueRecords(db).createTag({ name: 'Submitted Edit Tag' });
     const createRes = await agent
       .post('/projects')
       .send('title=Persisted+Edit+Values')
@@ -4194,12 +4191,12 @@ describe('project HTTP workflow', () => {
     expect(tagsField).toMatch(new RegExp(`value="${submittedTag.id}"[^>]*checked`));
     expect(tagsField).not.toMatch(new RegExp(`value="${persistedTag.id}"[^>]*checked`));
     expect(app.locals.projectService.findById(id)).toEqual(before);
-    expect(app.locals.projectTagService.listProjectTags(id).map((assigned) => assigned.id)).toEqual([persistedTag.id]);
+    expect(catalogueRecords(db).listProjectTags(id).map((assigned) => assigned.id)).toEqual([persistedTag.id]);
   });
 
   it('invalid edit submission preserves selected tag IDs in the form model', async () => {
-    const alpha = app.locals.tagService.createTag({ name: 'Preserve Alpha' });
-    const beta = app.locals.tagService.createTag({ name: 'Preserve Beta' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Preserve Alpha' });
+    const beta = catalogueRecords(db).createTag({ name: 'Preserve Beta' });
     const createRes = await agent
       .post('/projects')
       .send('title=Preserve+Tags')
@@ -4495,8 +4492,8 @@ describe('project HTTP workflow', () => {
     });
 
     it('compensates a failure after the directory move and renders a safe update error', async () => {
-      const originalTag = app.locals.tagService.createTag({ name: 'HTTP rollback original tag' });
-      const replacementTag = app.locals.tagService.createTag({ name: 'HTTP rollback replacement tag' });
+      const originalTag = catalogueRecords(db).createTag({ name: 'HTTP rollback original tag' });
+      const replacementTag = catalogueRecords(db).createTag({ name: 'HTTP rollback replacement tag' });
       const createRes = await agent
         .post('/projects')
         .send('title=HTTP+Filesystem+Rollback')
@@ -4667,7 +4664,7 @@ describe('project HTTP workflow', () => {
         .send('_csrf=' + encodeURIComponent(csrfToken))
         .expect(302);
       const id = createRes.headers.location.replace('/projects/', '');
-      const asset = seedPrimaryImage(Number(id));
+      const asset = await seedPrimaryImage(Number(id));
 
       const res = await agent.get(`/projects/${id}`).expect(200);
       const details = extractProjectDetailSection(res.text, 'project-detail-info');
@@ -4772,23 +4769,23 @@ describe('project HTTP workflow', () => {
   });
 
   it('accepts live custom Status and Type filters and drops deleted or unknown values', async () => {
-    const status = app.locals.projectOptionCatalogueService.addOption('status', {
+    const status = catalogueRecords(db).addOption('status', {
       name: 'Awaiting Review',
       color: '#123456',
     });
-    const projectType = app.locals.projectOptionCatalogueService.addOption('projectType', {
+    const projectType = catalogueRecords(db).addOption('projectType', {
       name: 'Interactive Story',
       color: '#654321',
     });
-    const deletedStatus = app.locals.projectOptionCatalogueService.addOption('status', {
+    const deletedStatus = catalogueRecords(db).addOption('status', {
       name: 'Temporary Filter',
       color: '#ABCDEF',
     });
-    app.locals.projectOptionCatalogueService.deleteOption('status', deletedStatus.value);
-    app.locals.projectOptionCatalogueService.reorderOptions('status', [
+    catalogueRecords(db).deleteOption('status', deletedStatus.value);
+    catalogueRecords(db).reorderOptions('status', [
       status.value, 'tbd', 'planned', 'in-progress', 'ready', 'completed',
     ]);
-    app.locals.projectOptionCatalogueService.reorderOptions('projectType', [
+    catalogueRecords(db).reorderOptions('projectType', [
       projectType.value, 'images', 'comic', 'animation', 'wallpaper',
     ]);
 
@@ -4810,7 +4807,7 @@ describe('project HTTP workflow', () => {
     expect(statusFilter.indexOf(`value="${status.value}"`)).toBeLessThan(statusFilter.indexOf('value="tbd"'));
     expect(statusFilter.indexOf('value="completed"')).toBeLessThan(statusFilter.indexOf('value="archived"'));
     expect(statusFilter).toContain('Archived');
-    expect(app.locals.projectOptionCatalogueService.getStatusCatalogue().map(({ value }) => value))
+    expect(catalogueRecords(db).getStatusCatalogue().map(({ value }) => value))
       .not.toContain('archived');
     expect(projectTypeFilter).toContain('Interactive Story');
     expect(projectTypeFilter.indexOf(`value="${projectType.value}"`)).toBeLessThan(projectTypeFilter.indexOf('value="images"'));
@@ -4829,10 +4826,10 @@ describe('project HTTP workflow', () => {
   });
 
   it('project detail renders the selected custom Status and Type', async () => {
-    const status = app.locals.projectOptionCatalogueService.addOption('status', {
+    const status = catalogueRecords(db).addOption('status', {
       name: 'Awaiting Review', color: '#123456',
     });
-    const projectType = app.locals.projectOptionCatalogueService.addOption('projectType', {
+    const projectType = catalogueRecords(db).addOption('projectType', {
       name: 'Interactive Story (Web)', color: '#654321',
     });
     const selectedId = await createProject({
@@ -4855,7 +4852,7 @@ describe('project HTTP workflow', () => {
   it('project detail renders each release with its own thumbnail resource', async () => {
     const projectId = await createProject({ title: 'Release Thumbnail Project' });
     const assetRepository = createAssetRepository(db);
-    const releaseRepository = createReleaseRepository(db);
+    const releaseRepository = releaseRecords(db);
     const firstAsset = assetRepository.upsert(projectId, 'first.png', {
       filename: 'first.png', extension: 'png', mimeType: 'image/png',
       sizeBytes: 1024, modifiedAt: '2026-08-06 12:00:00',
@@ -4918,7 +4915,7 @@ describe('project HTTP workflow', () => {
   it('project detail renders supported release videos through the shared video placeholder', async () => {
     const projectId = await createProject({ title: 'Release Video Project' });
     const assetRepository = createAssetRepository(db);
-    const releaseRepository = createReleaseRepository(db);
+    const releaseRepository = releaseRecords(db);
     const upsert = (filename, extension, mimeType) => assetRepository.upsert(projectId, filename, {
       filename, extension, mimeType, sizeBytes: 4096, modifiedAt: '2026-08-06 12:00:00',
     });

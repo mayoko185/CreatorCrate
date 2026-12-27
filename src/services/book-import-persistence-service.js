@@ -68,9 +68,10 @@ function deferredAssociations(book) {
 }
 
 /**
- * Persist a validated WP7 Book plan. The service owns one outer IMMEDIATE
- * transaction; the injected repository must expose non-transactional write
- * primitives so every Book in the plan shares that transaction.
+ * Writes the Books of a validated plan inside the transaction that also
+ * attaches their prepared cover files (book-import-cover-persistence-service.js).
+ * A plan that needs no file is imported by CreatorCrate Core alone
+ * (book-import-database-service.js).
  */
 export function createBookImportPersistenceService({
   db,
@@ -212,8 +213,6 @@ export function createBookImportPersistenceService({
     };
   }
 
-  const persistTransaction = db.transaction(persistCore);
-
   function persistValidatedPlanInTransaction(validatedPlan) {
     if (!db.inTransaction) {
       throw new BookImportPersistenceError(
@@ -231,19 +230,5 @@ export function createBookImportPersistenceService({
 
   return {
     persistValidatedPlanInTransaction,
-    persistValidatedPlan(validatedPlan) {
-      if (db.inTransaction) {
-        throw new BookImportPersistenceError(
-          'Book import persistence must own the outer database transaction.',
-          { code: 'TRANSACTION_OWNERSHIP_REQUIRED' },
-        );
-      }
-      try {
-        return persistTransaction.immediate(validatedPlan);
-      } catch (cause) {
-        if (cause instanceof BookImportPersistenceError) throw cause;
-        throw persistenceError(cause);
-      }
-    },
   };
 }

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseRecords } from './helpers/release-records.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -76,13 +76,9 @@ describe('Review & Publish JSON contract', () => {
 
   it('reports initialized Social Preparation instead of redirecting with prep=1', async () => {
     const { releaseId } = await createRelease();
-    app.locals.socialPrepSettingsService.setEnabled(true);
-    app.locals.socialPrepSettingsService.setPlatforms(['x']);
-    const { socialPrepSettingsService, projectService } = app.locals;
-    createReleaseService({ db, socialPrepSettingsService, projectService }).updateRelease(releaseId, {
-      title: 'JSON release', description: '', notes: '', plannedDate: null, plannedTime: null,
-      publishedDate: null, patreonUrl: '', selectedPlatforms: ['x'],
-    });
+    const releases = releaseRecords(db);
+    releases.savePreparation({ enabled: true, platforms: ['x'] });
+    releases.choosePlatforms(releaseId, ['x']);
 
     const res = await publishJson(releaseId).expect(200);
     expect(res.body.socialPreparation).toEqual({ available: true });

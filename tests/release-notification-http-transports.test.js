@@ -5,7 +5,9 @@ import { createGotifySender, GOTIFY_PRIORITY } from '../src/services/release-not
 import { createWebhookSender } from '../src/services/release-notification-transports/webhook.js';
 import { parseEndpointUrl, parseRetryAfterMs } from '../src/services/release-notification-transports/http.js';
 import { createTestNotificationPayload, isIsoTimestamp } from '../src/services/release-notification-transports/shared.js';
-import { RETRY_AFTER_MAX_MS } from '../src/services/release-notification-service.js';
+
+// The longest a provider may ask for: an hour.
+const RETRY_AFTER_MAX_MS = 60 * 60 * 1000;
 
 const SECRET = 'tk_SuperSecret123';
 

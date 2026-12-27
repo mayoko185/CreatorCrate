@@ -3,12 +3,11 @@ import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
 import { GENERATED_IMAGE_REBUILD_KEY, InvalidGeneratedImageRebuildRecordError } from '../src/data/generated-image-rebuild-repository.js';
-import {
-  backgroundRebuildWindow, createGeneratedImageRebuildService, effectiveProjectImagePolicyChanged,
-} from '../src/services/generated-image-rebuild-service.js';
+import { backgroundRebuildWindow } from '../src/services/generated-image-rebuild-service.js';
 import { createManagedUploadTracker, managedUploadTracker } from '../src/services/managed-upload-tracker.js';
 import { createApplicationContext } from './helpers/app.js';
 import { openTestDatabase } from './helpers/database.js';
+import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
 
 const base = {
   thumbnail: { format: 'webp', webpQuality: 80, maxDimension: 256 },
@@ -44,7 +43,7 @@ function fixture(preview, options = {}) {
     ...(options.page ? { page: options.page(repository.page) } : {}),
     ...(options.save ? { save: options.save(repository.save) } : {}),
   };
-  const build = (ensureTargetGeneration) => createGeneratedImageRebuildService({
+  const build = (ensureTargetGeneration) => createQueuedRebuildService({
     repository: activeRepository, imageSettings, previewService: { ensureTargetGeneration },
     maintenanceState: options.maintenanceState || { active: false },
     managedUploadTracker: options.tracker || { begin: () => ({ complete() {} }) },
@@ -94,18 +93,6 @@ describe('generated-image rebuild', () => {
       previousPolicy: null, targetPolicy: changed, reconcileAll: true, cursor: 0 });
     expect(repository.get().runId).not.toBe('old');
   });
-  it('ignores hidden quality changes under PNG and Original modes', () => {
-    const png = { ...base, thumbnail: { ...base.thumbnail, format: 'png' },
-      preview: { ...base.preview, format: 'png' } };
-    expect(effectiveProjectImagePolicyChanged(png, {
-      ...png, thumbnail: { ...png.thumbnail, webpQuality: 50 },
-    })).toBe(false);
-    const original = { ...base, preview: { ...base.preview, format: 'original' } };
-    expect(effectiveProjectImagePolicyChanged(original, {
-      ...original, preview: { ...original.preview, maxDimension: 800, webpQuality: 30 },
-    })).toBe(false);
-  });
-
   it('does not bulk-regenerate raster previews when switching to Original', async () => {
     const previous = { ...base, preview: { ...base.preview, webpQuality: 70 } };
     const original = { ...base, preview: { ...base.preview, format: 'original' } };
@@ -1317,7 +1304,7 @@ describe('generated-image rebuild background window', () => {
 });
 
 describe('generated-image rebuild runner lifetime', () => {
-  const quietLogger = { error() {}, info() {}, warn() {}, getRepository: () => null, rebindRepository() {} };
+  const quietLogger = { error() {}, info() {}, warn() {} };
 
   // Nonblocking ownership probe: records whether replacement could have
   // taken the graph at this moment, handing any ownership straight back.

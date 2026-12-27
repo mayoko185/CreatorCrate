@@ -2,8 +2,13 @@ import {
   createBookImportAssociationPersistenceService,
 } from './book-import-association-persistence-service.js';
 import {
+  BookImportCoverPersistenceError,
   createBookImportCoverPersistenceService,
 } from './book-import-cover-persistence-service.js';
+import { createBookImportDatabaseService } from './book-import-database-service.js';
+import { classifyBookPrimaryImageAssetEligibility } from './book-primary-image-service.js';
+import { createAssetRepository } from '../data/asset-repository.js';
+import { createProjectRepository } from '../data/project-repository.js';
 
 function publicCoverOutcome(outcome) {
   if (outcome.kind === 'none') return { kind: 'none' };
@@ -34,13 +39,22 @@ function publicAssociationReport(report) {
 }
 
 /**
- * Final backend-only WP8 orchestration boundary. It accepts an already
- * validated WP7 plan, delegates media/core/cover persistence to WP8A/B, adds
- * associations synchronously inside that transaction, then records one
- * best-effort aggregate activity after commit.
+ * The import of a validated archive, all of its Books or none, and one
+ * best-effort activity after it.
+ *
+ * Who writes them is decided for the archive as a whole. CreatorCrate Core
+ * does when no Book needs a file: none has a cover, or each links an asset
+ * that is recorded as an image. As soon as one needs a file prepared, probed
+ * or replaced by the archive's own copy, all of them are written by this
+ * process, in the one transaction that also attaches those files
+ * (book-import-cover-persistence-service.js) and can take them back. An
+ * archive is never divided between the two.
  */
 export function createBookImportOrchestrationService({
   db,
+  changes,
+  projectRepository = db ? createProjectRepository(db) : undefined,
+  assetRepository = db ? createAssetRepository(db) : undefined,
   managedImageService,
   applicationLogger,
   coverPersistenceService = db && managedImageService
@@ -57,16 +71,46 @@ export function createBookImportOrchestrationService({
     || typeof associationPersistenceService.persistInTransaction !== 'function') {
     throw new TypeError('createBookImportOrchestrationService requires WP8C association persistence.');
   }
-  if (!applicationLogger || typeof applicationLogger.info !== 'function') {
+  if (!applicationLogger || typeof applicationLogger.record !== 'function') {
     throw new TypeError('createBookImportOrchestrationService requires an application logger.');
   }
 
+  const databaseImport = createBookImportDatabaseService({
+    changes,
+    coverChanged: (cause) => new BookImportCoverPersistenceError(
+      'A Project cover the archive links changed before its Books were imported.',
+      { code: 'PROJECT_COVER_CHANGED', cause },
+    ),
+  });
+
+  // The locator of the asset each Book links as its cover, or null for none;
+  // or null altogether when any Book needs a file. Core checks what is linked
+  // again when it writes it.
+  function coversWithoutFiles({ books }) {
+    const covers = [];
+    for (const { cover } of books) {
+      if (cover.kind === 'none') {
+        covers.push(null);
+        continue;
+      }
+      if (cover.kind !== 'project_asset') return null;
+      const project = projectRepository.findBySlug(cover.source.project.slug);
+      const asset = project && assetRepository.findByProjectIdAndPath(project.id, cover.source.relativePath);
+      if (!asset || !classifyBookPrimaryImageAssetEligibility(asset).eligible) return null;
+      covers.push({ ...cover.source, project: { ...cover.source.project } });
+    }
+    return covers;
+  }
+
   async function importValidatedPlan(validatedPlan) {
-    const persisted = await coverPersistenceService.persistValidatedPlan(validatedPlan, {
-      persistAdditionalInTransaction(result) {
-        associationPersistenceService.persistInTransaction(result);
-      },
-    });
+    const covers = coversWithoutFiles(validatedPlan);
+    const persisted = covers
+      ? await databaseImport.importPlan(validatedPlan, covers)
+      : await coverPersistenceService.persistValidatedPlan(validatedPlan, {
+        persistAdditionalInTransaction(result) {
+          associationPersistenceService.persistInTransaction(result);
+        },
+      });
 
     const associations = publicAssociationReport(persisted.associationOutcome);
     const books = persisted.books.map((book) => ({
@@ -91,13 +135,15 @@ export function createBookImportOrchestrationService({
 
     let activityRecorded = false;
     try {
-      activityRecorded = applicationLogger.info({
+      // Awaited, since the answer tells whether it was recorded.
+      activityRecorded = await applicationLogger.record({
+        level: 'info',
         event: 'book.imported',
         kind: 'activity',
         subsystem: 'notes',
         message: 'Book import completed.',
         context,
-      }) !== false;
+      }) === true;
     } catch {
       // Post-commit activity is deliberately non-fatal.
     }

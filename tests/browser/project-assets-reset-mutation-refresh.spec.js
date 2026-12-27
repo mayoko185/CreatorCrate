@@ -11,6 +11,7 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf } from '../helpers/saved-settings.js';
 
 /*
  * Filters & Defaults M3 F7-R1 — a real acknowledged asset mutation (Auto
@@ -85,7 +86,7 @@ test.afterAll(async () => {
 });
 
 test.beforeEach(() => {
-  app.locals.pageDefaultsService.resetGlobalPageDefaults('projectAssets');
+  pageDefaultsOf(db).resetGlobalPageDefaults('projectAssets');
   bodyHolds.length = 0;
 });
 
@@ -128,11 +129,11 @@ async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   for (const [displayName, directorySlug] of [['WIP', 'wip'], ['Refs', 'refs']]) {
-    if (!categories.list(project.id).some((candidate) => candidate.directory_slug === directorySlug)) {
+    if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === directorySlug)) {
       categories.add(project.id, { displayName, directorySlug });
     }
   }
-  const category = (slug) => categories.list(project.id).find((candidate) => candidate.directory_slug === slug);
+  const category = (slug) => categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === slug);
   const projectDir = path.join(projectsRoot, project.project_dir);
   await writeImages(path.join(projectDir, 'wip'), WIP_FILES);
   await writeImages(path.join(projectDir, 'refs'), REFS_FILES, 5);

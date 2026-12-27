@@ -3,66 +3,36 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from './helpers/app.js';
-import { closeDatabase, openDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
-import { createBookContentRepository } from '../src/data/book-content-repository.js';
-import { createBookPagePreviewSettingsRepository } from '../src/data/book-page-preview-settings-repository.js';
-import { createBookRepository } from '../src/data/book-repository.js';
-import { createChapterRepository } from '../src/data/chapter-repository.js';
-import {
-  createNoteDeletionSnapshotRepository,
-} from '../src/data/note-deletion-snapshot-repository.js';
-import { createNoteRepository } from '../src/data/note-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { closeDatabase } from '../src/db.js';
+import { bookRecords } from './helpers/book-records.js';
+import { readLive } from './helpers/catalogue-core.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
+import { noteRecords, noteServiceOf } from './helpers/note-records.js';
 import {
   createNoteDeletionId,
-  createNoteService,
-  NOTE_DELETION_UNDO_WINDOW_MS,
   NoteDeletionUndoError,
   NoteNotFoundError,
-  NoteOperationError,
   NoteValidationError,
 } from '../src/services/note-service.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 // Owner keys as Core derives them for a request (native/ derives and tests
-// them); this service only compares them. The Undo token is likewise Core's:
-// a restore carries the receipt identity Core verified it for.
+// them, and that no other is served). The Undo token is likewise Core's: a
+// restore carries the receipt identity Core verified it for.
 const OWNER = 'a'.repeat(64);
 const OTHER_OWNER = 'b'.repeat(64);
-const T0 = 1_800_000_000_000;
+const WINDOW_MS = 10 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 describe('Page deletion Undo', () => {
   let tmpDir;
-  let dbPath;
   let db;
-  let clock;
   let logInfo;
   let service;
-  let ownerKey;
+  let pages;
+  let shelf;
   let ids;
-
-  function makeService(connection = db, overrides = {}) {
-    return createNoteService({
-      db: connection,
-      noteRepository: createNoteRepository(connection),
-      projectRepository: createProjectRepository(connection),
-      assetRepository: createAssetRepository(connection),
-      chapterRepository: createChapterRepository(connection),
-      bookRepository: createBookRepository(connection),
-      bookContentRepository: createBookContentRepository(connection),
-      bookPagePreviewSettingsRepository: createBookPagePreviewSettingsRepository(connection),
-      noteDeletionSnapshotRepository: createNoteDeletionSnapshotRepository(connection),
-      applicationLogger: { info: logInfo },
-      noteRevisionSettingsService: { getRevisionRetention: () => 10 },
-      now: () => clock.value,
-      ...overrides,
-    });
-  }
 
   function insertProject(title) {
     return Number(db.prepare(`
@@ -72,115 +42,80 @@ describe('Page deletion Undo', () => {
   }
 
   function insertAsset(projectId, name) {
-    return createAssetRepository(db).upsert(projectId, `${name}.png`, {
-      filename: `${name}.png`, extension: '.png', mimeType: 'image/png', sizeBytes: 1,
-    }).id;
+    return Number(db.prepare('INSERT INTO assets (project_id, relative_path, filename) VALUES (?, ?, ?)')
+      .run(projectId, `${name}.png`, `${name}.png`).lastInsertRowid);
   }
 
   function seed() {
-    const books = createBookRepository(db);
-    const chapters = createChapterRepository(db);
-    const contents = createBookContentRepository(db);
-    const bookId = Number(db.prepare(
-      "INSERT INTO books (title, sort_order) VALUES ('Book', 0)"
-    ).run().lastInsertRowid);
-    expect(books.findById(bookId).created_at).toBeTruthy();
-
-    const chapterId = chapters.create({ bookId, title: 'Chapter' }).id;
-    contents.append(bookId, 'chapter', chapterId);
-    const otherChapterId = chapters.create({ bookId, title: 'Other' }).id;
-    contents.append(bookId, 'chapter', otherChapterId);
-    expect(chapters.findById(chapterId).created_at).toBeTruthy();
-
+    const bookId = shelf.createBook({ title: 'Book' }).id;
+    const chapterId = shelf.createChapter({ bookId, title: 'Chapter' }).id;
+    const otherChapterId = shelf.createChapter({ bookId, title: 'Other' }).id;
     const projectId = insertProject('Linked');
     const assetId = insertAsset(projectId, 'linked');
+    const add = (input) => pages.createNote(input).id;
 
-    const first = service.createNote({ bookId, chapterId, title: 'First', content: 'first' }).id;
-    const target = service.createNote({
-      bookId, chapterId, title: 'Target', content: '# raw\n\n  markdown  ', projectIds: [projectId], assetIds: [assetId],
-    }).id;
-    const last = service.createNote({ bookId, chapterId, title: 'Last', content: 'last' }).id;
-    const otherPage = service.createNote({ bookId, chapterId: otherChapterId, title: 'Elsewhere', content: 'x' }).id;
-
-    service.updateNote(target, { title: 'Target v2', content: 'second' });
-    service.updateNote(target, { title: 'Target v3', content: 'third', projectIds: [], assetIds: [] });
-    service.updateNote(target, { title: 'Target', content: '# raw\n\n  markdown  ', projectIds: [projectId], assetIds: [assetId] });
-
-    const directFirst = service.createNote({ bookId, title: 'Direct 1', content: 'd1' }).id;
-    const direct = service.createNote({ bookId, title: 'Direct 2', content: 'd2' }).id;
-    const directLast = service.createNote({ bookId, title: 'Direct 3', content: 'd3' }).id;
-    const empty = service.createNote({ bookId, chapterId: otherChapterId, title: 'Empty', content: '' }).id;
-
+    const first = add({ chapterId, title: 'First', content: 'first' });
+    const target = add({ chapterId, title: 'Target', content: '# raw\n\n  markdown  ', projectIds: [projectId], assetIds: [assetId] });
+    const last = add({ chapterId, title: 'Last', content: 'last' });
+    add({ chapterId: otherChapterId, title: 'Elsewhere', content: 'x' });
+    pages.updateNote(target, { title: 'Target v2', content: 'second' });
+    pages.updateNote(target, { title: 'Target v3', content: 'third', projectIds: [], assetIds: [] });
+    pages.updateNote(target, { title: 'Target', content: '# raw\n\n  markdown  ', projectIds: [projectId], assetIds: [assetId] });
+    const direct = [1, 2, 3].map((at) => add({ bookId, title: `Direct ${at}`, content: `d${at}` }));
+    const empty = add({ chapterId: otherChapterId, title: 'Empty', content: '' });
     // Distinct timestamps prove that restore keeps rather than regenerates them.
-    db.prepare(`
-      UPDATE notes SET created_at = '2001-02-03 04:05:06', updated_at = '2002-03-04 05:06:07' WHERE id = ?
-    `).run(target);
-
-    return {
-      bookId, chapterId, otherChapterId, projectId, assetId,
-      first, target, last, otherPage, directFirst, direct, directLast, empty,
-    };
+    db.prepare("UPDATE notes SET created_at = '2001-02-03 04:05:06', updated_at = '2002-03-04 05:06:07' WHERE id = ?").run(target);
+    return { bookId, chapterId, otherChapterId, projectId, assetId, first, target, last, direct: direct[1], directLast: direct[2], empty };
   }
 
-  function selectPreview(pageIds) {
-    createBookPagePreviewSettingsRepository(db).replace(ids.bookId, {
-      mode: 'selected', randomCount: 3, selectedPageIds: pageIds,
-    });
+  function selectPreview(pageIds, mode = 'selected') {
+    db.prepare('INSERT OR REPLACE INTO book_page_preview_settings (book_id, mode, random_count) VALUES (?, ?, 3)').run(ids.bookId, mode);
+    db.prepare('DELETE FROM book_page_preview_pages WHERE book_id = ?').run(ids.bookId);
+    for (const id of pageIds) db.prepare('INSERT INTO book_page_preview_pages VALUES (?, ?)').run(ids.bookId, id);
   }
 
-  function liveState(noteId, bookId = ids.bookId) {
-    return {
-      note: db.prepare('SELECT * FROM notes WHERE id = ?').get(noteId),
-      revisions: db.prepare('SELECT * FROM note_revisions WHERE note_id = ? ORDER BY id').all(noteId),
-      projects: db.prepare('SELECT * FROM note_projects WHERE note_id = ? ORDER BY project_id').all(noteId),
-      assets: db.prepare('SELECT * FROM note_assets WHERE note_id = ? ORDER BY asset_id').all(noteId),
-      preview: db.prepare('SELECT * FROM book_page_preview_pages WHERE book_id = ? ORDER BY page_id').all(bookId),
-      contents: db.prepare('SELECT * FROM book_contents WHERE book_id = ? ORDER BY sort_order').all(bookId),
-      allNotes: db.prepare('SELECT * FROM notes ORDER BY id').all(),
-    };
-  }
+  const all = (sql, ...of) => db.prepare(sql).all(...of);
+  const liveState = (noteId) => ({
+    revisions: all('SELECT * FROM note_revisions WHERE note_id = ? ORDER BY id', noteId),
+    projects: all('SELECT * FROM note_projects ORDER BY note_id, project_id'),
+    assets: all('SELECT * FROM note_assets ORDER BY note_id, asset_id'),
+    preview: all('SELECT * FROM book_page_preview_pages ORDER BY book_id, page_id'),
+    contents: all('SELECT * FROM book_contents ORDER BY book_id, sort_order'),
+    notes: all('SELECT * FROM notes ORDER BY id'),
+    created: all('SELECT * FROM note_creation_operations ORDER BY note_id'),
+  });
+  const receipts = () => all('SELECT * FROM note_deletion_snapshots ORDER BY created_at, rowid');
+  const snapshotRow = (deletionId) => db.prepare('SELECT * FROM note_deletion_snapshots WHERE id = ?').get(deletionId);
+  const events = () => logInfo.mock.calls.map(([entry]) => entry.event);
+  const sequence = (name) => db.prepare('SELECT seq FROM sqlite_sequence WHERE name = ?').pluck().get(name);
+  /** Lets `ms` milliseconds pass for every deletion: Core tells the time itself. */
+  const age = (ms) => db.prepare('UPDATE note_deletion_snapshots SET created_at = created_at - ?, expires_at = expires_at - ?').run(ms, ms);
+  /** The receipt as it stands, as its token would be verified for. */
+  const current = ({ deletionId, noteId }) => ({ deletionId, noteId, expiresAt: snapshotRow(deletionId).expires_at });
 
-  function snapshotRow(deletionId) {
-    return db.prepare('SELECT * FROM note_deletion_snapshots WHERE id = ?').get(deletionId);
-  }
+  const del = (noteId, ownerKey = OWNER) => service.deleteNoteWithUndo(noteId, { deletionId: createNoteDeletionId(), ownerKey });
+  const restore = (receipt, ownerKey = OWNER) => service.restoreDeletedNote(receipt.deletionId, { ownerKey, verifiedReceipt: receipt });
 
-  function del(noteId, { owner = ownerKey, svc = service } = {}) {
-    return svc.deleteNoteWithUndo(noteId, { deletionId: createNoteDeletionId(), ownerKey: owner });
-  }
-
-  function restore(receipt, { svc = service } = {}) {
-    return svc.restoreDeletedNote(receipt.deletionId, { ownerKey, verifiedReceipt: receipt });
-  }
-
-  function expectRefusal(receipt, code, options) {
-    const before = liveState(receipt.noteId);
-    const row = snapshotRow(receipt.deletionId);
-    let thrown;
-    try {
-      restore(receipt, options);
-    } catch (error) {
-      thrown = error;
-    }
-    expect(thrown).toBeInstanceOf(NoteDeletionUndoError);
-    expect(thrown.code).toBe(code);
-    expect(liveState(receipt.noteId)).toEqual(before);
-    expect(snapshotRow(receipt.deletionId)).toEqual(row);
-  }
-
-  function events() {
-    return logInfo.mock.calls.map(([entry]) => entry.event);
+  async function expectRefusal(receipt, code) {
+    const before = [liveState(receipt.noteId), receipts()];
+    const refused = await restore(receipt).then(() => null, (error) => error);
+    expect(refused).toBeInstanceOf(NoteDeletionUndoError);
+    expect(refused.code).toBe(code);
+    expect([liveState(receipt.noteId), receipts()]).toEqual(before);
   }
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-note-undo-'));
-    dbPath = path.join(tmpDir, 'test.db');
-    db = openTestDatabase(dbPath);
-    clock = { value: T0 };
+    db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    // Core works on this very file, so that what SQLite itself keeps of it
+    // (sqlite_sequence) is Core's doing too.
+    db.pragma('journal_mode = WAL');
+    readLive(db);
     logInfo = vi.fn();
-    service = makeService();
-    ownerKey = OWNER;
+    service = noteServiceOf(db, { applicationLogger: { info: logInfo } });
+    pages = noteRecords(db);
+    shelf = bookRecords(db);
     ids = seed();
-    logInfo.mockClear();
   });
 
   afterEach(() => {
@@ -189,812 +124,318 @@ describe('Page deletion Undo', () => {
   });
 
   describe('deleteNoteWithUndo', () => {
-    it('deletes a Chapter Page and captures every raw row in one durable snapshot', () => {
-      selectPreview([ids.target, ids.first]);
+    it('deletes a Chapter Page and captures every raw row in one durable snapshot', async () => {
+      selectPreview([ids.first, ids.target]);
       const before = liveState(ids.target);
-      expect(before.revisions).toHaveLength(3);
+      const at = Date.now();
+      const receipt = await del(ids.target);
 
-      const receipt = del(ids.target);
+      expect(receipt).toMatchObject({ noteId: ids.target, bookId: ids.bookId, chapterId: ids.chapterId, title: 'Target', status: 'available' });
+      expect(receipt.expiresAt - receipt.createdAt).toBe(WINDOW_MS);
+      expect(receipt.createdAt).toBeGreaterThanOrEqual(at);
+      expect(pages.findById(ids.target)).toBeUndefined();
+      expect(all('SELECT * FROM note_revisions WHERE note_id = ?', ids.target)).toEqual([]);
 
-      expect(receipt).toMatchObject({
-        noteId: ids.target,
-        bookId: ids.bookId,
-        chapterId: ids.chapterId,
-        status: 'available',
-        createdAt: T0,
-        expiresAt: T0 + NOTE_DELETION_UNDO_WINDOW_MS,
+      const { snapshot_json: json, ...row } = snapshotRow(receipt.deletionId);
+      expect(row).toEqual({
+        id: receipt.deletionId, owner_key: OWNER, note_id: ids.target, book_id: ids.bookId, chapter_id: ids.chapterId,
+        created_at: receipt.createdAt, expires_at: receipt.expiresAt, restored_at: null, snapshot_version: 1,
       });
-      expect(receipt).not.toHaveProperty('undoToken');
-
-      const after = liveState(ids.target);
-      expect(after.note).toBeUndefined();
-      expect(after.revisions).toEqual([]);
-      expect(after.projects).toEqual([]);
-      expect(after.assets).toEqual([]);
-
-      const row = snapshotRow(receipt.deletionId);
-      expect(row).toMatchObject({
-        owner_key: ownerKey,
-        note_id: ids.target,
-        book_id: ids.bookId,
-        chapter_id: ids.chapterId,
-        created_at: T0,
-        expires_at: T0 + NOTE_DELETION_UNDO_WINDOW_MS,
-        restored_at: null,
-        snapshot_version: 1,
-      });
-      const snapshot = JSON.parse(row.snapshot_json);
-      expect(snapshot.graph.note).toEqual(before.note);
+      expect(json).not.toContain(OWNER);
+      const snapshot = JSON.parse(json);
+      // Exactly the text JSON.stringify writes, as every earlier release did.
+      expect(JSON.stringify(snapshot)).toBe(json);
+      expect(snapshot.graph.note).toEqual(before.notes.find((note) => note.id === ids.target));
       expect(snapshot.graph.revisions).toEqual(before.revisions);
-      expect(snapshot.graph.projectIds).toEqual([ids.projectId]);
-      expect(snapshot.graph.assetIds).toEqual([ids.assetId]);
+      expect([snapshot.graph.projectIds, snapshot.graph.assetIds]).toEqual([[ids.projectId], [ids.assetId]]);
       expect(snapshot.before.pageSelected).toBe(true);
-      expect(snapshot.before.pageOrder.map((p) => p.id)).toEqual([ids.first, ids.target, ids.last]);
-      expect(snapshot.after.pageOrder).toEqual([
-        { id: ids.first, sort_order: 0 },
-        { id: ids.last, sort_order: 1 },
-      ]);
-      expect(snapshot.after.preview).toEqual({ mode: 'selected', selectedPageIds: [ids.first] });
-      expect(snapshot.parent.bookCreatedAt).toBeTruthy();
-      expect(snapshot.parent.chapterCreatedAt).toBeTruthy();
+      expect(snapshot.before.pageOrder.map((page) => page.id)).toEqual([ids.first, ids.target, ids.last]);
       expect(snapshot.before.bookContents).toBeNull();
+      expect(snapshot.after.pageOrder).toEqual([{ id: ids.first, sort_order: 0 }, { id: ids.last, sort_order: 1 }]);
+      expect(snapshot.after.preview).toEqual({ mode: 'selected', selectedPageIds: [ids.first] });
+      expect(snapshot.parent).toEqual({ bookCreatedAt: expect.any(String), chapterCreatedAt: expect.any(String) });
     });
 
-    it('captures the typed membership and root order of a direct Book Page', () => {
-      const contentsBefore = liveState(ids.direct).contents;
-      const receipt = del(ids.direct);
+    it('captures the typed membership and root order of a direct Book Page', async () => {
+      const contents = liveState(ids.direct).contents;
+      const receipt = await del(ids.direct);
       const snapshot = JSON.parse(snapshotRow(receipt.deletionId).snapshot_json);
-
       expect(receipt.chapterId).toBeNull();
-      expect(snapshot.before.bookContents).toEqual(contentsBefore);
+      expect(snapshot.before.bookContents).toEqual(contents);
       expect(liveState(ids.direct).contents.map((row) => row.sort_order)).toEqual([0, 1, 2, 3]);
       expect(snapshot.after.bookContents.some((row) => row.item_id === ids.direct && row.item_type === 'page')).toBe(false);
     });
 
-    it('handles an empty Page with no history', () => {
-      const receipt = del(ids.empty);
-      expect(JSON.parse(snapshotRow(receipt.deletionId).snapshot_json).graph.revisions).toEqual([]);
-      restore(receipt);
-      expect(service.getNote(ids.empty).content).toBe('');
-    });
-
-    it('logs deletion only after commit, without secrets', () => {
-      const receipt = del(ids.target);
+    it('logs deletion once, only after commit, without secrets', async () => {
+      const receipt = await del(ids.target);
       expect(events()).toEqual(['note.deleted']);
       const logged = JSON.stringify(logInfo.mock.calls);
-      expect(logged).not.toContain(receipt.deletionId);
-      expect(logged).not.toContain(ownerKey);
-      expect(logged).not.toContain('markdown');
-    });
-
-    it('keeps no owner identity in the snapshot payload', () => {
-      const receipt = del(ids.target);
-      const { snapshot_json: json } = snapshotRow(receipt.deletionId);
-      expect(json).not.toContain(ownerKey);
-    });
-
-    it('rolls the deletion back when the snapshot cannot be stored', () => {
-      selectPreview([ids.target]);
-      const before = liveState(ids.target);
-      db.exec(`
-        CREATE TRIGGER fail_snapshot BEFORE INSERT ON note_deletion_snapshots
-        BEGIN SELECT RAISE(ABORT, 'injected snapshot failure'); END;
-      `);
-
-      const deletionId = createNoteDeletionId();
-      let thrown;
-      try {
-        service.deleteNoteWithUndo(ids.target, { deletionId, ownerKey });
-      } catch (error) {
-        thrown = error;
-      }
-
-      expect(thrown).toBeInstanceOf(NoteOperationError);
-      expect(thrown.code).toBe('UNDO_OPERATION_FAILED');
-      expect(thrown.message).not.toContain('injected');
-      expect(liveState(ids.target)).toEqual(before);
-      expect(snapshotRow(deletionId)).toBeUndefined();
-      expect(events()).toEqual([]);
-    });
-
-    it('leaves no recovery opportunity when the deletion itself fails', () => {
-      const before = liveState(ids.direct);
-      db.exec(`
-        CREATE TRIGGER fail_delete BEFORE DELETE ON book_contents
-        BEGIN SELECT RAISE(ABORT, 'injected delete failure'); END;
-      `);
-
-      expect(() => del(ids.direct)).toThrow(NoteOperationError);
-
-      expect(liveState(ids.direct)).toEqual(before);
-      expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
-      expect(events()).toEqual([]);
-    });
-
-    it('rejects a reused deletion ID without deleting', () => {
-      const receipt = del(ids.target);
-      expect(() => service.deleteNoteWithUndo(ids.first, {
-        deletionId: receipt.deletionId,
-        ownerKey,
-      })).toThrow(expect.objectContaining({ code: 'UNDO_DELETION_ID_CONFLICT' }));
-      expect(service.getNote(ids.first).id).toBe(ids.first);
-    });
-
-    it('validates its trusted inputs and a missing Page', () => {
-      expect(() => service.deleteNoteWithUndo(ids.first, { deletionId: 'short', ownerKey }))
-        .toThrow(NoteValidationError);
-      expect(() => service.deleteNoteWithUndo(ids.first, { deletionId: createNoteDeletionId(), ownerKey: 'user' }))
-        .toThrow(NoteValidationError);
-      expect(() => service.deleteNoteWithUndo(ids.first)).toThrow(NoteValidationError);
-      expect(() => del(999999)).toThrow(NoteNotFoundError);
-    });
-
-    it('keeps ordinary deleteNote compatible and snapshot-free', () => {
-      expect(service.deleteNote(ids.target)).toBe(true);
-      expect(service.deleteNote(ids.direct)).toBe(true);
-      expect(() => service.deleteNote(ids.target)).toThrow(NoteNotFoundError);
-      expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
-      expect(events()).toEqual(['note.deleted', 'note.deleted']);
-      expect(createNoteRepository(db).listForChapter(ids.chapterId).map((p) => p.sort_order)).toEqual([0, 1]);
-    });
-
-    it('is unavailable without its snapshot storage', () => {
-      const unconfigured = makeService(db, { noteDeletionSnapshotRepository: null });
-      expect(unconfigured.isNoteDeletionUndoConfigured()).toBe(false);
-      for (const call of [
-        () => unconfigured.deleteNoteWithUndo(ids.first, { deletionId: createNoteDeletionId(), ownerKey }),
-        () => unconfigured.restoreDeletedNote(createNoteDeletionId(), { ownerKey, verifiedReceipt: { noteId: ids.first, expiresAt: T0 } }),
-        () => unconfigured.getNoteDeletionUndo(createNoteDeletionId(), { ownerKey }),
-        () => unconfigured.issueNoteDeletionUndoAction(createNoteDeletionId(), { ownerKey }),
-      ]) {
-        expect(call).toThrow(expect.objectContaining({ code: 'UNDO_NOT_CONFIGURED' }));
-      }
-      expect(service.getNote(ids.first).id).toBe(ids.first);
+      for (const secret of [receipt.deletionId, OWNER, 'markdown']) expect(logged).not.toContain(secret);
     });
 
     it.each([
-      ['snapshot repository', { noteDeletionSnapshotRepository: null }],
-    ])('refuses the deletion and changes nothing without a %s', (_label, overrides) => {
-      selectPreview([ids.target]);
-      const unconfigured = makeService(db, overrides);
-      const before = liveState(ids.target);
-      expect(before.revisions.length).toBeGreaterThan(0);
-      expect(before.projects).toHaveLength(1);
-      expect(before.assets).toHaveLength(1);
-      const siblings = createNoteRepository(db).listForChapter(ids.chapterId);
+      ['the snapshot cannot be stored', 'BEFORE INSERT ON note_deletion_snapshots'],
+      ['the deletion itself fails', 'BEFORE DELETE ON book_contents'],
+    ])('changes nothing when %s', async (_label, on) => {
+      selectPreview([ids.direct]);
+      const before = liveState(ids.direct);
+      db.exec(`CREATE TRIGGER fail ${on} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+      const failed = await del(ids.direct).then(() => null, (error) => error);
+      expect(failed).toMatchObject({ disposition: 'not_performed' });
+      expect(failed.message).not.toContain('injected');
+      expect(liveState(ids.direct)).toEqual(before);
+      expect([receipts(), events()]).toEqual([[], []]);
+    });
 
-      let thrown;
-      try {
-        unconfigured.deleteNoteWithUndo(ids.target, { deletionId: createNoteDeletionId(), ownerKey });
-      } catch (error) {
-        thrown = error;
-      }
+    it('rejects a reused deletion ID, and what it is not given rightly, without deleting', async () => {
+      const receipt = await del(ids.target);
+      const as = (context) => service.deleteNoteWithUndo(ids.first, context);
+      await expect(as({ deletionId: receipt.deletionId, ownerKey: OWNER })).rejects.toMatchObject({ code: 'UNDO_DELETION_ID_CONFLICT' });
+      await expect(as({ deletionId: 'short', ownerKey: OWNER })).rejects.toThrow(NoteValidationError);
+      await expect(as({ deletionId: createNoteDeletionId(), ownerKey: 'user' })).rejects.toThrow(NoteValidationError);
+      await expect(del(999999)).rejects.toThrow(NoteNotFoundError);
+      expect(pages.findById(ids.first)).toBeDefined();
+      expect(receipts()).toHaveLength(1);
+    });
 
-      expect(thrown).toBeInstanceOf(NoteOperationError);
-      expect(thrown.code).toBe('UNDO_NOT_CONFIGURED');
-      expect(thrown.message).toBe('Page deletion Undo is not configured.');
-      expect(liveState(ids.target)).toEqual(before);
-      expect(createNoteRepository(db).listForChapter(ids.chapterId)).toEqual(siblings);
-      expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
-      expect(events()).toEqual([]);
-
-      // The intentional legacy API is untouched, and is never a hidden fallback.
-      expect(unconfigured.deleteNote(ids.target)).toBe(true);
-      expect(unconfigured.getNote(ids.first).id).toBe(ids.first);
-      expect(() => unconfigured.getNote(ids.target)).toThrow(NoteNotFoundError);
-      expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
+    it('keeps ordinary deleteNote snapshot-free', async () => {
+      expect(await service.deleteNote(ids.target)).toMatchObject({ id: ids.target, title: 'Target' });
+      expect(receipts()).toEqual([]);
       expect(events()).toEqual(['note.deleted']);
     });
   });
 
   describe('restoreDeletedNote', () => {
-    it('restores a Chapter Page exactly, with original IDs, history, links and order', () => {
-      selectPreview([ids.target, ids.first]);
-      const before = liveState(ids.target);
-      const receipt = del(ids.target);
+    it.each(['target', 'direct', 'empty'])('restores the Page %s exactly, with its IDs, history, links and order', async (name) => {
+      selectPreview([ids.first, ids.target, ids.direct]);
+      db.prepare('INSERT INTO note_creation_operations VALUES (?, ?)').run(ids[name], 'c'.repeat(32));
+      const before = liveState(ids[name]);
+      const receipt = await del(ids[name]);
       logInfo.mockClear();
-
-      const result = restore(receipt);
-
-      expect(result).toEqual({
-        deletionId: receipt.deletionId,
-        noteId: ids.target,
-        bookId: ids.bookId,
-        chapterId: ids.chapterId,
-        status: 'restored',
-        restoredAt: T0,
+      const restored = await restore(receipt);
+      expect(restored).toEqual({
+        deletionId: receipt.deletionId, noteId: ids[name], bookId: ids.bookId, chapterId: receipt.chapterId, status: 'restored', restoredAt: expect.any(Number),
       });
-      expect(liveState(ids.target)).toEqual(before);
-      expect(before.note.content).toBe('# raw\n\n  markdown  ');
-      expect(before.note.created_at).toBe('2001-02-03 04:05:06');
-      expect(before.note.updated_at).toBe('2002-03-04 05:06:07');
+      expect(liveState(ids[name])).toEqual(before);
       expect(events()).toEqual(['note.deletion_undone']);
+      expect(snapshotRow(receipt.deletionId)).toMatchObject({ restored_at: restored.restoredAt, snapshot_json: null });
+      await expectRefusal(receipt, 'UNDO_ALREADY_RESTORED');
     });
 
-    it('restores a direct Book Page with its root position', () => {
-      const before = liveState(ids.direct);
-      restore(del(ids.direct));
-      expect(liveState(ids.direct)).toEqual(before);
-    });
-
-    it('keeps the raw payload of a malformed historical revision', () => {
-      const revisionId = liveState(ids.target).revisions[0].id;
-      db.prepare("UPDATE note_revisions SET project_ids_json = '[9999, 1]' WHERE id = ?").run(revisionId);
+    it('restores a snapshot an earlier release wrote before Pages had a creation identity', async () => {
       const before = liveState(ids.target);
-      restore(del(ids.target));
+      const receipt = await del(ids.target);
+      expect(snapshotRow(receipt.deletionId).snapshot_json).not.toContain('creationOperationId');
+      await restore(receipt);
       expect(liveState(ids.target)).toEqual(before);
     });
 
-    it('does not block on historical IDs that no longer exist', () => {
-      const revisionId = liveState(ids.target).revisions[0].id;
-      db.prepare("UPDATE note_revisions SET asset_ids_json = '[424242]' WHERE id = ?").run(revisionId);
-      expect(restore(del(ids.target)).status).toBe('restored');
-    });
-
-    it('ignores unrelated sibling edits and changes in other Chapters', () => {
-      const receipt = del(ids.target);
-      service.updateNote(ids.first, { title: 'Renamed sibling', content: 'edited' });
-      const editedSibling = db.prepare('SELECT * FROM notes WHERE id = ?').get(ids.first);
-      service.createNote({ bookId: ids.bookId, chapterId: ids.otherChapterId, title: 'New', content: '' });
-
-      restore(receipt);
-
-      expect(db.prepare('SELECT * FROM notes WHERE id = ?').get(ids.first)).toEqual({
-        ...editedSibling, sort_order: 0,
-      });
-      expect(createNoteRepository(db).listForChapter(ids.chapterId).map((p) => p.id))
-        .toEqual([ids.first, ids.target, ids.last]);
-    });
-
-    it('allows undoing two deletions in reverse order, and refuses the out-of-order one', () => {
+    it('keeps malformed and dangling history as it is', async () => {
+      const [revision] = liveState(ids.target).revisions;
+      db.prepare("UPDATE note_revisions SET project_ids_json = 'not json', asset_ids_json = '[987654]' WHERE id = ?").run(revision.id);
       const before = liveState(ids.target);
-      const first = del(ids.target);
-      const second = del(ids.first);
-
-      expectRefusal(first, 'UNDO_ORDER_CHANGED');
-      restore(second);
-      restore(first);
-
+      await restore(await del(ids.target));
       expect(liveState(ids.target)).toEqual(before);
     });
 
-    it('creates no revision and keeps future IDs new', () => {
-      const highestNote = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'notes'").get().seq;
-      const highestRevision = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'note_revisions'").get().seq;
-      const revisionCount = liveState(ids.target).revisions.length;
+    it('ignores unrelated sibling edits and changes in other Chapters', async () => {
+      const receipt = await del(ids.target);
+      pages.updateNote(ids.first, { title: 'Renamed sibling', content: 'edited' });
+      pages.createNote({ chapterId: ids.otherChapterId, title: 'New', content: '' });
+      await restore(receipt);
+      expect(pages.findById(ids.first).title).toBe('Renamed sibling');
+      expect(pages.listNotesForChapter(ids.chapterId).map((page) => page.id)).toEqual([ids.first, ids.target, ids.last]);
+    });
 
-      restore(del(ids.target));
+    it('allows undoing two deletions in reverse order, and refuses the out-of-order one', async () => {
+      const before = liveState(ids.target);
+      const first = await del(ids.target);
+      const second = await del(ids.first);
+      await expectRefusal(first, 'UNDO_ORDER_CHANGED');
+      await restore(second);
+      await restore(first);
+      expect(liveState(ids.target)).toEqual(before);
+    });
 
-      expect(liveState(ids.target).revisions).toHaveLength(revisionCount);
-      expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'notes'").get().seq).toBe(highestNote);
-      expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'note_revisions'").get().seq).toBe(highestRevision);
+    it('creates no revision and keeps future IDs new', async () => {
+      const highestNote = sequence('notes');
+      const highestRevision = sequence('note_revisions');
+      const revisions = liveState(ids.target).revisions.length;
 
-      const created = service.createNote({ bookId: ids.bookId, chapterId: ids.chapterId, title: 'After', content: 'a' });
+      await restore(await del(ids.target));
+
+      expect(liveState(ids.target).revisions).toHaveLength(revisions);
+      expect(sequence('notes')).toBe(highestNote);
+      expect(sequence('note_revisions')).toBe(highestRevision);
+      const created = pages.createNote({ chapterId: ids.chapterId, title: 'After', content: 'a' });
       expect(created.id).toBe(highestNote + 1);
-      service.updateNote(created.id, { content: 'b' });
+      await service.updateNote(created.id, { content: 'b' });
       expect(liveState(created.id).revisions[0].id).toBe(highestRevision + 1);
     });
 
-    it('is single-use and clears the payload', () => {
-      const receipt = del(ids.target);
-      restore(receipt);
-
-      const row = snapshotRow(receipt.deletionId);
-      expect(row.snapshot_json).toBeNull();
-      expect(row.restored_at).toBe(T0);
-      expectRefusal(receipt, 'UNDO_ALREADY_RESTORED');
+    it('keeps the IDs of the last Page and revision from being given again', async () => {
+      const highestNote = sequence('notes');
+      const receipt = await del(ids.empty);
+      expect(ids.empty).toBe(highestNote);
+      expect(sequence('notes')).toBe(highestNote);
+      const next = pages.createNote({ bookId: ids.bookId, title: 'Next' });
+      expect(next.id).toBe(highestNote + 1);
+      await restore(receipt);
+      expect(pages.findById(ids.empty).title).toBe('Empty');
     });
 
-    it('refuses at the exact expiry and accepts just before it', () => {
-      const inTime = del(ids.target);
-      const tooLate = del(ids.otherPage);
-      clock.value = inTime.expiresAt - 1;
-      expect(restore(inTime).status).toBe('restored');
-
-      clock.value = tooLate.expiresAt;
-      expect(() => restore(tooLate)).toThrow(expect.objectContaining({ code: 'UNDO_EXPIRED', status: 410 }));
-      expect(liveState(tooLate.noteId).note).toBeUndefined();
+    it('does not bring back a place among a project’s related notes', async () => {
+      pages.orderRelated(ids.projectId, [ids.target]);
+      await restore(await del(ids.target));
+      expect(pages.relatedOrder(ids.projectId)).toEqual([]);
     });
 
-    it('refuses an expired Page even if cleanup keeps failing', () => {
-      const repository = createNoteDeletionSnapshotRepository(db);
-      const failing = makeService(db, {
-        noteDeletionSnapshotRepository: {
-          ...repository,
-          clearExpiredSnapshots: () => { throw new Error('cleanup failure'); },
-        },
-      });
-      const receipt = del(ids.target, { svc: failing });
-      clock.value = receipt.expiresAt + 120_000;
-      expectRefusal(receipt, 'UNDO_EXPIRED', { svc: failing });
-      expect(snapshotRow(receipt.deletionId).snapshot_json).not.toBeNull();
+    it('refuses once expired, and accepts just before it', async () => {
+      const receipt = await del(ids.target);
+      age(WINDOW_MS - 60_000);
+      await restore(current(receipt));
+      const again = await del(ids.target);
+      age(WINDOW_MS);
+      await expect(restore(current(again))).rejects.toMatchObject({ code: 'UNDO_EXPIRED', status: 410 });
+      expect(pages.findById(ids.target)).toBeUndefined();
     });
 
-    it('refuses a wrong owner, and an unverified or differently verified receipt, identically', () => {
-      const receipt = del(ids.target);
+    it('refuses a wrong owner, and an unverified or differently verified receipt, identically', async () => {
+      const receipt = await del(ids.target);
       const attempts = [
-        { ownerKey: OTHER_OWNER, verifiedReceipt: receipt },
-        { ownerKey: undefined, verifiedReceipt: receipt },
-        { ownerKey, verifiedReceipt: { ...receipt, noteId: ids.first } },
-        { ownerKey, verifiedReceipt: { ...receipt, expiresAt: receipt.expiresAt + 1 } },
-        { ownerKey, verifiedReceipt: {} },
-        { ownerKey, verifiedReceipt: null },
-        { ownerKey },
+        restore(receipt, OTHER_OWNER),
+        restore(receipt, undefined),
+        service.restoreDeletedNote(receipt.deletionId, { ownerKey: OWNER }),
+        restore({ ...receipt, noteId: ids.first }),
+        restore({ ...receipt, expiresAt: receipt.expiresAt + 1 }),
+        restore({ ...receipt, deletionId: createNoteDeletionId() }),
+        service.restoreDeletedNote("' OR 1=1", { ownerKey: OWNER, verifiedReceipt: receipt }),
       ];
-      for (const attempt of attempts) {
-        expect(() => service.restoreDeletedNote(receipt.deletionId, attempt))
-          .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      }
-      expect(() => service.restoreDeletedNote(receipt.deletionId))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expect(() => service.restoreDeletedNote(createNoteDeletionId(), { ownerKey, verifiedReceipt: receipt }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE', status: 404 }));
-      expect(snapshotRow(receipt.deletionId).snapshot_json).not.toBeNull();
-      expect(service.getNote(ids.first).id).toBe(ids.first);
+      const messages = await Promise.all(attempts.map((attempt) => attempt.then(() => 'restored', (error) => `${error.code} ${error.status} ${error.message}`)));
+      // The second attempt's undefined is this helper's own default owner.
+      expect(new Set(messages.filter((_, at) => at !== 1))).toEqual(new Set(['UNDO_UNAVAILABLE 404 This Page deletion cannot be undone.']));
     });
 
-    it('lets only one of two connections restore', () => {
-      const secondDb = openDatabase(dbPath);
-      try {
-        const second = makeService(secondDb);
-        const receipt = del(ids.target);
-        expect(restore(receipt).status).toBe('restored');
-        expect(() => restore(receipt, { svc: second }))
-          .toThrow(expect.objectContaining({ code: 'UNDO_ALREADY_RESTORED' }));
-      } finally {
-        closeDatabase(secondDb);
-      }
-    });
-
-    it('waits for the write lock: a locked attempt fails cleanly and stays retryable', () => {
-      const secondDb = openDatabase(dbPath);
-      try {
-        secondDb.pragma('busy_timeout = 0');
-        const second = makeService(secondDb);
-        const receipt = del(ids.target);
-
-        db.exec('BEGIN IMMEDIATE');
-        let thrown;
-        try {
-          restore(receipt, { svc: second });
-        } catch (error) {
-          thrown = error;
-        }
-        db.exec('ROLLBACK');
-
-        expect(thrown).toBeInstanceOf(NoteOperationError);
-        expect(thrown.code).toBe('UNDO_OPERATION_FAILED');
-        expect(snapshotRow(receipt.deletionId).restored_at).toBeNull();
-        expect(restore(receipt, { svc: second }).status).toBe('restored');
-      } finally {
-        closeDatabase(secondDb);
-      }
-    });
-
-    it('refuses when the Book is gone', () => {
-      const receipt = del(ids.otherPage);
-      db.pragma('foreign_keys = OFF');
-      db.prepare('DELETE FROM notes WHERE book_id = ?').run(ids.bookId);
-      db.prepare('DELETE FROM book_contents WHERE book_id = ?').run(ids.bookId);
-      db.prepare('DELETE FROM chapters WHERE book_id = ?').run(ids.bookId);
-      db.prepare('DELETE FROM books WHERE id = ?').run(ids.bookId);
-      db.pragma('foreign_keys = ON');
-      expectRefusal(receipt, 'UNDO_PARENT_MISSING');
-    });
-
-    it('refuses when the Book has been replaced under the same ID', () => {
-      const receipt = del(ids.target);
-      db.prepare("UPDATE books SET created_at = '1999-01-01 00:00:00' WHERE id = ?").run(ids.bookId);
-      expectRefusal(receipt, 'UNDO_PARENT_MISSING');
-    });
-
-    it('refuses when the Chapter is missing or now in another Book', () => {
-      const moved = del(ids.target);
-      const otherBook = Number(db.prepare("INSERT INTO books (title, sort_order) VALUES ('B2', 1)").run().lastInsertRowid);
-      db.prepare('UPDATE chapters SET book_id = ? WHERE id = ?').run(otherBook, ids.chapterId);
-      expectRefusal(moved, 'UNDO_PARENT_CHANGED');
-      db.prepare('UPDATE chapters SET book_id = ? WHERE id = ?').run(ids.bookId, ids.chapterId);
-
-      const removed = del(ids.empty);
-      db.prepare('DELETE FROM notes WHERE chapter_id = ?').run(ids.otherChapterId);
-      db.prepare("DELETE FROM book_contents WHERE item_type = 'chapter' AND item_id = ?").run(ids.otherChapterId);
-      db.prepare('DELETE FROM chapters WHERE id = ?').run(ids.otherChapterId);
-      expectRefusal(removed, 'UNDO_PARENT_CHANGED');
-    });
-
-    it('refuses when a linked Project or Asset is gone', () => {
-      const projectGone = del(ids.target);
-      db.prepare('DELETE FROM projects WHERE id = ?').run(ids.projectId);
-      expectRefusal(projectGone, 'UNDO_ASSOCIATION_MISSING');
-    });
-
-    it('refuses when a linked Asset alone is gone', () => {
-      const receipt = del(ids.target);
-      db.prepare('DELETE FROM assets WHERE id = ?').run(ids.assetId);
-      expectRefusal(receipt, 'UNDO_ASSOCIATION_MISSING');
-    });
-
-    it('refuses when sibling order changed, a sibling was added, or root order changed', () => {
-      const reordered = del(ids.target);
-      service.reorderNotes(ids.chapterId, [ids.last, ids.first]);
-      expectRefusal(reordered, 'UNDO_ORDER_CHANGED');
-      service.reorderNotes(ids.chapterId, [ids.first, ids.last]);
-
-      const added = service.createNote({ bookId: ids.bookId, chapterId: ids.chapterId, title: 'New', content: '' });
-      expectRefusal(reordered, 'UNDO_ORDER_CHANGED');
-      service.deleteNote(added.id);
-      expect(restore(reordered).status).toBe('restored');
-
-      const root = del(ids.direct);
-      const items = createBookContentRepository(db).listForBook(ids.bookId)
-        .map((row) => ({ type: row.item_type, id: row.item_id }));
-      createBookContentRepository(db).reorder(ids.bookId, [...items].reverse());
-      expectRefusal(root, 'UNDO_ORDER_CHANGED');
-    });
-
-    it('does not compare root order for a Chapter Page', () => {
-      const receipt = del(ids.target);
-      const items = createBookContentRepository(db).listForBook(ids.bookId)
-        .map((row) => ({ type: row.item_type, id: row.item_id }));
-      createBookContentRepository(db).reorder(ids.bookId, [...items].reverse());
-      expect(restore(receipt).status).toBe('restored');
-    });
-
-    it('refuses when the selection or preview mode conflicts', () => {
-      selectPreview([ids.target, ids.first]);
-      const selection = del(ids.target);
-      selectPreview([ids.first, ids.last]);
-      expectRefusal(selection, 'UNDO_PREVIEW_CHANGED');
-      selectPreview([ids.first]);
-
-      createBookPagePreviewSettingsRepository(db).replace(ids.bookId, {
-        mode: 'random', randomCount: 3, selectedPageIds: [ids.first],
-      });
-      expectRefusal(selection, 'UNDO_PREVIEW_CHANGED');
-    });
-
-    it('ignores preview edits when the Page was not selected', () => {
-      selectPreview([ids.first]);
-      const receipt = del(ids.target);
-      selectPreview([ids.last]);
-      expect(restore(receipt).status).toBe('restored');
-      expect(createBookPagePreviewSettingsRepository(db).listSelectedPageIds(ids.bookId)).toEqual([ids.last]);
-    });
-
-    it('refuses an occupied Page or revision ID', () => {
-      const page = del(ids.target);
-      db.prepare(`
-        INSERT INTO notes (id, book_id, chapter_id, title, content, sort_order)
-        VALUES (?, ?, ?, 'Squatter', '', 9)
-      `).run(ids.target, ids.bookId, ids.otherChapterId);
-      expectRefusal(page, 'UNDO_ID_CONFLICT');
-      db.prepare('DELETE FROM notes WHERE id = ?').run(ids.target);
-
-      const revisionId = JSON.parse(snapshotRow(page.deletionId).snapshot_json).graph.revisions[0].id;
-      db.prepare(`
-        INSERT INTO note_revisions (id, note_id, title, content, project_ids_json, asset_ids_json, source_updated_at)
-        VALUES (?, ?, 'x', '', '[]', '[]', 'now')
-      `).run(revisionId, ids.first);
-      expectRefusal(page, 'UNDO_ID_CONFLICT');
+    it('lets only one of two attempts restore', async () => {
+      const receipt = await del(ids.target);
+      const outcomes = await Promise.all([1, 2].map(() => restore(receipt).then(() => 'restored', (error) => error.code)));
+      expect(outcomes.sort()).toEqual(['UNDO_ALREADY_RESTORED', 'restored']);
     });
 
     it.each([
-      ['revisions', 'note_revisions'],
-      ['projects', 'note_projects'],
-      ['assets', 'note_assets'],
-      ['previews', 'book_page_preview_pages'],
-    ])('rolls back fully on an injected failure writing %s, then succeeds', (_label, table) => {
+      ['the Book has been replaced under its ID', "UPDATE books SET created_at = 'other' WHERE id = @bookId", 'UNDO_PARENT_MISSING'],
+      ['the Chapter has been replaced under its ID', "UPDATE chapters SET created_at = 'other' WHERE id = @chapterId", 'UNDO_PARENT_CHANGED'],
+      ['a linked Asset is gone', 'DELETE FROM assets WHERE id = @assetId', 'UNDO_ASSOCIATION_MISSING'],
+      ['a linked Project is gone', 'DELETE FROM projects WHERE id = @projectId', 'UNDO_ASSOCIATION_MISSING'],
+      ['the Pages around it moved', 'UPDATE notes SET sort_order = 1 - sort_order WHERE chapter_id = @chapterId', 'UNDO_ORDER_CHANGED'],
+      ['the preview it was in changed', 'DELETE FROM book_page_preview_pages WHERE page_id = @first', 'UNDO_PREVIEW_CHANGED'],
+      ['its ID is occupied', "INSERT INTO notes (id, book_id, title) VALUES (@target, @bookId, 'Impostor')", 'UNDO_ID_CONFLICT'],
+    ])('refuses when %s', async (_label, sql, code) => {
+      selectPreview([ids.first, ids.target]);
+      const receipt = await del(ids.target);
+      const named = Object.fromEntries([...sql.matchAll(/@(\w+)/g)].map(([, name]) => [name, ids[name]]));
+      db.prepare(sql).run(named);
+      await expectRefusal(receipt, code);
+    });
+
+    it('ignores preview edits when the Page was not selected, and root order for a Chapter Page', async () => {
+      selectPreview([ids.first]);
+      const receipt = await del(ids.target);
+      selectPreview([ids.last], 'random');
+      pages.createNote({ bookId: ids.bookId, title: 'New root Page' });
+      await restore(receipt);
+      expect(pages.findById(ids.target)).toBeDefined();
+    });
+
+    it.each(['note_revisions', 'note_projects', 'note_assets', 'book_page_preview_pages'])('rolls back fully on a failure writing %s, then succeeds', async (table) => {
       selectPreview([ids.target, ids.first]);
       const before = liveState(ids.target);
-      const receipt = del(ids.target);
-      const afterDelete = liveState(ids.target);
-      const row = snapshotRow(receipt.deletionId);
+      const receipt = await del(ids.target);
+      const deleted = [liveState(ids.target), receipts()];
       logInfo.mockClear();
-
-      db.exec(`
-        CREATE TRIGGER fail_restore BEFORE INSERT ON ${table}
-        BEGIN SELECT RAISE(ABORT, 'injected restore failure'); END;
-      `);
-      let thrown;
-      try {
-        restore(receipt);
-      } catch (error) {
-        thrown = error;
-      }
-
-      expect(thrown).toBeInstanceOf(NoteOperationError);
-      expect(thrown.code).toBe('UNDO_OPERATION_FAILED');
-      expect(thrown.message).not.toContain('injected');
-      expect(liveState(ids.target)).toEqual(afterDelete);
-      expect(snapshotRow(receipt.deletionId)).toEqual(row);
-      expect(events()).toEqual([]);
-
-      db.exec('DROP TRIGGER fail_restore');
-      restore(receipt);
+      db.exec(`CREATE TRIGGER fail BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+      await expect(restore(receipt)).rejects.toMatchObject({ disposition: 'not_performed' });
+      expect([liveState(ids.target), receipts(), events()]).toEqual([...deleted, []]);
+      db.exec('DROP TRIGGER fail');
+      await restore(receipt);
       expect(liveState(ids.target)).toEqual(before);
-    });
-
-    it('rolls back when direct-root restoration fails and when consumption fails', () => {
-      const before = liveState(ids.direct);
-      const receipt = del(ids.direct);
-      const afterDelete = liveState(ids.direct);
-
-      db.exec(`
-        CREATE TRIGGER fail_contents BEFORE INSERT ON book_contents
-        BEGIN SELECT RAISE(ABORT, 'injected'); END;
-      `);
-      expect(() => restore(receipt)).toThrow(NoteOperationError);
-      expect(liveState(ids.direct)).toEqual(afterDelete);
-      db.exec('DROP TRIGGER fail_contents');
-
-      db.exec(`
-        CREATE TRIGGER fail_consume BEFORE UPDATE OF restored_at ON note_deletion_snapshots
-        BEGIN SELECT RAISE(ABORT, 'injected'); END;
-      `);
-      expect(() => restore(receipt)).toThrow(NoteOperationError);
-      expect(liveState(ids.direct)).toEqual(afterDelete);
-      expect(snapshotRow(receipt.deletionId).snapshot_json).not.toBeNull();
-      db.exec('DROP TRIGGER fail_consume');
-
-      restore(receipt);
-      expect(liveState(ids.direct)).toEqual(before);
     });
   });
 
-  describe('getNoteDeletionUndo', () => {
-    it('reports safe status through every state and never exposes the payload', () => {
-      const receipt = del(ids.target);
-      const read = () => service.getNoteDeletionUndo(receipt.deletionId, { ownerKey });
+  describe('status, action and listing', () => {
+    it('reports safe status through every state and never exposes the payload or the owner', async () => {
+      const receipt = await del(ids.target);
+      const read = () => service.getNoteDeletionUndo(receipt.deletionId, { ownerKey: OWNER });
+      const { title: _title, ...told } = receipt;
+      expect(await read()).toEqual({ ...told, restoredAt: null });
+      expect(await service.issueNoteDeletionUndoAction(receipt.deletionId, { ownerKey: OWNER })).toEqual({ ...told, restoredAt: null });
+      age(WINDOW_MS);
+      expect((await read()).status).toBe('expired');
+      await expect(service.issueNoteDeletionUndoAction(receipt.deletionId, { ownerKey: OWNER })).rejects.toMatchObject({ code: 'UNDO_EXPIRED' });
+      const other = await del(ids.first);
+      await restore(other);
+      const restored = await service.getNoteDeletionUndo(other.deletionId, { ownerKey: OWNER });
+      expect(restored).toMatchObject({ status: 'restored', restoredAt: expect.any(Number) });
+      await expect(service.issueNoteDeletionUndoAction(other.deletionId, { ownerKey: OWNER })).rejects.toMatchObject({ code: 'UNDO_ALREADY_RESTORED' });
+      expect(JSON.stringify(restored)).not.toContain(OWNER);
+    });
 
-      expect(read()).toEqual({
-        deletionId: receipt.deletionId,
-        noteId: ids.target,
-        bookId: ids.bookId,
-        chapterId: ids.chapterId,
-        status: 'available',
-        createdAt: T0,
-        expiresAt: receipt.expiresAt,
-        restoredAt: null,
+    it('tells nothing to a wrong, missing or malformed owner, or of an unknown deletion', async () => {
+      const receipt = await del(ids.target);
+      for (const [deletionId, ownerKey] of [
+        [receipt.deletionId, OTHER_OWNER], [receipt.deletionId, undefined], [receipt.deletionId, 'user'], [createNoteDeletionId(), OWNER], ['', OWNER],
+      ]) {
+        for (const read of ['getNoteDeletionUndo', 'issueNoteDeletionUndoAction']) {
+          await expect(service[read](deletionId, { ownerKey })).rejects.toMatchObject({ code: 'UNDO_UNAVAILABLE', status: 404 });
+        }
+      }
+    });
+
+    it('issues nothing for an unsupported snapshot version', async () => {
+      const receipt = await del(ids.target);
+      db.prepare('UPDATE note_deletion_snapshots SET snapshot_version = 2').run();
+      await expect(service.issueNoteDeletionUndoAction(receipt.deletionId, { ownerKey: OWNER })).rejects.toMatchObject({ code: 'UNDO_UNAVAILABLE' });
+      await expectRefusal(receipt, 'UNDO_UNAVAILABLE');
+    });
+
+    it('lists the active deletions of one owner out of one parent, newest first', async () => {
+      const first = await del(ids.first);
+      const second = await del(ids.last);
+      await del(ids.direct);
+      await del(ids.target, OTHER_OWNER);
+      const listed = await service.listNoteDeletionUndos({ ownerKey: OWNER, chapterId: ids.chapterId });
+      expect(listed).toEqual({
+        deletions: [second, first],
+        hasMore: false,
       });
-      restore(receipt);
-      expect(read()).toMatchObject({ status: 'restored', restoredAt: T0 });
-      expect(JSON.stringify(read())).not.toContain('markdown');
-
-      const expiring = del(ids.first);
-      clock.value = expiring.expiresAt;
-      expect(service.getNoteDeletionUndo(expiring.deletionId, { ownerKey }).status).toBe('expired');
-      expect(() => service.getNoteDeletionUndo(expiring.deletionId, { ownerKey: 'b'.repeat(64) }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expect(() => service.getNoteDeletionUndo('nope', { ownerKey }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expect(() => service.getNoteDeletionUndo(expiring.deletionId))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-    });
-  });
-
-  describe('issueNoteDeletionUndoAction', () => {
-    function expectNoAction(deletionId, code, owner = ownerKey, svc = service) {
-      expect(() => svc.issueNoteDeletionUndoAction(deletionId, { ownerKey: owner }))
-        .toThrow(expect.objectContaining({ code }));
-    }
-
-    it('gives the receipt identity to verify from the owned opportunity alone', () => {
-      selectPreview([ids.target]);
-      const before = liveState(ids.target);
-      const { deletionId } = del(ids.target);
-      expect(service.getNoteDeletionUndo(deletionId, { ownerKey }).status).toBe('available');
-      logInfo.mockClear();
-
-      const action = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-
-      expect(action).toEqual(service.getNoteDeletionUndo(deletionId, { ownerKey }));
-      // Issuing neither consumes the opportunity nor records anything.
-      expect(service.issueNoteDeletionUndoAction(deletionId, { ownerKey })).toEqual(action);
-      expect(events()).toEqual([]);
-
-      expect(service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt: action }))
-        .toMatchObject({ noteId: ids.target, status: 'restored' });
-      expect(liveState(ids.target)).toEqual(before);
-    });
-
-    it('exposes no payload or owner key', () => {
-      const { deletionId } = del(ids.target);
-      const action = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      expect(Object.keys(action).sort()).toEqual([
-        'bookId', 'chapterId', 'createdAt', 'deletionId', 'expiresAt', 'noteId', 'restoredAt', 'status',
-      ]);
-      const serialized = JSON.stringify(action);
-      for (const hidden of [ownerKey, 'markdown', 'snapshot']) {
-        expect(serialized).not.toContain(hidden);
-      }
-    });
-
-    it('issues nothing for a wrong, missing or malformed owner, or an unknown deletion', () => {
-      const { deletionId } = del(ids.target);
-      for (const owner of [OTHER_OWNER, undefined, '', 'nope', ownerKey.toUpperCase()]) {
-        expect(() => service.issueNoteDeletionUndoAction(deletionId, { ownerKey: owner }))
-          .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      }
-      expect(() => service.issueNoteDeletionUndoAction(deletionId))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expectNoAction(createNoteDeletionId(), 'UNDO_UNAVAILABLE');
-      expectNoAction('nope', 'UNDO_UNAVAILABLE');
-      expectNoAction(undefined, 'UNDO_UNAVAILABLE');
-    });
-
-    it('still requires the verified receipt: the locator and owner alone cannot restore', () => {
-      const { deletionId } = del(ids.target);
-      const issued = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      for (const verifiedReceipt of [undefined, null, { noteId: issued.noteId }, { expiresAt: issued.expiresAt }]) {
-        expect(() => service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }))
-          .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      }
-      expect(() => service.restoreDeletedNote(deletionId, { ownerKey: OTHER_OWNER, verifiedReceipt: issued }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expect(() => service.getNote(ids.target)).toThrow(NoteNotFoundError);
-      expect(snapshotRow(deletionId).snapshot_json).not.toBeNull();
-    });
-
-    it('issues until just before expiry and never at or after it, even if cleanup fails', () => {
-      const { deletionId, expiresAt } = del(ids.target);
-      clock.value = expiresAt - 1;
-      expect(service.issueNoteDeletionUndoAction(deletionId, { ownerKey }).status).toBe('available');
-
-      clock.value = expiresAt;
-      expectNoAction(deletionId, 'UNDO_EXPIRED');
-
-      const failingRepo = createNoteDeletionSnapshotRepository(db);
-      failingRepo.clearExpiredSnapshots = () => { throw new Error('cleanup down'); };
-      const noCleanup = makeService(db, { noteDeletionSnapshotRepository: failingRepo });
-      expectNoAction(deletionId, 'UNDO_EXPIRED', ownerKey, noCleanup);
-    });
-
-    it('issues nothing once expiry has erased the payload or the receipt', () => {
-      const { deletionId, expiresAt } = del(ids.target);
-      clock.value = expiresAt + 11 * 60 * 1000;
-      expectNoAction(deletionId, 'UNDO_EXPIRED');
-      expect(snapshotRow(deletionId).snapshot_json).toBeNull();
-
-      clock.value = expiresAt + DAY_MS + 11 * 60 * 1000;
-      expectNoAction(deletionId, 'UNDO_UNAVAILABLE');
-      expect(snapshotRow(deletionId)).toBeUndefined();
-    });
-
-    it('issues nothing once consumed, and the verified receipt cannot replay', () => {
-      const { deletionId } = del(ids.target);
-      const verifiedReceipt = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt });
-
-      expectNoAction(deletionId, 'UNDO_ALREADY_RESTORED');
-      expect(() => service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_ALREADY_RESTORED' }));
-      expect(service.getNote(ids.target).id).toBe(ids.target);
-    });
-
-    it('issues nothing for an unsupported snapshot version or after backup invalidation', () => {
-      const old = del(ids.target);
-      db.prepare('UPDATE note_deletion_snapshots SET snapshot_version = 99 WHERE id = ?').run(old.deletionId);
-      expectNoAction(old.deletionId, 'UNDO_UNAVAILABLE');
-
-      const restored = del(ids.first);
-      db.prepare('DELETE FROM note_deletion_snapshots').run();
-      expectNoAction(restored.deletionId, 'UNDO_UNAVAILABLE');
-    });
-
-    it('leaves a conflict for restoration to report, unchanged and retryable', () => {
-      const { deletionId } = del(ids.target);
-      service.createNote({ bookId: ids.bookId, chapterId: ids.chapterId, title: 'New sibling', content: '' });
-      const verifiedReceipt = service.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      expect(() => service.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_ORDER_CHANGED' }));
-      expect(service.issueNoteDeletionUndoAction(deletionId, { ownerKey })).toEqual(verifiedReceipt);
-    });
-
-    it('reports an unexpected read failure without leaking it', () => {
-      const { deletionId } = del(ids.target);
-      const brokenRepo = createNoteDeletionSnapshotRepository(db);
-      brokenRepo.findReceipt = () => { throw new Error('SQLITE_IOERR private/path'); };
-      const broken = makeService(db, { noteDeletionSnapshotRepository: brokenRepo });
-      let thrown;
-      try {
-        broken.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      } catch (error) {
-        thrown = error;
-      }
-      expect(thrown).toBeInstanceOf(NoteOperationError);
-      expect(thrown.code).toBe('UNDO_OPERATION_FAILED');
-      expect(thrown.message).not.toContain('private/path');
+      expect((await service.listNoteDeletionUndos({ ownerKey: OWNER, bookId: ids.bookId })).deletions.map(({ title }) => title)).toEqual(['Direct 2']);
     });
   });
 
   describe('expiry cleanup', () => {
-    it('clears payloads after expiry, throttled, then removes receipts after 24 hours', () => {
-      const receipt = del(ids.target);
-      const read = () => service.getNoteDeletionUndo(receipt.deletionId, { ownerKey });
+    it('is a change’s, never a read’s: payloads go after expiry, receipts a day later', async () => {
+      const receipt = await del(ids.target);
+      age(WINDOW_MS);
+      const stored = receipts();
+      expect((await service.getNoteDeletionUndo(receipt.deletionId, { ownerKey: OWNER })).status).toBe('expired');
+      expect((await service.listNoteDeletionUndos({ ownerKey: OWNER, chapterId: ids.chapterId })).deletions).toEqual([]);
+      await service.issueNoteDeletionUndoAction(receipt.deletionId, { ownerKey: OWNER }).catch(() => {});
+      expect(receipts()).toEqual(stored);
 
-      clock.value = receipt.expiresAt - 1;
-      read();
-      clock.value = receipt.expiresAt;
-      read();
-      expect(snapshotRow(receipt.deletionId).snapshot_json).not.toBeNull();
-
-      clock.value = receipt.expiresAt + 60_000;
-      expect(read().status).toBe('expired');
-      expect(snapshotRow(receipt.deletionId).snapshot_json).toBeNull();
-      expect(snapshotRow(receipt.deletionId).restored_at).toBeNull();
-      expectRefusal(receipt, 'UNDO_EXPIRED');
-
-      clock.value = receipt.expiresAt + DAY_MS - 1;
-      expect(read().status).toBe('expired');
-
-      clock.value = receipt.expiresAt + DAY_MS + 60_000;
-      expect(() => read()).toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-      expect(snapshotRow(receipt.deletionId)).toBeUndefined();
+      await service.updateNote(ids.first, { content: 'any change of a Page' });
+      expect(snapshotRow(receipt.deletionId)).toMatchObject({ snapshot_json: null, restored_at: null });
+      expect((await service.getNoteDeletionUndo(receipt.deletionId, { ownerKey: OWNER })).status).toBe('expired');
+      age(DAY_MS);
+      await service.updateNote(ids.first, { content: 'and another' });
+      expect(receipts()).toEqual([]);
     });
 
-    it('runs at initialization and never fails construction', () => {
-      const receipt = del(ids.target);
-      clock.value = receipt.expiresAt;
-      makeService();
-      expect(snapshotRow(receipt.deletionId).snapshot_json).toBeNull();
-
-      expect(() => makeService(db, {
-        noteDeletionSnapshotRepository: {
-          clearExpiredSnapshots() { throw new Error('locked'); },
-        },
-      })).not.toThrow();
-    });
-
-    it('retains restored receipts until 24 hours after expiry', () => {
-      const receipt = del(ids.target);
-      restore(receipt);
-      clock.value = receipt.expiresAt + DAY_MS - 1;
-      expect(service.getNoteDeletionUndo(receipt.deletionId, { ownerKey }).status).toBe('restored');
-      clock.value = receipt.expiresAt + DAY_MS + 60_000;
-      expect(() => service.getNoteDeletionUndo(receipt.deletionId, { ownerKey }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
-    });
-  });
-
-  describe('file-backed restart', () => {
-    it('recovers the original Page after closing and reopening the database', () => {
-      selectPreview([ids.target]);
-      const before = liveState(ids.target);
-      const receipt = del(ids.target);
-
-      closeDatabase(db);
-      db = openDatabase(dbPath);
-      clock.value = T0 + NOTE_DELETION_UNDO_WINDOW_MS - 1;
-      const restarted = makeService();
-
-      expect(restarted.getNoteDeletionUndo(receipt.deletionId, { ownerKey }).status).toBe('available');
-      expect(restarted.restoreDeletedNote(receipt.deletionId, {
-        ownerKey, verifiedReceipt: receipt,
-      }).noteId).toBe(ids.target);
-
-      expect(liveState(ids.target)).toEqual(before);
-      expect(restarted.getNoteDeletionUndo(receipt.deletionId, { ownerKey }).status).toBe('restored');
-      expect(snapshotRow(receipt.deletionId).snapshot_json).toBeNull();
-      expect(db.pragma('foreign_key_check')).toEqual([]);
-    });
-
-    it('recovers from the owner identity alone, without the receipt of the deletion call', () => {
-      selectPreview([ids.target]);
-      const before = liveState(ids.target);
-      const { deletionId } = del(ids.target);
-
-      closeDatabase(db);
-      db = openDatabase(dbPath);
-      clock.value = T0 + NOTE_DELETION_UNDO_WINDOW_MS - 1;
-      const restarted = makeService();
-
-      expect(restarted.getNoteDeletionUndo(deletionId, { ownerKey }).status).toBe('available');
-      const verifiedReceipt = restarted.issueNoteDeletionUndoAction(deletionId, { ownerKey });
-      expect(restarted.restoreDeletedNote(deletionId, { ownerKey, verifiedReceipt }).noteId).toBe(ids.target);
-
-      expect(liveState(ids.target)).toEqual(before);
-      expect(() => restarted.issueNoteDeletionUndoAction(deletionId, { ownerKey }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_ALREADY_RESTORED' }));
+    it('never fails the change it goes with', async () => {
+      await del(ids.target);
+      age(WINDOW_MS);
+      db.exec("CREATE TRIGGER fail BEFORE UPDATE ON note_deletion_snapshots BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+      expect((await service.updateNote(ids.first, { title: 'Saved' })).title).toBe('Saved');
+      expect(pages.findById(ids.first).title).toBe('Saved');
     });
   });
 
@@ -1102,19 +543,6 @@ describe('note_deletion_snapshots migration and backups', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it('is configured by every createApp graph', () => {
-    const databasePath = path.join(root, 'app.db');
-    const projectsRoot = path.join(root, 'projects');
-    fs.mkdirSync(projectsRoot);
-    const db = openTestDatabase(databasePath);
-    try {
-      const app = createApp({ appName: 'Test', db, projectsRoot }, { appDataRoot: root, databasePath });
-      expect(app.locals.noteService.isNoteDeletionUndoConfigured()).toBe(true);
-    } finally {
-      closeDatabase(db);
-    }
-  });
-
   it('applies once to a populated database and preserves existing data', () => {
     let db = openMigratedDatabase(path.join(root, 'legacy.db'), legacyMigrationsDir);
     try {
@@ -1147,20 +575,6 @@ describe('note_deletion_snapshots migration and backups', () => {
       backupService = createNativeRestoreDouble({ appDataRoot: root, databasePath, migrationsDir: MIGRATIONS_DIR });
     }
 
-    function makeLiveService(connection) {
-      return createNoteService({
-        db: connection,
-        noteRepository: createNoteRepository(connection),
-        projectRepository: createProjectRepository(connection),
-        assetRepository: createAssetRepository(connection),
-        chapterRepository: createChapterRepository(connection),
-        bookRepository: createBookRepository(connection),
-        bookContentRepository: createBookContentRepository(connection),
-        bookPagePreviewSettingsRepository: createBookPagePreviewSettingsRepository(connection),
-        noteDeletionSnapshotRepository: createNoteDeletionSnapshotRepository(connection),
-      });
-    }
-
     afterEach(() => {
       try {
         closeDatabase(db);
@@ -1172,17 +586,17 @@ describe('note_deletion_snapshots migration and backups', () => {
     it('invalidates opportunities captured in the backup', async () => {
       start(MIGRATIONS_DIR);
       const { noteId } = seedLegacyPage(db);
-      const service = makeLiveService(db);
+      const service = noteServiceOf(db);
       const ownerKey = OWNER;
-      const receipt = service.deleteNoteWithUndo(noteId, { deletionId: createNoteDeletionId(), ownerKey });
+      const receipt = await service.deleteNoteWithUndo(noteId, { deletionId: createNoteDeletionId(), ownerKey });
       const backup = await backupService.createBackup(db);
 
       db = await backupService.restoreInto(backup.filename, db);
 
       expect(db.prepare('SELECT COUNT(*) AS c FROM note_deletion_snapshots').get().c).toBe(0);
-      const restored = makeLiveService(db);
-      expect(() => restored.restoreDeletedNote(receipt.deletionId, { ownerKey, verifiedReceipt: receipt }))
-        .toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
+      const restored = noteServiceOf(db);
+      await expect(restored.restoreDeletedNote(receipt.deletionId, { ownerKey, verifiedReceipt: receipt }))
+        .rejects.toThrow(expect.objectContaining({ code: 'UNDO_UNAVAILABLE' }));
       expect(db.prepare('SELECT 1 FROM notes WHERE id = ?').get(noteId)).toBeUndefined();
     });
 

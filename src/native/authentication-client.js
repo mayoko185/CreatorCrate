@@ -48,7 +48,9 @@
 // and the copies made by the JavaScript runtime, the stream and the operating
 // system.
 
-import { WORKER_PROTOCOL, WorkerErrorResponse } from './worker-protocol.js';
+import {
+  CATALOGUE_REQUESTS, CREATION_READS, HELPER_CHANGE, ISSUANCE_REQUESTS, WORKER_PROTOCOL, WorkerErrorResponse,
+} from './worker-protocol.js';
 import { NODE_COMMUNICATION, NativeWorkerError } from './worker-supervisor.js';
 
 const ALLOWANCE = NODE_COMMUNICATION.authentication;
@@ -83,10 +85,16 @@ const ACTIONS = new Set([
   'job_submit', 'job_cancel', 'job_proceed', 'job_query', 'job_status', 'result_read', 'report_read', 'report_release',
   'recovery_view', 'recovery_obligations', 'recovery_result',
   // The managed Backup reads (DBF-L4-WP3): application reads, no CSRF.
-  'backup_list', 'backup_validate',
+  'backup_list', 'backup_inspect',
+  // The catalogue reads, and an owner's of its creations: application reads,
+  // no CSRF. A posting helper's own, whose session evidence is the capability
+  // it presents, is none of the operator's.
+  ...CATALOGUE_REQUESTS, ...CREATION_READS,
   // Creation-ticket issuance (NAA-WP5-C-C2): original issuance of a
-  // state-changing request or of a native form's page, and recovery.
-  'creation_issue', 'creation_prepare', 'creation_recover', 'creation_resume',
+  // state-changing request or of a native form's page, and recovery; and the
+  // closing of an operation.
+  ...ISSUANCE_REQUESTS,
+  HELPER_CHANGE,
 ]);
 // What a request's frame carries beside its members: its type and id, and
 // their separators.
@@ -254,10 +262,13 @@ class AuthenticationClient {
    * for a result or its report; `{ submission, operationType, scope,
    * issuance }` for an original creation-ticket issuance, `issuance`
    * `'ordinary'` or `'exclusive'`; `{ submission, operationType, scope,
-   * operation }` for a recovery); and, for the `job_proceed` page of a keyed
-   * disabled category creation, `creation` (`{ ticket, operationType,
-   * targetScope, displayName, directorySlug }`), whose texts are paged like
-   * any other input. The worker decides everything from it; nothing here is
+   * operation }` for a recovery or a closing; `{ operationType, scope,
+   * operation }` for a read of the owner's creations); and, for the
+   * `job_proceed` page of a keyed creation, `creation` (`{ ticket,
+   * operationType, targetScope, displayName, directorySlug }`), whose texts
+   * are paged like any other input. A disabled category's intent is its two
+   * names; any other type's is its canonical payload in Base64, in the place
+   * of the display name, with an empty directory slug. The worker decides everything from it; nothing here is
    * trusted, and the worker refuses the authority for any other action or
    * target. When `result` is `authorized`, `authority` holds the members
    * one protected request carries (`{ authority, authority_owner }`); the

@@ -3,6 +3,7 @@ import {
   checkedValues, choose, closeDialog, createLibraryFixture, dropdown, openDialog, openDropdown, query,
   renderedAssetIds, settled, totalText, watch,
 } from './asset-library-filters-defaults-fixture.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 /*
  * WP10b follow-up F4 — the Asset Library toolbar Grid/List links are rendered
@@ -247,11 +248,11 @@ test('C: List during a pending Release usage GET keeps Category, Presence, Tag, 
   db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(comicA.assetId('ca2.png'));
   const release = db.prepare("INSERT INTO releases (project_id, title) VALUES (?, 'F4 Release')").run(comicA.id).lastInsertRowid;
   db.prepare('INSERT INTO release_assets (release_id, asset_id) VALUES (?, ?)').run(release, comicA.assetId('ca3.png'));
-  const tags = fixture.state.app.locals.tagService;
-  const keep = tags.listTags?.().find((tag) => (tag.display_name ?? tag.displayName) === 'F4 Keep')?.id
+  const tags = catalogueRecords(fixture.state.db);
+  const keep = tags.list().find((tag) => tag.display_name === 'F4 Keep')?.id
     ?? tags.createTag({ name: 'F4 Keep' }).id;
   for (const id of [...comicA.assetIds, images.assetId('im2.png'), images.assetId('im3.png')]) {
-    fixture.state.app.locals.assetTagService.replaceAssetTags(id, [keep]);
+    tags.replaceAssetTags(id, [keep]);
   }
   const included = sorted([images.assetId('im2.png'), images.assetId('im3.png')]);
   const restrictions = `project=${comicA.id}&project=${images.id}&type=comic&type=images`

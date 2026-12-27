@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // Real scrollbars: headless Chromium hides them by default, which hides the
 // layout shift a transient body overflow causes while a dropdown opens.
@@ -25,7 +26,7 @@ async function withProjectApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    for (const name of TAG_NAMES) app.locals.tagService.createTag({ name });
+    for (const name of TAG_NAMES) catalogueRecords(db).createTag({ name });
     server = app.listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
     await run(`http://127.0.0.1:${server.address().port}`, app);

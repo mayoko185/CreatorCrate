@@ -56,6 +56,7 @@ import {
   enhanceChapterPageReorder,
 } from './client/dedicated-reorder.js';
 import { enhanceCategoryDetails } from './client/category-details.js';
+import { enhanceBackupVerification } from './client/settings-backup-verification.js';
 import { enhanceSettingsCategoryDelete } from './client/settings-category-delete.js';
 import {
   enhanceDashboardProjectTable,
@@ -387,6 +388,7 @@ if (typeof document !== 'undefined') {
     enhanceAssetViewerFilterDisclosures(document);
     enhanceAppConfirmationControls(document);
     enhanceSettingsCategoryDelete(document);
+    enhanceBackupVerification(document);
     enhanceProjectOwnershipRecovery(document);
     enhanceProcessingRecoveryDetails(document);
     enhanceBookCoverUploads(document);

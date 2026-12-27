@@ -16,7 +16,6 @@ import {
   createNoteDeletionId,
   NoteDeletionUndoError,
   NoteNotFoundError,
-  NoteOperationError,
   NoteRevisionAssociationUnavailableError,
   NoteRelatedOrderStaleError,
   NoteRevisionNotFoundError,
@@ -27,8 +26,6 @@ import {
   normalizeProjectIds,
   parseId,
   parseMoveTarget,
-  parseProjectPageLocation,
-  resolveHostProjectIds,
 } from '../services/note-creation-input.js';
 import {
   NOTE_PAGE_CREATE_OPERATION,
@@ -44,9 +41,11 @@ import {
   creationDispositionHttp,
   nativeCreationTicketOperationId,
   prepareNativeCreationForm,
-  runCreationDelivery,
+  runNativeCreationDelivery,
   sendCreationDisposition,
 } from './creation-operations.js';
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
+import { CatalogueReadError } from '../native/catalogue-client.js';
 import { ProjectNotFoundError } from '../services/project-service.js';
 import {
   BookContentIntegrityError,
@@ -68,6 +67,7 @@ import {
   buildPageDefaultsDialogModel,
   handlePageDefaultsPost,
 } from './page-defaults.js';
+import { asyncRoute } from './async-route.js';
 
 const NOTE_EXCERPT_MAX_LENGTH = 160;
 const NSFW_TAG_NORMALIZED_NAME = NSFW_TAG_NAME.toLowerCase();
@@ -97,8 +97,9 @@ function chapterResponse(chapter) {
   };
 }
 
-// Sanitized outcomes for the Chapter dialogs, which save in place. Each service
-// write is atomic, so a failure reported here has left nothing behind.
+// Sanitized outcomes for the Chapter dialogs, which save in place. Each write is
+// atomic, so a failure reported here has left nothing behind, except that Core
+// may not know whether a change of its own was made: its own words tell that.
 function sendChapterFailure(req, res, event, message, error, code = 'CHAPTER_OPERATION_FAILED') {
   try {
     req.app.locals.applicationLogger?.error?.({
@@ -106,7 +107,10 @@ function sendChapterFailure(req, res, event, message, error, code = 'CHAPTER_OPE
       message, context: { code: error?.code || error?.name || 'UNKNOWN' },
     });
   } catch { /* Logging must not change the operation outcome. */ }
-  return res.status(500).json({
+  if (error instanceof CatalogueChangeError) {
+    return res.status(error.status).json({ status: 'error', code, message: error.message });
+  }
+  return res.status(error instanceof CatalogueReadError ? error.status : 500).json({
     status: 'error', code, message: `${message} No changes were made.`,
   });
 }
@@ -193,15 +197,26 @@ function sendPageUnavailable(res, err = null) {
   });
 }
 
+// A Book's hierarchy as its order is submitted and compared, from the snapshot
+// its page shows.
+function hierarchyOfContents({ contents, unplaced }) {
+  if (unplaced > 0) {
+    throw new BookContentIntegrityError('Current root membership inventory is incomplete.', { code: 'HIERARCHY_INTEGRITY' });
+  }
+  return contents.map(({ type, id, pages }) => (
+    type === 'chapter' ? { type, id, pages: pages.map((page) => page.id) } : { type, id }
+  ));
+}
+
 // A well-formed list of distinct IDs was refused only because it no longer
 // matches the Chapter's Pages; anything else could never have been accepted.
-function sendPageOrderFailure(req, res, noteService, chapterId, submittedIds, err) {
+async function sendPageOrderFailure(req, res, noteService, chapterId, submittedIds, err) {
   try {
     if (err instanceof ChapterNotFoundError) throw err;
     if (!(err instanceof NoteValidationError)) {
       return sendChapterFailure(req, res, 'note.reorder_failed', 'The Page order could not be saved.', err);
     }
-    const currentIds = noteService.listNotesForChapter(chapterId).map((note) => note.id);
+    const currentIds = (await noteService.listNotesForChapter(chapterId)).map((note) => note.id);
     const stale = Array.isArray(submittedIds) && new Set(submittedIds).size === submittedIds.length;
     return res.status(stale ? 409 : 422).json({
       status: 'error',
@@ -221,6 +236,7 @@ function sendPageOrderFailure(req, res, noteService, chapterId, submittedIds, er
   }
 }
 
+const PAGE_DELETION_TOO_LARGE = 'This Page and its revisions are too large to keep for Undo, so the Page was not deleted. Keep fewer revisions in Settings, save the Page once, and try again.';
 const PAGE_DELETION_OUT_OF_DATE = 'This Delete form is out of date, so the Page was not deleted. Reload the Page and try again.';
 
 // Every refusal a recovery response can report. A refused restore changes nothing.
@@ -234,15 +250,14 @@ const PAGE_DELETION_UNDO_MESSAGES = {
   UNDO_ORDER_CHANGED: 'This Page cannot be restored because the Pages around it have changed.',
   UNDO_PREVIEW_CHANGED: 'This Page cannot be restored because the Book’s Page previews have changed.',
   UNDO_ID_CONFLICT: 'This Page cannot be restored because its identity is in use again.',
+  UNDO_SNAPSHOT_TOO_LARGE: 'This Page cannot be restored because it and its revisions are too large.',
 };
 
 // Page deletion recovery is scoped to one identity the native owner established
 // from the request's own evidence: the session when authentication is on, the CSRF
 // visitor cookie when it is off. Neither mode falls back to the other.
-function resolvePageDeletionOwnerKey(res, noteService) {
-  if (!noteService.isNoteDeletionUndoConfigured()) {
-    throw new NoteOperationError('Page deletion Undo is not configured.', { code: 'UNDO_NOT_CONFIGURED' });
-  }
+// Core compares it with the one it derives for the request it is used in.
+function resolvePageDeletionOwnerKey(res) {
   return res.locals.pageUndoOwnerKey ?? null;
 }
 
@@ -276,11 +291,6 @@ function preventPageDeletionCaching(_req, res, next) {
 
 function sendPageDeletionFailure(req, res, err, details = {}) {
   if (err instanceof NativeAuthorityUnavailableError) return sendAuthenticationUnavailable(req, res);
-  if (err?.code === 'UNDO_NOT_CONFIGURED') {
-    return res.status(503).json({
-      status: 'error', code: err.code, message: 'Page deletion recovery is not available right now.',
-    });
-  }
   if (err instanceof NoteDeletionUndoError && PAGE_DELETION_UNDO_MESSAGES[err.code]) {
     return res.status(err.status).json({
       status: 'error', code: err.code, message: PAGE_DELETION_UNDO_MESSAGES[err.code], ...details,
@@ -380,7 +390,6 @@ export function flattenBookPagePreviewCandidates(book, contents) {
         id: page.id,
         title: page.title || 'Untitled note',
         updatedAt: page.updated_at || null,
-        content: page.content,
         contextKind,
         contextTitle,
       });
@@ -555,8 +564,8 @@ function isNsfwTag(tag) {
   ));
 }
 
-function withBookPrimaryImageNsfwBlur(books, {
-  assetRepository, tagRepository, filterEnabled,
+async function withBookPrimaryImageNsfwBlur(books, {
+  assetReads, tags, filterEnabled,
 }) {
   const availableAssetIds = [...new Set(books
     .filter((book) => book.primaryImage?.state === 'available'
@@ -571,9 +580,9 @@ function withBookPrimaryImageNsfwBlur(books, {
   }
 
   const assetsById = new Map(
-    assetRepository.findByIds(availableAssetIds).map((asset) => [asset.id, asset]),
+    (await assetReads.named(availableAssetIds)).map((asset) => [asset.id, asset]),
   );
-  const nsfwAssetIds = resolveNsfwAssetIds([...assetsById.values()], tagRepository, filterEnabled);
+  const nsfwAssetIds = await resolveNsfwAssetIds([...assetsById.values()], tags, filterEnabled);
 
   return books.map((book) => {
     if (book.primaryImage?.state !== 'available') return book;
@@ -585,38 +594,35 @@ function withBookPrimaryImageNsfwBlur(books, {
 }
 
 // Shared Notes policy for Project Assets, including inherited Project tags.
-function resolveNsfwAssetIds(assets, tagRepository, filterEnabled) {
+async function resolveNsfwAssetIds(assets, tags, filterEnabled) {
   if (!filterEnabled || assets.length === 0) return new Set();
   const projectIds = [...new Set(
     assets
       .map((asset) => asset.project_id)
       .filter((projectId) => Number.isSafeInteger(projectId) && projectId > 0),
   )];
-  const nsfwAssetIds = new Set(
-    tagRepository.listForAssetIds(assets.map(asset => asset.id))
-      .filter(isNsfwTag)
-      .map((tag) => tag.asset_id),
-  );
-  const nsfwProjectIds = new Set(
-    projectIds.length > 0
-      ? tagRepository.listForProjectIds(projectIds)
-        .filter(isNsfwTag)
-        .map((tag) => tag.project_id)
-      : [],
-  );
+  const { byAssetId, byProjectId } = await tags.assigned({ assetIds: assets.map(asset => asset.id), projectIds });
+  const nsfw = (assigned) => Boolean(assigned?.some(isNsfwTag));
 
   return new Set(assets.filter(asset => (
-    nsfwAssetIds.has(asset.id) || nsfwProjectIds.has(asset.project_id)
+    nsfw(byAssetId.get(asset.id)) || nsfw(byProjectId.get(asset.project_id))
   )).map(asset => asset.id));
 }
 
 export function createNotesRouter({
-  appName, db, bookService, bookPrimaryImageService, bookPagePreviewSettingsService,
+  appName, bookService, bookPrimaryImageService, bookPagePreviewSettingsService,
   bookExportService, bookImportOrchestrationService, chapterService, noteService, markdownRenderer,
-  projectService, assetRepository, tagRepository, nsfwFilterSettingsService, managedMediaService, managedImageService,
+  // Core's catalogue changes (src/native/catalogue-changes.js), which complete
+  // the keyed creations.
+  catalogueChanges,
+  projectService, tags, nsfwFilterSettingsService, managedMediaService, managedImageService,
   projectImageSettingsService,
-  // ID-04: the graph's creation orchestrator (keyed POST /notes and POST
-  // /notes/projects/:projectId). Without it only unkeyed creation is served.
+  // The catalogue reads of assets by id and of the asset picker
+  // (src/native/catalogue-client.js).
+  assetReads,
+  assetPicker,
+  // The graph's creation orchestrator, for every keyed creation here. Without
+  // it nothing is created but a Book with an uploaded cover.
   creationOperationOrchestrator = null,
   // `{ ownerKey(req), token(req, receipt), verify(req, receipt, submitted) }`
   // over the native owner, the only source of Page Undo keys and tokens.
@@ -635,8 +641,8 @@ export function createNotesRouter({
   if (!bookPrimaryImageService || typeof bookPrimaryImageService.attachPrimaryImages !== 'function') {
     throw new Error('createNotesRouter requires bookPrimaryImageService.attachPrimaryImages support.');
   }
-  if (typeof bookService.listBookContents !== 'function') {
-    throw new Error('createNotesRouter requires bookService.listBookContents support.');
+  if (typeof bookService.getBookContents !== 'function') {
+    throw new Error('createNotesRouter requires bookService.getBookContents support.');
   }
   if (!chapterService || typeof chapterService.listChapters !== 'function') {
     throw new Error('createNotesRouter requires a chapterService dependency.');
@@ -644,19 +650,18 @@ export function createNotesRouter({
   if (!noteService || typeof noteService.listNotes !== 'function') {
     throw new Error('createNotesRouter requires a noteService dependency.');
   }
-  if (!projectService || typeof projectService.list !== 'function' || typeof projectService.findById !== 'function') {
+  if (!projectService || typeof projectService.list !== 'function' || typeof projectService.find !== 'function'
+    || typeof projectService.named !== 'function') {
     throw new Error('createNotesRouter requires a projectService dependency.');
   }
-  if (!projectService.repository || typeof projectService.repository.searchAssetPickerProjects !== 'function') {
-    throw new Error('createNotesRouter requires a projectService repository with asset-picker search support.');
+  if (!assetPicker || typeof assetPicker.projects !== 'function' || typeof assetPicker.assets !== 'function') {
+    throw new Error('createNotesRouter requires the asset-picker catalogue reads.');
   }
-  if (!assetRepository || typeof assetRepository.findAssetsForNoteAssociation !== 'function'
-    || typeof assetRepository.findByIds !== 'function') {
-    throw new Error('createNotesRouter requires an assetRepository dependency.');
+  if (typeof assetReads?.named !== 'function') {
+    throw new Error('createNotesRouter requires the catalogue reads of assets.');
   }
-  if (!tagRepository || typeof tagRepository.listForAssetIds !== 'function'
-    || typeof tagRepository.listForProjectIds !== 'function') {
-    throw new Error('createNotesRouter requires a tagRepository dependency.');
+  if (typeof tags?.assigned !== 'function') {
+    throw new Error('createNotesRouter requires a tags dependency.');
   }
   if (!nsfwFilterSettingsService || typeof nsfwFilterSettingsService.isEnabled !== 'function') {
     throw new Error('createNotesRouter requires an nsfwFilterSettingsService dependency.');
@@ -671,11 +676,10 @@ export function createNotesRouter({
   }
 
   const router = express.Router();
-  const projectRepository = projectService.repository;
 
   // Page deletion Undo ownership is derived by the native owner from
   // the request's own evidence, only for the requests that use it.
-  router.use(async (req, res, next) => {
+  router.use(asyncRoute(async (req, res, next) => {
     const uses = req.path === '/page-deletions' || req.path.startsWith('/page-deletions/')
       || (req.method === 'POST' && /^\/\d+\/delete$/.test(req.path))
       || (req.query.notice === 'page_deleted' && typeof req.query.undo === 'string');
@@ -687,7 +691,7 @@ export function createNotesRouter({
       return next(error);
     }
     return next();
-  });
+  }));
 
   function getPageDefaultsService(req) {
     const service = req.app?.locals?.pageDefaultsService;
@@ -695,9 +699,6 @@ export function createNotesRouter({
       throw new Error('Book detail requires app.locals.pageDefaultsService.');
     }
     return service;
-  }
-  if (!db || typeof db.transaction !== 'function') {
-    throw new Error('createNotesRouter requires a database transaction dependency.');
   }
   if (!bookPagePreviewSettingsService
     || typeof bookPagePreviewSettingsService.getBookPagePreviewSettings !== 'function'
@@ -707,12 +708,12 @@ export function createNotesRouter({
 
   // What a parent may say about the locator in its URL. Anything but this owner's
   // active deletion from this parent is treated as if no locator had been given.
-  function resolvePageDeletionRecovery(req, res, parent) {
+  async function resolvePageDeletionRecovery(req, res, parent) {
     if (req.query.notice !== 'page_deleted' || typeof req.query.undo !== 'string') return null;
     try {
-      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
+      const ownerKey = resolvePageDeletionOwnerKey(res);
       if (!ownerKey) return null;
-      const receipt = noteService.getNoteDeletionUndo(req.query.undo, { ownerKey });
+      const receipt = await noteService.getNoteDeletionUndo(req.query.undo, { ownerKey });
       if (receipt.status !== 'available'
         || receipt.bookId !== (parent.bookId ?? receipt.bookId)
         || receipt.chapterId !== parent.chapterId) {
@@ -728,15 +729,34 @@ export function createNotesRouter({
     }
   }
 
+  // What a Page is or will be in: its Chapter, if any, and its Book.
+  async function pageParent({ chapterId, bookId }) {
+    return chapterId === null
+      ? { chapter: null, book: await bookService.getBook(bookId) }
+      : chapterService.getChapterWithBook(chapterId);
+  }
+
+  async function loadNoteHierarchy(id) {
+    const note = await noteService.getNote(id);
+    return { note, ...await pageParent({ chapterId: note.chapter_id, bookId: note.book_id }) };
+  }
+
+  async function moveDestinationLabel({ kind, id }) {
+    if (kind === 'book') return `Book “${(await bookService.getBook(id)).title}”`;
+    const { chapter, book } = await chapterService.getChapterWithBook(id);
+    return `Chapter “${book.title} / ${chapter.title}”`;
+  }
+
   async function renderBooksIndex(res, {
     appName: pageAppName, bookService: pageBookService, bookPrimaryImageService: pagePrimaryImageService,
     notice = null, status = 200, booksOrderDialogOpen = false, booksOrderNotice = null, bookCreateDialogOpen = false, values = { title: '' }, errors = {},
   }) {
-    const books = withBookPrimaryImageNsfwBlur(
-      await resolveBookPrimaryImageMedia(pagePrimaryImageService.attachPrimaryImages(pageBookService.listBooks()), managedMediaService),
+    const shelf = await pageBookService.listBooks();
+    const books = await withBookPrimaryImageNsfwBlur(
+      await resolveBookPrimaryImageMedia(await pagePrimaryImageService.attachPrimaryImages(shelf), managedMediaService),
       {
-        assetRepository,
-        tagRepository,
+        assetReads,
+        tags,
         filterEnabled: nsfwFilterSettingsService.isEnabled(),
       },
     );
@@ -748,12 +768,12 @@ export function createNotesRouter({
     });
   }
 
-  function buildNoteCreateForm(book, chapter, bookContents) {
-    return buildNoteFormModel({
-      assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
+  async function buildNoteCreateForm(book, chapter, bookContents) {
+    return await buildNoteFormModel({
+      assetReads, assetPicker, tags, nsfwFilterSettingsService, projectImageSettingsService,
       appName, book, chapter, note: null,
       values: emptyFormValues(chapter ? { chapterId: chapter.id } : { bookId: book.id }),
-      projects: listProjectOptions(projectService), selectedAssets: [], errors: {},
+      projects: await listProjectOptions(projectService), errors: {},
       action: 'Create', submitUrl: '/notes', bookContents,
       navCurrentChapterId: chapter ? chapter.id : null,
     });
@@ -782,32 +802,31 @@ export function createNotesRouter({
   }) {
     const pageDefaultsService = getPageDefaultsService(req);
     const { navigation: bookNavigation } = pageDefaultsService.resolvePageDefaults('bookDetail');
-    const [book] = withBookPrimaryImageNsfwBlur(
-      await resolveBookPrimaryImageMedia(pagePrimaryImageService.attachPrimaryImages([pageBookService.getBook(bookId)]), managedMediaService),
+    const shown = await pageBookService.getBookContents(bookId);
+    const { contents } = shown;
+    const [book] = await withBookPrimaryImageNsfwBlur(
+      await resolveBookPrimaryImageMedia(await pagePrimaryImageService.attachPrimaryImages([shown.book]), managedMediaService),
       {
-        assetRepository,
-        tagRepository,
+        assetReads,
+        tags,
         filterEnabled: nsfwFilterSettingsService.isEnabled(),
       },
     );
-    const contents = pageBookService.listBookContents(bookId);
-    const bookHierarchy = buildBookHierarchyDialogModel(
-      contents,
-      noteService.getBookHierarchy(bookId),
-      bookHierarchyTarget,
-    );
+    const bookHierarchy = buildBookHierarchyDialogModel(contents, hierarchyOfContents(shown), bookHierarchyTarget);
     const bookPreviewPageOptions = flattenBookPagePreviewOptions(book, contents);
-    const bookPreviewSettings = bookPagePreviewSettingsService.getBookPagePreviewSettings(bookId);
+    const bookPreviewSettings = await bookPagePreviewSettingsService.getBookPagePreviewSettings(bookId);
     const resolvedBookPagePreviews = resolveBookPagePreviews(
       flattenBookPagePreviewCandidates(book, contents),
       undefined,
       bookPreviewSettings,
     );
+    const previewTexts = await pageBookService.getPageTexts(bookId, resolvedBookPagePreviews.map(({ id }) => id));
     const bookPagePreviews = {
       mode: bookPreviewSettings.mode,
-      items: resolvedBookPagePreviews.map(({ content, ...preview }) => ({
+      // A Page deleted or moved to another Book since has no text here.
+      items: resolvedBookPagePreviews.filter(({ id }) => previewTexts.has(id)).map((preview) => ({
         ...preview,
-        ...markdownRenderer.renderMarkdownPreview(content, {
+        ...markdownRenderer.renderMarkdownPreview(previewTexts.get(preview.id), {
           suppressLeadingH1Matching: preview.title,
         }),
       })),
@@ -823,7 +842,7 @@ export function createNotesRouter({
       appName: pageAppName, book, contents, bookContents: contents, chapters, pages, canChangeOrder, notice, pageDeletionNotice, pageDeletionRecovery,
       bookOrderDialogOpen, bookOrderNotice, bookHierarchy,
       noteCreateDialogOpen,
-      noteCreateForm: noteCreateForm ?? buildNoteCreateForm(book, null, contents),
+      noteCreateForm: noteCreateForm ?? await buildNoteCreateForm(book, null, contents),
       chapterCreateDialogOpen,
       bookDetailSidebarNavigationMode: bookNavigation,
       bookDefaults: buildPageDefaultsDialogModel({
@@ -861,23 +880,23 @@ export function createNotesRouter({
     chapterOrderDialogOpen = false, chapterOrderNotice = null,
     chapterEditDialogOpen = false, chapterEditValues = null, chapterEditErrors = {},
   }) {
-    const chapter = chapterService.getChapter(chapterId);
-    const [book] = withBookPrimaryImageNsfwBlur(
-      await resolveBookPrimaryImageMedia(pagePrimaryImageService.attachPrimaryImages([bookService.getBook(chapter.book_id)]), managedMediaService),
+    const { chapter, book: ofBook } = await chapterService.getChapterWithBook(chapterId);
+    const [book] = await withBookPrimaryImageNsfwBlur(
+      await resolveBookPrimaryImageMedia(await pagePrimaryImageService.attachPrimaryImages([ofBook]), managedMediaService),
       {
-        assetRepository,
-        tagRepository,
+        assetReads,
+        tags,
         filterEnabled: nsfwFilterSettingsService.isEnabled(),
       },
     );
-    const bookContents = bookService.listBookContents(book.id);
-    const notes = noteService.listNotesForChapter(chapterId);
+    const bookContents = await bookService.listBookContents(book.id);
+    const notes = await noteService.listNotesForChapter(chapterId);
     res.status(status).render('notes/chapters/detail.njk', {
       appName, book, bookContents, navCurrentChapterId: chapter.id, chapter, notes, notice, pageDeletionNotice, pageDeletionRecovery, chapterOrderDialogOpen, chapterOrderNotice,
       noteCreateDialogOpen,
       noteCreateForm: noteCreateForm
         ? { ...noteCreateForm, book }
-        : buildNoteCreateForm(book, chapter, bookContents),
+        : await buildNoteCreateForm(book, chapter, bookContents),
       chapterEditDialogOpen,
       chapterEditForm: buildChapterFormModel({
         appName, book, chapter,
@@ -890,7 +909,7 @@ export function createNotesRouter({
   }
 
   // GET /notes — ordered Books landing
-  router.get('/', async (req, res, next) => {
+  router.get('/', asyncRoute(async (req, res, next) => {
     try {
       await renderBooksIndex(res, {
         appName,
@@ -901,7 +920,9 @@ export function createNotesRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
+
+  const deliverNatively = (delivered, request) => catalogueChanges.create(delivered, request);
 
   // Keyed coverless Book creation (notes.book.create, fixed scope `books`;
   // the shelf New Book dialog and the standalone New Book form, through the
@@ -924,13 +945,14 @@ export function createNotesRouter({
     if (!creationOperationOrchestrator) {
       return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native });
     }
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator: creationOperationOrchestrator,
       req,
       res,
       operationType: BOOK_CREATE_OPERATION,
       scope: BOOK_CREATE_SCOPE,
       input: separateCreationTransport(req.body || {}),
+      deliverNatively,
       native,
       presentation: keyedBookCreationPresentation,
       afterDelivery: (disposition) => {
@@ -938,13 +960,11 @@ export function createNotesRouter({
         if (disposition.result?.state !== 'available') return;
         bookService.recordBookCreatedActivity(disposition.result.result);
       },
-      // Not reached: the adapter requires a key, so an unkeyed request is 428.
-      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native }),
     });
   }
 
   // Book routes are registered before the legacy dynamic /:id Note routes.
-  router.get('/books/new', async (_req, res, next) => {
+  router.get('/books/new', asyncRoute(async (_req, res, next) => {
     try {
       await renderBooksIndex(res, {
         appName, bookService, bookPrimaryImageService, bookCreateDialogOpen: true,
@@ -952,9 +972,9 @@ export function createNotesRouter({
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
-  router.post('/books', withBookUploadLifetime(async (req, res, next) => {
+  router.post('/books', withBookUploadLifetime(asyncRoute(async (req, res, next) => {
     const body = req.body || {};
 
     try {
@@ -964,7 +984,7 @@ export function createNotesRouter({
       // below: the cover upload writes managed image files the creation
       // transaction cannot hold, so it is not a durable creation yet. Every
       // keyed request (valid or not) and every coverless one is delivered.
-      if (!cover || extractCreationTicket(req).present) return deliverBookCreation(req, res, { cover });
+      if (!cover || extractCreationTicket(req).present) return await deliverBookCreation(req, res, { cover });
       const book = await createBookWithUploadedCover(req, res, { bookService, managedImageService }, cover.bytes);
       if (!book) return;
       if (isEnhancedBookCreateRequest(req)) {
@@ -1017,10 +1037,10 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  }));
+  })));
 
   // This literal route must precede POST /books/:bookId.
-  router.post('/books/export', async (req, res, next) => {
+  router.post('/books/export', asyncRoute(async (req, res, next) => {
     let exported;
     try {
       const bookIds = parseExportBookIds(req.body?.bookIds);
@@ -1043,10 +1063,10 @@ export function createNotesRouter({
       }
       return next(error);
     }
-  });
+  }));
 
   // Literal transfer routes must precede POST /books/:bookId.
-  router.post('/books/import', withBookUploadLifetime(async (req, res, next) => {
+  router.post('/books/import', withBookUploadLifetime(asyncRoute(async (req, res, next) => {
     const archiveBytes = res.locals.bookImportArchiveBytes;
     delete res.locals.bookImportArchiveBytes;
     res.set('Cache-Control', 'no-store');
@@ -1085,16 +1105,15 @@ export function createNotesRouter({
       }
       return next(error);
     }
-  }));
+  })));
 
-  router.post('/books/reorder', async (req, res, next) => {
+  router.post('/books/reorder', asyncRoute(async (req, res, next) => {
     const wantsJson = req.accepts(['html', 'json']) === 'json';
-    const currentOrder = () => bookService.listBooks().map((book) => book.id);
+    const currentOrder = async () => (await bookService.listBooks()).map((book) => book.id);
+    let orderedIds;
     try {
-      const orderedIds = parseOrderedBookIds(req.body?.orderedBookIds);
-      bookService.reorderBooks(orderedIds);
-      if (wantsJson) return res.json({ status: 'success', orderedBookIds: currentOrder() });
-      return res.redirect('/notes?notice=book_reordered');
+      orderedIds = parseOrderedBookIds(req.body?.orderedBookIds);
+      await bookService.reorderBooks(orderedIds);
     } catch (err) {
       if (err instanceof BookValidationError) {
         if (wantsJson) {
@@ -1102,7 +1121,7 @@ export function createNotesRouter({
             status: 'error',
             code: 'BOOK_REORDER_INVALID',
             message: resolveNotice('book_reorder_invalid').text,
-            orderedBookIds: currentOrder(),
+            orderedBookIds: await currentOrder(),
           });
         }
         try {
@@ -1120,29 +1139,35 @@ export function createNotesRouter({
           return next(renderError);
         }
       }
+      // Only an order Core did not write may be told as no change.
+      const unknown = err instanceof CatalogueChangeError && err.disposition === 'uncertain';
       if (wantsJson) {
+        const orderedBookIds = await currentOrder().catch(() => null);
         return res.status(500).json({
           status: 'error',
           code: 'BOOK_REORDER_FAILED',
-          message: resolveNotice('book_reorder_failed').text,
-          orderedBookIds: currentOrder(),
+          message: unknown ? err.message : resolveNotice('book_reorder_failed').text,
+          ...(orderedBookIds ? { orderedBookIds } : {}),
         });
       }
-      return res.redirect('/notes?notice=book_reorder_failed');
+      return unknown ? next(err) : res.redirect('/notes?notice=book_reorder_failed');
     }
-  });
+    // What was written is the order of every Book.
+    if (wantsJson) return res.json({ status: 'success', orderedBookIds: orderedIds });
+    return res.redirect('/notes?notice=book_reordered');
+  }));
 
   // This literal route must precede the dynamic /books/:bookId routes.
-  router.get('/books/order', async (_req, res, next) => {
+  router.get('/books/order', asyncRoute(async (_req, res, next) => {
     try {
       await renderBooksIndex(res, { appName, bookService, bookPrimaryImageService, booksOrderDialogOpen: true });
       return;
     } catch (err) {
       return next(err);
     }
-  });
+  }));
 
-  router.get('/books/:bookId/edit', async (req, res, next) => {
+  router.get('/books/:bookId/edit', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.bookId);
     if (id === null) return next(createNotFound());
 
@@ -1157,36 +1182,40 @@ export function createNotesRouter({
       if (err instanceof BookNotEmptyError) return next(err);
       return next(err);
     }
-  });
+  }));
 
-  router.post('/books/:bookId/defaults', (req, res, next) => {
+  router.post('/books/:bookId/defaults', asyncRoute(async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
     const bookDefaultsAutosave = req.get('X-CreatorCrate-Enhancement') === 'book-defaults-autosave';
 
     try {
-      bookService.getBook(bookId);
-      handlePageDefaultsPost(req, res, next, {
-        db,
+      await bookService.getBook(bookId);
+      await handlePageDefaultsPost(req, res, next, {
         pageDefaultsService: getPageDefaultsService(req),
         page: 'bookDetail',
         successMessage: NOTICES.book_detail_defaults_saved.text,
         saveErrorMessage: 'Book defaults could not be saved. No changes were made.',
-        validateSubmission: ({ rawBody, submittedValues }) => {
-          const book = bookService.getBook(bookId);
-          const candidates = flattenBookPagePreviewOptions(book, bookService.listBookContents(bookId));
+        validateSubmission: async ({ rawBody, submittedValues }) => {
+          const { book, contents } = await bookService.getBookContents(bookId);
+          const candidates = flattenBookPagePreviewOptions(book, contents);
           const previewSettings = validateBookPagePreviewSubmission(rawBody, candidates);
           submittedValues.previewMode = rawBody.previewMode;
           submittedValues.randomPageCount = rawBody.randomPageCount;
           submittedValues.selectedPageIds = rawBookPagePreviewValues(rawBody).selectedPageIds;
           return previewSettings;
         },
-        saveValidatedValues: ({ validatedValues, submission }) => {
-          getPageDefaultsService(req).saveDefault('bookDetail', 'navigation', validatedValues.navigation);
-          bookPagePreviewSettingsService.replaceBookPagePreviewSettings(bookId, submission);
-          validatedValues.previewMode = submission.mode;
-          validatedValues.randomPageCount = String(submission.randomCount);
-          validatedValues.selectedPageIds = submission.selectedPageIds.map(String);
+        save: async ({ submittedValues, submission }) => {
+          await bookPagePreviewSettingsService.saveBookDefaults(bookId, {
+            navigation: submittedValues.navigation, previewSettings: submission,
+          });
+          return {
+            values: {
+              previewMode: submission.mode,
+              randomPageCount: String(submission.randomCount),
+              selectedPageIds: submission.selectedPageIds.map(String),
+            },
+          };
         },
         onValidationError: ({ submittedValues, errors }) => {
           const previewValues = rawBookPagePreviewValues(req.body);
@@ -1219,35 +1248,32 @@ export function createNotesRouter({
       if (err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+  }));
 
-  router.post('/books/:bookId', withBookUploadLifetime(async (req, res, next) => {
+  router.post('/books/:bookId', withBookUploadLifetime(asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.bookId);
     if (id === null) return next(createNotFound());
     const body = req.body || {};
     const wantsJson = req.accepts(['html', 'json']) === 'json';
     const bookEditReturnTo = readBookEditReturnLocation(body.returnTo);
-    const currentCover = () => {
-      const source = bookPrimaryImageService.getPrimaryImageSource(id);
-      return { kind: source?.kind || 'none', id: source?.id ?? '' };
+    // Told beside an outcome that stands whether it can be read or not; the
+    // dialog reads the Book again anyway.
+    const currentCover = async () => {
+      try {
+        const source = await bookPrimaryImageService.getPrimaryImageSource(id);
+        return { currentCover: { kind: source?.kind || 'none', id: source?.id ?? '' } };
+      } catch {
+        return {};
+      }
     };
 
+    let book;
     try {
       const cover = res.locals.bookCoverUpload;
       delete res.locals.bookCoverUpload;
-      const book = cover
+      book = cover
         ? await updateBookWithUploadedCover(req, res, { bookService, managedImageService }, id, cover.bytes)
-        : bookService.updateBook(id, { title: body.title });
-      if (!book) return;
-      if (wantsJson) {
-        return res.json({
-          status: 'success',
-          book: { id: book.id, title: book.title },
-          currentCover: currentCover(),
-          refreshUrl: `/notes/books/${book.id}`,
-        });
-      }
-      return res.redirect(bookEditReturnTo || `/notes/books/${book.id}`);
+        : await bookService.updateBook(id, { title: body.title });
     } catch (err) {
       if (err instanceof ManagedImageError && err.code === 'INVALID_IMAGE'
         && req.accepts(['html', 'json']) === 'html') {
@@ -1268,7 +1294,7 @@ export function createNotesRouter({
       }
       if (err instanceof BookPrimaryImageError) {
         return res.status(err.status).json({
-          status: 'error', code: err.code, message: err.message, currentCover: currentCover(),
+          status: 'error', code: err.code, message: err.message, ...await currentCover(),
         });
       }
       if (err instanceof BookNotFoundError) return next(createNotFound());
@@ -1280,7 +1306,7 @@ export function createNotesRouter({
             message: err.message,
             errors: err.errors || { general: err.message },
             values: { title: body.title ?? '' },
-            currentCover: currentCover(),
+            ...await currentCover(),
           });
         }
         try {
@@ -1297,27 +1323,31 @@ export function createNotesRouter({
           return next(lookupError);
         }
       }
+      if (wantsJson && err instanceof CatalogueChangeError) {
+        return sendChapterFailure(req, res, 'book.update_failed', 'Book could not be saved.', err, 'BOOK_OPERATION_FAILED');
+      }
       return next(err);
     }
-  }));
+    if (!book) return;
+    if (wantsJson) {
+      return res.json({
+        status: 'success',
+        book: { id: book.id, title: book.title },
+        ...await currentCover(),
+        refreshUrl: `/notes/books/${book.id}`,
+      });
+    }
+    return res.redirect(bookEditReturnTo || `/notes/books/${book.id}`);
+  })));
 
-  router.post('/books/:bookId/delete', (req, res, next) => {
+  router.post('/books/:bookId/delete', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.bookId);
     if (id === null) return next(createNotFound());
     const wantsJson = req.accepts(['html', 'json']) === 'json';
 
+    let book;
     try {
-      const book = bookService.getBook(id);
-      bookService.deleteBook(id);
-      if (wantsJson) {
-        return res.json({
-          status: 'success',
-          message: `Book “${book.title}” deleted.`,
-          book: { id: book.id, title: book.title },
-          redirectUrl: '/notes',
-        });
-      }
-      return res.redirect('/notes');
+      book = await bookService.deleteBook(id);
     } catch (err) {
       if (wantsJson) {
         if (err instanceof BookNotFoundError) {
@@ -1325,9 +1355,7 @@ export function createNotesRouter({
             status: 'error', code: 'BOOK_NOT_FOUND', message: 'This Book is no longer available.',
           });
         }
-        // The service checks for Chapters; the database refuses a Book that still
-        // holds Pages directly.
-        if (err instanceof BookNotEmptyError || String(err?.code).startsWith('SQLITE_CONSTRAINT')) {
+        if (err instanceof BookNotEmptyError) {
           return res.status(409).json({
             status: 'error', code: 'BOOK_NOT_EMPTY', message: 'This Book still contains Chapters or Pages, so it was not deleted. Delete them first.',
           });
@@ -1337,7 +1365,16 @@ export function createNotesRouter({
       if (err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+    if (wantsJson) {
+      return res.json({
+        status: 'success',
+        message: `Book “${book.title}” deleted.`,
+        book: { id: book.id, title: book.title },
+        redirectUrl: '/notes',
+      });
+    }
+    return res.redirect('/notes');
+  }));
 
   // Keyed Chapter creation (Book Detail's New Chapter dialog and the
   // standalone New Chapter form, through the shared controller). The activity is recorded after
@@ -1348,13 +1385,14 @@ export function createNotesRouter({
     if (!creationOperationOrchestrator) {
       return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native });
     }
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator: creationOperationOrchestrator,
       req,
       res,
       operationType: CHAPTER_CREATE_OPERATION,
       scope: chapterCreationScope(bookId),
       input: separateCreationTransport(req.body || {}),
+      deliverNatively,
       native,
       presentation: keyedChapterCreationPresentation,
       afterDelivery: (disposition) => {
@@ -1362,12 +1400,10 @@ export function createNotesRouter({
         if (disposition.result?.state !== 'available') return;
         chapterService.recordChapterCreatedActivity(disposition.result.result);
       },
-      // Not reached: this path runs only for a request that carries a key.
-      legacy: () => sendCreationDisposition(req, res, { disposition: 'key-required' }, { native }),
     });
   }
 
-  router.get('/books/:bookId/chapters/new', async (req, res, next) => {
+  router.get('/books/:bookId/chapters/new', asyncRoute(async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
 
@@ -1379,27 +1415,26 @@ export function createNotesRouter({
       if (err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+  }));
 
   // notes.chapter.create (scope `book:<id>`) requires a creation key: an
   // unkeyed request is answered 428 CREATION_KEY_REQUIRED before any domain
   // work. The parent Book is checked inside the creation transaction, so its
   // removal is a definitive refusal.
-  router.post('/books/:bookId/chapters', (req, res, next) => {
+  router.post('/books/:bookId/chapters', asyncRoute(async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
     const wantsJson = req.accepts(['html', 'json']) === 'json';
     return deliverChapterCreation(req, res, { bookId, wantsJson });
-  });
+  }));
 
-  router.post('/books/:bookId/chapters/reorder', async (req, res, next) => {
+  router.post('/books/:bookId/chapters/reorder', asyncRoute(async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
 
     try {
       const orderedIds = parseOrderedChapterIds(req.body?.orderedChapterIds);
-      chapterService.reorderChapters(bookId, orderedIds);
-      return res.redirect(`/notes/books/${bookId}`);
+      await chapterService.reorderChapters(bookId, orderedIds);
     } catch (err) {
       if (err instanceof BookNotFoundError) return next(createNotFound());
       if (err instanceof ChapterValidationError) {
@@ -1422,16 +1457,16 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    return res.redirect(`/notes/books/${bookId}`);
+  }));
 
-  router.post('/books/:bookId/contents/reorder', async (req, res, next) => {
+  router.post('/books/:bookId/contents/reorder', asyncRoute(async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
 
     try {
       const orderedItems = parseOrderedBookItems(req.body?.orderedItems);
-      bookService.reorderBookContents(bookId, orderedItems);
-      return res.redirect(`/notes/books/${bookId}`);
+      await bookService.reorderBookContents(bookId, orderedItems);
     } catch (err) {
       if (err instanceof BookNotFoundError) return next(createNotFound());
       if (err instanceof BookValidationError) {
@@ -1454,25 +1489,19 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    return res.redirect(`/notes/books/${bookId}`);
+  }));
 
-  router.post('/books/:bookId/hierarchy/reorder', async (req, res, next) => {
+  router.post('/books/:bookId/hierarchy/reorder', asyncRoute(async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
     const wantsJson = req.accepts(['html', 'json']) === 'json';
 
     let submission = null;
+    let outcome;
     try {
       submission = parseBookHierarchyPayload(req.body?.hierarchy);
-      const outcome = noteService.reorderBookHierarchy(bookId, submission);
-      if (wantsJson) {
-        return res.json({
-          status: 'success',
-          hierarchy: outcome.hierarchy,
-          refreshUrl: `/notes/books/${bookId}`,
-        });
-      }
-      return res.redirect(`/notes/books/${bookId}`);
+      outcome = await noteService.reorderBookHierarchy(bookId, submission);
     } catch (err) {
       if (err instanceof BookNotFoundError) return next(createNotFound());
       if (err instanceof BookHierarchyValidationError) {
@@ -1484,7 +1513,7 @@ export function createNotesRouter({
               status: 'error',
               code: stale ? 'HIERARCHY_STALE' : 'HIERARCHY_INVALID',
               message: notice.text,
-              hierarchy: noteService.getBookHierarchy(bookId),
+              hierarchy: await noteService.getBookHierarchy(bookId),
               refreshUrl: `/notes/books/${bookId}`,
             });
           } catch (readError) {
@@ -1511,10 +1540,18 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    if (wantsJson) {
+      return res.json({
+        status: 'success',
+        hierarchy: outcome.hierarchy,
+        refreshUrl: `/notes/books/${bookId}`,
+      });
+    }
+    return res.redirect(`/notes/books/${bookId}`);
+  }));
 
   // GET /notes/books/:bookId/order — Book detail with mixed content ordering dialog
-  router.get('/books/:bookId/order', async (req, res, next) => {
+  router.get('/books/:bookId/order', asyncRoute(async (req, res, next) => {
     const bookId = parseId(req.params.bookId);
     if (bookId === null) return next(createNotFound());
 
@@ -1527,14 +1564,14 @@ export function createNotesRouter({
       if (err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+  }));
 
-  router.get('/books/:bookId', async (req, res, next) => {
+  router.get('/books/:bookId', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.bookId);
     if (id === null) return next(createNotFound());
 
     try {
-      const pageDeletionRecovery = resolvePageDeletionRecovery(req, res, { bookId: id, chapterId: null });
+      const pageDeletionRecovery = await resolvePageDeletionRecovery(req, res, { bookId: id, chapterId: null });
       await renderBookDetail(req, res, {
         appName, bookService, bookPrimaryImageService, chapterService, noteService, bookId: id,
         pageDeletionNotice: resolvePageDeletionNotice(req.query.notice, pageDeletionRecovery),
@@ -1545,14 +1582,14 @@ export function createNotesRouter({
       if (err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+  }));
 
-  router.get('/chapters/:chapterId', async (req, res, next) => {
+  router.get('/chapters/:chapterId', asyncRoute(async (req, res, next) => {
     const chapterId = parseId(req.params.chapterId);
     if (chapterId === null) return next(createNotFound());
 
     try {
-      const pageDeletionRecovery = resolvePageDeletionRecovery(req, res, { chapterId });
+      const pageDeletionRecovery = await resolvePageDeletionRecovery(req, res, { chapterId });
       await renderChapterDetail(res, {
         appName, bookService, bookPrimaryImageService, chapterService, noteService, chapterId,
         pageDeletionNotice: resolvePageDeletionNotice(req.query.notice, pageDeletionRecovery),
@@ -1563,10 +1600,10 @@ export function createNotesRouter({
       if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+  }));
 
   // GET /notes/chapters/:chapterId/notes/order — ordering screen shell
-  router.get('/chapters/:chapterId/notes/order', async (req, res, next) => {
+  router.get('/chapters/:chapterId/notes/order', asyncRoute(async (req, res, next) => {
     const chapterId = parseId(req.params.chapterId);
     if (chapterId === null) return next(createNotFound());
 
@@ -1579,10 +1616,10 @@ export function createNotesRouter({
       if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+  }));
 
   // Keep this literal hierarchy route before the dynamic /:id Note routes.
-  router.post('/chapters/:chapterId/notes/reorder', async (req, res, next) => {
+  router.post('/chapters/:chapterId/notes/reorder', asyncRoute(async (req, res, next) => {
     const chapterId = parseId(req.params.chapterId);
     if (chapterId === null) return next(createNotFound());
     const wantsJson = req.accepts(['html', 'json']) === 'json';
@@ -1590,19 +1627,9 @@ export function createNotesRouter({
     let orderedIds = null;
     try {
       orderedIds = parseOrderedNoteIds(req.body?.orderedNoteIds);
-      const reordered = noteService.reorderNotes(chapterId, orderedIds);
-      if (wantsJson) {
-        const savedIds = reordered.map((note) => note.id);
-        return res.json({
-          status: 'success',
-          message: 'Page order saved.',
-          orderedNoteIds: savedIds,
-          values: { orderedNoteIds: savedIds.join(',') },
-        });
-      }
-      return res.redirect(`/notes/chapters/${chapterId}`);
+      await noteService.reorderNotes(chapterId, orderedIds);
     } catch (err) {
-      if (wantsJson) return sendPageOrderFailure(req, res, noteService, chapterId, orderedIds, err);
+      if (wantsJson) return await sendPageOrderFailure(req, res, noteService, chapterId, orderedIds, err);
       if (err instanceof ChapterNotFoundError) return next(createNotFound());
       if (err instanceof NoteValidationError) {
         try {
@@ -1628,9 +1655,19 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    // What was written is the order of every Page of the Chapter.
+    if (wantsJson) {
+      return res.json({
+        status: 'success',
+        message: 'Page order saved.',
+        orderedNoteIds: orderedIds,
+        values: { orderedNoteIds: orderedIds.join(',') },
+      });
+    }
+    return res.redirect(`/notes/chapters/${chapterId}`);
+  }));
 
-  router.get('/chapters/:chapterId/edit', async (req, res, next) => {
+  router.get('/chapters/:chapterId/edit', asyncRoute(async (req, res, next) => {
     const chapterId = parseId(req.params.chapterId);
     if (chapterId === null) return next(createNotFound());
 
@@ -1643,25 +1680,17 @@ export function createNotesRouter({
       if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+  }));
 
-  router.post('/chapters/:chapterId', async (req, res, next) => {
+  router.post('/chapters/:chapterId', asyncRoute(async (req, res, next) => {
     const chapterId = parseId(req.params.chapterId);
     if (chapterId === null) return next(createNotFound());
     const body = req.body || {};
     const wantsJson = req.accepts(['html', 'json']) === 'json';
 
+    let chapter;
     try {
-      const chapter = chapterService.updateChapter(chapterId, { title: body.title });
-      if (wantsJson) {
-        return res.json({
-          status: 'success',
-          message: `Chapter “${chapter.title}” saved.`,
-          chapter: chapterResponse(chapter),
-          values: { title: chapter.title },
-        });
-      }
-      return res.redirect(`/notes/chapters/${chapter.id}`);
+      chapter = await chapterService.updateChapter(chapterId, { title: body.title });
     } catch (err) {
       if (err instanceof ChapterNotFoundError) {
         if (wantsJson) {
@@ -1691,25 +1720,25 @@ export function createNotesRouter({
       if (wantsJson) return sendChapterFailure(req, res, 'chapter.update_failed', 'Chapter could not be saved.', err);
       return next(err);
     }
-  });
+    if (wantsJson) {
+      return res.json({
+        status: 'success',
+        message: `Chapter “${chapter.title}” saved.`,
+        chapter: chapterResponse(chapter),
+        values: { title: chapter.title },
+      });
+    }
+    return res.redirect(`/notes/chapters/${chapter.id}`);
+  }));
 
-  router.post('/chapters/:chapterId/delete', (req, res, next) => {
+  router.post('/chapters/:chapterId/delete', asyncRoute(async (req, res, next) => {
     const chapterId = parseId(req.params.chapterId);
     if (chapterId === null) return next(createNotFound());
     const wantsJson = req.accepts(['html', 'json']) === 'json';
 
+    let chapter;
     try {
-      const chapter = chapterService.getChapter(chapterId);
-      chapterService.deleteChapter(chapterId);
-      if (wantsJson) {
-        return res.json({
-          status: 'success',
-          message: `Chapter “${chapter.title}” deleted.`,
-          chapter: { id: chapter.id, title: chapter.title, bookId: chapter.book_id },
-          redirectUrl: `/notes/books/${chapter.book_id}`,
-        });
-      }
-      return res.redirect(`/notes/books/${chapter.book_id}`);
+      chapter = await chapterService.deleteChapter(chapterId);
     } catch (err) {
       if (wantsJson) {
         if (err instanceof ChapterNotFoundError) {
@@ -1727,16 +1756,25 @@ export function createNotesRouter({
       if (err instanceof ChapterNotFoundError) return next(createNotFound());
       return next(err);
     }
-  });
+    if (wantsJson) {
+      return res.json({
+        status: 'success',
+        message: `Chapter “${chapter.title}” deleted.`,
+        chapter: { id: chapter.id, title: chapter.title, bookId: chapter.book_id },
+        redirectUrl: `/notes/books/${chapter.book_id}`,
+      });
+    }
+    return res.redirect(`/notes/books/${chapter.book_id}`);
+  }));
 
   // GET /notes/asset-picker/projects — bounded project search for the future
   // browser picker. Keep this before /:id so asset-picker is never a note ID.
-  router.get('/asset-picker/projects', (req, res, next) => {
+  router.get('/asset-picker/projects', asyncRoute(async (req, res, next) => {
     try {
       const query = parseRequiredPickerQuery(req.query.q);
       const limit = parsePickerLimit(req.query.limit, { defaultValue: 20, max: 20 });
       const cursor = parsePickerCursor(req.query.cursor);
-      const result = projectRepository.searchAssetPickerProjects({ query, limit, cursor });
+      const result = await assetPicker.projects({ query, limit, cursor });
       return res.json({
         items: result.rows.map(toPickerProject),
         nextCursor: result.nextCursor,
@@ -1744,23 +1782,24 @@ export function createNotesRouter({
     } catch (err) {
       return handlePickerError(err, res, next);
     }
-  });
+  }));
 
   // GET /notes/asset-picker/assets — bounded project-scoped asset search.
-  router.get('/asset-picker/assets', (req, res, next) => {
+  router.get('/asset-picker/assets', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseCanonicalPositiveInteger(req.query.projectId, 'projectId');
       const query = parseOptionalPickerQuery(req.query.q);
       const limit = parsePickerLimit(req.query.limit, { defaultValue: 25, max: 25 });
       const cursor = parsePickerCursor(req.query.cursor);
-      const project = projectService.findById(projectId);
+      const project = await projectService.find(projectId);
       if (!project) {
         return res.status(404).json({ status: 'error', message: 'Project not found.' });
       }
 
-      const result = assetRepository.searchAssetsForPicker({ projectId, query, limit, cursor });
-      const thumbnails = buildNoteAssetThumbnails(result.rows.map(asset => asset.id), {
-        assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
+      const result = await assetPicker.assets({ projectId, query, limit, cursor });
+      const ids = result.rows.map(asset => asset.id);
+      const thumbnails = await buildNoteAssetThumbnails(ids, await assetReads.named(ids), {
+        tags, nsfwFilterSettingsService, projectImageSettingsService,
       });
       return res.json({
         project: toPickerProject(project),
@@ -1772,7 +1811,7 @@ export function createNotesRouter({
     } catch (err) {
       return handlePickerError(err, res, next);
     }
-  });
+  }));
 
   // ─── Page deletion recovery ──────────────────────────────────────────────
   // Registered before the dynamic Note routes. JSON only, and never cached: the
@@ -1780,7 +1819,7 @@ export function createNotesRouter({
 
   // GET /notes/page-deletions?chapterId=:id or ?bookId=:id — this owner's active
   // deletions directly inside one parent, newest first, without tokens.
-  router.get('/page-deletions', preventPageDeletionCaching, (req, res) => {
+  router.get('/page-deletions', preventPageDeletionCaching, asyncRoute(async (req, res) => {
     const query = req.query || {};
     const hasChapterId = Object.hasOwn(query, 'chapterId');
     const hasBookId = Object.hasOwn(query, 'bookId');
@@ -1795,9 +1834,9 @@ export function createNotesRouter({
       : { kind: 'book', id: parentId, url: `/notes/books/${parentId}` };
 
     try {
-      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
+      const ownerKey = resolvePageDeletionOwnerKey(res);
       const { deletions, hasMore } = ownerKey
-        ? noteService.listNoteDeletionUndos({
+        ? await noteService.listNoteDeletionUndos({
           ownerKey, ...(hasChapterId ? { chapterId: parentId } : { bookId: parentId }),
         })
         : { deletions: [], hasMore: false };
@@ -1818,19 +1857,19 @@ export function createNotesRouter({
     } catch (err) {
       return sendPageDeletionFailure(req, res, err);
     }
-  });
+  }));
 
   // GET /notes/page-deletions/:deletionId — one owned deletion, with an action
   // token only while it can still be undone. An owned record of any state also
   // proves that its Delete committed, which settles a lost Delete response.
-  router.get('/page-deletions/:deletionId', preventPageDeletionCaching, async (req, res) => {
+  router.get('/page-deletions/:deletionId', preventPageDeletionCaching, asyncRoute(async (req, res) => {
     try {
-      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
+      const ownerKey = resolvePageDeletionOwnerKey(res);
       if (!ownerKey) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
-      const receipt = noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
+      const receipt = await noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
       if (receipt.status === 'restored') return res.json(pageDeletionResponse(receipt));
       if (receipt.status === 'available') {
-        const action = noteService.issueNoteDeletionUndoAction(req.params.deletionId, { ownerKey });
+        const action = await noteService.issueNoteDeletionUndoAction(req.params.deletionId, { ownerKey });
         const undoToken = await nativePageUndo.token(req, {
           deletionId: action.deletionId, ownerKey, noteId: action.noteId, expiresAt: action.expiresAt,
         });
@@ -1843,30 +1882,23 @@ export function createNotesRouter({
     } catch (err) {
       return sendPageDeletionFailure(req, res, err);
     }
-  });
+  }));
 
   // POST /notes/page-deletions/:deletionId/restore — one attempt per request. The
   // token is read from the CSRF-protected body only.
-  router.post('/page-deletions/:deletionId/restore', preventPageDeletionCaching, async (req, res) => {
+  router.post('/page-deletions/:deletionId/restore', preventPageDeletionCaching, asyncRoute(async (req, res) => {
     let ownerKey = null;
+    let restored;
     try {
-      ownerKey = resolvePageDeletionOwnerKey(res, noteService);
+      ownerKey = resolvePageDeletionOwnerKey(res);
       if (!ownerKey) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
       // The native owner verifies the token against the receipt's immutable
       // identity first; the restore then requires that same receipt.
-      const receipt = noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
+      const receipt = await noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey });
       const identity = { deletionId: receipt.deletionId, ownerKey, noteId: receipt.noteId, expiresAt: receipt.expiresAt };
       if (!await nativePageUndo.verify(req, identity, req.body?.undoToken)) throw new NoteDeletionUndoError('UNDO_UNAVAILABLE');
-      const restored = noteService.restoreDeletedNote(req.params.deletionId, {
+      restored = await noteService.restoreDeletedNote(req.params.deletionId, {
         ownerKey, verifiedReceipt: { noteId: receipt.noteId, expiresAt: receipt.expiresAt },
-      });
-      return res.json({
-        status: 'restored',
-        message: 'Page restored.',
-        deletionId: restored.deletionId,
-        page: { id: restored.noteId, url: `/notes/${restored.noteId}` },
-        parent: pageDeletionParent(restored),
-        restoredAt: restored.restoredAt,
       });
     } catch (err) {
       // Reached only with a valid token: the service checks it first. The receipt
@@ -1876,7 +1908,7 @@ export function createNotesRouter({
         let details = {};
         try {
           const { page, parent, restoredAt } = pageDeletionResponse(
-            noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey }),
+            await noteService.getNoteDeletionUndo(req.params.deletionId, { ownerKey }),
           );
           details = { page, parent, restoredAt };
         } catch { /* The refusal stands without its details. */ }
@@ -1884,27 +1916,33 @@ export function createNotesRouter({
       }
       return sendPageDeletionFailure(req, res, err);
     }
-  });
+    return res.json({
+      status: 'restored',
+      message: 'Page restored.',
+      deletionId: restored.deletionId,
+      page: { id: restored.noteId, url: `/notes/${restored.noteId}` },
+      parent: pageDeletionParent(restored),
+      restoredAt: restored.restoredAt,
+    });
+  }));
 
-  // ─── Keyed creation (ID-04) ──────────────────────────────────────────────
+  // ─── Keyed creation ──────────────────────────────────────────────────────
   // Keyed delivery shared by both Page creation route families, whose types
   // require a key: an unkeyed request is answered 428 before any domain work.
-  // A keyed one goes through the shared orchestration and receipt contract,
-  // with the existing created-Page JSON fields added to the shared body. Only
-  // a router built without an orchestrator (a test seam) still runs
-  // `legacy()` for an unkeyed request. The created Page's activity is
-  // recorded here, after the first confirmed commit only.
+  // A keyed one goes through the shared receipt contract, with the existing
+  // created-Page JSON fields added to the shared body. The created Page's
+  // activity is recorded here, after the first confirmed commit only.
   function deliverPageCreation(req, res, {
-    operationType, scope, wantsJson, fallbackLocation, presentPage, legacy, nativeRender = null,
+    operationType, scope, wantsJson, fallbackLocation, presentPage, nativeRender = null,
   }) {
     if (!creationOperationOrchestrator) {
-      if (!extractCreationTicket(req).present) return legacy();
       return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native: wantsJson ? null : {} });
     }
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator: creationOperationOrchestrator,
       req, res, operationType, scope,
       input: separateCreationTransport(req.body || {}),
+      deliverNatively,
       native: wantsJson ? null : { fallbackLocation, ...(nativeRender ? { render: nativeRender } : {}) },
       presentation: (disposition) => keyedPageCreationPresentation(disposition, presentPage),
       afterDelivery: (disposition) => {
@@ -1912,7 +1950,6 @@ export function createNotesRouter({
         if (disposition.result?.state !== 'available') return;
         noteService.recordNoteCreatedActivity(disposition.result.result);
       },
-      legacy,
     });
   }
 
@@ -1929,20 +1966,16 @@ export function createNotesRouter({
   // The route's Project is authoritative: it is always the Page's one direct
   // Project connection, a submitted project value may only repeat it, and every
   // selected Asset must belong to it. The location is the Move Page-style
-  // `targetContainer` (`book:<id>` | `chapter:<id>`). ID-04: the host checks
-  // and the Page graph share one transaction inside the Notes service
-  // (noteService.createProjectNote), so a refusal at any point leaves no Page
-  // and no connection behind; the keyed path runs the same service method
-  // inside the creation operation's completion transaction.
+  // `targetContainer` (`book:<id>` | `chapter:<id>`). Core checks the host and
+  // writes the Page with everything of it in the creation operation's one
+  // completion transaction, so a refusal at any point leaves no Page and no
+  // connection behind.
   //
   // POST /notes/projects/:projectId — Create a Page connected to this Project.
-  // Registered before the dynamic Note routes. WP04A-3: the operation type
-  // requires a creation key (note-creation-operations.js), so with the
-  // orchestrator present an unkeyed request is answered 428 and `legacy` runs
-  // only for a route whose Project id cannot be parsed (404, nothing created)
-  // or a router built without an orchestrator.
-  router.post('/projects/:projectId', (req, res, next) => {
-    const body = req.body || {};
+  // Registered before the dynamic Note routes. The operation type requires a
+  // creation key (note-creation-operations.js): an unkeyed request is
+  // answered 428, or 404 where the Project id cannot be parsed.
+  router.post('/projects/:projectId', asyncRoute(async (req, res, next) => {
     const wantsJson = req.accepts(['html', 'json']) === 'json';
     const projectId = parseId(req.params.projectId);
     const sendProjectNotFound = () => (wantsJson
@@ -1951,63 +1984,18 @@ export function createNotesRouter({
       })
       : next(createNotFound()));
 
-    const legacy = () => {
-      try {
-        const project = projectId === null ? null : projectService.findById(projectId);
-        if (!project) return sendProjectNotFound();
-
-        const location = parseProjectPageLocation(body);
-        const input = parseNoteInput(body);
-        input.projectIds = resolveHostProjectIds(project.id, body);
-        const note = noteService.createProjectNote(project.id, { ...location, ...input });
-        if (wantsJson) {
-          return res.status(201).json({
-            status: 'success',
-            message: `Note “${note.title}” created.`,
-            page: {
-              id: note.id,
-              title: note.title,
-              bookId: note.book_id,
-              chapterId: note.chapter_id,
-              url: `/notes/${note.id}`,
-              projectIds: note.projectIds,
-              assetIds: note.assetIds,
-            },
-            project: { id: project.id, url: `/projects/${project.id}` },
-            values: { title: '', content: '' },
-          });
-        }
-        return res.redirect(`/notes/${note.id}`);
-      } catch (err) {
-        // The Project was removed between the lookup and the write.
-        if (err instanceof ProjectNotFoundError) return sendProjectNotFound();
-        if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
-          return wantsJson ? sendPageUnavailable(res, err) : next(createNotFound());
-        }
-        if (err instanceof NoteValidationError) {
-          if (wantsJson) return sendChapterValidation(res, err);
-          err.status = 422;
-          return next(err);
-        }
-        if (wantsJson) {
-          return sendChapterFailure(req, res, 'note.create_failed', 'The Note could not be created.', err, 'PAGE_OPERATION_FAILED');
-        }
-        return next(err);
-      }
-    };
-
     try {
       if (projectId === null) {
         if (extractCreationTicket(req).present) {
           return refuseKeyedTarget(req, res, wantsJson, { projectId: 'This project is not available.' });
         }
-        return legacy();
+        return sendProjectNotFound();
       }
       // A keyed delivery is decided by its receipt, not by the Project's
       // current state: a committed Note replays even after its Project was
       // archived or deleted, and an unexecuted one is refused (or created) by
-      // the Notes service inside the completion transaction.
-      return deliverPageCreation(req, res, {
+      // Core inside the completion transaction.
+      return await deliverPageCreation(req, res, {
         operationType: PROJECT_NOTE_CREATE_OPERATION,
         scope: projectNoteCreationScope(projectId),
         wantsJson,
@@ -2021,12 +2009,11 @@ export function createNotesRouter({
           project: { id: projectId, url: `/projects/${projectId}` },
           values: { title: '', content: '' },
         }),
-        legacy,
       });
     } catch (err) {
       return next(err);
     }
-  });
+  }));
 
   // GET /notes/projects/:projectId/new — The closed Create Note dialog alone,
   // which Project Detail mounts on demand (WP6.4). It is the shared Notes form
@@ -2035,26 +2022,25 @@ export function createNotesRouter({
   // contents, and the route's Project is the one fixed, locked connection, so
   // only that Project's Assets are offered. Its submit target is the WP6.2
   // POST above, which enforces the same Project on the server.
-  router.get('/projects/:projectId/new', (req, res, next) => {
+  router.get('/projects/:projectId/new', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
-      const project = projectId === null ? null : projectService.findById(projectId);
+      const project = projectId === null ? null : await projectService.find(projectId);
       if (!project) return next(createNotFound());
 
       const fixedProject = toProjectOption(project);
       const values = { ...emptyFormValues(), projectIds: [project.id], targetContainer: '' };
       const noteCreateForm = {
-        ...buildNoteFormModel({
-          assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
+        ...await buildNoteFormModel({
+          assetReads, assetPicker, tags, nsfwFilterSettingsService, projectImageSettingsService,
           appName,
           note: null,
           values,
           projects: [fixedProject],
-          selectedAssets: [],
           errors: {},
           action: 'Create',
           submitUrl: `/notes/projects/${project.id}`,
-          moveTargets: listChapterOptions(bookService, chapterService),
+          moveTargets: await bookService.listBooksWithChapters(),
         }),
         location: true,
         lockedProject: fixedProject,
@@ -2063,7 +2049,7 @@ export function createNotesRouter({
     } catch (err) {
       return next(err);
     }
-  });
+  }));
 
   // ─── Project-specific Related Notes order (WP7.2) ────────────────────────
   // Both routes read the one authoritative Related Notes read model, so the
@@ -2077,46 +2063,40 @@ export function createNotesRouter({
 
   // GET /notes/projects/:projectId/order — the current effective order, as the
   // snapshot a reorder submits back as `expectedNoteIds`. Never writes.
-  router.get('/projects/:projectId/order', (req, res, next) => {
+  router.get('/projects/:projectId/order', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
-      const project = projectId === null ? null : projectService.findById(projectId);
+      const project = projectId === null ? null : await projectService.find(projectId);
       if (!project) return sendProjectUnavailable(res);
-      const { notes } = noteService.listRelatedNotesForProject(project.id);
+      const { notes } = await noteService.listRelatedNotesForProject(project.id, { texts: false });
       return res.json({ status: 'success', ...relatedOrderResponse(project, notes) });
     } catch (err) {
       if (err instanceof ProjectNotFoundError) return sendProjectUnavailable(res);
       return next(err);
     }
-  });
+  }));
 
   // POST /notes/projects/:projectId/order — save a complete order. Body:
   // `{ expectedNoteIds, orderedNoteIds }` (JSON arrays of Note IDs; canonical
   // digit strings are accepted for form posts). 422 for malformed input or a
   // non-permutation, 409 with the current order for a stale snapshot.
-  router.post('/projects/:projectId/order', (req, res, next) => {
+  router.post('/projects/:projectId/order', asyncRoute(async (req, res) => {
     const projectId = parseId(req.params.projectId);
     if (projectId === null) return sendProjectUnavailable(res);
 
+    let project;
+    let outcome;
     try {
       const submission = parseRelatedOrderSubmission(req.body);
-      const outcome = noteService.reorderRelatedNotesForProject(projectId, submission);
-      const project = projectService.findById(projectId);
+      project = await projectService.find(projectId);
       if (!project) return sendProjectUnavailable(res);
-      return res.json({
-        status: 'success',
-        message: 'Note order saved.',
-        changed: outcome.changed,
-        ...relatedOrderResponse(project, outcome.notes),
-      });
+      outcome = await noteService.reorderRelatedNotesForProject(projectId, submission);
     } catch (err) {
       if (err instanceof ProjectNotFoundError) return sendProjectUnavailable(res);
       if (err instanceof NoteValidationError) return sendChapterValidation(res, err);
       if (err instanceof NoteRelatedOrderStaleError) {
         try {
-          const project = projectService.findById(projectId);
-          if (!project) return sendProjectUnavailable(res);
-          const { notes } = noteService.listRelatedNotesForProject(projectId);
+          const { notes } = await noteService.listRelatedNotesForProject(projectId, { texts: false });
           return res.status(409).json({
             status: 'error',
             code: err.code,
@@ -2132,10 +2112,16 @@ export function createNotesRouter({
       return sendChapterFailure(req, res, 'note.related_order_failed',
         'The note order could not be saved.', err, 'RELATED_NOTES_ORDER_FAILED');
     }
-  });
+    return res.json({
+      status: 'success',
+      message: 'Note order saved.',
+      changed: outcome.changed,
+      ...relatedOrderResponse(project, outcome.notes),
+    });
+  }));
 
   // GET /notes/new?chapterId=:chapterId or ?bookId=:bookId — Create form
-  router.get('/new', async (req, res, next) => {
+  router.get('/new', asyncRoute(async (req, res, next) => {
     const query = req.query || {};
     const hasChapterId = Object.hasOwn(query, 'chapterId');
     const hasBookId = Object.hasOwn(query, 'bookId');
@@ -2153,15 +2139,14 @@ export function createNotesRouter({
     if (Object.hasOwn(query, 'resumeOperation') && resumeOperationId === null) return next(createNotFound());
 
     try {
-      const chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
-      const book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
-      const bookContents = bookService.listBookContents(book.id);
+      const { chapter, book } = await pageParent({ chapterId, bookId });
+      const bookContents = await bookService.listBookContents(book.id);
       const nativeCreation = await prepareStandalonePageCreation(req, res, {
         scope: notePageCreationScope(hasChapterId ? { chapterId } : { bookId }),
         resumeOperationId,
       });
-      return await renderNoteCreate(req, res, withNativeCreation(nativeCreation, buildNoteFormModel({
-        assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
+      return await renderNoteCreate(req, res, withNativeCreation(nativeCreation, await buildNoteFormModel({
+        assetReads, assetPicker, tags, nsfwFilterSettingsService, projectImageSettingsService,
         appName,
         book,
         chapter,
@@ -2170,8 +2155,7 @@ export function createNotesRouter({
           chapterId: hasChapterId ? chapterId : undefined,
           bookId: hasBookId ? bookId : undefined,
         }),
-        projects: listProjectOptions(projectService),
-        selectedAssets: [],
+        projects: await listProjectOptions(projectService),
         errors: {},
         action: 'Create',
         submitUrl: '/notes',
@@ -2184,7 +2168,7 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+  }));
 
   // ─── Standalone New Page creation identity (WP04A-4, WP04A-F1) ───────────
   // The standalone New Page (/notes/new, the Book or Chapter Detail page with
@@ -2342,8 +2326,7 @@ export function createNotesRouter({
       let chapter;
       let book;
       try {
-        chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
-        book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
+        ({ chapter, book } = await pageParent({ chapterId, bookId }));
       } catch (err) {
         if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) return false;
         throw err;
@@ -2374,16 +2357,16 @@ export function createNotesRouter({
 
   // The standalone New Page shown again with a submitted draft (a native
   // outcome, or a native preparation): the values exactly as received.
-  function renderStandaloneDraft(req, res, {
+  async function renderStandaloneDraft(req, res, {
     body, hasChapterId, chapterId, bookId, book, chapter, nativeCreation, errors, status = 200,
   }) {
-    const bookContents = bookService.listBookContents(book.id);
+    const bookContents = await bookService.listBookContents(book.id);
     const values = buildFormValues(body, {
       chapterId: hasChapterId ? chapterId : undefined,
       bookId: hasChapterId ? undefined : bookId,
     });
-    return renderNoteCreate(req, res, withNativeCreation(nativeCreation, buildNoteFormModel({
-      assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
+    return renderNoteCreate(req, res, withNativeCreation(nativeCreation, await buildNoteFormModel({
+      assetReads, assetPicker, tags, nsfwFilterSettingsService, projectImageSettingsService,
       appName,
       book,
       chapter,
@@ -2393,8 +2376,7 @@ export function createNotesRouter({
         chapterId: hasChapterId ? chapterId : undefined,
         bookId: hasChapterId ? undefined : bookId,
       }),
-      projects: listProjectOptions(projectService),
-      selectedAssets: listSelectedAssetOptions(assetRepository, values.assetIds),
+      projects: await listProjectOptions(projectService),
       errors,
       action: 'Create',
       submitUrl: '/notes',
@@ -2409,7 +2391,7 @@ export function createNotesRouter({
   // the submitted draft again with either the form's own fresh ticket
   // (exclusive check-and-issue) or, while an earlier submission for this
   // parent could still create, the Submissions page and no ticket.
-  router.post('/new/prepare', async (req, res, next) => {
+  router.post('/new/prepare', asyncRoute(async (req, res, next) => {
     const body = req.body || {};
     const hasChapterId = Object.hasOwn(body, 'chapterId');
     const hasBookId = Object.hasOwn(body, 'bookId');
@@ -2419,8 +2401,7 @@ export function createNotesRouter({
       return next(createNotFound());
     }
     try {
-      const chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
-      const book = bookService.getBook(hasChapterId ? chapter.book_id : bookId);
+      const { chapter, book } = await pageParent({ chapterId, bookId });
       const nativeCreation = await prepareStandalonePageCreation(req, res, {
         scope: notePageCreationScope(hasChapterId ? { chapterId } : { bookId }),
         prepare: true,
@@ -2436,17 +2417,14 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+  }));
 
   // POST /notes — Create a note with independent project and asset associations.
-  // ID-04: a creation key makes this delivery idempotent (operation
-  // `notes.page.create`, scope = the submitted Book or Chapter). WP04A-4: the
-  // key is required (note-creation-operations.js); with the orchestrator
-  // present an unkeyed request is answered 428 and creates nothing, and the
-  // unkeyed behavior below runs only for a router built without one. A native
-  // (non-JSON) outcome other than a confirmed creation renders the standalone
-  // form again (nativePageCreationRender).
-  router.post('/', async (req, res, next) => {
+  // The creation key (operation `notes.page.create`, scope = the submitted
+  // Book or Chapter) is required: an unkeyed request is answered 428 and
+  // creates nothing. A native (non-JSON) outcome other than a confirmed
+  // creation renders the standalone form again (nativePageCreationRender).
+  router.post('/', asyncRoute(async (req, res, next) => {
     const body = req.body || {};
     const hasChapterId = Object.hasOwn(body, 'chapterId');
     const hasBookId = Object.hasOwn(body, 'bookId');
@@ -2487,135 +2465,34 @@ export function createNotesRouter({
           },
           values: { title: '', content: '' },
         }),
-        legacy: () => createPageUnkeyed(req, res, next, {
-          body, hasChapterId, hasBookId, wantsJson, chapterId, bookId,
-        }),
       });
     } catch (err) {
       return next(err);
     }
-  });
-
-  // The existing (unkeyed) POST /notes behavior, unchanged.
-  async function createPageUnkeyed(req, res, next, {
-    body, hasChapterId, hasBookId, wantsJson, chapterId, bookId,
-  }) {
-    try {
-      const note = noteService.createNote({
-        ...(hasChapterId ? { chapterId } : { bookId }),
-        ...parseNoteInput(body),
-      });
-      if (wantsJson) {
-        // The New Page dialog stays on its host; the next open starts blank.
-        return res.status(201).json({
-          status: 'success',
-          message: `Page “${note.title}” created.`,
-          page: {
-            id: note.id,
-            title: note.title,
-            bookId: note.book_id,
-            chapterId: note.chapter_id,
-            url: `/notes/${note.id}`,
-          },
-          values: { title: '', content: '' },
-        });
-      }
-      return res.redirect(`/notes/${note.id}`);
-    } catch (err) {
-      if (err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
-        if (wantsJson) {
-          const isChapter = err instanceof ChapterNotFoundError;
-          return res.status(404).json({
-            status: 'error',
-            code: isChapter ? 'CHAPTER_NOT_FOUND' : 'BOOK_NOT_FOUND',
-            message: `This ${isChapter ? 'Chapter' : 'Book'} is no longer available.`,
-          });
-        }
-        return next(createNotFound());
-      }
-      if (err instanceof NoteValidationError) {
-        if (wantsJson) return sendChapterValidation(res, err);
-        try {
-          const chapter = hasChapterId ? chapterService.getChapter(chapterId) : null;
-          const book = hasChapterId
-            ? bookService.getBook(chapter.book_id)
-            : bookService.getBook(bookId);
-          const bookContents = bookService.listBookContents(book.id);
-          const values = buildFormValues(body, {
-            chapterId: hasChapterId ? chapterId : undefined,
-            bookId: hasBookId ? bookId : undefined,
-          });
-          return await renderNoteCreate(req, res, buildNoteFormModel({
-            assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
-            appName,
-            book,
-            chapter,
-            note: null,
-            values,
-            baselineValues: emptyFormValues({
-              chapterId: hasChapterId ? chapterId : undefined,
-              bookId: hasBookId ? bookId : undefined,
-            }),
-            projects: listProjectOptions(projectService),
-            selectedAssets: listSelectedAssetOptions(assetRepository, values.assetIds),
-            errors: err.errors || { general: err.message },
-            action: 'Create',
-            submitUrl: '/notes',
-            bookContents,
-            navCurrentChapterId: chapter ? chapter.id : null,
-          }), 422);
-        } catch (lookupError) {
-          if (lookupError instanceof ChapterNotFoundError || lookupError instanceof BookNotFoundError) {
-            return next(createNotFound());
-          }
-          return next(lookupError);
-        }
-      }
-      if (wantsJson) {
-        return sendChapterFailure(req, res, 'note.create_failed', 'The Page could not be created.', err, 'PAGE_OPERATION_FAILED');
-      }
-      return next(err);
-    }
-  }
+  }));
 
   // POST /notes/:id/move - move a Page to another Book or Chapter.
   // Registered before the dynamic Note routes.
-  router.post('/:id/move', (req, res, next) => {
+  router.post('/:id/move', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     const wantsJson = req.accepts(['html', 'json']) === 'json';
     if (id === null) {
       return wantsJson ? sendPageUnavailable(res) : next(createNotFound());
     }
 
+    let source;
+    let label;
+    let moved;
     try {
       const target = parseMoveTarget(req.body || {});
       // Read before the write, so a failure here can never follow a committed move.
-      const source = wantsJson ? noteService.getNote(id) : null;
-      const label = wantsJson ? moveDestinationLabel(target, { bookService, chapterService }) : null;
-      const moved = target.kind === 'chapter'
-        ? noteService.moveNoteToChapter(id, target.id)
-        : noteService.moveNote(id, { bookId: target.id });
-      const destinationUrl = moved.chapter_id === null
-        ? `/notes/books/${moved.book_id}`
-        : `/notes/chapters/${moved.chapter_id}`;
       if (wantsJson) {
-        // The Edit Page dialog stays on Page Detail and keeps its draft, so this
-        // carries the saved location only, never the Page's fields.
-        const changed = source.book_id !== moved.book_id || source.chapter_id !== moved.chapter_id;
-        return res.json({
-          status: 'success',
-          message: changed ? `Page moved to ${label}.` : `This Page is already in ${label}.`,
-          changed,
-          page: { id: moved.id, bookId: moved.book_id, chapterId: moved.chapter_id, url: `/notes/${moved.id}` },
-          destination: {
-            container: moved.chapter_id === null ? `book:${moved.book_id}` : `chapter:${moved.chapter_id}`,
-            kind: moved.chapter_id === null ? 'book' : 'chapter',
-            label,
-            url: destinationUrl,
-          },
-        });
+        source = await noteService.getNote(id);
+        label = await moveDestinationLabel(target);
       }
-      return res.redirect(destinationUrl);
+      moved = target.kind === 'chapter'
+        ? await noteService.moveNoteToChapter(id, target.id)
+        : await noteService.moveNote(id, { bookId: target.id });
     } catch (err) {
       if (err instanceof NoteValidationError) {
         if (wantsJson) {
@@ -2638,25 +2515,43 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    const destinationUrl = moved.chapter_id === null
+      ? `/notes/books/${moved.book_id}`
+      : `/notes/chapters/${moved.chapter_id}`;
+    if (!wantsJson) return res.redirect(destinationUrl);
+    // The Edit Page dialog stays on Page Detail and keeps its draft, so this
+    // carries the saved location only, never the Page's fields.
+    const changed = source.book_id !== moved.book_id || source.chapter_id !== moved.chapter_id;
+    return res.json({
+      status: 'success',
+      message: changed ? `Page moved to ${label}.` : `This Page is already in ${label}.`,
+      changed,
+      page: { id: moved.id, bookId: moved.book_id, chapterId: moved.chapter_id, url: `/notes/${moved.id}` },
+      destination: {
+        container: moved.chapter_id === null ? `book:${moved.book_id}` : `chapter:${moved.chapter_id}`,
+        kind: moved.chapter_id === null ? 'book' : 'chapter',
+        label,
+        url: destinationUrl,
+      },
+    });
+  }));
 
   async function renderNoteDetail(res, { note, chapter, book }, { values = noteToFormValues(note), errors = {}, open = false, status = 200 } = {}) {
-    const [decoratedBook] = withBookPrimaryImageNsfwBlur(
-      await resolveBookPrimaryImageMedia(bookPrimaryImageService.attachPrimaryImages([book]), managedMediaService),
+    const [decoratedBook] = await withBookPrimaryImageNsfwBlur(
+      await resolveBookPrimaryImageMedia(await bookPrimaryImageService.attachPrimaryImages([book]), managedMediaService),
       {
-        assetRepository,
-        tagRepository,
+        assetReads,
+        tags,
         filterEnabled: nsfwFilterSettingsService.isEnabled(),
       },
     );
-    const bookContents = bookService.listBookContents(book.id);
-    const chapterOptions = listChapterOptions(bookService, chapterService);
-    const noteEditForm = buildNoteFormModel({
-      assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
+    const bookContents = await bookService.listBookContents(book.id);
+    const chapterOptions = await bookService.listBooksWithChapters();
+    const noteEditForm = await buildNoteFormModel({
+      assetReads, assetPicker, tags, nsfwFilterSettingsService, projectImageSettingsService,
       appName, book: decoratedBook, chapter, note, values, errors,
       baselineValues: noteToFormValues(note),
-      projects: listProjectOptions(projectService),
-      selectedAssets: listSelectedAssetOptions(assetRepository, values.assetIds),
+      projects: await listProjectOptions(projectService),
       action: 'Edit', submitUrl: `/notes/${note.id}`,
       moveTargets: chapterOptions, bookContents, navCurrentPageId: note.id,
     });
@@ -2665,9 +2560,9 @@ export function createNotesRouter({
       contentHtml: markdownRenderer.renderMarkdown(note.content, {
         suppressLeadingH1Matching: note.title,
       }),
-      projects: resolveAssociatedProjects(note, projectService),
-      assets: resolveAssociatedAssets(note, assetRepository),
-      revisions: noteService.listNoteRevisions(note.id).map((revision) => ({
+      projects: await resolveAssociatedProjects(note, projectService),
+      assets: await resolveAssociatedAssets(note, assetReads),
+      revisions: (await noteService.listNoteRevisions(note.id)).map((revision) => ({
         id: revision.id,
         createdAt: revision.created_at,
       })),
@@ -2676,11 +2571,11 @@ export function createNotesRouter({
   }
 
   async function renderNoteRevision(res, { note, chapter, book, revision }, { notice = null, status = 200 } = {}) {
-    const [decoratedBook] = withBookPrimaryImageNsfwBlur(
-      await resolveBookPrimaryImageMedia(bookPrimaryImageService.attachPrimaryImages([book]), managedMediaService),
+    const [decoratedBook] = await withBookPrimaryImageNsfwBlur(
+      await resolveBookPrimaryImageMedia(await bookPrimaryImageService.attachPrimaryImages([book]), managedMediaService),
       {
-        assetRepository,
-        tagRepository,
+        assetReads,
+        tags,
         filterEnabled: nsfwFilterSettingsService.isEnabled(),
       },
     );
@@ -2691,25 +2586,25 @@ export function createNotesRouter({
       note,
       revision,
       notice,
-      bookContents: bookService.listBookContents(book.id),
+      bookContents: await bookService.listBookContents(book.id),
       navCurrentPageId: note.id,
       contentHtml: markdownRenderer.renderMarkdown(revision.content, {
         suppressLeadingH1Matching: revision.title,
       }),
-      projects: resolveHistoricalProjects(revision.projectIds, projectService),
-      assets: resolveHistoricalAssets(revision.assetIds, assetRepository),
+      projects: await resolveHistoricalProjects(revision.projectIds, projectService),
+      assets: await resolveHistoricalAssets(revision.assetIds, assetReads),
     });
   }
 
   // Historical Note routes precede the current Note detail route.
-  router.get('/:id/revisions/:revisionId', async (req, res, next) => {
+  router.get('/:id/revisions/:revisionId', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     const revisionId = parseId(req.params.revisionId);
     if (id === null || revisionId === null) return next(createNotFound());
 
     try {
-      const hierarchy = loadNoteHierarchy({ noteService, chapterService, bookService, id });
-      const revision = noteService.getNoteRevision(id, revisionId);
+      const hierarchy = await loadNoteHierarchy(id);
+      const revision = await noteService.getNoteRevision(id, revisionId);
       return await renderNoteRevision(res, { ...hierarchy, revision });
     } catch (err) {
       if (err instanceof NoteNotFoundError
@@ -2720,24 +2615,23 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+  }));
 
-  router.post('/:id/revisions/:revisionId/restore', async (req, res, next) => {
+  router.post('/:id/revisions/:revisionId/restore', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     const revisionId = parseId(req.params.revisionId);
     if (id === null || revisionId === null) return next(createNotFound());
 
     try {
-      noteService.restoreNoteRevision(id, revisionId);
-      return res.redirect(`/notes/${id}`);
+      await noteService.restoreNoteRevision(id, revisionId);
     } catch (err) {
       if (err instanceof NoteNotFoundError || err instanceof NoteRevisionNotFoundError) {
         return next(createNotFound());
       }
       if (err instanceof NoteRevisionAssociationUnavailableError) {
         try {
-          const hierarchy = loadNoteHierarchy({ noteService, chapterService, bookService, id });
-          const revision = noteService.getNoteRevision(id, revisionId);
+          const hierarchy = await loadNoteHierarchy(id);
+          const revision = await noteService.getNoteRevision(id, revisionId);
           return await renderNoteRevision(res, { ...hierarchy, revision }, {
             status: 409,
             notice: {
@@ -2757,19 +2651,18 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    return res.redirect(`/notes/${id}`);
+  }));
 
   // GET /notes/:id — Note detail
-  router.get('/:id', async (req, res, next) => {
+  router.get('/:id', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
     }
 
     try {
-      const { note, chapter, book } = loadNoteHierarchy({
-        noteService, chapterService, bookService, id,
-      });
+      const { note, chapter, book } = await loadNoteHierarchy(id);
       return await renderNoteDetail(res, { note, chapter, book });
     } catch (err) {
       if (err instanceof NoteNotFoundError || err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
@@ -2777,19 +2670,17 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+  }));
 
   // GET /notes/:id/edit — Edit form
-  router.get('/:id/edit', async (req, res, next) => {
+  router.get('/:id/edit', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
     }
 
     try {
-      const { note, chapter, book } = loadNoteHierarchy({
-        noteService, chapterService, bookService, id,
-      });
+      const { note, chapter, book } = await loadNoteHierarchy(id);
       return await renderNoteDetail(res, { note, chapter, book }, { open: true });
     } catch (err) {
       if (err instanceof NoteNotFoundError || err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
@@ -2797,10 +2688,10 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+  }));
 
   // POST /notes/:id — Update note fields and replace independent associations.
-  router.post('/:id', async (req, res, next) => {
+  router.post('/:id', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     const wantsJson = req.accepts(['html', 'json']) === 'json';
     if (id === null) {
@@ -2809,11 +2700,10 @@ export function createNotesRouter({
 
     const body = req.body || {};
     let hierarchy;
+    let note;
 
     try {
-      hierarchy = loadNoteHierarchy({
-        noteService, chapterService, bookService, id,
-      });
+      hierarchy = await loadNoteHierarchy(id);
       const input = parseNoteUpdateInput(body);
       // WP04A-4: a native (non-JSON) submission's body is what the browser's
       // own form encoding made of a textarea: CR LF line endings. (The one
@@ -2828,26 +2718,7 @@ export function createNotesRouter({
         && nativeBodyUnchanged(body.content, hierarchy.note.content)) {
         delete input.content;
       }
-      const note = noteService.updateNote(id, input);
-      if (!note) {
-        return wantsJson ? sendPageUnavailable(res) : next(createNotFound());
-      }
-      if (wantsJson) {
-        // The Edit Page dialog stays on Page Detail; these become its saved baseline.
-        return res.json({
-          status: 'success',
-          message: `Page “${note.title}” saved.`,
-          page: {
-            id: note.id,
-            title: note.title,
-            bookId: note.book_id,
-            chapterId: note.chapter_id,
-            url: `/notes/${note.id}`,
-          },
-          values: buildNoteDialogBaseline(noteToFormValues(note), assetRepository),
-        });
-      }
-      return res.redirect(`/notes/${note.id}`);
+      note = await noteService.updateNote(id, input, { current: hierarchy.note });
     } catch (err) {
       if (err instanceof NoteNotFoundError || err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
         return wantsJson ? sendPageUnavailable(res, err) : next(createNotFound());
@@ -2875,12 +2746,26 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    if (!wantsJson) return res.redirect(`/notes/${note.id}`);
+    // The Edit Page dialog stays on Page Detail; these become its saved baseline.
+    return res.json({
+      status: 'success',
+      message: `Page “${note.title}” saved.`,
+      page: {
+        id: note.id,
+        title: note.title,
+        bookId: note.book_id,
+        chapterId: note.chapter_id,
+        url: `/notes/${note.id}`,
+      },
+      values: buildNoteDialogBaseline(noteToFormValues(note), await assetReads.named(note.assetIds || [])),
+    });
+  }));
 
   // POST /notes/:id/delete — Delete a Page with a durable recovery snapshot, or
   // refuse. It never deletes without one. The form supplies the deletionId its
   // page was rendered with, so a lost response can be settled by reading it.
-  router.post('/:id/delete', preventPageDeletionCaching, (req, res, next) => {
+  router.post('/:id/delete', preventPageDeletionCaching, asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) {
       return next(createNotFound());
@@ -2893,34 +2778,21 @@ export function createNotesRouter({
       refusal.status = status;
       return next(refusal);
     };
+    const refuseOwner = () => refuse(
+      403, 'UNDO_OWNER_UNAVAILABLE', 'Your session could not be verified, so the Page was not deleted. Reload the Page and try again.',
+    );
 
+    let note;
+    let chapter;
+    let book;
+    let deleted;
     try {
-      const { note, chapter, book } = loadNoteHierarchy({
-        noteService, chapterService, bookService, id,
-      });
-      const ownerKey = resolvePageDeletionOwnerKey(res, noteService);
+      ({ note, chapter, book } = await loadNoteHierarchy(id));
+      const ownerKey = resolvePageDeletionOwnerKey(res);
       if (!ownerKey) {
-        return refuse(403, 'UNDO_OWNER_UNAVAILABLE', 'Your session could not be verified, so the Page was not deleted. Reload the Page and try again.');
+        return refuseOwner();
       }
-      const deleted = noteService.deleteNoteWithUndo(id, { deletionId: req.body?.deletionId, ownerKey });
-      const parentUrl = chapter ? `/notes/chapters/${chapter.id}` : `/notes/books/${book.id}`;
-      const redirectUrl = `${parentUrl}?notice=page_deleted&undo=${deleted.deletionId}`;
-      if (wantsJson) {
-        return res.json({
-          status: 'success',
-          message: `Page “${note.title}” deleted.`,
-          page: { id: note.id, title: note.title },
-          redirectUrl,
-          recovery: {
-            available: true,
-            deletionId: deleted.deletionId,
-            createdAt: deleted.createdAt,
-            expiresAt: deleted.expiresAt,
-            statusUrl: pageDeletionStatusUrl(deleted.deletionId),
-          },
-        });
-      }
-      return res.redirect(redirectUrl);
+      deleted = await noteService.deleteNoteWithUndo(id, { deletionId: req.body?.deletionId, ownerKey });
     } catch (err) {
       if (err instanceof NoteNotFoundError || err instanceof ChapterNotFoundError || err instanceof BookNotFoundError) {
         if (wantsJson) {
@@ -2930,9 +2802,9 @@ export function createNotesRouter({
         }
         return next(createNotFound());
       }
-      if (err?.code === 'UNDO_NOT_CONFIGURED') {
-        return refuse(503, err.code, 'Page deletion recovery is not available right now, so the Page was not deleted.');
-      }
+      if (err?.code === 'UNDO_SNAPSHOT_TOO_LARGE') return refuse(422, err.code, PAGE_DELETION_TOO_LARGE);
+      // The owner Core derived for this request is not the one it named.
+      if (err?.code === 'UNDO_UNAVAILABLE') return refuseOwner();
       if (err instanceof NoteValidationError) {
         return refuse(422, 'DELETION_ID_INVALID', PAGE_DELETION_OUT_OF_DATE);
       }
@@ -2944,16 +2816,37 @@ export function createNotesRouter({
       }
       return next(err);
     }
-  });
+    const parentUrl = chapter ? `/notes/chapters/${chapter.id}` : `/notes/books/${book.id}`;
+    const redirectUrl = `${parentUrl}?notice=page_deleted&undo=${deleted.deletionId}`;
+    if (!wantsJson) return res.redirect(redirectUrl);
+    return res.json({
+      status: 'success',
+      message: `Page “${note.title}” deleted.`,
+      page: { id: note.id, title: note.title },
+      redirectUrl,
+      recovery: {
+        available: true,
+        deletionId: deleted.deletionId,
+        createdAt: deleted.createdAt,
+        expiresAt: deleted.expiresAt,
+        statusUrl: pageDeletionStatusUrl(deleted.deletionId),
+      },
+    });
+  }));
 
   return router;
 }
 
-function buildNoteFormModel({
-  assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
-  appName, book = null, chapter = null, note, values, baselineValues = values, projects, selectedAssets, errors, action, submitUrl,
+async function buildNoteFormModel({
+  assetReads, assetPicker, tags, nsfwFilterSettingsService, projectImageSettingsService,
+  appName, book = null, chapter = null, note, values, baselineValues = values, projects, errors, action, submitUrl,
   moveTargets = [], bookContents = [], navCurrentChapterId = null, navCurrentPageId = null,
 }) {
+  const offered = await listContextAssetOptions(assetPicker, projects, values);
+  // Every asset the form names, read once, so that all of it tells the same.
+  const named = await assetReads.named([
+    ...[...offered.values()].map((asset) => asset.id), ...values.assetIds, ...baselineValues.assetIds,
+  ]);
   return {
     appName,
     book,
@@ -2961,17 +2854,15 @@ function buildNoteFormModel({
     note,
     values,
     projects,
-    selectedAssets,
-    connections: buildNoteConnections(assetRepository, projects, values, note, tagRepository,
-      nsfwFilterSettingsService, projectImageSettingsService),
+    selectedAssets: selectedAssetOptions(named, values.assetIds),
+    connections: await buildNoteConnections(offered, named, projects, values, note, {
+      tags, nsfwFilterSettingsService, projectImageSettingsService,
+    }),
     selectedProjectIds: values.projectIds.map(String),
     selectedAssetIds: values.assetIds.map(String),
     // Fresh for each rendered Delete form, before anything is deleted.
     deletionId: note ? createNoteDeletionId() : null,
-    dialogBaselineJson: buildNoteDialogBaselineJson(
-      baselineValues,
-      assetRepository,
-    ),
+    dialogBaselineJson: JSON.stringify(buildNoteDialogBaseline(baselineValues, named)).replace(/</g, '\\u003c'),
     errors,
     action,
     submitUrl,
@@ -2985,13 +2876,12 @@ function buildNoteFormModel({
 /** Presentation-only projection, identical for form options and picker JSON.
  * Keep presenter states: previewable with invalid source metadata has no URL.
  */
-function buildNoteAssetThumbnails(ids, { assetRepository, tagRepository, nsfwFilterSettingsService,
-  projectImageSettingsService }) {
+async function buildNoteAssetThumbnails(ids, named, { tags, nsfwFilterSettingsService, projectImageSettingsService }) {
   const uniqueIds = [...new Set(ids)];
   if (uniqueIds.length === 0) return new Map();
-  const assets = assetRepository.findByIds(uniqueIds);
-  const assetsById = new Map(assets.map(asset => [asset.id, asset]));
-  const nsfwAssetIds = resolveNsfwAssetIds(assets, tagRepository, nsfwFilterSettingsService.isEnabled());
+  const assetsById = new Map(named.map(asset => [asset.id, asset]));
+  const assets = uniqueIds.map(id => assetsById.get(id)).filter(Boolean);
+  const nsfwAssetIds = await resolveNsfwAssetIds(assets, tags, nsfwFilterSettingsService.isEnabled());
   const fingerprint = projectImageSettingsService
     ? (projectImageSettingsService.getPresentationPolicy?.()
       ?? projectImagePresentationPolicy(projectImageSettingsService.getPolicy())) : undefined;
@@ -3010,12 +2900,9 @@ function noteAssetOptionLabel(asset) {
   return `${asset.filename}${asset.relativePath && asset.relativePath !== asset.filename ? ` (${asset.relativePath})` : ''} \u2014 Project: ${asset.projectTitle}${asset.isProjectArchived ? ' (Archived project)' : ''}${!asset.isPresent ? ' (Missing)' : ''}`;
 }
 
-function buildNoteDialogBaselineJson(values, assetRepository) {
-  return JSON.stringify(buildNoteDialogBaseline(values, assetRepository)).replace(/</g, '\\u003c');
-}
-
-function buildNoteDialogBaseline(values, assetRepository) {
-  const assets = listSelectedAssetOptions(assetRepository, values.assetIds);
+/** `named` are assets as `assets.named` of the catalogue tells them, those of `values` among them. */
+function buildNoteDialogBaseline(values, named) {
+  const assets = selectedAssetOptions(named, values.assetIds);
   return {
     title: String(values.title ?? ''),
     content: String(values.content ?? ''),
@@ -3033,28 +2920,28 @@ function buildNoteDialogBaseline(values, assetRepository) {
   };
 }
 
-function buildNoteConnections(assetRepository, projects, values, note, tagRepository,
-  nsfwFilterSettingsService, projectImageSettingsService) {
-  const selected = new Set(values.assetIds.map(String));
-  const persisted = new Set((note?.assetIds || []).map(String));
+// Every asset of the active projects a form is connected to, by id.
+async function listContextAssetOptions(assetPicker, projects, values) {
   const context = new Set(values.projectIds.map(String));
   const assets = new Map();
   for (const project of projects) {
     if (!context.has(String(project.id)) || project.archived) continue;
-    let cursor;
-    do {
-      const result = assetRepository.searchAssetsForPicker({ projectId: project.id, limit: 25, cursor });
-      for (const asset of result.rows) assets.set(String(asset.id), {
+    for (const asset of await assetPicker.everyAsset(project.id)) {
+      assets.set(String(asset.id), {
         ...toAssetOption(asset), projectId: project.id, projectTitle: project.title,
       });
-      cursor = result.nextCursor;
-    } while (cursor);
+    }
   }
-  const retained = listSelectedAssetOptions(assetRepository, values.assetIds)
+  return assets;
+}
+
+async function buildNoteConnections(assets, named, projects, values, note, presentation) {
+  const selected = new Set(values.assetIds.map(String));
+  const persisted = new Set((note?.assetIds || []).map(String));
+  const context = new Set(values.projectIds.map(String));
+  const retained = selectedAssetOptions(named, values.assetIds)
     .filter(asset => !assets.has(String(asset.id)));
-  const thumbnails = buildNoteAssetThumbnails([...assets.values(), ...retained].map(asset => asset.id), {
-    assetRepository, tagRepository, nsfwFilterSettingsService, projectImageSettingsService,
-  });
+  const thumbnails = await buildNoteAssetThumbnails([...assets.values(), ...retained].map(asset => asset.id), named, presentation);
 
   const option = asset => ({
     id: `note-asset-option-${asset.id}`, value: String(asset.id),
@@ -3139,26 +3026,6 @@ function noteToFormValues(note) {
   };
 }
 
-function loadNoteHierarchy({ noteService, chapterService, bookService, id }) {
-  const note = noteService.getNote(id);
-  const chapter = note.chapter_id === null ? null : chapterService.getChapter(note.chapter_id);
-  const book = bookService.getBook(chapter ? chapter.book_id : note.book_id);
-  return { note, chapter, book };
-}
-
-function listChapterOptions(bookService, chapterService) {
-  return bookService.listBooks().map((book) => ({
-    book,
-    chapters: chapterService.listChapters(book.id),
-  }));
-}
-
-function moveDestinationLabel(target, { bookService, chapterService }) {
-  if (target.kind === 'book') return `Book “${bookService.getBook(target.id).title}”`;
-  const chapter = chapterService.getChapter(target.id);
-  return `Chapter “${bookService.getBook(chapter.book_id).title} / ${chapter.title}”`;
-}
-
 // A Related Notes reorder body: `expectedNoteIds` and `orderedNoteIds`, each an
 // array whose items are positive safe-integer numbers or their canonical digit
 // strings. Objects, nested arrays and any other value are refused rather than
@@ -3212,8 +3079,8 @@ function relatedOrderResponse(project, notes) {
   };
 }
 
-function listProjectOptions(projectService) {
-  const { rows } = projectService.list({
+async function listProjectOptions(projectService) {
+  const { rows } = await projectService.list({
     includeArchived: true,
     sortBy: 'title',
     order: 'asc',
@@ -3223,16 +3090,17 @@ function listProjectOptions(projectService) {
   return rows.map(toProjectOption);
 }
 
-function resolveAssociatedProjects(note, projectService) {
-  return (note.projectIds || [])
-    .map((projectId) => projectService.findById(projectId))
+async function resolveAssociatedProjects(note, projectService) {
+  const projectIds = note.projectIds || [];
+  const found = await projectService.named(projectIds);
+  return projectIds
+    .map((projectId) => found.get(projectId))
     .filter(Boolean)
     .map(toProjectOption);
 }
 
-function resolveAssociatedAssets(note, assetRepository) {
-  return assetRepository
-    .findAssetsForNoteAssociation(note.assetIds || [])
+async function resolveAssociatedAssets(note, assetReads) {
+  return (await assetReads.named(note.assetIds || []))
     .map((asset) => ({
       ...toAssetOption(asset),
       projectId: asset.project_id,
@@ -3240,16 +3108,17 @@ function resolveAssociatedAssets(note, assetRepository) {
     }));
 }
 
-function resolveHistoricalProjects(ids, projectService) {
+async function resolveHistoricalProjects(ids, projectService) {
+  const found = await projectService.named(ids || []);
   return (ids || []).map((id) => {
-    const project = projectService.findById(id);
+    const project = found.get(id);
     return project ? { ...toProjectOption(project), available: true } : { id, available: false };
   });
 }
 
-function resolveHistoricalAssets(ids, assetRepository) {
+async function resolveHistoricalAssets(ids, assetReads) {
   const available = new Map(
-    assetRepository.findAssetsForNoteAssociation(ids || []).map((asset) => [asset.id, asset]),
+    (await assetReads.named(ids || [])).map((asset) => [asset.id, asset]),
   );
   return (ids || []).map((id) => {
     const asset = available.get(id);
@@ -3263,10 +3132,10 @@ function resolveHistoricalAssets(ids, assetRepository) {
   });
 }
 
-function listSelectedAssetOptions(assetRepository, ids) {
-  if (!Array.isArray(ids) || ids.length === 0) return [];
-
-  return assetRepository.findAssetsForNoteAssociation(ids).map((asset) => ({
+// Those of `named` that `ids` asks for, in the order they were told.
+function selectedAssetOptions(named, ids) {
+  const asked = new Set(ids);
+  return named.filter((asset) => asked.has(asset.id)).map((asset) => ({
     ...toAssetOption(asset),
     projectId: asset.project_id,
     projectTitle: asset.project_title,

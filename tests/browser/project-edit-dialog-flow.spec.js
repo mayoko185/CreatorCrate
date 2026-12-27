@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // Edit Project saves in place on Project Detail: the document is never
 // navigated or replaced, every open loads the saved project, and the page's
@@ -21,7 +22,7 @@ async function withProjectApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    const tags = Object.fromEntries(['Alpha', 'Beta'].map((name) => [name, app.locals.tagService.createTag({ name })]));
+    const tags = Object.fromEntries(['Alpha', 'Beta'].map((name) => [name, catalogueRecords(db).createTag({ name })]));
     const project = app.locals.projectService.create(
       { title: 'Original Title', notes: 'Original notes', status: 'tbd' },
       { tagIds: [tags.Alpha.id] },
@@ -74,7 +75,7 @@ async function toggleTag(dialog, name) {
 }
 
 const projectRow = (db, id) => db.prepare('SELECT title, notes, status, patreon_url FROM projects WHERE id = ?').get(id);
-const tagNames = (app, id) => app.locals.projectTagService.listProjectTags(id).map((tag) => tag.display_name).sort();
+const tagNames = (db, id) => catalogueRecords(db).listProjectTags(id).map((tag) => tag.display_name).sort();
 
 test('Project Detail edits in place, refreshes its content, and reopens with the saved values', async ({ page }) => {
   const pageErrors = [];
@@ -112,7 +113,7 @@ test('Project Detail edits in place, refreshes its content, and reopens with the
     await expect(dialog).toBeHidden();
     await expect(page.locator('[data-dialog-feedback]')).toHaveText('Project updated.');
     expect(projectRow(db, project.id)).toMatchObject({ title: 'Renamed In Place', notes: 'Saved notes', status: 'planned' });
-    expect(tagNames(app, project.id)).toEqual(['Alpha', 'Beta']);
+    expect(tagNames(db, project.id)).toEqual(['Alpha', 'Beta']);
 
     // The page's project content shows the saved project without a reload.
     const hero = page.locator('[data-project-detail-region="hero"]');
@@ -165,7 +166,7 @@ test('validation keeps the dialog, the draft and tags; Close and Escape keep the
     await expect(dialog.locator('#project-tags-form [data-cc-dropdown-summary-current]')).toHaveText('2 tags selected');
     await expect(page.locator('[data-dialog-feedback]')).toBeHidden();
     expect(projectRow(db, project.id)).toEqual(before);
-    expect(tagNames(app, project.id)).toEqual(['Alpha']);
+    expect(tagNames(db, project.id)).toEqual(['Alpha']);
     expect(posts).toHaveLength(1);
 
     // Close discards the draft and its errors and returns focus.

@@ -31,14 +31,15 @@ export function validateProjectImageSetting(name, value) {
   return Number(value);
 }
 
-export function createProjectImageSettingsService({ appMetaRepository, sourceAnimationService } = {}) {
-  if (!appMetaRepository?.getValue || !appMetaRepository?.setValue) {
-    throw new Error('createProjectImageSettingsService requires an appMetaRepository dependency.');
+/** The image policy in effect, over `settings` (`getValue` by `app_meta` key). */
+export function createProjectImageSettingsService({ settings, sourceAnimationService } = {}) {
+  if (typeof settings?.getValue !== 'function') {
+    throw new Error('createProjectImageSettingsService requires a settings dependency.');
   }
 
   function getSetting(name) {
     const definition = PROJECT_IMAGE_SETTINGS[name];
-    const stored = appMetaRepository.getValue(definition.key);
+    const stored = settings.getValue(definition.key);
     if (stored === undefined) return { value: definition.defaultValue, isDefault: true };
     try {
       return { value: validateProjectImageSetting(name, stored), isDefault: false };
@@ -62,34 +63,8 @@ export function createProjectImageSettingsService({ appMetaRepository, sourceAni
     };
   }
 
-  function validateSubmitted(body) {
-    const values = {};
-    const errors = {};
-    for (const name of Object.keys(PROJECT_IMAGE_SETTINGS)) {
-      const field = PROJECT_IMAGE_FIELDS[name];
-      const submitted = Object.hasOwn(body, field) ? body[field] : getSetting(name).value;
-      try {
-        values[name] = validateProjectImageSetting(name, submitted);
-      } catch (error) {
-        errors[field] = error.message;
-      }
-    }
-    return { values, errors };
-  }
-
-  function saveValidated(values) {
-    let changed = 0;
-    for (const [name, definition] of Object.entries(PROJECT_IMAGE_SETTINGS)) {
-      const value = String(values[name]);
-      const previous = getSetting(name).value;
-      appMetaRepository.setValue(definition.key, value);
-      if (previous !== values[name]) changed += 1;
-    }
-    return changed;
-  }
-
   return {
-    getSetting, getPolicy, validateSubmitted, saveValidated,
+    getSetting, getPolicy,
     getPresentationPolicy: (policy = getPolicy()) => projectImagePresentationPolicy(policy, sourceAnimationService),
   };
 }

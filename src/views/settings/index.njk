@@ -1,5 +1,6 @@
 {% extends "layout.njk" %}
 {% import "partials/page-heading.njk" as pageHeading %}
+{% import "settings/backup-verification.njk" as backupVerification %}
 
 {% set page_title = "Settings" %}
 {% block body_class %}settings-page{% endblock %}
@@ -20,9 +21,18 @@
       <span class="settings-stat-label">Backups retained</span>
       <span class="settings-stat-value">{% if backupsUnavailable %}Unavailable{% else %}{{ backupCount }}{% if retentionCount > 0 %} / {{ retentionCount }}{% endif %}{% endif %}</span>
     </div>
-    <div class="settings-stat{% if backupsUnavailable or invalidBackupCount > 0 %} warn{% endif %}">
-      <span class="settings-stat-label">Backup validation</span>
-      <span class="settings-stat-value">{% if backupsUnavailable %}Unavailable{% elif invalidBackupCount > 0 %}{{ invalidBackupCount }} invalid{% else %}All valid{% endif %}</span>
+    <div class="settings-stat{% if backupsUnavailable or verificationCounts.failed > 0 %} warn{% endif %}">
+      <span class="settings-stat-label">Backup verification</span>
+      {% if backupsUnavailable %}
+        <span class="settings-stat-value">Unavailable</span>
+      {% elif backupCount == 0 %}
+        <span class="settings-stat-value">No backups</span>
+      {% else %}
+        <span class="settings-stat-value">{{ verificationCounts.verified }} of {{ backupCount }} verified</span>
+        {% if verificationCounts.verified < backupCount %}
+          <span class="settings-stat-detail">{{ backupVerification.others(verificationCounts) }}</span>
+        {% endif %}
+      {% endif %}
     </div>
   </div>
 

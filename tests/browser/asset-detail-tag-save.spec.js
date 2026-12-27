@@ -10,6 +10,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 // WP10A1: Edit Asset saves tags in place on the Asset detail page, in real
 // Chromium against the compiled client, real routes and templates. Every POST
@@ -122,15 +123,15 @@ test.beforeAll(async ({ browser }) => {
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
-  // Route-originated replacements only: fixtures call the service directly.
+  // Every replacement a route asked for, and how it ended.
   const assetTagService = app.locals.assetTagService;
   const realReplace = assetTagService.replaceAssetTags;
-  assetTagService.replaceAssetTags = (assetId, tagIds, ...rest) => {
-    if (rest.length === 0) return realReplace(assetId, tagIds);
+  assetTagService.replaceAssetTags = async (request) => {
+    const { assetId, tagIds } = request;
     const call = { assetId, tagIds: [...tagIds], outcome: 'pending' };
     upstream.replaceCalls.push(call);
     try {
-      const result = realReplace(assetId, tagIds, ...rest);
+      const result = await realReplace(request);
       call.outcome = 'committed';
       return result;
     } catch (error) {
@@ -159,7 +160,7 @@ async function createFixture({ tags = ['Alpha', 'Beta', 'Gamma'], video = false 
   fixtureCount += 1;
   const project = app.locals.projectService.create({ title: `Tag Save ${fixtureCount}`, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const directory = path.join(projectsRoot, project.project_dir, 'wip');
@@ -174,8 +175,8 @@ async function createFixture({ tags = ['Alpha', 'Beta', 'Gamma'], video = false 
   const assetId = (filename) => db.prepare('SELECT id FROM assets WHERE project_id = ? AND filename = ?')
     .get(project.id, filename).id;
   const catalog = Object.fromEntries(tags.map((name) => {
-    const existing = app.locals.tagService.listTags().find((tag) => tag.display_name === `${name} ${fixtureCount}`);
-    return [name, (existing || app.locals.tagService.createTag({ name: `${name} ${fixtureCount}` })).id];
+    const existing = catalogueRecords(db).list().find((tag) => tag.display_name === `${name} ${fixtureCount}`);
+    return [name, (existing || catalogueRecords(db).createTag({ name: `${name} ${fixtureCount}` })).id];
   }));
   const subject = assetId(video ? '02-subject.webm' : '02-subject.png');
   return {
@@ -187,8 +188,8 @@ async function createFixture({ tags = ['Alpha', 'Beta', 'Gamma'], video = false 
     savedTagIds: () => db.prepare('SELECT tag_id FROM asset_tags WHERE asset_id = ? ORDER BY tag_id')
       .all(subject).map((row) => row.tag_id),
     assetRow: () => db.prepare('SELECT * FROM assets WHERE id = ?').get(subject),
-    assign: (ids) => app.locals.assetTagService.replaceAssetTags(subject, ids),
-    assignTo: (id, ids) => app.locals.assetTagService.replaceAssetTags(id, ids),
+    assign: (ids) => catalogueRecords(db).replaceAssetTags(subject, ids),
+    assignTo: (id, ids) => catalogueRecords(db).replaceAssetTags(id, ids),
   };
 }
 
@@ -392,7 +393,7 @@ test('D: stale catalog and archived refusals stay local, keep the draft and the 
   await openEditAsset(page);
 
   // The Gamma option was loaded with the page and deleted from the catalog since.
-  app.locals.tagService.deleteTag(fixture.tags.Gamma);
+  catalogueRecords(db).deleteTag(fixture.tags.Gamma);
   await toggleTag(page, fixture.tags.Gamma);
   await expect(tagStatus(page)).toContainText('One or more selected tags no longer exists');
   await expect(tagStatus(page)).toContainText('Your selection was kept.');

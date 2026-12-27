@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
@@ -38,16 +38,17 @@ async function withPage(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { noteService, chapterService, bookService } = app.locals;
-    const book = bookService.createBook({ title: 'Host Book' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'Host Chapter' });
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
+    const book = shelf.createBook({ title: 'Host Book' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'Host Chapter' });
     const insertProject = db.prepare("INSERT INTO projects (title, slug, description, notes, status, project_type) VALUES (?, ?, '', '', 'tbd', 'images')");
     const alpha = insertProject.run('Alpha', 'alpha').lastInsertRowid;
     const beta = insertProject.run('Beta', 'beta').lastInsertRowid;
-    const note = noteService.createNote({
+    const note = noteRecords.createNote({
       chapterId: chapter.id, title: 'Original Title', content: 'Original body', projectIds: [alpha],
     });
-    noteService.createNote({ chapterId: chapter.id, title: 'Sibling Page', content: 'Sibling body' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Sibling Page', content: 'Sibling body' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const hostPath = `/notes/${note.id}`;
 
@@ -71,7 +72,7 @@ async function withPage(page, run) {
     const confirmation = page.locator('#app-confirmation-dialog');
     const trigger = page.locator('.page-heading [data-dialog-open="note-edit-dialog"]');
     await run({
-      app, db, origin, book, chapter, note, alpha, beta, log, dialog, editor, tool, confirmation, trigger, noteService, hostPath,
+      app, db, origin, book, chapter, note, alpha, beta, log, dialog, editor, tool, confirmation, trigger, noteRecords, hostPath,
       title: dialog.locator('[name="title"]'),
       save: dialog.getByRole('button', { name: 'Save', exact: true }),
       close: dialog.getByRole('button', { name: 'Close Edit Page' }),
@@ -83,7 +84,7 @@ async function withPage(page, run) {
       projectInput: (id) => dialog.locator(`#note-projects-form input[value="${id}"]`),
       projectSummary: dialog.locator('#note-projects-form summary'),
       markdown: () => dialog.locator('#note-form').evaluate((form) => form.__creatorCrateNotesEditor.getMarkdown()),
-      saved: () => noteService.getNote(note.id),
+      saved: () => noteRecords.getNote(note.id),
       visit: async (pathname = hostPath) => {
         visited = false;
         await page.goto(origin + pathname);
@@ -590,7 +591,7 @@ test('a Page deleted elsewhere is refused with the draft kept', async ({ page })
     await t.visit();
     await t.openDialog();
     await t.title.fill('Too late');
-    t.noteService.deleteNote(t.note.id);
+    t.noteRecords.deleteNote(t.note.id);
     await t.save.click();
     await expect(t.summary).toContainText('This Page is no longer available.');
     await expect(t.title).toHaveValue('Too late');
@@ -634,7 +635,7 @@ test('a failed refresh keeps the confirmation and recovers with reads only', asy
 
 test('a refresh landing over a newer draft leaves it alone and keeps open disclosures', async ({ page }) => {
   await withPage(page, async (t) => {
-    t.noteService.updateNote(t.note.id, { title: 'Original Title', content: 'Has a revision', projectIds: [t.alpha] });
+    t.noteRecords.updateNote(t.note.id, { title: 'Original Title', content: 'Has a revision', projectIds: [t.alpha] });
     await t.visit();
     await page.locator('.notes-revision-history summary').click();
     let release;
@@ -680,7 +681,7 @@ test('a change saved elsewhere reaches a dialog holding no draft, and its Discar
     await expect(page.locator('[data-chapter-refresh-retry]')).toHaveCount(0);
 
     // Another tab saves; the next read of this host is what reveals it.
-    t.noteService.updateNote(t.note.id, { title: 'From elsewhere', content: 'Elsewhere body', projectIds: [] });
+    t.noteRecords.updateNote(t.note.id, { title: 'From elsewhere', content: 'Elsewhere body', projectIds: [] });
     await page.route(`**${t.hostPath}`, (route) => (route.request().method() === 'POST'
       ? route.fulfill({ status: 200, contentType: 'text/html', body: '<html></html>' })
       : route.continue()), { times: 1 });
@@ -705,7 +706,7 @@ test('a change saved elsewhere reaches a dialog holding no draft, and its Discar
 
 test('each Page edits only itself', async ({ page }) => {
   await withPage(page, async (t) => {
-    const sibling = t.noteService.listNotesForChapter(t.chapter.id).find((note) => note.title === 'Sibling Page');
+    const sibling = t.noteRecords.listNotesForChapter(t.chapter.id).find((note) => note.title === 'Sibling Page');
     await t.visit();
     await t.openDialog();
     await t.title.fill('Only this Page');
@@ -722,7 +723,7 @@ test('each Page edits only itself', async ({ page }) => {
     await expect(t.editor).toContainText('Sibling body');
     await expect(t.projectInput(t.alpha)).not.toBeChecked();
     await t.close.click();
-    expect(t.noteService.getNote(sibling.id)).toMatchObject({ title: 'Sibling Page', content: 'Sibling body' });
+    expect(t.noteRecords.getNote(sibling.id)).toMatchObject({ title: 'Sibling Page', content: 'Sibling body' });
     expect(t.saved().title).toBe('Only this Page');
   });
 });

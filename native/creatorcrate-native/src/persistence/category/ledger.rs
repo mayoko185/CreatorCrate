@@ -206,8 +206,16 @@ impl Fingerprint {
         self.digest.capacity()
     }
 
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     /// Whether this is the bound fingerprint, compared in constant time.
-    fn matches(&self, version: Option<i64>, digest: Option<&str>) -> bool {
+    pub fn matches(&self, version: Option<i64>, digest: Option<&str>) -> bool {
         let (Some(version), Some(digest)) = (version, digest) else {
             return false;
         };

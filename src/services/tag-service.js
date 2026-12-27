@@ -1,7 +1,6 @@
-export const TAG_NAME_MAX = 100;
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 
-const DUPLICATE_TAG_NAME_ERROR_CODE = 'SQLITE_CONSTRAINT_UNIQUE';
-const DUPLICATE_TAG_NAME_ERROR_MESSAGE = 'UNIQUE constraint failed: tags.normalized_name';
+export const TAG_NAME_MAX = 100;
 
 export class TagValidationError extends Error {
   constructor(errors) {
@@ -19,63 +18,24 @@ export class TagNotFoundError extends Error {
   }
 }
 
-export function isDuplicateTagNameError(error) {
-  return error?.code === DUPLICATE_TAG_NAME_ERROR_CODE
-    && error?.message === DUPLICATE_TAG_NAME_ERROR_MESSAGE;
-}
-
-function assertPlainObject(value, fieldLabel) {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TagValidationError({ [fieldLabel]: 'Input must be an object.' });
-  }
-}
-
 function assertPositiveIntegerId(value) {
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new TagValidationError({ id: 'id must be a positive integer.' });
   }
 }
 
-function normalizeTagInput(input) {
-  assertPlainObject(input, 'input');
-
-  const name = typeof input.name === 'string' ? input.name.trim() : '';
-  if (name.length === 0) {
-    throw new TagValidationError({ name: 'Tag name is required.' });
-  }
-  if (name.length > TAG_NAME_MAX) {
-    throw new TagValidationError({ name: `Tag name must be ${TAG_NAME_MAX} characters or fewer.` });
-  }
-
-  return {
-    displayName: name,
-    normalizedName: name.toLowerCase(),
-  };
-}
-
-/** The field message of a Tag name already in use (normalized-name uniqueness). */
-export const TAG_NAME_TAKEN_MESSAGE = 'A tag with this name already exists.';
-
-function throwDuplicateTagName() {
-  throw new TagValidationError({ name: TAG_NAME_TAKEN_MESSAGE });
-}
-
 /**
+ * The tag catalogue as the pages use it. Names, their uniqueness and every
+ * change are decided by CreatorCrate Core; this service words its refusals
+ * and records the activity of a confirmed change.
+ *
  * @param {object} deps
- * @param {ReturnType<import('../data/tag-repository.js').createTagRepository>} deps.tagRepository
+ * @param {object} deps.tags - the catalogue's tag reads (src/native/catalogue-client.js)
+ * @param {object} deps.changes - src/native/catalogue-changes.js
  */
-export function createTagService({ tagRepository, applicationLogger = null } = {}) {
-  if (!tagRepository) {
-    throw new Error('createTagService requires a tagRepository dependency.');
-  }
-
-  function requireTag(id) {
-    assertPositiveIntegerId(id);
-    const tag = tagRepository.findById(id);
-    if (!tag) {
-      throw new TagNotFoundError(id);
-    }
-    return tag;
+export function createTagService({ tags, changes, applicationLogger = null } = {}) {
+  if (!tags || !changes) {
+    throw new Error('createTagService requires its tags and changes dependencies.');
   }
 
   function logActivity(event, tagId) {
@@ -92,66 +52,61 @@ export function createTagService({ tagRepository, applicationLogger = null } = {
     }
   }
 
-  function persistTagMutation(operation) {
-    try {
-      return operation();
-    } catch (error) {
-      if (isDuplicateTagNameError(error)) {
-        throwDuplicateTagName();
-      }
-      throw error;
-    }
+  // A refusal in this service's terms.
+  function presented(error, id) {
+    if (!(error instanceof CatalogueChangeRefusal)) return error;
+    if (error.code === 'tag_not_found') return new TagNotFoundError(id);
+    return error.fields ? new TagValidationError(error.fields) : error;
   }
 
   return {
     listTags() {
-      return tagRepository.list();
+      return tags.list();
     },
 
-    getTag(id) {
-      return requireTag(id);
+    async getTag(id) {
+      assertPositiveIntegerId(id);
+      const tag = await tags.find(id);
+      if (!tag) throw new TagNotFoundError(id);
+      return tag;
     },
 
-    createTag(input) {
-      const values = normalizeTagInput(input);
-      const created = persistTagMutation(() => tagRepository.create(values));
-      logActivity('tag.created', created.id);
-      return created;
-    },
-
-    // ID-07.2b: a keyed creation runs createTag over a scoped handle without
-    // a logger; the route records the activity here once, after the delivery
-    // that itself committed (never on a replay).
+    // A keyed creation is delivered by its route, which records the activity
+    // here once, after the delivery that itself committed (never on a replay).
     recordTagCreatedActivity(tag) {
       if (Number.isSafeInteger(tag?.id)) logActivity('tag.created', tag.id);
     },
 
-    renameTag(id, input) {
-      assertPositiveIntegerId(id);
-      const values = normalizeTagInput(input);
-      const current = requireTag(id);
-
-      const updated = persistTagMutation(() => {
-        const stored = tagRepository.update(id, values);
-        if (!stored) {
-          throw new TagNotFoundError(id);
-        }
-        return stored;
-      });
-      if (current.display_name !== values.displayName) {
-        logActivity('tag.renamed', id);
+    /** The tag of that name (any case), created if there is none. */
+    async ensureTag(name) {
+      try {
+        const { tag, created } = await changes.ensureTag(name);
+        if (created) logActivity('tag.created', tag.id);
+        return tag;
+      } catch (error) {
+        throw presented(error);
       }
-      return updated;
     },
 
-    deleteTag(id) {
-      requireTag(id);
-      const deleted = tagRepository.deleteById(id);
-      if (!deleted) {
-        throw new TagNotFoundError(id);
+    async renameTag(id, input) {
+      assertPositiveIntegerId(id);
+      try {
+        const { tag, changed } = await changes.renameTag(id, typeof input?.name === 'string' ? input.name : '');
+        if (changed) logActivity('tag.renamed', id);
+        return tag;
+      } catch (error) {
+        throw presented(error, id);
+      }
+    },
+
+    async deleteTag(id) {
+      assertPositiveIntegerId(id);
+      try {
+        await changes.deleteTag(id);
+      } catch (error) {
+        throw presented(error, id);
       }
       logActivity('tag.deleted', id);
-      return deleted;
     },
   };
 }

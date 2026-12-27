@@ -8,10 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createReleaseSignatureCreationIdentityRecorder,
-  createReleaseSignatureCreationResultReader,
-} from '../src/data/release-signature-creation-identity.js';
 import { RELEASE_SIGNATURES_KEY } from '../src/services/release-signature-settings-service.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
@@ -53,22 +49,16 @@ describe('migration 054 — release signature creation identity', () => {
       .toEqual([MIGRATION, '055_add_settings_creation_operations.sql', '056_add_project_asset_category_creation_operations.sql', '057_add_project_option_creation_operations.sql', '058_add_processing_preset_creation_operations.sql', '059_add_processing_preset_import_batches.sql', '060_add_social_prep_creation_operations.sql']);
   });
 
-  it('constrains and freezes identity rows; the reader trusts only the pairing', () => {
+  it('constrains and freezes identity rows', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
-    const recorder = createReleaseSignatureCreationIdentityRecorder(db);
-    const reader = createReleaseSignatureCreationResultReader(db);
-    const id = recorder.record(SIG_A, OP);
-    expect(Number.isSafeInteger(id) && id > 0).toBe(true);
-    expect(() => recorder.record(SIG_B, OP)).toThrow(/UNIQUE/);
-    expect(() => recorder.record(SIG_A, 'cd'.repeat(16))).toThrow(/UNIQUE/);
-    expect(() => recorder.record('not-a-uuid', 'cd'.repeat(16))).toThrow(/invalid/);
-    expect(() => recorder.record(SIG_B, 'XYZ')).toThrow(/invalid/);
     const insert = db.prepare('INSERT INTO release_signature_creation_operations (signature_id, operation_id) VALUES (?, ?)');
+    const id = insert.run(SIG_A, OP).lastInsertRowid;
+    expect(() => insert.run(SIG_B, OP)).toThrow(/UNIQUE/);
+    expect(() => insert.run(SIG_A, 'cd'.repeat(16))).toThrow(/UNIQUE/);
+    expect(() => insert.run('not-a-uuid', 'cd'.repeat(16))).toThrow(/CHECK/);
+    expect(() => insert.run(SIG_B, 'XYZ')).toThrow(/CHECK/);
     expect(() => insert.run('ABCDEF12-3456-4789-8abc-def012345678', 'cd'.repeat(16))).toThrow(/CHECK/);
     expect(() => insert.run(SIG_B, 'A'.repeat(32))).toThrow(/CHECK/);
     expect(() => db.prepare('UPDATE release_signature_creation_operations SET signature_id = ? WHERE id = ?').run(SIG_B, id)).toThrow(/immutable/);
-    expect(reader.findCreatedSignatureId(id, OP)).toBe(SIG_A);
-    expect(reader.findCreatedSignatureId(id, 'cd'.repeat(16))).toBeUndefined();
-    expect(reader.findCreatedSignatureId(id + 1, OP)).toBeUndefined();
   });
 });

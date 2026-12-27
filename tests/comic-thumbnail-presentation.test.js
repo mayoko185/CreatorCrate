@@ -79,7 +79,7 @@ describe('shared native comic cover presentation', () => {
   });
   it('binds effective policy changes without confusing reader hints with derivative revisions', () => {
     const stored = new Map();
-    const settings = createProjectImageSettingsService({ appMetaRepository: {
+    const settings = createProjectImageSettingsService({ settings: {
       getValue: key => stored.get(key), setValue: (key, value) => stored.set(key, value),
     } });
     const build = () => buildAssetPreviewModel(source(), settings.getPresentationPolicy()).comic;

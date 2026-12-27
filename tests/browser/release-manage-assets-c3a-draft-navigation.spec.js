@@ -8,8 +8,8 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // Package C3a: Release Manage Assets draft membership in real Chromium while
 // the visible page changes. Saved members sit on the first, middle and last
@@ -41,7 +41,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 const pendingGates = [];
 
 test.beforeAll(async () => {
@@ -62,7 +62,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 // A failed assertion must never leave a held GET behind for the next test.
@@ -94,7 +94,7 @@ async function createFixture(title) {
   const projects = app.locals.projectService;
   const categories = app.locals.projectAssetCategoryService;
   const project = projects.create({ title, status: 'tbd' });
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const projectDir = path.join(projectsRoot, project.project_dir);
@@ -111,7 +111,7 @@ async function createFixture(title) {
   app.locals.assetScanner.scanProjectAssets(foreign.id);
 
   const ids = idsOf(project.id);
-  const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: `${title} Release` },
+  const release = releases.create(project.id, { title: `${title} Release` },
     SAVED_NAMES.map((name) => Number(ids[name])));
   for (const [name, role] of SAVED) {
     db.prepare('UPDATE release_assets SET role = ? WHERE release_id = ? AND asset_id = ?')
@@ -119,7 +119,7 @@ async function createFixture(title) {
   }
   db.prepare("UPDATE assets SET is_present = 0, missing_since = '2025-02-01T00:00:00Z' WHERE id = ?")
     .run(Number(ids[MISSING]));
-  const categoryId = String(categories.list(project.id).find((c) => c.directory_slug === 'wip').id);
+  const categoryId = String(categories.listForReorder(project.id).find((c) => c.directory_slug === 'wip').id);
   const fixture = {
     projectId: project.id,
     releaseId: release.id,

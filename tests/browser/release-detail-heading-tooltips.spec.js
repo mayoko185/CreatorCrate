@@ -179,7 +179,7 @@ for (const width of [320, 360]) {
   test(`Asset Viewer at ${width}px keeps its Release tooltip inside the viewport`, async ({ page }) => {
     const project = app.locals.projectService.create({ title: `Asset Viewer ${width}` });
     const categories = app.locals.projectAssetCategoryService;
-    if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+    if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
       categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     }
     const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');

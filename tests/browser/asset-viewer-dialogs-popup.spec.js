@@ -7,8 +7,8 @@ import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 async function openFixture(page, { releaseDropdowns = false, releaseDetails = false, noAssets = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-info-card-browser-'));
@@ -55,19 +55,19 @@ async function openFixture(page, { releaseDropdowns = false, releaseDetails = fa
       }
     }
     app.locals.assetScanner.scanProjectAssets(project.id);
-    const releaseService = createReleaseService({ db });
+    const releases = releaseRecords(db);
     let release = null;
     let emptyRelease = null;
     if (releaseDetails) {
       const [selectedAsset] = app.locals.assetScanner.listProjectAssets(project.id);
-      release = releaseService.createReleaseWithSelectedAssets(
+      release = releases.create(
         project.id,
         { title: 'Selected Assets Browser Release' },
         [selectedAsset.id],
       );
-      emptyRelease = releaseService.createRelease(project.id, { title: 'Empty Browser Release' });
+      emptyRelease = releases.create(project.id, { title: 'Empty Browser Release' });
     } else if (releaseDropdowns) {
-      release = releaseService.createRelease(project.id, { title: 'Dropdown Browser Release' });
+      release = releases.create(project.id, { title: 'Dropdown Browser Release' });
     }
 
     server = app.listen(0, '127.0.0.1');

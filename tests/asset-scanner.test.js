@@ -8,11 +8,11 @@ import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createApplicationLogger } from '../src/services/application-logger.js';
+import { applicationLogsOf, loggerOver } from './helpers/application-logs.js';
 import { createProjectService, ProjectNotFoundError } from '../src/services/project-service.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createAssetScanner } from '../src/services/asset-scanner.js';
 import { createProjectPrimaryImageRepository } from '../src/data/project-primary-image-repository.js';
 import { createProjectPrimaryImageService } from '../src/services/project-primary-image-service.js';
@@ -21,7 +21,7 @@ import {
   PREVIEW_CATEGORY_DISABLED_VALUE,
   PREVIEW_CATEGORY_KEY,
 } from '../src/services/preview-category-settings-service.js';
-import { createWorkflowQueryService } from '../src/services/workflow-query-service.js';
+import { createWorkflowQueryService } from './helpers/workflow-queries.js';
 import { createProjectOperationCoordinator, ProjectOperationError } from '../src/services/project-operation-coordinator.js';
 import { makeSolidAnimatedWebp } from './helpers/animated-webp.js';
 import { makeZip } from './helpers/zip-fixture.js';
@@ -35,6 +35,9 @@ import {
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { categoryDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 
 describe('asset scanner', () => {
   let tmpDir;
@@ -85,8 +88,8 @@ describe('asset scanner', () => {
     return path.resolve(projectsRoot, project.project_dir);
   }
 
-  function getPrimaryImageModel(projectId) {
-    return workflowQueryService.getProjectList({ limit: 25, offset: 0 }).rows
+  async function getPrimaryImageModel(projectId) {
+    return (await workflowQueryService.getProjectList({ limit: 25, offset: 0 })).rows
       .find((row) => row.id === projectId).primaryImage;
   }
 
@@ -102,13 +105,13 @@ describe('asset scanner', () => {
     const appMetaRepository = createAppMetaRepository(db);
     db.prepare('DELETE FROM app_meta WHERE key = ?').run(PREVIEW_CATEGORY_KEY);
     previewCategorySettingsService = createPreviewCategorySettingsService({
-      appMetaRepository,
+      settings: appMetaRepository,
       assetCategoryService,
     });
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     projectOperationCoordinator = createProjectOperationCoordinator();
     primaryImageRepository = createProjectPrimaryImageRepository(db);
@@ -121,12 +124,15 @@ describe('asset scanner', () => {
       projectPrimaryImageRepository: primaryImageRepository,
     });
     primaryImageService = createProjectPrimaryImageService({
+      reads: catalogueReadsOf(db).projects,
+      changes: catalogueChangesOf(db),
       db,
       projectRepository: projectRepo,
       assetRepository: assetScanner.repository,
       projectPrimaryImageRepository: primaryImageRepository,
     });
     workflowQueryService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectPrimaryImageRepository: primaryImageRepository,
     });
@@ -175,7 +181,7 @@ describe('asset scanner', () => {
     fs.writeFileSync(path.join(absPath, 'still.webp'), still);
     fs.writeFileSync(path.join(absPath, 'motion.webp'),
       await makeSolidAnimatedWebp(3, { width: 40, height: 30 }));
-    assetScanner.repository.upsert(project.id, 'still.webp', {
+    createAssetRepository(db).upsert(project.id, 'still.webp', {
       filename: 'still.webp', extension: 'webp', mimeType: 'image/webp',
       sizeBytes: still.length, modifiedAt: fs.statSync(path.join(absPath, 'still.webp')).mtime.toISOString(),
     });
@@ -253,7 +259,7 @@ describe('asset scanner', () => {
     const { project, absPath } = createProjectWithDir('Legacy Video Project');
     const filePath = path.join(absPath, 'clip.webm');
     fs.writeFileSync(filePath, 'webm data');
-    assetScanner.repository.upsert(project.id, 'clip.webm', {
+    createAssetRepository(db).upsert(project.id, 'clip.webm', {
       filename: 'clip.webm', extension: 'webm', mimeType: 'application/octet-stream',
       sizeBytes: fs.statSync(filePath).size, modifiedAt: fs.statSync(filePath).mtime.toISOString(),
     });
@@ -469,7 +475,7 @@ describe('asset scanner', () => {
     fs.writeFileSync(path.join(absPath, 'will-keep.png'), 'to keep');
 
     assetScanner.scanProjectAssets(project.id);
-    expect(assetScanner.repository.countByProjectId(project.id)).toBe(2);
+    expect(assetScanner.repository.findByProjectId(project.id).length).toBe(2);
 
     // Delete one file on disk
     fs.unlinkSync(path.join(absPath, 'will-delete.png'));
@@ -491,7 +497,7 @@ describe('asset scanner', () => {
     fs.writeFileSync(path.join(absPath, 'file2.png'), 'two');
 
     assetScanner.scanProjectAssets(project.id);
-    expect(assetScanner.repository.countByProjectId(project.id)).toBe(2);
+    expect(assetScanner.repository.findByProjectId(project.id).length).toBe(2);
 
     // Remove all files
     fs.unlinkSync(path.join(absPath, 'file1.png'));
@@ -732,7 +738,7 @@ describe('asset scanner', () => {
 
     // First scan — index the files
     assetScanner.scanProjectAssets(project.id);
-    expect(assetScanner.repository.countByProjectId(project.id)).toBe(2);
+    expect(assetScanner.repository.findByProjectId(project.id).length).toBe(2);
 
     // Lock the directory to simulate permission error
     let canChmod = true;
@@ -781,7 +787,7 @@ describe('asset scanner', () => {
 
     // First scan
     assetScanner.scanProjectAssets(project.id);
-    expect(assetScanner.repository.countByProjectId(project.id)).toBe(1);
+    expect(assetScanner.repository.findByProjectId(project.id).length).toBe(1);
 
     // Make the subdirectory unreadable
     let canChmod = true;
@@ -828,7 +834,7 @@ describe('asset scanner', () => {
 
     // First scan
     assetScanner.scanProjectAssets(project.id);
-    const countAfterFirst = assetScanner.repository.countByProjectId(project.id);
+    const countAfterFirst = assetScanner.repository.findByProjectId(project.id).length;
     expect(countAfterFirst).toBe(1);
 
     const originalReaddirSync = fs.readdirSync.bind(fs);
@@ -866,7 +872,7 @@ describe('asset scanner', () => {
     expect(before.is_present).toBe(1);
 
     const previewSlug = 'root-race-preview';
-    assetCategoryService.addDefault({
+    categoryDefaultsOf(db).addDefault({
       displayName: 'Root Race Preview',
       directorySlug: previewSlug,
       enabled: true,
@@ -876,7 +882,7 @@ describe('asset scanner', () => {
         project_id, display_name, directory_slug, display_order, enabled
       ) VALUES (?, ?, ?, 0, 1)
     `).run(project.id, 'Root Race Preview', previewSlug);
-    previewCategorySettingsService.setPreviewCategory(previewSlug);
+    savedSettingsOf(db).setPreviewCategory(previewSlug);
     fs.mkdirSync(path.join(absPath, previewSlug));
     fs.writeFileSync(path.join(absPath, previewSlug, 'candidate.png'), 'preview content');
 
@@ -914,7 +920,7 @@ describe('asset scanner', () => {
 
     const previewSlug = 'recursive-root-race-preview';
     const previewDir = path.join(absPath, previewSlug);
-    assetCategoryService.addDefault({
+    categoryDefaultsOf(db).addDefault({
       displayName: 'Recursive Root Race Preview',
       directorySlug: previewSlug,
       enabled: true,
@@ -924,7 +930,7 @@ describe('asset scanner', () => {
         project_id, display_name, directory_slug, display_order, enabled
       ) VALUES (?, ?, ?, 0, 1)
     `).run(project.id, 'Recursive Root Race Preview', previewSlug);
-    previewCategorySettingsService.setPreviewCategory(previewSlug);
+    savedSettingsOf(db).setPreviewCategory(previewSlug);
     fs.mkdirSync(previewDir);
     fs.writeFileSync(path.join(previewDir, 'candidate.png'), 'preview content');
 
@@ -994,12 +1000,9 @@ describe('asset scanner', () => {
     expect(before.every((a) => a.is_present === 1)).toBe(true);
     const beforeIds = before.map((a) => a.id).sort();
 
-    // Spy on every mutation method exposed by the repository. If walkDirectory
-    // throws, NONE of these may be called.
-    const restoreSpy = vi.spyOn(assetScanner.repository, 'restorePresent');
-    const markMissingSpy = vi.spyOn(assetScanner.repository, 'markMissingByProjectIdAndPathNotIn');
-    const markAllMissingSpy = vi.spyOn(assetScanner.repository, 'markAllMissing');
-    const upsertSpy = vi.spyOn(assetScanner.repository, 'upsert');
+    // The one method a scan changes assets through. If walkDirectory throws,
+    // it may not be called.
+    const reconcileSpy = vi.spyOn(assetScanner.repository, 'reconcileScannedAssets');
 
     // Force a traversal-time failure by making every readdirSync throw EACCES.
     // walkDirectory treats this as "abort reconciliation, do not mutate".
@@ -1011,17 +1014,10 @@ describe('asset scanner', () => {
       expect(() => assetScanner.scanProjectAssets(project.id)).toThrow();
     } finally {
       readdirSpy.mockRestore();
-      restoreSpy.mockRestore();
-      markMissingSpy.mockRestore();
-      markAllMissingSpy.mockRestore();
-      upsertSpy.mockRestore();
     }
 
-    // No mutation methods were invoked.
-    expect(restoreSpy).not.toHaveBeenCalled();
-    expect(markMissingSpy).not.toHaveBeenCalled();
-    expect(markAllMissingSpy).not.toHaveBeenCalled();
-    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(reconcileSpy).not.toHaveBeenCalled();
+    reconcileSpy.mockRestore();
 
     // The asset state must be unchanged: same rows, same is_present, same
     // identity (no new assets, no removed assets).
@@ -1047,22 +1043,11 @@ describe('asset scanner', () => {
     // Remove the entire project directory
     fs.rmSync(absPath, { recursive: true, force: true });
 
-    // Spy on mutation methods to prove they are not invoked.
-    const restoreSpy = vi.spyOn(assetScanner.repository, 'restorePresent');
-    const markMissingSpy = vi.spyOn(assetScanner.repository, 'markMissingByProjectIdAndPathNotIn');
-    const markAllMissingSpy = vi.spyOn(assetScanner.repository, 'markAllMissing');
+    const reconcileSpy = vi.spyOn(assetScanner.repository, 'reconcileScannedAssets');
 
-    try {
-      expect(() => assetScanner.scanProjectAssets(project.id)).toThrow();
-    } finally {
-      restoreSpy.mockRestore();
-      markMissingSpy.mockRestore();
-      markAllMissingSpy.mockRestore();
-    }
-
-    expect(restoreSpy).not.toHaveBeenCalled();
-    expect(markMissingSpy).not.toHaveBeenCalled();
-    expect(markAllMissingSpy).not.toHaveBeenCalled();
+    expect(() => assetScanner.scanProjectAssets(project.id)).toThrow();
+    expect(reconcileSpy).not.toHaveBeenCalled();
+    reconcileSpy.mockRestore();
 
     // Existing asset must remain unchanged.
     const after = assetScanner.repository.findByProjectId(project.id);
@@ -1133,9 +1118,9 @@ describe('asset scanner', () => {
       const { project, absPath } = createProjectWithDir('Comic Categories');
       const category = addComicsCategory(project.id);
       if (!assetCategoryService.listDefaults().some((entry) => entry.directory_slug === 'comics')) {
-        assetCategoryService.addDefault({ displayName: 'Comics', directorySlug: 'comics', enabled: true });
+        categoryDefaultsOf(db).addDefault({ displayName: 'Comics', directorySlug: 'comics', enabled: true });
       }
-      previewCategorySettingsService.setPreviewCategory('comics');
+      savedSettingsOf(db).setPreviewCategory('comics');
       writeProjectFile(absPath, 'comics/root.cbz');
       writeProjectFile(absPath, 'comics/vol-1/issue.cb7');
       writeProjectFile(absPath, 'loose/issue.cbr');
@@ -1172,7 +1157,7 @@ describe('asset scanner', () => {
       const { project, absPath } = createProjectWithDir('Legacy CBR');
       const filePath = writeProjectFile(absPath, 'issue.cbr');
       const stats = fs.statSync(filePath);
-      assetScanner.repository.upsert(project.id, 'issue.cbr', {
+      createAssetRepository(db).upsert(project.id, 'issue.cbr', {
         filename: 'issue.cbr', extension: 'cbr', mimeType: 'application/octet-stream',
         sizeBytes: stats.size, modifiedAt: stats.mtime.toISOString(),
       });
@@ -1423,15 +1408,15 @@ describe('asset scanner', () => {
       expect(newRow.id).not.toBe(original.id);
     });
 
-    it('retains a selected row through missing and same-path restoration while the query model reactivates it', () => {
+    it('retains a selected row through missing and same-path restoration while the query model reactivates it', async () => {
       const { project, absPath } = createProjectWithDir('Primary Restore Lifecycle');
       const assetPath = path.join(absPath, 'cover.png');
       fs.writeFileSync(assetPath, 'content');
       assetScanner.scanProjectAssets(project.id);
       const asset = assetScanner.repository.findByProjectIdAndPath(project.id, 'cover.png');
-      primaryImageService.setPrimaryImage(project.id, asset.id);
+      await primaryImageService.setPrimaryImage(project.id, asset.id);
 
-      expect(getPrimaryImageModel(project.id)).toMatchObject({
+      expect(await getPrimaryImageModel(project.id)).toMatchObject({
         selectedAssetId: asset.id,
         state: 'available',
       });
@@ -1448,7 +1433,7 @@ describe('asset scanner', () => {
         asset_id: asset.id,
         provenance: 'manual',
       });
-      expect(getPrimaryImageModel(project.id)).toEqual({
+      expect(await getPrimaryImageModel(project.id)).toEqual({
         selectedAssetId: asset.id,
         provenance: 'manual',
         state: 'unavailable',
@@ -1466,22 +1451,22 @@ describe('asset scanner', () => {
       const restored = assetScanner.repository.findByProjectIdAndPath(project.id, 'cover.png');
       expect(restored.id).toBe(asset.id);
       expect(restored.is_present).toBe(1);
-      expect(getPrimaryImageModel(project.id)).toMatchObject({
+      expect(await getPrimaryImageModel(project.id)).toMatchObject({
         selectedAssetId: asset.id,
         state: 'available',
       });
-      expect(getPrimaryImageModel(project.id).previewUrl).toContain(
+      expect((await getPrimaryImageModel(project.id)).previewUrl).toContain(
         `/projects/${project.id}/assets/${asset.id}/preview?v=`
       );
     });
 
-    it('keeps an external rename selected on the old unavailable row without transferring primary state', () => {
+    it('keeps an external rename selected on the old unavailable row without transferring primary state', async () => {
       const { project, absPath } = createProjectWithDir('Primary External Move Lifecycle');
       const oldPath = path.join(absPath, 'old-name.png');
       fs.writeFileSync(oldPath, 'content');
       assetScanner.scanProjectAssets(project.id);
       const original = assetScanner.repository.findByProjectIdAndPath(project.id, 'old-name.png');
-      primaryImageService.setPrimaryImage(project.id, original.id);
+      await primaryImageService.setPrimaryImage(project.id, original.id);
 
       fs.renameSync(oldPath, path.join(absPath, 'new-name.png'));
       assetScanner.scanProjectAssets(project.id);
@@ -1496,7 +1481,7 @@ describe('asset scanner', () => {
         asset_id: original.id,
         provenance: 'manual',
       });
-      expect(getPrimaryImageModel(project.id)).toMatchObject({
+      expect(await getPrimaryImageModel(project.id)).toMatchObject({
         selectedAssetId: original.id,
         state: 'unavailable',
         previewUrl: null,
@@ -1523,7 +1508,7 @@ describe('asset scanner', () => {
     function addGlobalDefault(directorySlug) {
       const existing = assetCategoryService.listDefaults()
         .find((category) => category.directory_slug === directorySlug);
-      return existing || assetCategoryService.addDefault({
+      return existing || categoryDefaultsOf(db).addDefault({
         displayName: `Preview ${directorySlug}`,
         directorySlug,
         enabled: true,
@@ -1542,13 +1527,13 @@ describe('asset scanner', () => {
     function configurePreviewCategory(projectId, directorySlug = PREVIEW_SLUG) {
       addGlobalDefault(directorySlug);
       const category = addProjectCategory(projectId, directorySlug);
-      previewCategorySettingsService.setPreviewCategory(directorySlug);
+      savedSettingsOf(db).setPreviewCategory(directorySlug);
       return category;
     }
 
     function setPreviewCategory(directorySlug) {
       addGlobalDefault(directorySlug);
-      previewCategorySettingsService.setPreviewCategory(directorySlug);
+      savedSettingsOf(db).setPreviewCategory(directorySlug);
     }
 
     function writeCategoryAsset(absPath, directorySlug, filename) {
@@ -1560,7 +1545,7 @@ describe('asset scanner', () => {
     it('does not change the primary image when Preview category is Disabled', () => {
       const { project, absPath } = createProjectWithDir('Preview Disabled');
       configurePreviewCategory(project.id);
-      previewCategorySettingsService.setPreviewCategory(PREVIEW_CATEGORY_DISABLED_VALUE);
+      savedSettingsOf(db).setPreviewCategory(PREVIEW_CATEGORY_DISABLED_VALUE);
       writeCategoryAsset(absPath, PREVIEW_SLUG, 'cover.png');
 
       assetScanner.scanProjectAssets(project.id);
@@ -1630,7 +1615,7 @@ describe('asset scanner', () => {
     it('does not treat an absent asset as an automatic candidate', () => {
       const { project, absPath } = createProjectWithDir('Preview Missing Candidate');
       configurePreviewCategory(project.id);
-      previewCategorySettingsService.setPreviewCategory(PREVIEW_CATEGORY_DISABLED_VALUE);
+      savedSettingsOf(db).setPreviewCategory(PREVIEW_CATEGORY_DISABLED_VALUE);
       writeCategoryAsset(absPath, PREVIEW_SLUG, 'missing.png');
       assetScanner.scanProjectAssets(project.id);
       fs.rmSync(path.join(absPath, PREVIEW_SLUG, 'missing.png'));
@@ -1656,7 +1641,7 @@ describe('asset scanner', () => {
       expect(primaryImageRepository.findByProjectId(project.id)).toBeUndefined();
     });
 
-    it('never replaces an existing manual selection', () => {
+    it('never replaces an existing manual selection', async () => {
       const { project, absPath } = createProjectWithDir('Preview Manual Authority');
       configurePreviewCategory(project.id);
       writeCategoryAsset(absPath, PREVIEW_SLUG, 'zulu.png');
@@ -1665,7 +1650,7 @@ describe('asset scanner', () => {
         project.id,
         `${PREVIEW_SLUG}/zulu.png`,
       );
-      primaryImageService.setPrimaryImage(project.id, manualAsset.id);
+      await primaryImageService.setPrimaryImage(project.id, manualAsset.id);
       writeCategoryAsset(absPath, PREVIEW_SLUG, 'alpha.png');
 
       assetScanner.scanProjectAssets(project.id);
@@ -1677,17 +1662,17 @@ describe('asset scanner', () => {
       });
     });
 
-    it('keeps a manual selection when its asset is missing', () => {
+    it('keeps a manual selection when its asset is missing', async () => {
       const { project, absPath } = createProjectWithDir('Preview Missing Manual');
       configurePreviewCategory(project.id);
-      previewCategorySettingsService.setPreviewCategory(PREVIEW_CATEGORY_DISABLED_VALUE);
+      savedSettingsOf(db).setPreviewCategory(PREVIEW_CATEGORY_DISABLED_VALUE);
       writeCategoryAsset(absPath, PREVIEW_SLUG, 'manual.png');
       assetScanner.scanProjectAssets(project.id);
       const manualAsset = assetScanner.repository.findByProjectIdAndPath(
         project.id,
         `${PREVIEW_SLUG}/manual.png`,
       );
-      primaryImageService.setPrimaryImage(project.id, manualAsset.id);
+      await primaryImageService.setPrimaryImage(project.id, manualAsset.id);
       fs.rmSync(path.join(absPath, PREVIEW_SLUG, 'manual.png'));
       writeCategoryAsset(absPath, PREVIEW_SLUG, 'automatic.png');
       setPreviewCategory(PREVIEW_SLUG);
@@ -1957,12 +1942,8 @@ describe('asset scanner', () => {
     });
 
     it('logs one safe aggregate record for a successful manual scan and tolerates logger failure', () => {
-      const applicationLogRepository = createApplicationLogRepository(db);
-      const applicationLogger = createApplicationLogger({
-        repository: applicationLogRepository,
-        console: { error: vi.fn() },
-        now: () => 1,
-      });
+      const applicationLogs = applicationLogsOf(db);
+      const applicationLogger = loggerOver(db, { now: () => 1 });
       const loggedScanner = createAssetScanner(db, projectsRoot, {
         projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
         projectService,
@@ -1981,8 +1962,8 @@ describe('asset scanner', () => {
         removed: 0,
         total: 1,
       });
-      expect(applicationLogRepository.count({ kind: 'activity' })).toBe(1);
-      const [record] = applicationLogRepository.findPage({ kind: 'activity' });
+      expect(applicationLogs.count({ kind: 'activity' })).toBe(1);
+      const [record] = applicationLogs.findPage({ kind: 'activity' });
       expect(record).toMatchObject({
         event: 'project.scan.completed',
         level: 'info',

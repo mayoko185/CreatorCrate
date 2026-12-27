@@ -11,7 +11,7 @@ import { build } from 'vite';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { createAssetRepository } from '../../src/data/asset-repository.js';
-import { createGeneratedArtifactRepository } from '../../src/data/generated-artifact-repository.js';
+import { createGeneratedArtifactRepository } from '../helpers/generated-artifacts.js';
 import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';

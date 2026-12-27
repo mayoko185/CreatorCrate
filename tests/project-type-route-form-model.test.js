@@ -8,6 +8,8 @@ import { buildNewProjectFormModel, createFormValues } from '../src/routes/projec
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf } from './helpers/saved-settings.js';
 
 const BUILT_IN_PROJECT_TYPES = ['images', 'comic', 'animation', 'wallpaper'];
 const BUILT_IN_PROJECT_TYPE_OPTIONS = BUILT_IN_PROJECT_TYPES.map((value) => ({
@@ -18,7 +20,7 @@ const BUILT_IN_PROJECT_TYPE_OPTIONS = BUILT_IN_PROJECT_TYPES.map((value) => ({
 
 function buildFormModel(options = {}) {
   return buildNewProjectFormModel({
-    tagService: { listTags: () => [] },
+    tags: [],
     pageDefaultsService: {
       resolve: () => 'tbd',
       getSavedDefault(_page, option) {
@@ -129,11 +131,11 @@ describe('Project Type route and form models', () => {
   });
 
   it('observes newly added Status and Type options without rebuilding the app', async () => {
-    app.locals.projectOptionCatalogueService.addOption('status', {
+    catalogueRecords(db).addOption('status', {
       name: 'Client Review',
       color: '#123456',
     });
-    app.locals.projectOptionCatalogueService.addOption('projectType', {
+    catalogueRecords(db).addOption('projectType', {
       name: 'Interactive Story',
       color: '#654321',
     });
@@ -144,16 +146,16 @@ describe('Project Type route and form models', () => {
   });
 
   it('uses changed saved Status and Type defaults for the next shared form and omitted create', async () => {
-    const status = app.locals.projectOptionCatalogueService.addOption('status', {
+    const status = catalogueRecords(db).addOption('status', {
       name: 'Client Review',
       color: '#123456',
     });
-    const projectType = app.locals.projectOptionCatalogueService.addOption('projectType', {
+    const projectType = catalogueRecords(db).addOption('projectType', {
       name: 'Interactive Story',
       color: '#654321',
     });
-    app.locals.pageDefaultsService.saveDefault('new_project', 'status', status.value);
-    app.locals.pageDefaultsService.saveDefault('new_project', 'projectType', projectType.value);
+    pageDefaultsOf(db).saveDefault('new_project', 'status', status.value);
+    pageDefaultsOf(db).saveDefault('new_project', 'projectType', projectType.value);
 
     const form = await agent.get('/projects/new').expect(200);
     expect(form.text).toContain(`name="status" type="radio" value="${status.value}" checked`);
@@ -164,8 +166,8 @@ describe('Project Type route and form models', () => {
     expect(db.prepare('SELECT status, project_type FROM projects WHERE id = ?').get(id))
       .toEqual({ status: status.value, project_type: projectType.value });
 
-    app.locals.pageDefaultsService.saveDefault('new_project', 'status', 'ready');
-    app.locals.pageDefaultsService.saveDefault('new_project', 'projectType', 'comic');
+    pageDefaultsOf(db).saveDefault('new_project', 'status', 'ready');
+    pageDefaultsOf(db).saveDefault('new_project', 'projectType', 'comic');
     const changed = await agent.get('/projects').expect(200);
     const dialog = changed.text.match(/<dialog id="project-create-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
     expect(dialog).toContain('name="status" type="radio" value="ready" checked');
@@ -173,18 +175,18 @@ describe('Project Type route and form models', () => {
   });
 
   it('renders persisted labels and catalogue order while preserving values, selection, and archive exclusion', async () => {
-    const status = app.locals.projectOptionCatalogueService.addOption('status', {
+    const status = catalogueRecords(db).addOption('status', {
       name: 'Client QA Label',
       color: '#123456',
     });
-    const projectType = app.locals.projectOptionCatalogueService.addOption('projectType', {
+    const projectType = catalogueRecords(db).addOption('projectType', {
       name: 'Visual Novel Label',
       color: '#654321',
     });
-    app.locals.projectOptionCatalogueService.reorderOptions('status', [
+    catalogueRecords(db).reorderOptions('status', [
       status.value, 'tbd', 'planned', 'in-progress', 'ready', 'completed',
     ]);
-    app.locals.projectOptionCatalogueService.reorderOptions('projectType', [
+    catalogueRecords(db).reorderOptions('projectType', [
       projectType.value, ...BUILT_IN_PROJECT_TYPES,
     ]);
 

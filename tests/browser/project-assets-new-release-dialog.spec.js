@@ -7,6 +7,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords, signatureRecords } from '../helpers/release-records.js';
 
 // New Release from selected assets runs entirely on Project Assets: the host
 // document is never navigated or replaced, the asset region is never replaced
@@ -25,17 +26,17 @@ async function withAssetsApp(run) {
   try {
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
-    const signature = app.locals.releaseSignatureSettingsService
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
+    const signature = signatureRecords(db)
       .add({ name: 'Default Signature', body: 'Signed by default' }).entries[0];
-    app.locals.releaseSignatureSettingsService.setDefault(signature.id);
+    signatureRecords(db).setDefault(signature.id);
 
     const project = app.locals.projectService.create({ title: 'Selection Project', status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
-    if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+    if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
       categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     }
-    const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+    const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
     const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
     fs.mkdirSync(categoryDir, { recursive: true });
     for (const filename of FILES) {

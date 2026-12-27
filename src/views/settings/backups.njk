@@ -1,6 +1,7 @@
 {% extends "layout.njk" %}
 {% import "partials/page-heading.njk" as pageHeading %}
 {% import "partials/icons.njk" as icons %}
+{% import "settings/backup-verification.njk" as backupVerification %}
 
 {% set page_title = "Settings — Backups" %}
 
@@ -50,6 +51,8 @@
     {% set noticeText = notice.text %}
     {% include "partials/notice.njk" %}
   {% endif %}
+  <div data-backup-verification-notice role="status" hidden></div>
+  <template data-backup-verifying-status>{{ backupVerification.badge('verifying') }}</template>
 
   <div class="settings-layout">
 
@@ -58,9 +61,11 @@
         <p>Backups save CreatorCrate's database, including projects, releases, and asset records. Restoring a backup replaces the current database, so database changes made since that backup will be lost.</p>
         <p>Project files and media stored under <code>PROJECTS_ROOT</code> are not included in backups and are not changed by a restore.</p>
         <p>After a successful backup, older managed backups exceeding <code>BACKUP_RETENTION_COUNT</code> are automatically deleted. The default is 10; set it to 0 to keep all backups. See the README for configuration details.</p>
+        <p>Verify checks one backup completely and shows when the check finished. It describes the file as it was then and does not guarantee against damage that happens later. Results are kept until CreatorCrate restarts or the backup changes. A restore always checks the selected backup completely by itself, whether or not it was verified.</p>
       </div>
 
-      <section class="settings-section backups-results-section" aria-labelledby="backups-results-heading">
+      <section class="settings-section backups-results-section" aria-labelledby="backups-results-heading"
+        data-backups-results data-backups-verifying="{{ backupPage.verificationCounts.verifying if backupPage else 0 }}">
         <h2 id="backups-results-heading">Existing backups</h2>
         <div class="project-detail-section-body">
           {% if backupsUnavailable %}
@@ -68,6 +73,7 @@
               <p>The backups could not be listed right now. Nothing was changed. Reload this page to try again.</p>
             </div>
           {% elif backups.length > 0 %}
+            <p class="backups-verification-summary">{{ backupPage.verificationCounts.verified }} of {{ backupPage.total }} verified{% if backupPage.verificationCounts.verified < backupPage.total %} ({{ backupVerification.others(backupPage.verificationCounts) }}){% endif %}</p>
             <div class="table-scroll backups-table-scroll" tabindex="0" aria-label="Managed backups">
               <table class="data-table backups-table">
                 <thead>
@@ -75,25 +81,23 @@
                     <th>Filename</th>
                     <th>Created</th>
                     <th class="num">Size</th>
-                    <th>Validation</th>
+                    <th>Verification</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody>
                   {% for backup in backups %}
-                    <tr>
+                    <tr data-backup-filename="{{ backup.filename }}">
                       <td><code>{{ backup.filename }}</code></td>
                       <td>{{ backup.createdAt | formatIsoTimestamp(clockFormat) }}</td>
                       <td class="num">{{ (backup.sizeBytes / 1024) | round(1) }} KB</td>
-                      <td>
-                        {% if backup.valid %}
-                          <span class="status-badge status-badge--success">Valid</span>
-                        {% else %}
-                          <span class="status-badge status-badge--error">Invalid</span>
-                        {% endif %}
-                      </td>
+                      <td data-backup-verification-status>{{ backupVerification.state(backup.verification, clockFormat) }}</td>
                       <td class="row-actions">
-                        {% if backup.valid %}
+                        <form method="post" action="/settings/backups/{{ backup.filename }}/verify" class="inline-form" data-backup-verify-form>
+                          <input type="hidden" name="_csrf" value="{{ _csrf }}">
+                          <button type="submit" class="button button-small button-secondary"{% if backup.verification.status == 'verifying' %} disabled{% endif %}>Verify</button>
+                        </form>
+                        {% if backup.verification.status != 'failed' %}
                           <a class="button button-small button-danger" href="/settings/backups/{{ backup.filename }}/restore">Restore</a>
                         {% else %}
                           <span class="button button-small" aria-disabled="true">Restore</span>

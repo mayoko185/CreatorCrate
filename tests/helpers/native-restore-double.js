@@ -16,7 +16,6 @@ import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
 import { CREATION_GENERATION_META_KEY, readCreationGeneration } from '../../src/data/creation-operation-repository.js';
 import { BACKFILL_OUTCOMES, GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY } from '../../src/data/generated-image-publication-lifecycle-repository.js';
 import { NativeBackupError } from '../../src/native/backup-client.js';
-import { createReleaseNotificationService } from '../../src/services/release-notification-service.js';
 import { isManagedBackupFilename } from '../../src/storage/backup-storage.js';
 import { initializeDatabaseFile } from './database.js';
 
@@ -44,10 +43,10 @@ export function resetRestoredPublications(db, { now = () => new Date() } = {}) {
 /** Every change a Restore makes to the restored copy before it is served. */
 export function transformRestored(db, { now = () => new Date() } = {}) {
   resetRestoredPublications(db, { now });
-  const notifications = createReleaseNotificationService({ db, now });
-  const { version: _version, activation: _activation, ...preferences } = notifications.getSettings();
-  if (preferences.enabled) notifications.updateSettings({ ...preferences, enabled: false });
-  notifications.invalidateStaleDeliveries({ destinations: {} });
+  db.prepare(`UPDATE app_meta SET value = json_set(value, '$.enabled', json('false'))
+    WHERE key = 'release_notifications.settings'`).run();
+  db.prepare(`UPDATE release_notification_deliveries SET state = 'cancelled', failure_code = 'notifications_disabled',
+    next_attempt_at = NULL, claim_token = NULL, claim_expires_at = NULL WHERE state IN ('pending', 'sending')`).run();
   db.prepare('DELETE FROM note_deletion_snapshots').run();
   return rotateRestoredGeneration(db);
 }
@@ -69,6 +68,8 @@ export function createNativeRestoreDouble({ appDataRoot, databasePath, migration
   const stagePath = `${databasePath}.restoring`;
   const retiredPath = `${databasePath}.retired`;
   let held = null;
+  // What the last verification of each Backup found, for the file as it was.
+  const checked = new Map();
   const removeAll = (file) => { for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${file}${suffix}`, { force: true }); };
   const onFile = (file, run, options = { readonly: true, fileMustExist: true }) => {
     const db = new Database(file, options);
@@ -78,12 +79,24 @@ export function createNativeRestoreDouble({ appDataRoot, databasePath, migration
   function entry(filename) {
     const file = path.join(directory, filename);
     const stat = fs.statSync(file);
-    let valid = false;
+    const known = checked.get(filename);
+    const verification = known?.modifiedMs === stat.mtimeMs
+      ? { status: known.errors.length === 0 ? 'verified' : 'failed', completedAt: known.completedAt, errors: known.errors }
+      : { status: 'unverified', completedAt: null, errors: [] };
+    return { filename, createdAt: stat.mtime.toISOString(), sizeBytes: stat.size, verification };
+  }
+  function usable(filename) {
     try {
-      valid = onFile(file, (db) => db.pragma('integrity_check', { simple: true }) === 'ok'
+      return onFile(path.join(directory, filename), (db) => db.pragma('integrity_check', { simple: true }) === 'ok'
         && db.prepare("SELECT count(*) FROM schema_migrations WHERE filename = '001_initial.sql'").pluck().get() === 1);
-    } catch { /* not a usable application database */ }
-    return { filename, createdAt: stat.mtime.toISOString(), sizeBytes: stat.size, valid };
+    } catch {
+      return false; // not a usable application database
+    }
+  }
+  function countsOf(backups) {
+    const counts = { verified: 0, failed: 0, unverified: 0, unavailable: 0, verifying: 0 };
+    for (const { verification } of backups) counts[verification.status] += 1;
+    return counts;
   }
   const filenames = () => (fs.existsSync(directory) ? fs.readdirSync(directory) : [])
     .filter(isManagedBackupFilename)
@@ -119,11 +132,18 @@ export function createNativeRestoreDouble({ appDataRoot, databasePath, migration
     },
     async listBackupPage() {
       const backups = filenames().map(entry);
-      return { backups, total: backups.length, newer: 0, older: 0, next: null, previous: null };
+      return { backups, total: backups.length, newer: 0, older: 0, next: null, previous: null, verificationCounts: countsOf(backups) };
     },
     async summarizeBackups() {
       const backups = filenames().map(entry);
-      return { count: backups.length, invalidCount: backups.filter((b) => !b.valid).length, latest: backups[0] ?? null };
+      return { count: backups.length, verificationCounts: countsOf(backups), latest: backups[0] ?? null };
+    },
+    async verifyBackup(filename) {
+      if (!filenames().includes(filename)) throw new NativeBackupError('not_found', 'The Backup was not found.');
+      const errors = usable(filename) ? [] : ['Backup failed the SQLite integrity check.'];
+      const completedAt = new Date().toISOString();
+      checked.set(filename, { modifiedMs: fs.statSync(path.join(directory, filename)).mtimeMs, completedAt, errors });
+      return { filename, status: errors.length === 0 ? 'verified' : 'failed', completedAt, errors };
     },
     async findBackup(filename) {
       return filenames().includes(filename) ? entry(filename) : null;
@@ -131,7 +151,7 @@ export function createNativeRestoreDouble({ appDataRoot, databasePath, migration
     async prepareRestore(filename) {
       if (held) return { operation: 'restore_prepare', outcome: 'refused', refusal: 'preparation_held' };
       if (!filenames().includes(filename)) return { operation: 'restore_prepare', outcome: 'refused', refusal: 'not_found' };
-      if (!entry(filename).valid) return { operation: 'restore_prepare', outcome: 'refused', refusal: 'invalid' };
+      if (!usable(filename)) return { operation: 'restore_prepare', outcome: 'refused', refusal: 'invalid' };
       const live = onFile(databasePath, readCreationGeneration);
       fs.copyFileSync(path.join(directory, filename), stagePath);
       // As the worker does, a Backup of an earlier release is completed first.

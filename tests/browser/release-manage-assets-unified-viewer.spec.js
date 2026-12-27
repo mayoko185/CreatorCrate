@@ -8,8 +8,8 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // Release Manage Assets opens eligible image thumbnails in the unified
 // viewer (single image only) on the real page with isolated SQLite and
@@ -32,7 +32,7 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let releaseService;
+let releases;
 
 test.beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-release-manage-viewer-'));
@@ -54,7 +54,7 @@ test.beforeAll(async () => {
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   baseURL = `http://127.0.0.1:${server.address().port}`;
-  releaseService = createReleaseService({ db });
+  releases = releaseRecords(db);
 });
 
 test.afterAll(async () => {
@@ -85,7 +85,7 @@ async function createRelease({ extraImages = 0 } = {}) {
   fs.writeFileSync(path.join(dir, '08-comic.cbz'), EMPTY_ZIP);
   app.locals.assetScanner.scanProjectAssets(project.id);
   const id = (filename) => String(db.prepare('SELECT id FROM assets WHERE project_id = ? AND filename = ?').get(project.id, filename)?.id);
-  const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: `Manage Viewer ${releaseCount} Release` },
+  const release = releases.create(project.id, { title: `Manage Viewer ${releaseCount} Release` },
     SELECTED.map((filename) => Number(id(filename))));
   db.prepare('UPDATE release_assets SET role = ? WHERE release_id = ? AND asset_id = ?').run('primary', release.id, Number(id('01-a.png')));
   fs.rmSync(path.join(dir, '09-gone.png'));

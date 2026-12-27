@@ -9,6 +9,9 @@ import * as socialTokens from '../src/services/social-prep-tokens.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
+import { savedSettingsOf } from './helpers/saved-settings.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
 
 vi.mock('../src/services/social-prep-tokens.js', async (importOriginal) => {
   const original = await importOriginal();
@@ -44,7 +47,10 @@ describe('release Social Preparation detail display', () => {
       _csrf: auth.csrfToken, projectId, title: 'Display release',
     }).expect(303);
     releaseId = Number(release.headers.location.split('/').pop());
-    settings = app.locals.socialPrepSettingsService;
+    settings = {
+      setPlatforms: (platforms) => releaseRecords(db).savePreparation({ platforms }),
+      setEnabled: (enabled) => releaseRecords(db).savePreparation({ enabled }),
+    };
     settings.setPlatforms(['patreon', 'x', 'bluesky']);
     settings.setEnabled(true);
   });
@@ -57,7 +63,7 @@ describe('release Social Preparation detail display', () => {
 
   // Synthetic persisted states belong only to this temporary database.
   function target(platform, status = 'pending', attempts = 1, preparedAt = null, postedAt = null) {
-    app.locals.socialPrepRepository.ensurePlatforms(releaseId, [platform]);
+    socialPrepRecords(db).ensurePlatforms(releaseId, [platform]);
     db.prepare(`UPDATE release_social_platforms SET status = ?, attempts = ?,
       prepared_at = ?, posted_at = ?, updated_at = ?, message = ?, detail_code = ?
       WHERE release_id = ? AND platform = ?`).run(status, attempts, preparedAt, postedAt, UPDATED,
@@ -164,18 +170,18 @@ describe('release Social Preparation detail display', () => {
     it('shows selected platforms while retaining deselected history on richer surfaces', async () => {
       target('patreon', 'posted', 1, null, FIRST);
       target('x', 'failed');
-      app.locals.socialPrepRepository.replaceSelectedPlatforms(releaseId, ['x']);
+      socialPrepRecords(db).replaceSelectedPlatforms(releaseId, ['x']);
 
       const { summary } = await list();
       expect(summary).toContain('>X · Failed</span>');
       expect(summary).not.toContain('Patreon');
       expect((await agent.get(`/projects/${projectId}`).expect(200)).text).toContain('>Patreon · Posted — confirmed</span>');
 
-      app.locals.socialPrepRepository.replaceSelectedPlatforms(releaseId, []);
+      socialPrepRecords(db).replaceSelectedPlatforms(releaseId, []);
       const { row, summary: emptySummary } = await list();
       expect(emptySummary).toBeUndefined();
       expect(row.match(/<td\b[^>]*>[\s\S]*?<\/td>/g)[5].replace(/<[^>]+>/g, '').trim()).toBe('—');
-      expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)).toHaveLength(2);
+      expect(socialPrepRecords(db).listPlatformsByReleaseId(releaseId)).toHaveLength(2);
     });
 
     it('hides the visible label in the Project detail summary', async () => {
@@ -199,7 +205,7 @@ describe('release Social Preparation detail display', () => {
       db.prepare("UPDATE releases SET published_date = '2026-08-01' WHERE id = ?").run(releaseId);
       target('patreon', 'posted', 1, null, FIRST);
       const otherId = db.prepare("INSERT INTO releases (project_id, title, published_date) VALUES (?, 'Other release', '2026-08-02') RETURNING id").get(projectId).id;
-      app.locals.socialPrepRepository.ensurePlatforms(otherId, ['x', 'bluesky']);
+      socialPrepRecords(db).ensurePlatforms(otherId, ['x', 'bluesky']);
       db.prepare("UPDATE release_social_platforms SET status = 'posted', attempts = 1, posted_at = ? WHERE release_id = ? AND platform = 'x'").run(UPDATED, otherId);
       db.prepare("UPDATE release_social_platforms SET status = 'failed', attempts = 1 WHERE release_id = ? AND platform = 'bluesky'").run(otherId);
 
@@ -225,7 +231,7 @@ describe('release Social Preparation detail display', () => {
 
     it('does not give an unsaved Project detail release Settings or another release target', async () => {
       const savedId = db.prepare("INSERT INTO releases (project_id, title) VALUES (?, 'Saved release') RETURNING id").get(projectId).id;
-      app.locals.socialPrepRepository.ensurePlatforms(savedId, ['x']);
+      socialPrepRecords(db).ensurePlatforms(savedId, ['x']);
       db.prepare("UPDATE release_social_platforms SET status = 'prepared', attempts = 1 WHERE release_id = ? AND platform = 'x'").run(savedId);
 
       const { text: html } = await agent.get(`/projects/${projectId}`).expect(200);
@@ -269,7 +275,7 @@ describe('release Social Preparation detail display', () => {
       const { row, summary } = await list(filtered);
       expect(summary).toBeUndefined();
       expect(row.match(/<td\b[^>]*>[\s\S]*?<\/td>/g)[5].replace(/<[^>]+>/g, '').trim()).toBe('—');
-      expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)).toEqual([]);
+      expect(socialPrepRecords(db).listPlatformsByReleaseId(releaseId)).toEqual([]);
     });
 
     it.each([false, true])('keeps removed saved platforms independently of global enablement (%s)', async (enabled) => {
@@ -299,11 +305,7 @@ describe('release Social Preparation detail display', () => {
 
     it.each([false, true])('keeps both list GETs read-only without service or token execution (saved=%s)', async (saved) => {
       if (saved) target('x', 'prepared');
-      const service = app.locals.socialPrepService;
-      app.locals.socialPrepService = Object.fromEntries(Object.entries(service).map(([key, value]) => [
-        key, typeof value === 'function' ? vi.fn(() => { throw new Error('List must not execute preparation'); }) : value,
-      ]));
-      const spies = [...Object.values(app.locals.socialPrepService), ...Object.values(socialTokens)].filter(vi.isMockFunction);
+      const spies = Object.values(socialTokens).filter(vi.isMockFunction);
       spies.forEach((spy) => spy.mockClear());
       const before = db.prepare('SELECT total_changes() AS n').get().n;
       try {
@@ -312,7 +314,6 @@ describe('release Social Preparation detail display', () => {
         expect(db.prepare('SELECT total_changes() AS n').get().n).toBe(before);
         spies.forEach((spy) => expect(spy).not.toHaveBeenCalled());
       } finally {
-        app.locals.socialPrepService = service;
       }
     });
   });
@@ -397,7 +398,7 @@ describe('release Social Preparation detail display', () => {
     const original = platformSection((await detail({ allowPostedState: true })).section, 'patreon');
     expect(original).toContain(`<dd>${recorded}</dd>`);
 
-    app.locals.clockFormatSettingsService.setClockFormat('12h');
+    savedSettingsOf(db).setClockFormat('12h');
     const formatted = platformSection((await detail({ allowPostedState: true })).section, 'patreon');
     expect(formatted.match(/<dd>2026-08-02 1:05:42 PM<\/dd>/g)).toHaveLength(3);
     expect(db.prepare("SELECT updated_at, prepared_at, posted_at FROM release_social_platforms WHERE release_id = ? AND platform = 'patreon'")
@@ -442,7 +443,7 @@ describe('release Social Preparation detail display', () => {
     target('patreon', 'posted', 1, null, FIRST);
     target('x', 'posted', 1, null, UPDATED);
     settings.setPlatforms(['patreon', 'x']);
-    app.locals.socialPrepRepository.replaceSelectedPlatforms(releaseId, ['x']);
+    socialPrepRecords(db).replaceSelectedPlatforms(releaseId, ['x']);
 
     const { section } = await detail({ allowPostedState: true });
     expect(section).toContain('1 of 1 platforms marked as posted.');
@@ -471,7 +472,7 @@ describe('release Social Preparation detail display', () => {
     target('x', 'failed', 2);
     target('bluesky', 'ready', 1);
     settings.setPlatforms(['patreon', 'bluesky']);
-    const before = app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId);
+    const before = socialPrepRecords(db).listPlatformsByReleaseId(releaseId);
     const sessionCount = db.prepare('SELECT COUNT(*) AS count FROM social_prep_sessions').get().count;
 
     const first = await detail({ allowPostedState: true });
@@ -481,7 +482,7 @@ describe('release Social Preparation detail display', () => {
     expect(platformSection(first.section, 'x')).not.toContain('Prepare another post');
     expect(platformSection(first.section, 'bluesky')).not.toContain('Prepare another post');
     expect(second.section).toContain(FIRST);
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)).toEqual(before);
+    expect(socialPrepRecords(db).listPlatformsByReleaseId(releaseId)).toEqual(before);
     expect(db.prepare('SELECT COUNT(*) AS count FROM social_prep_sessions').get().count).toBe(sessionCount);
   });
 
@@ -518,7 +519,7 @@ describe('release Social Preparation detail display', () => {
     const { section } = await detail();
     expect(section).toContain('No Social posts are saved for this release.');
     expect(section).not.toMatch(/<article|Not attempted|Last updated|First prepared|Preparation requests/);
-    expect(app.locals.socialPrepRepository.listPlatformsByReleaseId(releaseId)).toEqual([]);
+    expect(socialPrepRecords(db).listPlatformsByReleaseId(releaseId)).toEqual([]);
   });
 
   it.each(['release', 'parent'])('keeps preparation history read-only under an archived %s', async (archived) => {
@@ -577,16 +578,24 @@ describe('release Social Preparation detail display', () => {
     expect(companionAction(section)).not.toContain('data-platform=');
   });
 
+  // An unredeemed attempt for X.
+  function issue(intentHash) {
+    const records = socialPrepRecords(db);
+    const session = records.insertSession({
+      id: 'issued-session', releaseId, kind: 'initial', intentHash, expiresAt: new Date(Date.now() + 60_000),
+    });
+    records.reassignPlatformsToSession(session.id, ['x']);
+    return session;
+  }
+
   it('renders exact-session Retry for issued unredeemed state without exposing a URI', async () => {
     db.prepare("UPDATE releases SET published_date = '2026-08-01' WHERE id = ?").run(releaseId);
     target('x', 'pending', 0);
-    const issued = app.locals.socialPrepService.activate({
-      releaseId, platforms: ['x'], intentHash: 'server-only-digest', expiresAt: new Date(Date.now() + 60_000),
-    });
+    const session = issue('server-only-digest');
     const { section } = await detail();
     const action = companionAction(section);
     expect(action).toContain('data-action-mode="reissue"');
-    expect(action).toContain(`data-session-id="${issued.session.id}"`);
+    expect(action).toContain(`data-session-id="${session.id}"`);
     expect(action).toContain('>Retry opening companion</button>');
     expect(action).not.toMatch(/server-only-digest|creatorcrate-social:|intent=/i);
   });
@@ -594,11 +603,10 @@ describe('release Social Preparation detail display', () => {
   it('suppresses the action for a redeemed active staging attempt', async () => {
     db.prepare("UPDATE releases SET published_date = '2026-08-01' WHERE id = ?").run(releaseId);
     target('x', 'pending', 0);
-    const issued = app.locals.socialPrepService.activate({
-      releaseId, platforms: ['x'], intentHash: 'intent-hash', expiresAt: new Date(Date.now() + 60_000),
-    });
-    app.locals.socialPrepService.redeem({ sessionId: issued.session.id, intentHash: 'intent-hash', mediaTokenHash: 'media-hash' });
-    app.locals.socialPrepService.recordPlatformStatus({ releaseId, platform: 'x', sessionId: issued.session.id, status: 'staging' });
+    const session = issue('intent-hash');
+    const records = socialPrepRecords(db);
+    records.redeem({ sessionId: session.id, intentHash: 'intent-hash', mediaTokenHash: 'media-hash' });
+    records.updatePlatformIfOwned({ releaseId, platform: 'x', sessionId: session.id, status: 'staging' });
     const { section } = await detail();
     expect(companionAction(section)).toBeUndefined();
   });

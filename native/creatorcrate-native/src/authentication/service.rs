@@ -102,6 +102,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension as _, Transaction};
+use base64::Engine as _;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::allocation::InstallationFacts;
@@ -112,7 +113,9 @@ use super::launch::Program;
 #[cfg(test)]
 use super::launch::Reaped;
 use super::secrets::{self, RandomError, SecretText};
-use super::admission::{Action, Authorization, Binding, CreationBinding, CreationParts, Gate, Principal, Purpose};
+use super::admission::{
+    Action, Authorization, Binding, CapabilityDigest, CreationBinding, CreationParts, Gate, Owner, Principal, Purpose,
+};
 use super::security::{self, Security};
 use super::store::{self, AuthenticationStore, Authority, Interruption, Outcome, Sizes};
 use super::throttle::{Claimed, Clock, Key, LoginThrottle};
@@ -425,14 +428,16 @@ impl fmt::Debug for SessionRef {
     }
 }
 
-/// The one operation type whose keyed creation the native worker completes
+/// The operation type whose intent is named by its own two texts
 /// (`project-asset-category-creation-operations.js`).
 pub(crate) const DISABLED_CATEGORY_CREATION: &str = "projects.asset-category.disabled.create";
 
 /// One request's own authority evidence, as the web layer received it:
 /// its session cookie (authentication enabled), its visitor cookie
 /// (disabled), its submitted CSRF token, the one action and target it is
-/// for and, for a keyed creation, the ticket and intent it submits. An
+/// for and, for a keyed creation, the ticket and intent it submits. A
+/// helper's request ([`Purpose::Capability`]) has only its capability, in the
+/// place of the session cookie. An
 /// absent value is empty. Nothing here is trusted: the authority decides
 /// from it ([`AuthenticationService::authorize`]).
 pub(crate) struct Evidence {
@@ -461,9 +466,9 @@ impl Evidence {
     }
 }
 
-/// A keyed creation's submitted ticket and intent (the exact submitted
-/// display name and directory slug), each the UTF-8 encoding Node.js makes
-/// of the submitted string; cleared on release.
+/// A keyed creation's submitted ticket and intent (as
+/// [`CreationParts`] places it), each the UTF-8 encoding Node.js makes of the
+/// submitted string; cleared on release.
 pub(crate) struct CreationEvidence {
     pub(crate) ticket: Zeroizing<String>,
     pub(crate) operation_type: Zeroizing<String>,
@@ -490,10 +495,20 @@ fn creation_fields(creation: &CreationEvidence) -> [(&'static str, security::Int
     ]
 }
 
-/// The binding of a keyed disabled category creation: the ticket verified
-/// for the owner derived from the request's own principal, and the
-/// fingerprint derived from the intent the request will submit, in the sort
-/// workspace its authorization reserved before anything was built.
+/// What deriving the fingerprint of `creation` holds beyond its texts: a
+/// disabled category's sort order, or any other type's decoded canonical
+/// intent. `None` if it cannot even be counted.
+fn fingerprint_workspace(creation: &CreationEvidence) -> Option<u64> {
+    if creation.operation_type.as_str() == DISABLED_CATEGORY_CREATION {
+        return security::Intent::sort_workspace(&creation_fields(creation));
+    }
+    Some(creation.display_name.len() as u64 + crate::specification::ALLOCATION_OVERHEAD)
+}
+
+/// The binding of a keyed creation: the ticket verified for the owner derived
+/// from the request's own principal, and the fingerprint derived from the
+/// intent the request will submit, in the workspace its authorization
+/// reserved before anything was built. Only a type the Core completes has one.
 fn bind_creation(
     keys: &Security<'_>,
     creation: &CreationEvidence,
@@ -501,7 +516,9 @@ fn bind_creation(
     visitor: Option<security::Visitor<'_>>,
     workspace: u64,
 ) -> Result<CreationBinding, Denied> {
-    if creation.operation_type.as_str() != DISABLED_CATEGORY_CREATION {
+    let category = creation.operation_type.as_str() == DISABLED_CATEGORY_CREATION;
+    let completed = crate::persistence::creation::Kind::of(&creation.operation_type, &creation.target_scope).is_some();
+    if !category && (!completed || !creation.directory_slug.is_empty()) {
         return Err(Denied::Creation);
     }
     let owner = match (session, visitor) {
@@ -513,10 +530,15 @@ fn bind_creation(
     let verified = keys
         .verify_creation_ticket(&creation.ticket, &owner, &creation.operation_type, &creation.target_scope)
         .map_err(Denied::Ticket)?;
-    let fields = creation_fields(creation);
-    let fingerprint = match security::Intent::within(&fields, workspace) {
-        Ok(intent) => keys.payload_fingerprint(&creation.operation_type, &intent).ok(),
-        Err(_) => None,
+    let fingerprint = if category {
+        let fields = creation_fields(creation);
+        match security::Intent::within(&fields, workspace) {
+            Ok(intent) => keys.payload_fingerprint(&creation.operation_type, &intent).ok(),
+            Err(_) => None,
+        }
+    } else {
+        let canonical = base64::engine::general_purpose::STANDARD.decode(creation.display_name.as_bytes()).map(Zeroizing::new);
+        canonical.ok().and_then(|canonical| keys.canonical_fingerprint(&creation.operation_type, &canonical).ok())
     };
     let Some(fingerprint) = fingerprint else { return Err(Denied::Fingerprint) };
     let capability = match verified.capability() {
@@ -545,9 +567,11 @@ pub(crate) enum Denied {
     Unauthenticated,
     /// A state change without its own valid CSRF evidence.
     Csrf,
-    /// A creation that is not a keyed disabled category creation, or not a
-    /// state change.
+    /// A creation of a type the Core does not complete, or not a state
+    /// change.
     Creation,
+    /// A helper's request without anything that has the form of a capability.
+    Capability,
     /// No creation owner resolves for the principal.
     Owner,
     Ticket(security::TicketRefusal),
@@ -563,6 +587,7 @@ impl Denied {
             Denied::Unauthenticated => "unauthenticated",
             Denied::Csrf => "csrf_invalid",
             Denied::Creation => "creation_invalid",
+            Denied::Capability => "capability_invalid",
             Denied::Owner => "creation_owner_unresolved",
             Denied::Ticket(refusal) => refusal.code(),
             Denied::Fingerprint => "fingerprint_refused",
@@ -3250,7 +3275,7 @@ impl<'h> AuthenticationService<'h> {
         let revision = self.authority.gate.current().ok_or(ServiceError::Unresolved)?;
         let workspace = match evidence.creation.as_deref() {
             None => 0,
-            Some(creation) => match security::Intent::sort_workspace(&creation_fields(creation)) {
+            Some(creation) => match fingerprint_workspace(creation) {
                 Some(workspace) => workspace,
                 None => return Ok(Err(Denied::Fingerprint)),
             },
@@ -3298,9 +3323,18 @@ impl<'h> AuthenticationService<'h> {
         if evidence.creation.is_some() && action != Action::JobProceed {
             return Ok(Err(Denied::Creation));
         }
-        let issuing = action.issues_creation();
+        // No session, visitor or mode is read for a capability, so it can
+        // stand for none of them.
+        if action.purpose() == Purpose::Capability {
+            return Ok(CapabilityDigest::of(&evidence.session).ok_or(Denied::Capability).map(|digest| {
+                let owner = Some(Owner::Capability(digest));
+                Authorization::new(revision, Principal::Helper, None, false, evidence.binding, None, owner)
+            }));
+        }
+        let issuing = action.owned_creation().is_some();
+        let deleted_pages = action.concerns_deleted_pages();
         let enabled = self.read_enabled(sizes)?;
-        let needs_keys = evidence.creation.is_some() || issuing || (!enabled && write);
+        let needs_keys = evidence.creation.is_some() || issuing || deleted_pages || (!enabled && write);
         let security = if needs_keys {
             let covering = parent
                 .split(Resource::Authentication, Need::new(0, security::SECURITY_BYTES))
@@ -3343,10 +3377,18 @@ impl<'h> AuthenticationService<'h> {
             },
             (Some(_), None) => unreachable!("a creation derives its keys"),
         };
-        // An issuance's owner is derived here, from the principal this
-        // request's own evidence established, never taken from the request
-        // (NAA-TKT-D02, D03).
-        let issuance = match (issuing, &security) {
+        // An owner is derived here, from the principal this request's own
+        // evidence established, never taken from the request (NAA-TKT-D02,
+        // D03).
+        let owner = match (issuing, &security) {
+            (false, Some(keys)) if deleted_pages => {
+                let owner = match (&session, visitor) {
+                    (Some(session), _) => keys.page_undo_owner(security::PageUndoOwner::Session(session)),
+                    (None, Some(visitor)) => keys.page_undo_owner(security::PageUndoOwner::Visitor(visitor)),
+                    (None, None) => None,
+                };
+                owner.map(Owner::DeletedPages)
+            }
             (false, _) => None,
             (true, Some(keys)) => {
                 let owner = match (&session, visitor) {
@@ -3355,13 +3397,13 @@ impl<'h> AuthenticationService<'h> {
                     (None, None) => None,
                 };
                 match owner {
-                    Some(owner) => Some(owner.issuance()),
+                    Some(owner) => Some(Owner::Creation(owner.issuance())),
                     None => return Ok(Err(Denied::Owner)),
                 }
             }
             (true, None) => unreachable!("an issuance derives its keys"),
         };
-        Ok(Ok(Authorization::new(revision, principal, expires_ms, write, evidence.binding, creation, issuance)))
+        Ok(Ok(Authorization::new(revision, principal, expires_ms, write, evidence.binding, creation, owner)))
     }
 
     /// The installation's fixed-purpose security derivations (NAA-WP5-A,

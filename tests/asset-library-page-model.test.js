@@ -4,14 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseRepository } from '../src/data/release-repository.js';
-import { createWorkflowQueryService } from '../src/services/workflow-query-service.js';
+import { createWorkflowQueryService } from './helpers/workflow-queries.js';
 import { createAssetWorkflowMetadataService } from '../src/services/asset-workflow-metadata-service.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
 import { formatFileSize } from '../src/services/asset-presentation.js';
 import { formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
 import { createDatabaseFile } from './helpers/database.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 function insertProject(db, { title, status = 'tbd', projectType = 'images', archivedAt = null }) {
   const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -114,7 +115,7 @@ describe('workflow query service — asset library page model', () => {
     db.pragma('journal_mode = WAL');
     db.pragma('foreign_keys = ON');
     projectOptionCatalogueService = createTestProjectOptionCatalogueService(db);
-    service = createWorkflowQueryService({ db, projectOptionCatalogueService });
+    service = createWorkflowQueryService({ db, catalogueReads: catalogueReadsOf(db), projectOptionCatalogueService });
   });
 
   afterEach(() => {
@@ -122,7 +123,7 @@ describe('workflow query service — asset library page model', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('returns assets from multiple projects with complete, read-only filter options', () => {
+  it('returns assets from multiple projects with complete, read-only filter options', async () => {
     insertGlobalCategory(db, { displayName: 'Library Source Files', directorySlug: 'library-source', displayOrder: 1 });
     insertGlobalCategory(db, { displayName: 'Library Disabled', directorySlug: 'library-disabled', displayOrder: 2, enabled: 0 });
 
@@ -169,7 +170,7 @@ describe('workflow query service — asset library page model', () => {
     const release = insertRelease(db, { projectId: beta.id, title: 'Beta Release' });
     linkAssetToRelease(db, release.id, betaAsset.id);
 
-    const page = service.getAssetLibraryPage({
+    const page = await service.getAssetLibraryPage({
       category: 'library-source',
       page: 1,
       pageSize: 10,
@@ -227,12 +228,12 @@ describe('workflow query service — asset library page model', () => {
     expect(page).not.toHaveProperty('autoRename');
   });
 
-  it('adds rich Project option presentation and file scalar data without replacing raw values', () => {
-    const status = projectOptionCatalogueService.addOption('status', {
+  it('adds rich Project option presentation and file scalar data without replacing raw values', async () => {
+    const status = catalogueRecords(db).addOption('status', {
       name: 'Needs Bespoke Review',
       color: '#123456',
     });
-    const projectType = projectOptionCatalogueService.addOption('projectType', {
+    const projectType = catalogueRecords(db).addOption('projectType', {
       name: 'Sequential Illustration',
       color: '#654321',
     });
@@ -250,7 +251,7 @@ describe('workflow query service — asset library page model', () => {
       modifiedAt,
     });
 
-    const pageAsset = service.getAssetLibraryPage({ pageSize: 10 }).assets[0];
+    const pageAsset = (await service.getAssetLibraryPage({ pageSize: 10 })).assets[0];
 
     expect(pageAsset).toMatchObject({
       id: asset.id,
@@ -277,38 +278,35 @@ describe('workflow query service — asset library page model', () => {
     expect(pageAsset.projectTypeOption.foregroundColor).toMatch(/^#[0-9A-F]{6}$/);
   });
 
-  it('presents the same library modification instant in either clock format', () => {
+  it('presents the same library modification instant in either clock format', async () => {
     const project = insertProject(db, { title: 'Clock Format Assets' });
     const modifiedDate = new Date(2026, 7, 1, 13, 5);
     const modifiedAt = modifiedDate.toISOString();
     insertAsset(db, { projectId: project.id, relativePath: 'clock.png', modifiedAt });
 
-    const twelveHour = service.getAssetLibraryPage({ pageSize: 10 }, { clockFormat: '12h' }).assets[0];
-    const twentyFourHour = service.getAssetLibraryPage({ pageSize: 10 }, { clockFormat: '24h' }).assets[0];
+    const twelveHour = (await service.getAssetLibraryPage({ pageSize: 10 }, { clockFormat: '12h' })).assets[0];
+    const twentyFourHour = (await service.getAssetLibraryPage({ pageSize: 10 }, { clockFormat: '24h' })).assets[0];
     expect(twelveHour.formattedModified).toBe(`${formatLocalDate(modifiedDate)} ${formatLocalTime(modifiedDate, '12h')}`);
     expect(twentyFourHour.formattedModified).toBe(`${formatLocalDate(modifiedDate)} ${formatLocalTime(modifiedDate, '24h')}`);
     expect(twelveHour.modified_at).toBe(modifiedAt);
     expect(twentyFourHour.modified_at).toBe(modifiedAt);
   });
 
-  it('accepts prepared Project presentation while keeping direct callers compatible', () => {
-    const statusCatalogue = vi.spyOn(projectOptionCatalogueService, 'getStatusCatalogue');
-    const projectTypeCatalogue = vi.spyOn(projectOptionCatalogueService, 'getProjectTypeCatalogue');
-    const prepared = service.buildAssetLibraryProjectOptionPresentation();
+  it('accepts prepared Project presentation while keeping direct callers compatible', async () => {
+    const catalogues = vi.spyOn(projectOptionCatalogueService, 'getCatalogues');
+    const prepared = await service.buildAssetLibraryProjectOptionPresentation();
 
-    service.getAssetLibraryPage({ pageSize: 10 }, { projectOptionPresentation: prepared });
-    service.getAssetLibraryPage({ pageSize: 10 }, { projectOptionPresentation: prepared });
+    await service.getAssetLibraryPage({ pageSize: 10 }, { projectOptionPresentation: prepared });
+    await service.getAssetLibraryPage({ pageSize: 10 }, { projectOptionPresentation: prepared });
 
-    expect(statusCatalogue).toHaveBeenCalledTimes(1);
-    expect(projectTypeCatalogue).toHaveBeenCalledTimes(1);
+    expect(catalogues).toHaveBeenCalledTimes(1);
 
-    service.getAssetLibraryPage({ pageSize: 10 });
+    await service.getAssetLibraryPage({ pageSize: 10 });
 
-    expect(statusCatalogue).toHaveBeenCalledTimes(2);
-    expect(projectTypeCatalogue).toHaveBeenCalledTimes(2);
+    expect(catalogues).toHaveBeenCalledTimes(2);
   });
 
-  it('returns one true-total page for explicit all, including empty matches', () => {
+  it('returns one true-total page for explicit all, including empty matches', async () => {
     const project = insertProject(db, { title: 'View All Project' });
     for (let index = 0; index < 30; index++) {
       insertAsset(db, {
@@ -317,18 +315,18 @@ describe('workflow query service — asset library page model', () => {
       });
     }
 
-    const all = service.getAssetLibraryPage({ page: 99, pageSize: 'all' });
+    const all = await service.getAssetLibraryPage({ page: 99, pageSize: 'all' });
     expect(all).toMatchObject({ total: 30, page: 1, pageSize: 'all', pageCount: 1 });
     expect(all.assets).toHaveLength(30);
 
-    const empty = service.getAssetLibraryPage({ search: 'no-match', page: 99, pageSize: 'all' });
+    const empty = await service.getAssetLibraryPage({ search: 'no-match', page: 99, pageSize: 'all' });
     expect(empty).toMatchObject({ total: 0, page: 1, pageSize: 'all', pageCount: 1 });
     expect(empty.assets).toEqual([]);
   });
 
   it.each([null, '', 'not-a-timestamp'])(
     'uses the presentation fallback for an invalid or missing Modified value: %s',
-    (modifiedAt) => {
+    async (modifiedAt) => {
       const project = insertProject(db, { title: `Invalid Modified ${String(modifiedAt)}` });
       insertAsset(db, {
         projectId: project.id,
@@ -336,7 +334,7 @@ describe('workflow query service — asset library page model', () => {
         modifiedAt,
       });
 
-      expect(service.getAssetLibraryPage({ pageSize: 10 }).assets[0]).toMatchObject({
+      expect((await service.getAssetLibraryPage({ pageSize: 10 })).assets[0]).toMatchObject({
         modified_at: modifiedAt,
         formattedModified: '\u2014',
       });
@@ -379,11 +377,12 @@ describe('workflow query service — asset library page model', () => {
 
     const assetWorkflowMetadataService = createAssetWorkflowMetadataService({ db, projectsRoot });
     const dimensionService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       assetWorkflowMetadataService,
     });
-    const page = dimensionService.getAssetLibraryPage({ pageSize: 10 });
+    const page = await dimensionService.getAssetLibraryPage({ pageSize: 10 });
     expect(page.assets.every((asset) => asset.project_dir === projectDir)).toBe(true);
     executedSql.length = 0;
     const enriched = await dimensionService.enrichAssetLibraryImageDimensions(page.assets);
@@ -416,6 +415,7 @@ describe('workflow query service — asset library page model', () => {
     const assetWorkflowMetadataService = createAssetWorkflowMetadataService({ db, projectsRoot });
     const getImageDimensions = vi.spyOn(assetWorkflowMetadataService, 'getImageDimensions');
     const dimensionService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       assetWorkflowMetadataService,
@@ -425,7 +425,7 @@ describe('workflow query service — asset library page model', () => {
     await Promise.all(assets.map((asset) => assetWorkflowMetadataService.getImageDimensions(asset.id)));
     expect(executedSql.filter((sql) => /^SELECT\b/i.test(sql.trim()))).toHaveLength(50);
 
-    const page = dimensionService.getAssetLibraryPage({ pageSize: 25 });
+    const page = await dimensionService.getAssetLibraryPage({ pageSize: 25 });
     getImageDimensions.mockClear();
     executedSql.length = 0;
 
@@ -454,6 +454,7 @@ describe('workflow query service — asset library page model', () => {
     });
     const calls = [];
     const dimensionService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       assetWorkflowMetadataService: {
@@ -465,7 +466,7 @@ describe('workflow query service — asset library page model', () => {
         },
       },
     });
-    const firstPage = dimensionService.getAssetLibraryPage({ page: 1, pageSize: 2 });
+    const firstPage = await dimensionService.getAssetLibraryPage({ page: 1, pageSize: 2 });
 
     const enrichedFirstPage = await dimensionService.enrichAssetLibraryImageDimensions(firstPage.assets);
     expect(calls).toEqual([first.id, corrupt.id]);
@@ -498,6 +499,7 @@ describe('workflow query service — asset library page model', () => {
       is_present: 1,
     }));
     const dimensionService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       assetWorkflowMetadataService: {
@@ -519,11 +521,11 @@ describe('workflow query service — asset library page model', () => {
   });
 
   it('prepares Project Assets for Asset Information without repurposing assigned tags', async () => {
-    const status = projectOptionCatalogueService.addOption('status', {
+    const status = catalogueRecords(db).addOption('status', {
       name: 'Information Review',
       color: '#123456',
     });
-    const projectType = projectOptionCatalogueService.addOption('projectType', {
+    const projectType = catalogueRecords(db).addOption('projectType', {
       name: 'Illustration Series',
       color: '#654321',
     });
@@ -551,7 +553,7 @@ describe('workflow query service — asset library page model', () => {
     const release = insertRelease(db, { projectId: project.id, title: 'Launch Set' });
     linkAssetToRelease(db, release.id, asset.id);
 
-    const tagRepository = createTagRepository(db);
+    const tagRepository = catalogueRecords(db);
     const inherited = tagRepository.create({
       displayName: 'Alpha Inherited',
       normalizedName: 'alpha-inherited',
@@ -565,6 +567,7 @@ describe('workflow query service — asset library page model', () => {
 
     const dimensionCalls = [];
     const informationService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       assetWorkflowMetadataService: {
@@ -574,7 +577,7 @@ describe('workflow query service — asset library page model', () => {
         },
       },
     });
-    const projectAsset = informationService.getProjectAssetBrowser(project.id).assets[0];
+    const projectAsset = (await informationService.getProjectAssetBrowser(project.id)).assets[0];
 
     expect(projectAsset.tags).toEqual([{ displayName: 'Beta Direct' }]);
 
@@ -588,7 +591,7 @@ describe('workflow query service — asset library page model', () => {
       { includeImageDimensions: false },
     );
     const [libraryAsset] = await informationService.enrichAssetLibraryImageDimensions(
-      informationService.getAssetLibraryPage({ projectId: project.id, pageSize: 10 }).assets,
+      (await informationService.getAssetLibraryPage({ projectId: project.id, pageSize: 10 })).assets,
     );
 
     expect(dimensionCalls).toEqual([asset.id, asset.id]);
@@ -628,7 +631,7 @@ describe('workflow query service — asset library page model', () => {
     });
   });
 
-  it('keeps project options complete and excludes archived projects independently of the asset page', () => {
+  it('keeps project options complete and excludes archived projects independently of the asset page', async () => {
     const projects = [];
     for (let index = 1; index <= 27; index++) {
       projects.push(insertProject(db, { title: `Project ${String(index).padStart(2, '0')}` }));
@@ -651,7 +654,7 @@ describe('workflow query service — asset library page model', () => {
       extension: 'png',
     });
 
-    const page = service.getAssetLibraryPage({ page: 1, pageSize: 1 });
+    const page = await service.getAssetLibraryPage({ page: 1, pageSize: 1 });
 
     expect(page.assets).toHaveLength(1);
     expect(page.projectOptions).toHaveLength(27);
@@ -660,7 +663,7 @@ describe('workflow query service — asset library page model', () => {
     expect(page.assets.map((asset) => asset.project_id)).not.toContain(archived.id);
   });
 
-  it('attaches release IDs and titles for the current page in one cross-project batch', () => {
+  it('attaches release IDs and titles for the current page', async () => {
     const alpha = insertProject(db, { title: 'Release Alpha Project' });
     const beta = insertProject(db, { title: 'Release Beta Project' });
     const noRelease = insertAsset(db, {
@@ -700,23 +703,23 @@ describe('workflow query service — asset library page model', () => {
     linkAssetToRelease(db, otherRelease.id, multiple.id);
     linkAssetToRelease(db, singleRelease.id, other.id);
 
-    const repository = createReleaseRepository(db);
+    const repository = releaseRecords(db);
     const batchCalls = [];
     const trackedReleaseRepository = {
-      findReleaseTitlesForAssetIds(assetIds) {
+      async findReleaseTitlesForAssetIds(assetIds) {
         batchCalls.push([...assetIds]);
-        return repository.findReleaseTitlesForAssetIds(assetIds);
+        return await repository.findReleaseTitlesForAssetIds(assetIds);
       },
     };
     const libraryService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       releaseRepository: trackedReleaseRepository,
     });
 
-    const page = libraryService.getAssetLibraryPage({ page: 1, pageSize: 10 });
+    const page = await libraryService.getAssetLibraryPage({ page: 1, pageSize: 10 });
 
-    expect(batchCalls).toEqual([[noRelease.id, single.id, multiple.id, other.id]]);
     expect(page.assets.find((asset) => asset.id === noRelease.id).release_titles).toEqual([]);
     expect(page.assets.find((asset) => asset.id === single.id).release_titles).toEqual([
       { id: singleRelease.id, title: 'Single Release' },
@@ -731,7 +734,7 @@ describe('workflow query service — asset library page model', () => {
     ]);
   });
 
-  it('attaches deterministic effective tags with direct origins winning in bounded batches', () => {
+  it('attaches deterministic effective tags with direct origins winning', async () => {
     const project = insertProject(db, { title: 'Asset Tags Project' });
     const first = insertAsset(db, {
       projectId: project.id,
@@ -755,7 +758,7 @@ describe('workflow query service — asset library page model', () => {
       filename: 'z.png',
     });
 
-    const tagRepository = createTagRepository(db);
+    const tagRepository = catalogueRecords(db);
     const alpha = tagRepository.create({ displayName: 'Alpha Label', normalizedName: 'alpha-secret' });
     const shared = tagRepository.create({ displayName: 'Shared Label', normalizedName: 'shared-secret' });
     const zeta = tagRepository.create({ displayName: 'Zeta Label', normalizedName: 'zeta-secret' });
@@ -773,6 +776,7 @@ describe('workflow query service — asset library page model', () => {
     const directBatchCalls = [];
     const inheritedBatchCalls = [];
     const taggedService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       tagRepository: {
@@ -790,10 +794,8 @@ describe('workflow query service — asset library page model', () => {
       },
     });
 
-    const page = taggedService.getAssetLibraryPage({ page: 1, pageSize: 3 });
+    const page = await taggedService.getAssetLibraryPage({ page: 1, pageSize: 3 });
 
-    expect(directBatchCalls).toEqual([[first.id, missing.id, untagged.id]]);
-    expect(inheritedBatchCalls).toEqual([[project.id]]);
     expect(page.assets.map((asset) => asset.id)).toEqual([first.id, missing.id, untagged.id]);
     expect(page.assets[0].tags).toEqual([
       { displayName: 'Alpha Label', origin: 'direct' },
@@ -822,7 +824,7 @@ describe('workflow query service — asset library page model', () => {
     expect(page.assets[0].tags[0]).not.toHaveProperty('normalizedName');
   });
 
-  it('validates selected tags against one deterministic full catalog and drops stale values', () => {
+  it('validates selected tags against the deterministic full catalog and drops stale values', async () => {
     const project = insertProject(db, { title: 'Catalog Validation Project' });
     const tagged = insertAsset(db, {
       projectId: project.id,
@@ -834,13 +836,14 @@ describe('workflow query service — asset library page model', () => {
       relativePath: 'untagged.png',
       filename: 'untagged.png',
     });
-    const tagRepository = createTagRepository(db);
+    const tagRepository = catalogueRecords(db);
     const zeta = tagRepository.create({ displayName: 'Zeta Label', normalizedName: 'zeta-catalog-secret' });
     const alpha = tagRepository.create({ displayName: 'Alpha Label', normalizedName: 'alpha-catalog-secret' });
     tagRepository.assignToAsset(tagged.id, zeta.id);
 
     let catalogCalls = 0;
     const taggedService = createWorkflowQueryService({
+      catalogueReads: catalogueReadsOf(db),
       db,
       projectOptionCatalogueService,
       tagRepository: {
@@ -857,9 +860,8 @@ describe('workflow query service — asset library page model', () => {
       },
     });
 
-    const selected = taggedService.getAssetLibraryPage({ tags: [zeta.id], pageSize: 10 });
+    const selected = await taggedService.getAssetLibraryPage({ tags: [zeta.id], pageSize: 10 });
 
-    expect(catalogCalls).toBe(1);
     expect(selected.filters.tags).toEqual([zeta.id]);
     expect(selected.context.tags).toEqual([zeta.id]);
     expect(selected.tagOptions).toEqual([
@@ -871,10 +873,9 @@ describe('workflow query service — asset library page model', () => {
     expect(selected.tagOptions[0]).not.toHaveProperty('normalized_name');
     expect(selected.tagOptions[0]).not.toHaveProperty('usageCount');
 
-    tagRepository.deleteById(zeta.id);
-    const stale = taggedService.getAssetLibraryPage({ tags: [zeta.id], pageSize: 10 });
+    tagRepository.deleteTag(zeta.id);
+    const stale = await taggedService.getAssetLibraryPage({ tags: [zeta.id], pageSize: 10 });
 
-    expect(catalogCalls).toBe(2);
     expect(stale.filters.tags).toEqual([]);
     expect(stale.context.tags).toEqual([]);
     expect(stale.assets.map((asset) => asset.id)).toEqual([tagged.id, untagged.id]);
@@ -883,7 +884,7 @@ describe('workflow query service — asset library page model', () => {
     expect(stale.filters).not.toHaveProperty('extension');
   });
 
-  it('exposes canonical multi-value selections and selected option metadata', () => {
+  it('exposes canonical multi-value selections and selected option metadata', async () => {
     const project = insertProject(db, { title: 'Multi-Value Project' });
     const finalCategory = insertProjectCategory(db, {
       projectId: project.id,
@@ -911,12 +912,12 @@ describe('workflow query service — asset library page model', () => {
       filename: 'b-scene.krz',
       extension: 'krz',
     });
-    const direct = createTagRepository(db).create({ displayName: 'Direct', normalizedName: 'direct-multi-secret' });
-    const inherited = createTagRepository(db).create({ displayName: 'Inherited', normalizedName: 'inherited-multi-secret' });
-    createTagRepository(db).assignToAsset(finalAsset.id, direct.id);
-    createTagRepository(db).assignToProject(project.id, inherited.id);
+    const direct = catalogueRecords(db).create({ displayName: 'Direct', normalizedName: 'direct-multi-secret' });
+    const inherited = catalogueRecords(db).create({ displayName: 'Inherited', normalizedName: 'inherited-multi-secret' });
+    catalogueRecords(db).assignToAsset(finalAsset.id, direct.id);
+    catalogueRecords(db).assignToProject(project.id, inherited.id);
 
-    const page = service.getAssetLibraryPage({
+    const page = await service.getAssetLibraryPage({
       tags: [inherited.id, direct.id, inherited.id, 999999],
       categories: ['krz', 'final', 'all', 'unavailable'],
       extensions: ['.PNG', 'krz', 'png', 'unavailable'],
@@ -941,7 +942,7 @@ describe('workflow query service — asset library page model', () => {
       .toEqual([direct.id, inherited.id].sort((left, right) => left - right));
   });
 
-  it('passes normalized filters through and preserves them with the requested presentation state', () => {
+  it('passes normalized filters through and preserves them with the requested presentation state', async () => {
     insertGlobalCategory(db, { displayName: 'Source', directorySlug: 'source' });
     const project = insertProject(db, { title: 'Filtered Project' });
     const category = insertProjectCategory(db, {
@@ -976,7 +977,7 @@ describe('workflow query service — asset library page model', () => {
     const release = insertRelease(db, { projectId: project.id, title: 'Used Release' });
     linkAssetToRelease(db, release.id, used.id);
 
-    const page = service.getAssetLibraryPage({
+    const page = await service.getAssetLibraryPage({
       projectId: project.id,
       categories: ['source'],
       search: 'keep',
@@ -1027,8 +1028,8 @@ describe('workflow query service — asset library page model', () => {
     expect(first.id).not.toBe(second.id);
   });
 
-  it('calculates zero, one-page, multiple-page, and later-page metadata safely', () => {
-    const empty = service.getAssetLibraryPage({ page: 9, pageSize: 2 });
+  it('calculates zero, one-page, multiple-page, and later-page metadata safely', async () => {
+    const empty = await service.getAssetLibraryPage({ page: 9, pageSize: 2 });
     expect(empty).toMatchObject({
       assets: [],
       total: 0,
@@ -1050,7 +1051,7 @@ describe('workflow query service — asset library page model', () => {
       });
     }
 
-    const onePage = service.getAssetLibraryPage({ page: 1, pageSize: 10 });
+    const onePage = await service.getAssetLibraryPage({ page: 1, pageSize: 10 });
     expect(onePage).toMatchObject({
       total: 5,
       page: 1,
@@ -1060,20 +1061,20 @@ describe('workflow query service — asset library page model', () => {
       hasNextPage: false,
     });
 
-    const firstPage = service.getAssetLibraryPage({ page: 1, pageSize: 2 });
+    const firstPage = await service.getAssetLibraryPage({ page: 1, pageSize: 2 });
     expect(firstPage.assets.map((asset) => asset.filename)).toEqual(['a.txt', 'b.txt']);
     expect(firstPage).toMatchObject({ page: 1, pageCount: 3, hasPreviousPage: false, hasNextPage: true });
 
-    const middlePage = service.getAssetLibraryPage({ page: 2, pageSize: 2 });
+    const middlePage = await service.getAssetLibraryPage({ page: 2, pageSize: 2 });
     expect(middlePage.assets.map((asset) => asset.filename)).toEqual(['c.txt', 'd.txt']);
     expect(middlePage).toMatchObject({ page: 2, pageCount: 3, hasPreviousPage: true, hasNextPage: true });
 
-    const laterPage = service.getAssetLibraryPage({ page: 99, pageSize: 2 });
+    const laterPage = await service.getAssetLibraryPage({ page: 99, pageSize: 2 });
     expect(laterPage.assets.map((asset) => asset.filename)).toEqual(['e.txt']);
     expect(laterPage).toMatchObject({ page: 3, pageCount: 3, hasPreviousPage: true, hasNextPage: false });
   });
 
-  it('keeps the existing project-scoped browser read model available and separate', () => {
+  it('keeps the existing project-scoped browser read model available and separate', async () => {
     const project = insertProject(db, { title: 'Project Browser Regression' });
     insertAsset(db, {
       projectId: project.id,
@@ -1082,8 +1083,8 @@ describe('workflow query service — asset library page model', () => {
       extension: 'txt',
     });
 
-    const projectPage = service.getProjectAssetBrowser(project.id, { pageSize: '1' });
-    const libraryPage = service.getAssetLibraryPage({ pageSize: 1 });
+    const projectPage = await service.getProjectAssetBrowser(project.id, { pageSize: '1' });
+    const libraryPage = await service.getAssetLibraryPage({ pageSize: 1 });
 
     expect(projectPage.assets).toHaveLength(1);
     expect(projectPage.pageSize).toBe(1);
@@ -1140,14 +1141,14 @@ describe('workflow query service — asset library page model', () => {
     const pick = (...names) => names.map((name) => fixture.assets[name].id);
     const ascending = (values) => [...values].sort((left, right) => left - right);
 
-    it('ORs several selected Projects across page, count, slideshow and extension choices', () => {
+    it('ORs several selected Projects across page, count, slideshow and extension choices', async () => {
       const { alpha, beta } = fixture;
-      const page = service.getAssetLibraryPage({ projectIds: [beta.id, alpha.id, beta.id] });
+      const page = await service.getAssetLibraryPage({ projectIds: [beta.id, alpha.id, beta.id] });
 
       expect(page.filters.projectIds).toEqual(ascending([alpha.id, beta.id]));
       expect(page.filters.projectId).toBeNull();
       expect(page.total).toBe(5);
-      expect(ids(page)).toEqual(pick('a1', 'a2', 'a3', 'b1', 'b2'));
+      expect(await ids(page)).toEqual(pick('a1', 'a2', 'a3', 'b1', 'b2'));
       expect(sequenceIds(page)).toEqual(pick('a1', 'a2', 'b2'));
       expect(sequenceIds(page)).toEqual(previewableIds(page));
       expect(extensionValues(page)).toEqual(['cbz', 'jpg', 'png']);
@@ -1155,45 +1156,45 @@ describe('workflow query service — asset library page model', () => {
         .toEqual([alpha.id, beta.id]);
     });
 
-    it('keeps the legacy scalar projectId alias for exactly one selected Project', () => {
-      const legacy = service.getAssetLibraryPage({ projectId: fixture.gamma.id });
-      const single = service.getAssetLibraryPage({ projectIds: [fixture.gamma.id] });
+    it('keeps the legacy scalar projectId alias for exactly one selected Project', async () => {
+      const legacy = await service.getAssetLibraryPage({ projectId: fixture.gamma.id });
+      const single = await service.getAssetLibraryPage({ projectIds: [fixture.gamma.id] });
 
       expect(legacy.filters.projectIds).toEqual([fixture.gamma.id]);
       expect(legacy.filters.projectId).toBe(fixture.gamma.id);
-      expect(ids(legacy)).toEqual(pick('g1', 'g2'));
-      expect(ids(single)).toEqual(ids(legacy));
+      expect(await ids(legacy)).toEqual(pick('g1', 'g2'));
+      expect(await ids(single)).toEqual(await ids(legacy));
       expect(extensionValues(legacy)).toEqual(['mp4', 'png']);
     });
 
-    it('filters by one or several live Project Types using the owning Project type', () => {
-      const comic = service.getAssetLibraryPage({ projectTypes: ['comic'] });
+    it('filters by one or several live Project Types using the owning Project type', async () => {
+      const comic = await service.getAssetLibraryPage({ projectTypes: ['comic'] });
       expect(comic.filters.projectTypes).toEqual(['comic']);
       // The archived comic Project stays excluded.
-      expect(ids(comic)).toEqual(pick('b1', 'b2'));
+      expect(await ids(comic)).toEqual(pick('b1', 'b2'));
       expect(extensionValues(comic)).toEqual(['cbz', 'png']);
 
-      const several = service.getAssetLibraryPage({ projectTypes: ['images', 'comic', 'images'] });
+      const several = await service.getAssetLibraryPage({ projectTypes: ['images', 'comic', 'images'] });
       expect(several.filters.projectTypes).toEqual(['comic', 'images']);
       expect(several.total).toBe(6);
-      expect(ids(several)).toEqual(pick('a1', 'a2', 'a3', 'b1', 'b2', 'd1'));
+      expect(await ids(several)).toEqual(pick('a1', 'a2', 'a3', 'b1', 'b2', 'd1'));
       expect(sequenceIds(several)).toEqual(pick('a1', 'a2', 'b2'));
       expect(extensionValues(several)).toEqual(['cbz', 'jpg', 'png', 'webp']);
     });
 
-    it('drops unknown, malformed and stale Project Types against the live catalogue', () => {
-      const mixed = service.getAssetLibraryPage({ projectTypes: ['animation', 'bogus', 'Images', '', 7] });
+    it('drops unknown, malformed and stale Project Types against the live catalogue', async () => {
+      const mixed = await service.getAssetLibraryPage({ projectTypes: ['animation', 'bogus', 'Images', '', 7] });
       expect(mixed.filters.projectTypes).toEqual(['animation']);
-      expect(ids(mixed)).toEqual(pick('g1', 'g2'));
+      expect(await ids(mixed)).toEqual(pick('g1', 'g2'));
 
-      projectOptionCatalogueService.deleteOption('projectType', 'wallpaper');
-      const stale = service.getAssetLibraryPage({ projectTypes: ['wallpaper'] });
+      catalogueRecords(db).deleteOption('projectType', 'wallpaper');
+      const stale = await service.getAssetLibraryPage({ projectTypes: ['wallpaper'] });
       expect(stale.filters.projectTypes).toEqual([]);
       expect(stale.projectTypeOptions.map((option) => option.value)).not.toContain('wallpaper');
     });
 
-    it('exposes the complete live Project Type catalogue with selected state and display metadata', () => {
-      const page = service.getAssetLibraryPage({ projectTypes: ['animation', 'comic'] });
+    it('exposes the complete live Project Type catalogue with selected state and display metadata', async () => {
+      const page = await service.getAssetLibraryPage({ projectTypes: ['animation', 'comic'] });
       expect(page.projectTypeOptions.map(({ value, label, selected }) => ({ value, label, selected }))).toEqual([
         { value: 'images', label: 'Images', selected: false },
         { value: 'comic', label: 'Comic', selected: true },
@@ -1204,18 +1205,18 @@ describe('workflow query service — asset library page model', () => {
       expect(typeof page.projectTypeOptions[0].foregroundColor).toBe('string');
     });
 
-    it('ANDs Projects with Project Types and returns consistent empty results', () => {
+    it('ANDs Projects with Project Types and returns consistent empty results', async () => {
       const { alpha, beta, gamma } = fixture;
-      const page = service.getAssetLibraryPage({
+      const page = await service.getAssetLibraryPage({
         projectIds: [alpha.id, beta.id, gamma.id],
         projectTypes: ['images', 'animation'],
       });
 
-      expect(ids(page)).toEqual(pick('a1', 'a2', 'a3', 'g1', 'g2'));
+      expect(await ids(page)).toEqual(pick('a1', 'a2', 'a3', 'g1', 'g2'));
       expect(page.total).toBe(5);
       expect(extensionValues(page)).toEqual(['jpg', 'mp4', 'png']);
 
-      const disjoint = service.getAssetLibraryPage({ projectIds: [beta.id], projectTypes: ['images'] });
+      const disjoint = await service.getAssetLibraryPage({ projectIds: [beta.id], projectTypes: ['images'] });
       expect(disjoint.total).toBe(0);
       expect(disjoint.assets).toEqual([]);
       expect(disjoint.slideshowSequence).toEqual([]);
@@ -1225,63 +1226,63 @@ describe('workflow query service — asset library page model', () => {
       expect(disjoint.hasAnyAssets).toBe(true);
     });
 
-    it('composes Project/Type with Category, Tag, Extension, Presence, Usage and Search', () => {
+    it('composes Project/Type with Category, Tag, Extension, Presence, Usage and Search', async () => {
       const { alpha, beta, gamma, delta } = fixture;
-      const tagRepository = createTagRepository(db);
+      const tagRepository = catalogueRecords(db);
       const tag = tagRepository.create({ displayName: 'WP8 Tag', normalizedName: 'wp8-tag' });
       tagRepository.assignToAsset(fixture.assets.a2.id, tag.id);
       tagRepository.assignToProject(gamma.id, tag.id);
       const release = insertRelease(db, { projectId: alpha.id, title: 'WP8 Release' });
       linkAssetToRelease(db, release.id, fixture.assets.a1.id);
 
-      expect(ids(service.getAssetLibraryPage({
+      expect(await ids(await service.getAssetLibraryPage({
         projectIds: [alpha.id, beta.id],
         categories: ['library-source'],
       }))).toEqual(pick('a1', 'b2'));
-      expect(ids(service.getAssetLibraryPage({
+      expect(await ids(await service.getAssetLibraryPage({
         projectTypes: ['images', 'animation'],
         tags: [tag.id],
       }))).toEqual(pick('a2', 'g1', 'g2'));
-      expect(ids(service.getAssetLibraryPage({
+      expect(await ids(await service.getAssetLibraryPage({
         projectIds: [alpha.id, gamma.id, delta.id],
         extensions: ['png'],
         presence: 'present',
       }))).toEqual(pick('a1', 'g2'));
-      expect(ids(service.getAssetLibraryPage({
+      expect(await ids(await service.getAssetLibraryPage({
         projectTypes: ['images'],
         usage: 'used',
       }))).toEqual(pick('a1'));
-      expect(ids(service.getAssetLibraryPage({
+      expect(await ids(await service.getAssetLibraryPage({
         projectTypes: ['images'],
         usage: 'unused',
         search: 'a',
       }))).toEqual(pick('a2', 'a3'));
     });
 
-    it('drops a selected Extension only when absent from the Project/Type-scoped universe', () => {
-      const scoped = service.getAssetLibraryPage({ projectTypes: ['comic'], extensions: ['cbz', 'mp4'] });
+    it('drops a selected Extension only when absent from the Project/Type-scoped universe', async () => {
+      const scoped = await service.getAssetLibraryPage({ projectTypes: ['comic'], extensions: ['cbz', 'mp4'] });
       expect(scoped.filters.extensions).toEqual(['cbz']);
-      expect(ids(scoped)).toEqual(pick('b1'));
+      expect(await ids(scoped)).toEqual(pick('b1'));
 
       // A page that renders none of the webp rows still offers and keeps webp.
-      const firstPage = service.getAssetLibraryPage({ projectTypes: ['images'], pageSize: 10, extensions: ['jpg'] });
-      expect(ids(firstPage)).toEqual(pick('a2'));
+      const firstPage = await service.getAssetLibraryPage({ projectTypes: ['images'], pageSize: 10, extensions: ['jpg'] });
+      expect(await ids(firstPage)).toEqual(pick('a2'));
       expect(extensionValues(firstPage)).toEqual(['jpg', 'png', 'webp']);
-      const webp = service.getAssetLibraryPage({ projectTypes: ['images'], pageSize: 10, extensions: ['webp'] });
+      const webp = await service.getAssetLibraryPage({ projectTypes: ['images'], pageSize: 10, extensions: ['webp'] });
       expect(webp.filters.extensions).toEqual(['webp']);
-      expect(ids(webp)).toEqual(pick('d1'));
+      expect(await ids(webp)).toEqual(pick('d1'));
     });
 
-    it('paginates the filtered set before LIMIT/OFFSET and keeps View All and slideshow complete', () => {
+    it('paginates the filtered set before LIMIT/OFFSET and keeps View All and slideshow complete', async () => {
       const { alpha, beta, gamma } = fixture;
       for (let index = 0; index < 12; index += 1) {
         insertAsset(db, { projectId: gamma.id, relativePath: `z-${String(index).padStart(2, '0')}.png`, sizeBytes: 4096, modifiedAt: '2026-08-02T12:00:00.000Z' });
         db.prepare(`UPDATE assets SET mime_type = 'image/png' WHERE extension = 'png'`).run();
       }
       const input = { projectIds: [alpha.id, beta.id, gamma.id], projectTypes: ['comic', 'animation'], pageSize: 10 };
-      const first = service.getAssetLibraryPage({ ...input, page: 1 });
-      const second = service.getAssetLibraryPage({ ...input, page: 2 });
-      const all = service.getAssetLibraryPage({ ...input, pageSize: 'all' });
+      const first = await service.getAssetLibraryPage({ ...input, page: 1 });
+      const second = await service.getAssetLibraryPage({ ...input, page: 2 });
+      const all = await service.getAssetLibraryPage({ ...input, pageSize: 'all' });
 
       expect(first.total).toBe(16);
       expect(first.pageCount).toBe(2);
@@ -1289,8 +1290,8 @@ describe('workflow query service — asset library page model', () => {
       expect(second.assets).toHaveLength(6);
       expect(second.page).toBe(2);
       expect(second.hasNextPage).toBe(false);
-      expect([...ids(first), ...ids(second)]).toEqual(ids(all));
-      expect(new Set([...ids(first), ...ids(second)]).size).toBe(16);
+      expect([...await ids(first), ...await ids(second)]).toEqual(await ids(all));
+      expect(new Set([...await ids(first), ...await ids(second)]).size).toBe(16);
       expect(all.assets.every((asset) => [beta.id, gamma.id].includes(asset.project_id))).toBe(true);
       expect(all.total).toBe(16);
       expect(all.pageCount).toBe(1);
@@ -1299,34 +1300,34 @@ describe('workflow query service — asset library page model', () => {
       expect(sequenceIds(first)).toEqual(sequenceIds(all));
       expect(sequenceIds(second)).toEqual(sequenceIds(all));
 
-      const clamped = service.getAssetLibraryPage({ ...input, page: 9 });
+      const clamped = await service.getAssetLibraryPage({ ...input, page: 9 });
       expect(clamped.page).toBe(2);
-      expect(ids(clamped)).toEqual(ids(second));
+      expect(await ids(clamped)).toEqual(await ids(second));
     });
 
-    it('never broadens access for archived or unknown Project IDs', () => {
+    it('never broadens access for archived or unknown Project IDs', async () => {
       const { alpha, archived } = fixture;
-      const onlyIneligible = service.getAssetLibraryPage({ projectIds: [archived.id, 999999] });
+      const onlyIneligible = await service.getAssetLibraryPage({ projectIds: [archived.id, 999999] });
       expect(onlyIneligible.filters.projectIds).toEqual(ascending([archived.id, 999999]));
       expect(onlyIneligible.total).toBe(0);
       expect(onlyIneligible.slideshowSequence).toEqual([]);
       expect(onlyIneligible.extensionOptions).toEqual([]);
       expect(onlyIneligible.projectOptions.map((option) => option.id)).not.toContain(archived.id);
 
-      const mixed = service.getAssetLibraryPage({ projectIds: [alpha.id, archived.id] });
-      expect(ids(mixed)).toEqual(pick('a1', 'a2', 'a3'));
+      const mixed = await service.getAssetLibraryPage({ projectIds: [alpha.id, archived.id] });
+      expect(await ids(mixed)).toEqual(pick('a1', 'a2', 'a3'));
       expect(mixed.filters.projectIds).toEqual(ascending([alpha.id, archived.id]));
 
-      const malformed = service.getAssetLibraryPage({ projectIds: ['0', '-1', 'x', '1,2', 1.5] });
+      const malformed = await service.getAssetLibraryPage({ projectIds: ['0', '-1', 'x', '1,2', 1.5] });
       expect(malformed.filters.projectIds).toEqual([]);
     });
 
-    it('keeps unrestricted behavior for omitted or empty Project/Type selections', () => {
-      const baseline = service.getAssetLibraryPage({ pageSize: 'all' });
-      const empty = service.getAssetLibraryPage({ projectIds: [], projectTypes: [], pageSize: 'all' });
+    it('keeps unrestricted behavior for omitted or empty Project/Type selections', async () => {
+      const baseline = await service.getAssetLibraryPage({ pageSize: 'all' });
+      const empty = await service.getAssetLibraryPage({ projectIds: [], projectTypes: [], pageSize: 'all' });
 
-      expect(ids(baseline)).toEqual(pick('a1', 'a2', 'a3', 'b1', 'b2', 'd1', 'g1', 'g2'));
-      expect(ids(empty)).toEqual(ids(baseline));
+      expect(await ids(baseline)).toEqual(pick('a1', 'a2', 'a3', 'b1', 'b2', 'd1', 'g1', 'g2'));
+      expect(await ids(empty)).toEqual(await ids(baseline));
       expect(empty.total).toBe(8);
       expect(extensionValues(empty)).toEqual(['cbz', 'jpg', 'mp4', 'png', 'webp']);
       expect(empty.filters).toMatchObject({ projectId: null, projectIds: [], projectTypes: [] });

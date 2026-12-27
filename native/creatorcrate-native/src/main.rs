@@ -18,11 +18,24 @@ mod backup;
 )]
 mod authentication;
 #[cfg(target_os = "linux")]
+mod catalogue;
+#[cfg(target_os = "linux")]
 mod category;
+#[cfg(target_os = "linux")]
+mod changes;
 #[cfg(target_os = "linux")]
 mod codec;
 #[cfg(target_os = "linux")]
 mod connected;
+#[cfg(target_os = "linux")]
+mod creations;
+#[cfg(target_os = "linux")]
+mod health;
+#[cfg(target_os = "linux")]
+mod helper;
+mod notifications;
+#[cfg(target_os = "linux")]
+mod observations;
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until native effects are recorded"))]
 mod durable;
@@ -51,6 +64,7 @@ mod migration;
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until native effects are recorded"))]
 mod persistence;
+mod presets;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod read_qualification;
@@ -71,6 +85,8 @@ mod reports;
 mod specification;
 #[cfg(target_os = "linux")]
 mod staging;
+#[cfg(target_os = "linux")]
+mod text;
 #[cfg(target_os = "linux")]
 mod watermark;
 #[cfg(all(test, target_os = "linux"))]
@@ -336,6 +352,18 @@ fn backup_retention(count: &OsString) -> Option<u64> {
     count.parse::<u64>().ok().filter(|n| canonical && *n <= MAX_SAFE_INTEGER)
 }
 
+/// Whether the application's log keeps records of the level `debug`
+/// (`PERSIST_DEBUG_LOGS`), as the web frontend reads it: `true` or `false`,
+/// whatever their case and the space around them.
+#[cfg(target_os = "linux")]
+fn persist_debug_logs(value: &OsString) -> Option<bool> {
+    match persistence::category::management::js_trim(value.to_str()?).to_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 /// The session lifetime of [`CONNECTED_FLAG`]: whole hours within the
 /// range `SESSION_TTL_HOURS` accepts.
 #[cfg(target_os = "linux")]
@@ -379,6 +407,11 @@ fn deployment(
         let _ = writeln!(err, "{NAME}: BACKUP_RETENTION_COUNT must be a non-negative integer (0 disables automatic pruning)");
         return 2;
     };
+    let debug = configured("PERSIST_DEBUG_LOGS").unwrap_or_else(|| OsString::from("false"));
+    let Some(debug_logs) = persist_debug_logs(&debug) else {
+        let _ = writeln!(err, "{NAME}: PERSIST_DEBUG_LOGS must be true or false");
+        return 2;
+    };
     if ![node, script, adapter, migrations].iter().all(|path| path.is_absolute()) {
         let _ = write!(err, "{}", usage());
         return 2;
@@ -416,6 +449,7 @@ fn deployment(
         codec: (node, adapter),
         settings,
         backup_retention,
+        debug_logs,
         prepared,
         // The application presents adopted records and hands over what its
         // finished processing writers leave.
@@ -2460,7 +2494,7 @@ fn serve_production(
     // Only qualification starts this session. It owns no installation, so it
     // cannot prove that no legacy writer exists.
     let left = recovery::legacy::adoption::LegacyAdoption::Dormant;
-    let composition = match reserved_workspace(&mut store, database, projects_root, None, left) {
+    let composition = match reserved_workspace(&mut store, database, projects_root, None, left, false) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
@@ -2501,8 +2535,9 @@ fn serve_production(
 /// The production recovery composition over the reserved native workspace of
 /// `projects_root`, bound to the database of `store` on first use, granting
 /// the managed Backup authority and the Restore authority over it where the
-/// deployment has them, and taking over legacy recovery records as
-/// `legacy_adoption` says.
+/// deployment has them, taking over legacy recovery records as
+/// `legacy_adoption` says, and keeping log records of the level `debug` where
+/// `debug_logs`.
 #[cfg(target_os = "linux")]
 fn reserved_workspace(
     store: &mut persistence::Store,
@@ -2510,6 +2545,7 @@ fn reserved_workspace(
     projects_root: &Path,
     backups: Option<(backup::Managed, std::sync::Arc<restore::Authority>)>,
     legacy_adoption: recovery::legacy::adoption::LegacyAdoption,
+    debug_logs: bool,
 ) -> io::Result<std::sync::Arc<recovery::job::Composition>> {
     let composition = recovery::job::Composition::open_production(store, database, projects_root)?;
     // Recovery after a restart or registration retry disposes of what a
@@ -2517,7 +2553,7 @@ fn reserved_workspace(
     let composition = composition.with_dispositions(|record, item| {
         generated::disposition(record, item).or_else(|| category::disposition(record, item))
     });
-    let composition = composition.with_legacy_adoption(legacy_adoption);
+    let composition = composition.with_legacy_adoption(legacy_adoption).with_debug_logs(debug_logs);
     Ok(std::sync::Arc::new(match backups {
         Some((backups, restoration)) => composition.with_backups(backups).with_restoration(restoration),
         None => composition,
@@ -3116,6 +3152,8 @@ mod tests {
             ("BACKUP_RETENTION_COUNT", Some("05")),
             ("BACKUP_RETENTION_COUNT", Some("1.5")),
             ("BACKUP_RETENTION_COUNT", Some("9007199254740992")),
+            ("PERSIST_DEBUG_LOGS", Some("yes")),
+            ("PERSIST_DEBUG_LOGS", Some("1")),
         ] {
             let variable = |name: &str| {
                 if name == changed {
@@ -3130,6 +3168,18 @@ mod tests {
         let relative = ["/node", "script", "/adapter", "/migrations"].map(Path::new);
         let variable = |name: &str| complete.iter().find(|(known, _)| *known == name).map(|(_, value)| OsString::from(value));
         assert_eq!(deployment(relative, &variable, &mut Vec::new()), 2);
+    }
+
+    /// `PERSIST_DEBUG_LOGS` is read as the web frontend reads it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn debug_logs_are_kept_only_where_the_deployment_says_so() {
+        for (text, expected) in [("true", true), (" TRUE\t", true), ("False", false), ("\u{a0}false\n", false)] {
+            assert_eq!(persist_debug_logs(&OsString::from(text)), Some(expected), "{text:?}");
+        }
+        for text in ["", " ", "1", "0", "yes", "true false", "tru"] {
+            assert_eq!(persist_debug_logs(&OsString::from(text)), None, "{text:?}");
+        }
     }
 
     /// `BACKUP_RETENTION_COUNT` is read as the web frontend reads it.

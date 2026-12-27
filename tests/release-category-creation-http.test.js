@@ -11,7 +11,7 @@ import path from 'node:path';
 import express from 'express';
 import { closeDatabase } from '../src/db.js';
 import { createApp } from './helpers/app.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import {
   RELEASE_CATEGORY_CREATE_OPERATION as TYPE,
   RELEASE_SELECTED_ASSETS_CREATE_OPERATION,
@@ -21,7 +21,6 @@ import { installationAuthentication } from './helpers/native-authentication-doub
 import { openTestDatabase } from './helpers/database.js';
 
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
 
 // Test-only seam (createApp mounts it after body parsing): drops the response
 // of one chosen request after the route has run (lost response).
@@ -78,8 +77,8 @@ describe('ID-06.3 category Release creation (keyed create-release)', () => {
     return req.type('form').send({ _csrf: csrf, ...body });
   };
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-06.3 injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
   const releaseIdOf = (res) => Number(res.headers.location.match(/^\/releases\/(\d+)\/assets$/)?.[1]);
 
   function addAsset(name, categoryId = category.id, { present = true } = {}) {
@@ -104,7 +103,6 @@ describe('ID-06.3 category Release creation (keyed create-release)', () => {
       appDataRoot,
       authConfig: AUTH_CONFIG,
       authentication: installationAuthentication(PEPPER),
-      creationOperationNow: () => T0,
       creationOperationIntegrationRouter: responseDropper(control),
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));

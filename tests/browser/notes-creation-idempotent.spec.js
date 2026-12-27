@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
@@ -125,16 +125,18 @@ async function withNotes(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     const origin = `http://127.0.0.1:${server.address().port}`;
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Alpha Project', status: 'tbd' });
     const other = projectService.create({ title: 'Beta Project', status: 'tbd' });
     db.prepare("INSERT INTO assets (project_id, relative_path, filename, extension, mime_type, size_bytes, is_present, last_seen_at) VALUES (?, 'alpha-1.png', 'alpha-1.png', 'png', 'image/png', 1, 1, datetime('now'))").run(project.id);
     const assetId = db.prepare('SELECT id FROM assets ORDER BY id DESC LIMIT 1').get().id;
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    const otherBook = bookService.createBook({ title: 'Annex' });
-    noteService.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
-    noteService.createNote({ bookId: book.id, title: 'Existing Direct Page' });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const otherBook = shelf.createBook({ title: 'Annex' });
+    noteRecords.createNote({ chapterId: chapter.id, title: 'Existing Chapter Page' });
+    noteRecords.createNote({ bookId: book.id, title: 'Existing Direct Page' });
 
     const errors = [];
     const consoleErrors = [];
@@ -167,7 +169,7 @@ async function withNotes(page, run) {
     const panel = () => dialog().locator('[data-creation-recovery]');
     const t = {
       creation: graphCreation(app, { database: db, installation: authentication }).service,
-      app, db, origin, page, gate, project, other, assetId, book, chapter, otherBook, noteService, requests, navigations, consoleErrors, hosts,
+      app, db, origin, page, gate, project, other, assetId, book, chapter, otherBook, noteRecords, requests, navigations, consoleErrors, hosts,
       get host() { return host; },
       get ctx() { return ctx(); },
       dialog, panel,
@@ -758,7 +760,7 @@ test('W: Chapter — an original created and since deleted is reported deleted; 
     await t.create().click();
     await expect(t.panel()).toContainText(M.unconfirmed);
     const [original] = t.notes('Gone soon');
-    t.noteService.deleteNote(original.id);
+    t.noteRecords.deleteNote(original.id);
     expect(t.identity(original.id)).toBeNull();
     await t.action('Check result').click();
     await expect(t.panel()).toContainText(M.deleted);

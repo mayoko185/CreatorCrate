@@ -30,31 +30,19 @@ function parseRetention(value) {
   return parsed;
 }
 
-export function createNoteRevisionSettingsService({ appMetaRepository } = {}) {
-  if (!appMetaRepository || typeof appMetaRepository.getValue !== 'function'
-    || typeof appMetaRepository.setValue !== 'function') {
-    throw new Error('createNoteRevisionSettingsService requires an appMetaRepository dependency.');
+/** How many revisions of a note are kept, over `settings` (`getValue` by `app_meta` key). */
+export function createNoteRevisionSettingsService({ settings } = {}) {
+  if (typeof settings?.getValue !== 'function') {
+    throw new Error('createNoteRevisionSettingsService requires a settings dependency.');
   }
 
   function getRevisionRetentionSetting() {
-    const stored = appMetaRepository.getValue(NOTE_REVISION_RETENTION_KEY);
+    const stored = settings.getValue(NOTE_REVISION_RETENTION_KEY);
     if (stored === undefined) {
       return { value: DEFAULT_NOTE_REVISION_RETENTION, isDefault: true };
     }
     return { value: parseRetention(stored), isDefault: false };
   }
 
-  return {
-    getRevisionRetention() {
-      return getRevisionRetentionSetting().value;
-    },
-
-    getRevisionRetentionSetting,
-
-    setRevisionRetention(value) {
-      const retention = parseRetention(value);
-      appMetaRepository.setValue(NOTE_REVISION_RETENTION_KEY, String(retention));
-      return retention;
-    },
-  };
+  return { getRevisionRetentionSetting };
 }

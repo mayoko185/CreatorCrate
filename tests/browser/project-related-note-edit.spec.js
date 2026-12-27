@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { createMarkdownRenderer } from '../../src/services/markdown-renderer.js';
 import { openTestDatabase } from '../helpers/database.js';
 
@@ -54,14 +54,16 @@ async function withProject(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Host Project', status: 'tbd' });
     const other = projectService.create({ title: 'Other Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    const otherChapter = chapterService.createChapter({ bookId: book.id, title: 'Second Chapter' });
-    const alpha = noteService.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
-    const beta = noteService.createNote({ chapterId: chapter.id, title: 'Beta Page', content: 'Beta body', projectIds: [project.id] });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const otherChapter = shelf.createChapter({ bookId: book.id, title: 'Second Chapter' });
+    const alpha = noteRecords.createNote({ chapterId: chapter.id, title: 'Alpha Page', content: 'Alpha body', projectIds: [project.id] });
+    const beta = noteRecords.createNote({ chapterId: chapter.id, title: 'Beta Page', content: 'Beta body', projectIds: [project.id] });
     const art = createAssetRepository(db).upsert(project.id, 'art/cover.png', {
       filename: 'cover.png', extension: 'png', mimeType: 'image/png', sizeBytes: 4096, modifiedAt: '2026-08-06 12:00:00',
     });
@@ -86,7 +88,7 @@ async function withProject(page, run) {
 
     const dialog = page.locator('#note-edit-dialog');
     const t = {
-      app, db, origin, project, other, book, chapter, otherChapter, alpha, beta, art, noteService, log, dialog, hostPath,
+      app, db, origin, project, other, book, chapter, otherChapter, alpha, beta, art, noteRecords, log, dialog, hostPath,
       editor: dialog.locator('#content-editor .cm-content[contenteditable="true"]'),
       toolbar: dialog.getByRole('toolbar', { name: 'Markdown formatting' }),
       tool: (name) => dialog.getByRole('toolbar', { name: 'Markdown formatting' }).getByRole('button', { name, exact: true }),
@@ -108,7 +110,7 @@ async function withProject(page, run) {
       refreshNote: page.locator('[data-project-related-notes-refresh-note]'),
       retry: page.locator('[data-project-related-notes-refresh-retry]'),
       markdown: () => dialog.locator('#note-form').evaluate((form) => form.__creatorCrateNotesEditor.getMarkdown()),
-      saved: (note) => noteService.getNote(note.id),
+      saved: (note) => noteRecords.getNote(note.id),
       committed: () => page.evaluate(() => window.__committed),
       visit: async () => {
         visited = false;
@@ -227,7 +229,7 @@ test('Edit opens the Page’s own dialog in place, fully enhanced, one at a time
     await expect(t.edit(t.alpha)).toBeFocused();
 
     // A change made elsewhere is what the next Edit shows.
-    t.noteService.updateNote(t.beta.id, { title: 'Beta Renamed', content: 'Beta changed', projectIds: [t.project.id] });
+    t.noteRecords.updateNote(t.beta.id, { title: 'Beta Renamed', content: 'Beta changed', projectIds: [t.project.id] });
     await t.open(t.beta);
     await expect(t.title).toHaveValue('Beta Renamed');
     await expect(t.editor).toContainText('Beta changed');
@@ -468,7 +470,7 @@ test('a failed load leaves Project Detail usable with a message, and Edit can tr
     await t.close.click();
 
     // A Page deleted elsewhere is reported as gone.
-    t.noteService.deleteNote(t.beta.id);
+    t.noteRecords.deleteNote(t.beta.id);
     await t.edit(t.beta).click();
     await expect(t.feedback).toContainText('This Page is no longer available.');
     await expect(page.locator('#note-edit-dialog')).toHaveAttribute('aria-labelledby', 'note-edit-dialog-title');
@@ -859,7 +861,7 @@ test('association changes reconcile membership; the last note leaves the empty s
 
     // Empty -> populated through the existing Project Edit refresh, together
     // with the project regions it already replaces (one GET).
-    t.noteService.updateNote(t.beta.id, { title: 'Beta Back', content: 'Beta body', projectIds: [t.project.id] });
+    t.noteRecords.updateNote(t.beta.id, { title: 'Beta Back', content: 'Beta body', projectIds: [t.project.id] });
     await page.locator('.project-detail-action-toolbar [data-project-edit-id]').click();
     const projectDialog = page.locator('#project-edit-dialog');
     await expect(projectDialog.locator('button[data-dialog-submit]')).toBeEnabled();
@@ -888,8 +890,8 @@ test('association changes reconcile membership; the last note leaves the empty s
 test('a refresh keeps manual expansion and pins, and new notes start from their own pin', async ({ page }) => {
   await withProject(page, async (t) => {
     const key = (note) => `creatorcrate:related-notes:v1:note:${note.id}`;
-    const gamma = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Gamma Page', content: 'Gamma body' });
-    const delta = t.noteService.createNote({
+    const gamma = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Gamma Page', content: 'Gamma body' });
+    const delta = t.noteRecords.createNote({
       chapterId: t.chapter.id,
       title: 'Delta Page',
       content: ['Delta body', ...Array.from({ length: 25 }, (_, i) => `Delta paragraph ${i}`), '```\ncopy me\n```', 'Delta final line.'].join('\n\n'),
@@ -908,7 +910,7 @@ test('a refresh keeps manual expansion and pins, and new notes start from their 
 
     // Gamma (pinned) and Delta (unpinned) join while Beta is edited.
     for (const note of [gamma, delta]) {
-      t.noteService.updateNote(note.id, { title: note.title, content: note.content, projectIds: [t.project.id] });
+      t.noteRecords.updateNote(note.id, { title: note.title, content: note.content, projectIds: [t.project.id] });
     }
     await t.open(t.beta);
     await t.title.fill('Beta Edited');
@@ -986,9 +988,9 @@ test('a failed refresh after a save says the Page was saved, keeps the cards, an
     expect(t.saved(t.alpha).title).toBe('Alpha Saved');
 
     // A page whose Notes read failed is not a refresh either: the cards stay.
-    const service = t.noteService;
+    const service = t.app.locals.noteService;
     const read = service.listRelatedNotesForProject;
-    service.listRelatedNotesForProject = () => { throw new Error('SQLITE_BUSY'); };
+    service.listRelatedNotesForProject = async () => { throw new Error('SQLITE_BUSY'); };
     await t.retry.click();
     await expect.poll(() => t.log.refreshes.length).toBe(2);
     await expect(t.retry).toBeVisible();
@@ -1389,7 +1391,7 @@ test('F2-F1: a lost save the server stored with a trimmed title reconciles and r
 
 test('F2-F1: a reconciling read without assetIds confirms no removal and keeps the draft unsaved', async ({ page }) => {
   await withProject(page, async (t) => {
-    t.noteService.updateNote(t.alpha.id, {
+    t.noteRecords.updateNote(t.alpha.id, {
       title: 'Alpha Page', content: 'Alpha body', projectIds: [t.project.id], assetIds: [t.art.id],
     });
     await t.visit();
@@ -1426,7 +1428,7 @@ test('F2-F1: a reconciling read without projectIds confirms no unlink and keeps 
 
 test('F2-F1: malformed saved values in a reconciling read are not normalized into a saved state', async ({ page }) => {
   await withProject(page, async (t) => {
-    t.noteService.updateNote(t.alpha.id, {
+    t.noteRecords.updateNote(t.alpha.id, {
       title: 'Alpha Page', content: 'Alpha body', projectIds: [t.project.id], assetIds: [t.art.id],
     });
     await t.visit();
@@ -1461,7 +1463,7 @@ test('F2-F1: malformed saved values in a reconciling read are not normalized int
 test('F2-F1: a complete read with explicitly empty connections still reconciles a lost save', async ({ page }) => {
   await withProject(page, async (t) => {
     // Alpha relates through its asset alone: its saved projectIds are [].
-    t.noteService.updateNote(t.alpha.id, {
+    t.noteRecords.updateNote(t.alpha.id, {
       title: 'Alpha Page', content: 'Alpha body', projectIds: [], assetIds: [t.art.id],
     });
     await t.visit();
@@ -1543,7 +1545,7 @@ test('WP01: one CodeMirror source editor mounts under the production CSP, bounde
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
     const long = Array.from({ length: 200 }, (_, index) => `Line ${index + 1} with **bold** and \`code\``).join('\n');
-    const longNote = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Long Page', content: long, projectIds: [t.project.id] });
+    const longNote = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Long Page', content: long, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toContain("style-src 'self'");
     expect(response.headers()['content-security-policy']).not.toMatch(/style-src [^;]*unsafe-inline/);
@@ -2253,7 +2255,7 @@ test('WP01-F1: hostile Markdown stays source text, renders no media and fetches 
       '<img src="/__probe/fenced.png">',
       '```',
     ].join('\n');
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Hostile Page', content: hostile, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Hostile Page', content: hostile, projectIds: [t.project.id] });
     const requests = [];
     page.on('request', (request) => requests.push(request.url()));
     const response = await page.request.get(t.origin + t.hostPath);
@@ -2658,7 +2660,7 @@ test('UX-WP01: narrow, short and long-note layouts keep help, tooltips, menus, S
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
     const long = Array.from({ length: 150 }, (_, index) => `Line ${index + 1} with **bold** text`).join('\n');
-    const longNote = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Long Page', content: long, projectIds: [t.project.id] });
+    const longNote = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Long Page', content: long, projectIds: [t.project.id] });
     const h = help(t);
     const layout = () => t.dialog.locator('.notes-editor--codemirror').evaluate((wrapper) => {
       const frame = wrapper.getBoundingClientRect();
@@ -3957,7 +3959,7 @@ const sourceHistory = (t) => t.dialog.locator('#note-form').evaluate((form) => {
   const view = form.querySelector('#content-editor').shadowRoot.querySelector('.cm-content').cmTile.root.view;
   return { text: view.state.doc.toString(), undo: !form.closest('dialog').querySelector('.notes-cm-button[aria-label="Undo"]').disabled };
 });
-const f5bNote = (t, content = F5B_SOURCE) => t.noteService.createNote({
+const f5bNote = (t, content = F5B_SOURCE) => t.noteRecords.createNote({
   chapterId: t.chapter.id, title: 'Formatted Page', content, projectIds: [t.project.id],
 });
 
@@ -4874,7 +4876,7 @@ test('UX-WP01-F6: the default editor is taller, scrolls inside, and keeps Save a
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
     const long = Array.from({ length: 150 }, (_, index) => `Line ${index + 1} with **bold** text`).join('\n');
-    const longNote = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Long Page', content: long, projectIds: [t.project.id] });
+    const longNote = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Long Page', content: long, projectIds: [t.project.id] });
     const rem = 16;
     const clamp = (min, value, max) => Math.min(Math.max(value, min), max);
     for (const viewport of [{ width: 1280, height: 900 }, { width: 1280, height: 600 }, { width: 390, height: 844 }, { width: 390, height: 600 }]) {
@@ -4949,7 +4951,7 @@ const F6F1_LONG = [
   `After code, ${F6F1_WRAP}.`,
   'Last plain line.',
 ].join('\n');
-const f6f1Note = (t, content) => t.noteService.createNote({
+const f6f1Note = (t, content) => t.noteRecords.createNote({
   chapterId: t.chapter.id, title: 'Resizing Page', content, projectIds: [t.project.id],
 });
 const frames = (page, count = 3) => page.evaluate((n) => new Promise((resolve) => {
@@ -6487,7 +6489,7 @@ test('UX-WP02-A: active inline toggles remove whole existing spans from a caret 
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP02A_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Formatting Page', content: WP02A_SOURCE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Formatting Page', content: WP02A_SOURCE, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -6710,7 +6712,7 @@ test('UX-WP02-B: the Heading menu marks the current level, block toggles show th
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP02B_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Blocks Page', content: WP02B_SOURCE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Blocks Page', content: WP02B_SOURCE, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -6932,7 +6934,7 @@ test('UX-WP02-B-F1: protected blank lines, inline meaning and unselected lines a
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP02B_F1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Corrections Page', content: 'Start', projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Corrections Page', content: 'Start', projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -7099,7 +7101,7 @@ test('UX-WP02-B-F2: complete selections, meaningful whitespace and container own
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP02B_F2_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Validation Page', content: 'Start', projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Validation Page', content: 'Start', projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -7307,7 +7309,7 @@ test('UX-WP02-C: Link selects an existing link’s destination; the Code block m
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP02C_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Links Page', content: WP02C_LINK, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Links Page', content: WP02C_LINK, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -7579,7 +7581,7 @@ test('UX-WP02-C-F1: the Code block menu fits at 320px; fences, several selection
     const item = (name) => codeMenu.getByRole('menuitem', { name, exact: true });
     const longName = 'averyveryverylonglanguagenamethatkeepsgoing';
     const menuDoc = `Ordinary text here.\n\n\`\`\`python\nx = 1\n\`\`\`\n\n\`\`\`rust\nfn main() {}\n\`\`\`\n\n\`\`\`js\ny\n\`\`\`\n\n\`\`\`${longName}\nz\n\`\`\`\n\n\`\`\`haskell\nw\n\`\`\``;
-    const menuNote = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Menu Page', content: menuDoc, projectIds: [t.project.id] });
+    const menuNote = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Menu Page', content: menuDoc, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -7671,7 +7673,7 @@ test('UX-WP02-C-F1: the Code block menu fits at 320px; fences, several selection
       await expect(t.editor).toBeFocused();
     };
     const openWith = async (title, source) => {
-      const note = t.noteService.createNote({ chapterId: t.chapter.id, title, content: source, projectIds: [t.project.id] });
+      const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title, content: source, projectIds: [t.project.id] });
       await t.visit();
       await t.open(note);
       await t.editor.click();
@@ -7782,7 +7784,7 @@ test('UX-WP02-C-F2: Link never makes a link inside a link labelled with brackete
   await withProject(page, async (t) => {
     const status = t.dialog.locator('.notes-cm-status');
     const linked = '[[x]](https://example.com)';
-    const literal = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Bracket Page', content: '[x]', projectIds: [t.project.id] });
+    const literal = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Bracket Page', content: '[x]', projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -7842,7 +7844,7 @@ test('UX-WP02-C-F2: Link never makes a link inside a link labelled with brackete
     // A saved note: refusals leave it clean; an ordinary link beside it still
     // has its destination selected, as a selection only.
     const saved = `Read ${linked} and [Docs](https://d.com) now.`;
-    const savedNote = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Saved Bracket Page', content: saved, projectIds: [t.project.id] });
+    const savedNote = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Saved Bracket Page', content: saved, projectIds: [t.project.id] });
     await t.visit();
     await t.open(savedNote);
     await t.editor.click();
@@ -7881,7 +7883,7 @@ test('UX-WP02-C-F3: Link never breaks a link labelled with adjacent or collapsed
     const collapsed = '[[x][]](https://example.com)';
     expect(renderMarkdown(full)).toContain('<a href="https://example.com">[x][y]</a>');
     expect(renderMarkdown(collapsed)).toContain('<a href="https://example.com">[x][]</a>');
-    const draftNote = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Adjacent Page', content: full, projectIds: [t.project.id] });
+    const draftNote = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Adjacent Page', content: full, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
 
@@ -7933,7 +7935,7 @@ test('UX-WP02-C-F3: Link never breaks a link labelled with adjacent or collapsed
     // A saved note: the collapsed label is declined and the note stays clean;
     // an ordinary link beside it still has its destination selected only.
     const saved = `Read ${collapsed} and [Docs](https://d.com) now.`;
-    const savedNote = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Collapsed Page', content: saved, projectIds: [t.project.id] });
+    const savedNote = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Collapsed Page', content: saved, projectIds: [t.project.id] });
     await t.visit();
     await t.open(savedNote);
     await t.editor.click();
@@ -7970,7 +7972,7 @@ test('WP03A: Horizontal rule inserts a rule safely from the toolbar, with its he
   fs.mkdirSync(WP03A_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
     const source = 'Intro line\nstill intro\n\n- item\n\nOutro  \ntrailing';
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Rule Page', content: source, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Rule Page', content: source, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -8100,7 +8102,7 @@ test('WP03A-F1: Horizontal rule is refused where raw HTML makes rendered boundar
       // B: one rendered paragraph with a hard break.
       { title: 'Rule HTML Paragraph', source: 'a  \n<div>', caret: 1, rendered: '<p>a<br />\n&lt;div&gt;</p>\n' },
     ];
-    const notes = cases.map((c) => t.noteService.createNote({ chapterId: t.chapter.id, title: c.title, content: c.source, projectIds: [t.project.id] }));
+    const notes = cases.map((c) => t.noteRecords.createNote({ chapterId: t.chapter.id, title: c.title, content: c.source, projectIds: [t.project.id] }));
     await t.visit();
     for (const [index, c] of cases.entries()) {
       expect(renderMarkdown(c.source)).toBe(c.rendered);
@@ -8209,7 +8211,7 @@ test('WP03B-1: Heading 5 and 6 apply, convert and toggle from the Heading menu, 
   fs.mkdirSync(WP03B1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
     const source = 'Intro  \n\nPlain words\n\n## Two\n\ntail\t';
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Heading Page', content: source, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Heading Page', content: source, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -8330,7 +8332,7 @@ test('WP03B-1: Go to heading lists the parsed headings in order and moves only t
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Guide Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Guide Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     await t.editor.click();
@@ -8555,7 +8557,7 @@ test('WP03B-1: Go to line is CodeMirror’s own panel: valid, invalid, empty and
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Line Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Line Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -8715,7 +8717,7 @@ test('WP03B-1: at desktop, 390px, 320px and short viewports the toolbar, menus a
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Layout Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Layout Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     await t.editor.click();
@@ -8846,7 +8848,7 @@ test('WP03B-1-F1 A: Go to heading says when raw HTML leaves its list incomplete,
     const reported = '<div>\n# Real title\n</div>';
     // CreatorCrate's renderer shows the heading the parse keeps inside HTML.
     expect(renderMarkdown(reported)).toContain('<h1>Real title</h1>');
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Html Page', content: reported, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Html Page', content: reported, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -8927,7 +8929,7 @@ test('WP03B-1-F1 A: Go to heading says when raw HTML leaves its list incomplete,
 test('WP03B-1-F1 B: Escape from the Go to line field, Go or × closes only the panel, clean or dirty', async ({ page }) => {
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Escape Page', content: TWENTY, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Escape Page', content: TWENTY, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const { panel, field, closeButton } = gotoParts(t);
@@ -9007,7 +9009,7 @@ test('WP03B-1-F1 B: Escape from the Go to line field, Go or × closes only the p
 test('WP03B-1-F1 C: Go to line reads the source as it is when Go is pressed, never the one it opened on', async ({ page }) => {
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Relative Page', content: TWENTY, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Relative Page', content: TWENTY, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const { panel, field, status } = gotoParts(t);
@@ -9128,7 +9130,7 @@ test('WP03B-1-F1 C: Go to line reads the source as it is when Go is pressed, nev
 test('WP03B-1-F1 D: a reset, Discard, close or replacement with Go to line open leaves no error, panel or stale work', async ({ page }) => {
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Reset Page', content: TWENTY, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Reset Page', content: TWENTY, projectIds: [t.project.id] });
     await t.visit();
     const { panel, field } = gotoParts(t);
     const reset = (value) => t.dialog.locator('#note-form').evaluate((form, text) => form.__creatorCrateNotesEditor.resetMarkdown(text), value);
@@ -9234,7 +9236,7 @@ test('WP03B-1-F1 D: a reset, Discard, close or replacement with Go to line open 
 test('WP03B-1-F1 E: Go to line’s invalid-entry message lasts only as long as the entry and the panel', async ({ page }) => {
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Feedback Page', content: TWENTY, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Feedback Page', content: TWENTY, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     await t.editor.click();
@@ -9325,7 +9327,7 @@ test('WP03B-1-F1 F: Go to line opened by keyboard, pointer or shortcut is scroll
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B1F1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Reveal Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Reveal Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
     await t.visit();
     const { panel, field } = gotoParts(t);
     // Each control inside the dialog's scrolling body, the viewport and every
@@ -9484,7 +9486,7 @@ const findRegion = (t) => t.dialog.evaluate((dialog) => {
 test('WP03B-1-F2 C: an Enter during an IME composition in Go to line confirms the composition and goes nowhere', async ({ page }) => {
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Compose Page', content: TWENTY, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Compose Page', content: TWENTY, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -9674,7 +9676,7 @@ test('WP03B-1-F3: a composing Enter holds only its own Go to line form; a panel 
   const errors = [];
   page.on('pageerror', (error) => errors.push(error.message));
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Compose Reset Page', content: TWENTY, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Compose Reset Page', content: TWENTY, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await t.visit();
@@ -9800,7 +9802,7 @@ test('WP03B-1-F2 F: a Go to line reveal stops when its panel closes, and newer s
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B1F2_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Reveal Stop Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Reveal Stop Page', content: WP03B1_NOTE, projectIds: [t.project.id] });
     await t.visit();
     const { panel } = gotoParts(t);
     await page.setViewportSize({ width: 1024, height: 420 });
@@ -10133,7 +10135,7 @@ test('WP03B-2 A: Insert table takes only a valid size, inserts it as one Undo st
     expect(response.headers()['content-security-policy']).toContain("style-src 'self'");
     expect(response.headers()['content-security-policy']).not.toMatch(/style-src [^;]*unsafe-inline/);
     const source = 'Intro  \nline two\n\nOutro';
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Table Page', content: source, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Table Page', content: source, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const form = t.dialog.getByRole('dialog', { name: 'Insert table' });
@@ -10266,7 +10268,7 @@ test('WP03B-2 B–E: Edit table inserts and deletes rows and columns at the curs
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B2_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Table Edit Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Table Edit Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -10479,7 +10481,7 @@ test('WP03B-2 F: at desktop, 390px, 320px and short viewports the table form and
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B2_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Table Layout Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Table Layout Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -10552,7 +10554,7 @@ test('WP03B-2 F: at desktop, 390px, 320px and short viewports the table form and
 test('WP03B-2 G: row and column edits save as exact LF Markdown and reopen as saved, clean', async ({ page }) => {
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Table Save Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Table Save Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -10648,7 +10650,7 @@ test('WP03B-2-F1 A: a table inserted inside a paragraph goes after the whole par
   fs.mkdirSync(WP03B2F1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
     const source = '**Alpha\nBeta**';
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Paragraph Table Page', content: source, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Paragraph Table Page', content: source, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const form = t.dialog.getByRole('dialog', { name: 'Insert table' });
@@ -10716,7 +10718,7 @@ test('WP03B-2-F1 B: an open Edit table menu acts only on the cell it was opened 
   page.on('pageerror', (error) => errors.push(error.message));
   await withProject(page, async (t) => {
     const NOTE = WP03B2F1_TWO;
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Stale Menu Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Stale Menu Page', content: NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -10849,7 +10851,7 @@ test('WP03B-2-F1 C–D: unframed two-column deletion and header indentation targ
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
     const bare = 'A | B\n:--- | ---:\nx | y';
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Unframed Table Page', content: bare, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Unframed Table Page', content: bare, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -10923,7 +10925,7 @@ test('WP03B-2-F1 E–F: the Insert table help fits its compact strip, and a focu
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(WP03B2F1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Table Focus Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Table Focus Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -11074,7 +11076,7 @@ test('WP03B-2-F2 B: a dismissed Edit table menu’s items change nothing; a menu
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     const NOTE = WP03B2F1_TWO;
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Dismissed Menu Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Dismissed Menu Page', content: NOTE, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -11181,7 +11183,7 @@ test('WP03B-2-F2 C: Delete column keeps an empty header after a trailing pipe al
   page.on('pageerror', (error) => errors.push(error.message));
   await withProject(page, async (t) => {
     const source = 'A |   |\n:--- | ---: |\nx | y |';
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Empty Header Page', content: source, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Empty Header Page', content: source, projectIds: [t.project.id] });
     await t.visit();
     await t.open(note);
     const x = wp03b2Tools(page, t);
@@ -11329,7 +11331,7 @@ test('WP03B-3 A–C: Tab and Shift+Tab visit a table’s source cells, add a row
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     const NOTE = WP03B3_NOTE;
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Tab Table Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Tab Table Page', content: NOTE, projectIds: [t.project.id] });
     await page.setViewportSize({ width: 1280, height: 900 });
     await t.visit();
     await t.open(note);
@@ -11466,7 +11468,7 @@ test('WP03B-3 B: at the row limit Tab adds nothing, says why and moves focus on;
   await withProject(page, async (t) => {
     const rows = Array.from({ length: 20 }, (_, index) => `| ${index + 1} | v |`);
     const NOTE = ['Limit:', '', '| N | V |', '| - | - |', ...rows, '', 'After'].join('\n');
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Tab Limit Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Tab Limit Page', content: NOTE, projectIds: [t.project.id] });
     await page.setViewportSize({ width: 1280, height: 900 });
     await t.visit();
     await t.open(note);
@@ -11509,7 +11511,7 @@ test('WP03B-3 D: Tab and Shift+Tab indent and outdent fenced code; Enter keeps a
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
     const NOTE = WP03B3_NOTE;
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Tab Code Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Tab Code Page', content: NOTE, projectIds: [t.project.id] });
     await page.setViewportSize({ width: 1280, height: 900 });
     await t.visit();
     await t.open(note);
@@ -11651,7 +11653,7 @@ test('WP03B-3-F1: Shift+Tab refuses an outdent that would close a fenced block e
     expect(renderMarkdown(NOTE.replace('\n    ~~~\ngamma', '\n  ~~~\ngamma'))).toContain('<p>gamma</p>');
     expect(renderMarkdown(NOTE.replace('    keep();\n    ````\n    last();', '  keep();\n  ````\n  last();'))).not.toContain('<p>Tail</p>');
 
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Fence Safety Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Fence Safety Page', content: NOTE, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await page.setViewportSize({ width: 1280, height: 900 });
@@ -11754,7 +11756,7 @@ test('WP03B-3 E: Tab in the source leaves other controls’ keys alone, and a co
   const violations = await collectPolicyViolations(page);
   await withProject(page, async (t) => {
     const NOTE = WP03B3_NOTE;
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Tab Keys Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Tab Keys Page', content: NOTE, projectIds: [t.project.id] });
     await page.setViewportSize({ width: 1280, height: 900 });
     await t.visit();
     await t.open(note);
@@ -11870,7 +11872,7 @@ test('WP03B-3 F: Tab keys at desktop, 390px, 320px and a short viewport, with th
   fs.mkdirSync(WP03B3_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
     const NOTE = WP03B3_NOTE;
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Tab Layout Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Tab Layout Page', content: NOTE, projectIds: [t.project.id] });
     const h = help(t);
     const measured = [];
     for (const [name, viewport, limit] of [['desktop', { width: 1280, height: 900 }, 145], ['390', { width: 390, height: 844 }, 215],
@@ -11963,7 +11965,7 @@ test('WP03B-3 G: a row added by Tab and indented code save as exact LF Markdown 
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     const NOTE = WP03B3_NOTE;
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Tab Save Page', content: NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Tab Save Page', content: NOTE, projectIds: [t.project.id] });
     await page.setViewportSize({ width: 1280, height: 900 });
     await t.visit();
     await t.open(note);
@@ -12089,7 +12091,7 @@ test('M3-QA-F1 E03: at 320px a horizontal wheel never scrolls the editor sideway
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(QAF1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Narrow Table Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Narrow Table Page', content: WP03B2_NOTE, projectIds: [t.project.id] });
     const response = await page.request.get(t.origin + t.hostPath);
     expect(response.headers()['content-security-policy']).toBe(PRODUCTION_CSP);
     await page.setViewportSize({ width: 320, height: 640 });
@@ -12211,7 +12213,7 @@ test('M3-QA-F1 E06: at 320 x 640 with Markdown help and Find open, the source st
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(QAF1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Long Editing Page', content: QAF1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Long Editing Page', content: QAF1_NOTE, projectIds: [t.project.id] });
     await page.setViewportSize({ width: 320, height: 640 });
     await t.visit();
     await t.open(note);
@@ -12322,7 +12324,7 @@ test('M3-QA-F1: help and Find opened, closed, changed and resized in any order n
   const violations = await collectPolicyViolations(page);
   fs.mkdirSync(QAF1_SHOTS, { recursive: true });
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Panels Page', content: QAF1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Panels Page', content: QAF1_NOTE, projectIds: [t.project.id] });
     await page.setViewportSize({ width: 320, height: 640 });
     await t.visit();
     await t.open(note);
@@ -12439,7 +12441,7 @@ test('M3-QA-F1: help and Find opened, closed, changed and resized in any order n
 
 test('M3-QA-F1: without an open panel the editor keeps its accepted heights at desktop, 390px and short viewports', async ({ page }) => {
   await withProject(page, async (t) => {
-    const note = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Heights Page', content: QAF1_NOTE, projectIds: [t.project.id] });
+    const note = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Heights Page', content: QAF1_NOTE, projectIds: [t.project.id] });
     await t.visit();
     const h = help(t);
     const p = qaf1Panels(t);

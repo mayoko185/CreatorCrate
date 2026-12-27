@@ -464,7 +464,7 @@ fn one_admitted_unit_covers_the_whole_authorization_and_its_retained_result() {
 /// An issuance of `action` naming the Tag catalogue (NAA-WP5-C-C2).
 fn for_issuance(action: Action) -> Binding {
     let recovery = matches!(action, Action::CreationRecover | Action::CreationResume);
-    let target = Target::Creation { submission: 1, operation_type: "settings.tag.create", scope: "tags", exclusive: false, operation: recovery.then_some(OPERATION) };
+    let target = Target::Creation { submission: Some(1), operation_type: "settings.tag.create", scope: "tags", exclusive: false, operation: recovery.then_some(OPERATION) };
     Binding::of(action, &target)
 }
 
@@ -478,7 +478,10 @@ fn an_issuance_authorization_carries_the_owner_its_own_evidence_derives() {
     let csrf = csrf_of(&mut service, &issued);
     let resolved = service.resolve_session(&issued).unwrap().expect("a valid session");
     let operator = service.security().unwrap().creation_owner_key(CreationOwner::Operator(&resolved)).unwrap().issuance();
-    let owner_of = |gate: &Gate, authorization: Authorization, presented: Binding| gate.admit(authorization, presented).map(|mut admitted| admitted.take_issuance());
+    let owner_of = |gate: &Gate, authorization: Authorization, presented: Binding| gate.admit(authorization, presented).map(|mut admitted| match admitted.take_owner() {
+        Some(super::Owner::Creation(owner)) => Some(owner),
+        _ => None,
+    });
     // Every original issuance and every recovery issuance needs the
     // request's own verified CSRF; only the read-only resume needs none.
     let wrong = "0".repeat(csrf.len());

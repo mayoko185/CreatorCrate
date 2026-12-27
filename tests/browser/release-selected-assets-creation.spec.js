@@ -8,6 +8,7 @@ import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // ID-06.2 — Release creation from selected Project Assets through the shared
 // creation controller: the in-place Project Assets dialog and the Releases
@@ -50,13 +51,13 @@ async function withApp(run) {
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot, authentication, creationOperationIntegrationRouter: responseDropper(control),
     });
-    app.locals.socialPrepSettingsService.setPlatforms(['x', 'bluesky']);
+    releaseRecords(db).savePreparation({ platforms: ['x', 'bluesky'] });
     const project = app.locals.projectService.create({ title: 'Keyed Selection Project', status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
-    if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+    if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
       categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     }
-    const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+    const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
     const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
     fs.mkdirSync(categoryDir, { recursive: true });
     for (const filename of FILES) {

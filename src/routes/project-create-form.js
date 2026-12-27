@@ -1,3 +1,5 @@
+import { readRequestPageDefaults } from '../services/page-defaults-service.js';
+
 export function createFormValues(values) {
   const formValues = { ...values };
   delete formValues.priority;
@@ -20,15 +22,23 @@ function createNewProjectFormValues(query, pageDefaultsService) {
   };
 }
 
-function loadAvailableTags(tagService) {
-  return tagService.listTags().map((tag) => ({
-    id: tag.id,
-    displayName: tag.display_name,
-  }));
+const toTagView = (tag) => ({ id: tag.id, displayName: tag.display_name });
+
+/**
+ * What a project form offers, read by CreatorCrate Core for this request:
+ * `{ tags, pageDefaultsService }`, every tag and the page defaults over the
+ * current Project option catalogues.
+ */
+export async function readProjectFormSources(req) {
+  const [tags, pageDefaultsService] = await Promise.all([
+    req.app.locals.tagService.listTags(), readRequestPageDefaults(req),
+  ]);
+  return { tags, pageDefaultsService };
 }
 
+/** `tags` and `pageDefaultsService` are `readProjectFormSources`'s. */
 export function buildNewProjectFormModel({
-  tagService,
+  tags,
   pageDefaultsService,
   query = {},
   values,
@@ -46,7 +56,7 @@ export function buildNewProjectFormModel({
     errors,
     statuses,
     projectTypes,
-    tags: loadAvailableTags(tagService),
+    tags: tags.map(toTagView),
     selectedTagIds,
     resetValues: values === undefined ? null : {
       ...createNewProjectFormValues({}, pageDefaultsService),
@@ -58,18 +68,17 @@ export function buildNewProjectFormModel({
 /**
  * Option lists for a host's Edit Project dialog, rendered without a project:
  * every open loads that project's values and current tags from
- * GET /projects/:id/edit. The lists match Project Detail's edit form.
+ * GET /projects/:id/edit. The lists match Project Detail's edit form. Its
+ * sources are `readProjectFormSources`'s.
  */
-export function buildProjectEditDialogFormModel({ tagService, pageDefaultsService, tags = null } = {}) {
-  // tags: a tag list the host already loaded (for New Project), reused as is.
-  if ((!tags && !tagService) || !pageDefaultsService) return null;
+export function buildProjectEditDialogFormModel({ tags, pageDefaultsService }) {
   return {
     values: {},
     errors: {},
     statuses: pageDefaultsService.getOptionCatalogue('new_project', 'status'),
     projectTypes: pageDefaultsService.getOptionCatalogue('projects', 'projectType')
       .filter(({ value }) => value !== 'all'),
-    tags: tags || loadAvailableTags(tagService),
+    tags: tags.map(toTagView),
     selectedTagIds: [],
   };
 }

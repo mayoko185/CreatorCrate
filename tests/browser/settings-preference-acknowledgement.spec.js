@@ -6,12 +6,11 @@ import path from 'node:path';
 import { build } from 'vite';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
-import { createAssetCategoryService } from '../../src/services/asset-category-service.js';
 import { closeDatabase } from '../../src/db.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { categoryDefaultsOf } from '../helpers/saved-settings.js';
 
 // WP11C-B: a Defaults preference save is acknowledged only by its redirected
 // Settings answer carrying that preference's own region. Real Chromium, the
@@ -52,14 +51,13 @@ test.beforeAll(async () => {
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
   db = openTestDatabase(path.join(root, 'test.db'));
-  categories = createAssetCategoryService(createAssetCategoryRepository(db));
+  categories = categoryDefaultsOf(db);
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
     appDataRoot,
     authConfig: AUTH_CONFIG,
     authentication: installationAuthentication(appDataRoot),
     useViteAssets: true,
     viteDistRoot,
-    assetCategoryService: categories,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot, manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
   server = app.listen(0, '127.0.0.1');

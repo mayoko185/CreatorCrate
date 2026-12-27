@@ -14,12 +14,15 @@ import {
 } from '../services/asset-category-validation.js';
 import {
   buildPageDefaultsDialogModel,
+  committedOf,
+  describeChangeFailure,
   handlePageDefaultsPost,
 } from './page-defaults.js';
 import {
   PAGE_DEFAULT_DEFINITIONS,
   PageDefaultsGenerationConflictError,
 } from '../services/page-defaults-service.js';
+import { asyncRoute } from './async-route.js';
 
 const ASSET_LIBRARY_ORDER_OPTIONS = Object.freeze([
   Object.freeze({ value: 'asc', label: 'Ascending' }),
@@ -122,7 +125,7 @@ function defaultsOperationAcknowledgement(kind, mutation, { result, generation =
       id: mutation.operationId,
       kind,
       result,
-      committed: result === 'committed',
+      committed: committedOf(result),
       expectedGeneration: mutation.expectedGeneration,
       generation,
     },
@@ -545,15 +548,15 @@ async function renderAssetLibraryPage(req, res, {
     page: parsed.page,
   };
   const resolvedProjectOptionPresentation = projectOptionPresentation
-    || workflowQueryService.buildAssetLibraryProjectOptionPresentation();
-  const getAssetLibraryPage = () => workflowQueryService.getAssetLibraryPage(input, {
+    || await workflowQueryService.buildAssetLibraryProjectOptionPresentation();
+  const getAssetLibraryPage = async () => await workflowQueryService.getAssetLibraryPage(input, {
     projectOptionPresentation: resolvedProjectOptionPresentation,
     clockFormat: res.locals.clockFormat,
   });
-  let page = getAssetLibraryPage();
+  let page = await getAssetLibraryPage();
   const optionCatalogues = buildAssetViewerOptionCatalogues(
     page,
-    workflowQueryService.getAssetLibraryExtensions(),
+    await workflowQueryService.getAssetLibraryExtensions(),
   );
 
   if (resetFilters || isBareAssetLibraryRequest(query)) {
@@ -563,7 +566,7 @@ async function renderAssetLibraryPage(req, res, {
       resolvedFilterDefaults,
     );
     Object.assign(input, resolvedFilterDefaults);
-    if (defaultsChangedEffectiveQuery) page = getAssetLibraryPage();
+    if (defaultsChangedEffectiveQuery) page = await getAssetLibraryPage();
   }
 
   const state = {
@@ -625,7 +628,7 @@ async function renderAssetLibraryPage(req, res, {
   });
 }
 
-export function createAssetLibraryRouter({ appName, db, workflowQueryService } = {}) {
+export function createAssetLibraryRouter({ appName, workflowQueryService } = {}) {
   const router = express.Router();
 
   router.get('/', async (req, res, next) => {
@@ -655,9 +658,9 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
     }
   });
 
-  function buildReturnContextOptionCatalogues(req, parsedReturnQuery, projectOptionPresentation) {
+  async function buildReturnContextOptionCatalogues(req, parsedReturnQuery, projectOptionPresentation) {
     return buildAssetViewerOptionCatalogues(
-      workflowQueryService.getAssetLibraryPage({
+      await workflowQueryService.getAssetLibraryPage({
         projectIds: parsedReturnQuery.projectIds,
         projectTypes: parsedReturnQuery.projectTypes,
         categories: parsedReturnQuery.categories,
@@ -669,15 +672,14 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
         ...resolveAssetLibraryPresentation(parsedReturnQuery, getPageDefaultsService(req)).values,
         page: parsedReturnQuery.page,
       }, { projectOptionPresentation }),
-      workflowQueryService.getAssetLibraryExtensions(),
+      await workflowQueryService.getAssetLibraryExtensions(),
     );
   }
 
-  // WP9a F6: a stale or missing generation. Nothing was written (the fence
-  // threw inside the write transaction, which rolled back). JSON clients get
-  // a correlated 409 with the current authority when it can be read; a native
+  // A stale or missing generation: nothing was written. JSON clients get a
+  // correlated 409 with the current authority when it can be read; a native
   // form re-renders the page with the conflict, never a success redirect.
-  function respondDefaultsConflict(req, res, next, {
+  async function respondDefaultsConflict(req, res, next, {
     kind, mutation, err, enhanced, submittedValues = null, optionCatalogues = null,
   }) {
     if (enhanced) {
@@ -685,8 +687,8 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
       try {
         authority = buildAssetViewerDefaultsAuthority(
           getPageDefaultsService(req),
-          optionCatalogues || buildReturnContextOptionCatalogues(
-            req, parseAssetLibraryQuery({}), workflowQueryService.buildAssetLibraryProjectOptionPresentation(),
+          optionCatalogues || await buildReturnContextOptionCatalogues(
+            req, parseAssetLibraryQuery({}), await workflowQueryService.buildAssetLibraryProjectOptionPresentation(),
           ),
         );
       } catch {
@@ -720,14 +722,14 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
   // reconciling an uncertain Save / Reset defaults outcome, or for reopening
   // the defaults dialog. It never writes. A non-JSON request (a typed URL)
   // opens the Asset Viewer with its defaults dialog instead.
-  router.get('/defaults', (req, res, next) => {
+  router.get('/defaults', asyncRoute(async (req, res, next) => {
     if (!isEnhancedRequest(req)) {
       res.redirect('/asset-viewer?defaults=1');
       return;
     }
     try {
-      const projectOptionPresentation = workflowQueryService.buildAssetLibraryProjectOptionPresentation();
-      const optionCatalogues = buildReturnContextOptionCatalogues(
+      const projectOptionPresentation = await workflowQueryService.buildAssetLibraryProjectOptionPresentation();
+      const optionCatalogues = await buildReturnContextOptionCatalogues(
         req, parseAssetLibraryQuery({}), projectOptionPresentation,
       );
       res.set('Cache-Control', 'no-store');
@@ -738,47 +740,30 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
     } catch (err) {
       next(err);
     }
-  });
+  }));
 
-  router.post('/defaults', (req, res, next) => {
+  router.post('/defaults', asyncRoute(async (req, res, next) => {
     const returnQuery = readAssetViewerReturnQuery(req);
     const parsedReturnQuery = parseAssetLibraryQuery(returnQuery);
-    const projectOptionPresentation = workflowQueryService.buildAssetLibraryProjectOptionPresentation();
-    const optionCatalogues = buildReturnContextOptionCatalogues(req, parsedReturnQuery, projectOptionPresentation);
+    const projectOptionPresentation = await workflowQueryService.buildAssetLibraryProjectOptionPresentation();
+    const optionCatalogues = await buildReturnContextOptionCatalogues(req, parsedReturnQuery, projectOptionPresentation);
     const mutation = readDefaultsMutationRequest(req);
 
     handlePageDefaultsPost(req, res, next, {
-      db,
       pageDefaultsService: getPageDefaultsService(req),
       page: ASSET_VIEWER_PAGE_DEFAULTS,
       successMessage: ASSET_VIEWER_NOTICES.defaultsSaved,
       saveErrorMessage: 'Asset Viewer defaults could not be saved. No changes were made.',
-      optionCatalogues,
-      validateSubmission: () => ({ generation: null }),
-      // WP9a F6: the generation fence runs inside the same transaction as the
-      // nine writes; a stale generation throws before anything is written,
-      // and any later failure rolls the generation back with the writes.
-      saveValidatedValues: ({ validatedValues, submission }) => {
-        const service = getPageDefaultsService(req);
-        submission.generation = service.advanceMutationGeneration(
-          ASSET_VIEWER_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        for (const option of ASSET_VIEWER_DEFAULT_FIELDS) {
-          const optionCatalogue = optionCatalogues?.[option];
-          if (optionCatalogue !== undefined) {
-            service.saveDefault(ASSET_VIEWER_PAGE_DEFAULTS, option, validatedValues[option], optionCatalogue);
-          } else {
-            service.saveDefault(ASSET_VIEWER_PAGE_DEFAULTS, option, validatedValues[option]);
-          }
-        }
-      },
-      enhancedOperationPayload: ({ outcome, submission }) => defaultsOperationAcknowledgement('save', mutation, {
+      save: ({ submittedValues }) => getPageDefaultsService(req).savePageDefaults(
+        ASSET_VIEWER_PAGE_DEFAULTS, submittedValues, { expectedGeneration: mutation.expectedGeneration },
+      ),
+      enhancedOperationPayload: ({ outcome, saved }) => defaultsOperationAcknowledgement('save', mutation, {
         result: outcome,
-        generation: outcome === 'committed' ? submission?.generation ?? null : null,
+        generation: saved?.generation ?? null,
       }),
-      handleSaveError: ({ err, enhanced, submittedValues }) => {
+      handleSaveError: async ({ err, enhanced, submittedValues }) => {
         if (!(err instanceof PageDefaultsGenerationConflictError)) return false;
-        respondDefaultsConflict(req, res, next, {
+        await respondDefaultsConflict(req, res, next, {
           kind: 'save', mutation, err, enhanced, submittedValues, optionCatalogues,
         });
         return true;
@@ -802,28 +787,28 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
       enhancedSuccessPayload: () => ({
         authority: buildAssetViewerDefaultsAuthority(getPageDefaultsService(req), optionCatalogues),
       }),
-      onSuccess: ({ validatedValues }) => {
+      onSuccess: ({ savedValues }) => {
         // Saved values are the new presentation and filters; the temporary
         // context (repeated Projects / Project Types, Search, Usage) of the
         // return URL is kept as it was and is never persisted.
         const defaultsUrl = buildAssetLibraryUrl({
-          ...validatedValues,
+          ...savedValues,
           ...readTemporaryAssetLibraryContext(parsedReturnQuery),
-          categories: normalizeAssetViewerDefaultSelection(validatedValues.category),
-          tags: normalizeAssetViewerDefaultSelection(validatedValues.tag),
-          extensions: normalizeAssetViewerDefaultSelection(validatedValues.extension),
+          categories: normalizeAssetViewerDefaultSelection(savedValues.category),
+          tags: normalizeAssetViewerDefaultSelection(savedValues.tag),
+          extensions: normalizeAssetViewerDefaultSelection(savedValues.extension),
         });
         res.redirect(`${defaultsUrl}${defaultsUrl.includes('?') ? '&' : '?'}notice=asset_viewer_defaults_saved`);
       },
     });
-  });
+  }));
 
   // WP9a Reset defaults: deletes only the allowlisted assetViewer keys (the
   // list comes from PAGE_DEFAULT_DEFINITIONS, never the request). Every other
   // page's defaults, Project Assets scoped defaults and app settings stay.
   // The refresh destination keeps the temporary filter context and lets every
   // default-backed control resolve to its application fallback, page 1.
-  router.post('/defaults/reset', (req, res, next) => {
+  router.post('/defaults/reset', asyncRoute(async (req, res, next) => {
     const enhanced = isEnhancedRequest(req);
     const pageDefaultsService = getPageDefaultsService(req);
     const parsedReturnQuery = parseAssetLibraryQuery(readAssetViewerReturnQuery(req));
@@ -833,25 +818,22 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
     let reset;
     let generation = null;
     try {
-      // WP9a F6: fence and deletion in one transaction. A no-op Reset (no
-      // saved keys) still advances the generation, so an older request
-      // prepared before it is rejected as stale.
-      reset = db.transaction(() => {
-        generation = pageDefaultsService.advanceMutationGeneration(
-          ASSET_VIEWER_PAGE_DEFAULTS, mutation.expectedGeneration,
-        );
-        return pageDefaultsService.resetGlobalPageDefaults(ASSET_VIEWER_PAGE_DEFAULTS);
-      })();
+      // A no-op Reset (no saved keys) still advances the generation, so an
+      // older request prepared before it is rejected as stale.
+      ({ reset, generation } = await pageDefaultsService.resetGlobalPageDefaults(ASSET_VIEWER_PAGE_DEFAULTS, {
+        expectedGeneration: mutation.expectedGeneration,
+      }));
     } catch (err) {
       if (err instanceof PageDefaultsGenerationConflictError) {
-        respondDefaultsConflict(req, res, next, { kind: 'resetDefaults', mutation, err, enhanced });
+        await respondDefaultsConflict(req, res, next, { kind: 'resetDefaults', mutation, err, enhanced });
         return;
       }
       if (enhanced) {
+        const { result, message } = describeChangeFailure(err, 'Asset Viewer defaults could not be reset. No changes were made.');
         res.status(500).json({
-          ...defaultsOperationAcknowledgement('resetDefaults', mutation, { result: 'failed' }),
+          ...defaultsOperationAcknowledgement('resetDefaults', mutation, { result }),
           status: 'error',
-          message: 'Asset Viewer defaults could not be reset. No changes were made.',
+          message,
         });
         return;
       }
@@ -865,8 +847,8 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
     }
 
     try {
-      const optionCatalogues = buildReturnContextOptionCatalogues(
-        req, parseAssetLibraryQuery({}), workflowQueryService.buildAssetLibraryProjectOptionPresentation(),
+      const optionCatalogues = await buildReturnContextOptionCatalogues(
+        req, parseAssetLibraryQuery({}), await workflowQueryService.buildAssetLibraryProjectOptionPresentation(),
       );
       res.json({
         ...defaultsOperationAcknowledgement('resetDefaults', mutation, { result: 'committed', generation }),
@@ -888,9 +870,9 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
         refreshUrl,
       });
     }
-  });
+  }));
 
-  router.post('/nsfw-filter', (req, res, next) => {
+  router.post('/nsfw-filter', asyncRoute(async (req, res, next) => {
     const enhanced = isEnhancedRequest(req);
     let enabled;
 
@@ -921,12 +903,12 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
     }
 
     try {
-      getNsfwFilterSettingsService(req).setEnabled(enabled);
+      await getNsfwFilterSettingsService(req).setEnabled(enabled);
     } catch (err) {
       if (enhanced) {
         res.status(500).json({
           status: 'error',
-          message: 'NSFW filter could not be updated. The previous setting was kept.',
+          message: describeChangeFailure(err, 'NSFW filter could not be updated. The previous setting was kept.').message,
         });
         return;
       }
@@ -943,7 +925,7 @@ export function createAssetLibraryRouter({ appName, db, workflowQueryService } =
     }
 
     res.redirect(readAssetViewerNsfwReturnUrl(req));
-  });
+  }));
 
   return router;
 }

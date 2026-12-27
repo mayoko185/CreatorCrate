@@ -7,6 +7,7 @@ import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
 import { openTestDatabase } from './helpers/database.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
 
 describe('Social Preparation status capability HTTP', () => {
   let app;
@@ -29,7 +30,7 @@ describe('Social Preparation status capability HTTP', () => {
       "INSERT INTO releases (project_id, title, description, notes, published_date) VALUES (?, 'Title', 'Public body', 'Private Notes', '2026-08-01')"
     ).run(projectId).lastInsertRowid);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot });
-    repository = app.locals.socialPrepRepository;
+    repository = socialPrepRecords(db);
   });
 
   afterEach(() => {
@@ -46,7 +47,7 @@ describe('Social Preparation status capability HTTP', () => {
     });
     repository.ensurePlatforms(releaseId, platforms);
     repository.reassignPlatformsToSession(id, platforms);
-    app.locals.socialPrepService.redeem({
+    repository.redeem({
       sessionId: id,
       intentHash: `intent-${id}`,
       mediaTokenHash: digestToken(mediaToken),

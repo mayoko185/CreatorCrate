@@ -9,6 +9,10 @@ import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 
 import { assetTagReviewToken } from '../src/services/asset-tag-service.js';
 import { openTestDatabase } from './helpers/database.js';
+import { AssetNotFoundError, AssetTagsArchivedError } from '../src/services/asset-tag-service.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 // WP10A1-F3: every tag save carries the reviewed-state witness of the saved set
 // its form showed. Tests written before it send the form a page would render
@@ -127,15 +131,15 @@ describe('asset tags — HTTP', () => {
   }
 
   function createTag(name) {
-    return app.locals.tagService.createTag({ name });
+    return catalogueRecords(db).createTag({ name });
   }
 
   function assignAssetTags(assetId, tagIds) {
-    return app.locals.assetTagService.replaceAssetTags(assetId, tagIds);
+    return catalogueRecords(db).replaceAssetTags(assetId, tagIds);
   }
 
   function assignProjectTags(projectId, tagIds) {
-    return app.locals.projectTagService.replaceProjectTags(projectId, tagIds);
+    return catalogueRecords(db).replaceProjectTags(projectId, tagIds);
   }
 
   function assetTagRows(assetId) {
@@ -447,7 +451,7 @@ describe('asset tags — HTTP', () => {
     assignAssetTags(asset.id, [retained.id]);
 
     await agent.get(`/projects/${projectId}/assets/${asset.id}/tags`).expect(200);
-    app.locals.tagService.deleteTag(deleted.id);
+    catalogueRecords(db).deleteTag(deleted.id);
     const before = assetTagRows(asset.id);
 
     const response = await agent
@@ -518,6 +522,34 @@ describe('asset tags — HTTP', () => {
     expect(assetTagRows(asset.id)).toEqual(before);
   });
 
+  it('answers once, as gone, when an archived project is removed before its page can be shown again', async () => {
+    const projectId = await createProject('Archived Then Removed');
+    const asset = createAsset(projectId, 'removed.png');
+    vi.spyOn(app.locals.assetTagService, 'replaceAssetTags').mockImplementation(async () => {
+      db.prepare('DELETE FROM projects WHERE id = ?').run(projectId);
+      throw new AssetTagsArchivedError('archived');
+    });
+    const { render } = app.response;
+    const views = [];
+    app.response.render = function recordRender(view, ...rest) {
+      views.push(view);
+      return render.call(this, view, ...rest);
+    };
+    try {
+      await agent
+        .post(`/projects/${projectId}/assets/${asset.id}/tags`)
+        .type('form')
+        .send({ tagIds: [], tagReview: currentTagReview(db, projectId, asset.id), _csrf: csrfToken })
+        .expect(404);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      expect(views).toHaveLength(1);
+      expect(views[0]).not.toContain('tags');
+    } finally {
+      app.response.render = render;
+      vi.restoreAllMocks();
+    }
+  });
+
   it('uses normal 404 behavior for malformed, missing, and cross-project project/asset IDs', async () => {
     const ownerId = await createProject('Asset Tag Owner');
     const ownerAsset = createAsset(ownerId, 'owner.png');
@@ -563,9 +595,13 @@ describe('asset tags — HTTP', () => {
     const asset = createAsset(projectId, 'log-safe.png');
     const tag = createTag('Logging tag');
 
-    assignAssetTags(asset.id, [tag.id]);
-    assignAssetTags(asset.id, [tag.id]);
-    assignAssetTags(asset.id, []);
+    for (const tagIds of [[tag.id], [tag.id], []]) {
+      const expectedReview = assetTagReviewToken({
+        projectId, assetId: asset.id, tagIds: catalogueRecords(db).listAssetTags(asset.id).map(({ id }) => id),
+      });
+      await agent.post(`/projects/${projectId}/assets/${asset.id}/tags`).type('form')
+        .send({ origin: 'asset-edit', tagIds: tagIds.map(String), tagReview: expectedReview, _csrf: csrfToken }).expect(302);
+    }
 
     const rows = db.prepare(`
       SELECT event, project_id, context_json
@@ -729,9 +765,8 @@ describe('asset tags — HTTP', () => {
       const projectId = await createProject('JSON Deleted Race');
       const asset = createAsset(projectId, 'json-deleted.png');
       const tag = createTag('Json Deleted');
-      // The repository transaction returns undefined when the asset row is gone.
       const replaceAssetTags = vi.spyOn(app.locals.assetTagService, 'replaceAssetTags')
-        .mockImplementation(() => undefined);
+        .mockRejectedValue(new AssetNotFoundError(asset.id));
 
       try {
         const response = await postJson(`/projects/${projectId}/assets/${asset.id}/tags`, {
@@ -774,7 +809,7 @@ describe('asset tags — HTTP', () => {
       const retained = createTag('Json Stale Retained');
       const deleted = createTag('Json Stale Deleted');
       assignAssetTags(asset.id, [retained.id]);
-      app.locals.tagService.deleteTag(deleted.id);
+      catalogueRecords(db).deleteTag(deleted.id);
       const before = assetTagRows(asset.id);
 
       for (const ids of [[String(retained.id), String(deleted.id)], ['999999']]) {
@@ -1172,49 +1207,32 @@ describe('asset tags — HTTP', () => {
     });
 
     it('H8. compares the witness with the set read inside the replacement transaction, all or nothing', async () => {
-      const { createTagRepository } = await import('../src/data/tag-repository.js');
-      const { createAssetRepository } = await import('../src/data/asset-repository.js');
       const { createAssetTagService, AssetTagSetStaleError } = await import('../src/services/asset-tag-service.js');
       const { projectId, asset, alpha, beta } = await fixture('F3 Atomic');
       const gamma = createTag('F3 Atomic Gamma');
       assignAssetTags(asset.id, [alpha.id]);
       const reviewedAlpha = review(projectId, asset.id, [alpha.id]);
 
-      const tagRepository = createTagRepository(db);
-      const realReplace = tagRepository.replaceForAsset;
-      const observed = [];
-      // Another writer commits {Beta, Gamma} after the service's own checks and
-      // before its replacement transaction begins.
-      tagRepository.replaceForAsset = (assetId, tagIds, options = {}) => {
-        realReplace(assetId, [beta.id, gamma.id]);
-        return realReplace(assetId, tagIds, {
-          precondition: (stored) => {
-            observed.push({ inTransaction: db.inTransaction, stored: [...stored].sort((a, b) => a - b) });
-            return options.precondition(stored);
-          },
-        });
-      };
-      const service = createAssetTagService({ tagRepository, assetRepository: createAssetRepository(db) });
+      // Another writer commits {Beta, Gamma} before the reviewed replacement.
+      assignAssetTags(asset.id, [beta.id, gamma.id]);
+      const service = createAssetTagService({ tags: catalogueReadsOf(db).tags, changes: catalogueChangesOf(db) });
 
-      expect(() => service.replaceAssetTags(asset.id, [alpha.id], { expectedReview: reviewedAlpha }))
-        .toThrow(AssetTagSetStaleError);
-      expect(observed).toEqual([{ inTransaction: true, stored: [beta.id, gamma.id] }]);
+      await expect(service.replaceAssetTags({ projectId, assetId: asset.id, tagIds: [alpha.id], expectedReview: reviewedAlpha }))
+        .rejects.toThrow(AssetTagSetStaleError);
       // No partial replacement: exactly the newer set.
       expect(tagIdsOf(asset.id)).toEqual([beta.id, gamma.id]);
     });
 
-    it('H9. keeps the unconditional replacement for existing service callers', async () => {
-      const { createTagRepository } = await import('../src/data/tag-repository.js');
+    it('H9. refuses a replacement without a well-formed witness and changes nothing', async () => {
       const { AssetTagReviewInvalidError } = await import('../src/services/asset-tag-service.js');
-      const { asset, alpha, beta } = await fixture('F3 Callers');
+      const { projectId, asset, alpha } = await fixture('F3 Callers');
       assignAssetTags(asset.id, [alpha.id]);
-      expect(app.locals.assetTagService.replaceAssetTags(asset.id, [beta.id]).map((tag) => tag.id)).toEqual([beta.id]);
-      expect(app.locals.assetTagService.replaceAssetTags(asset.id, [alpha.id], {}).map((tag) => tag.id)).toEqual([alpha.id]);
-      expect(createTagRepository(db).replaceForAsset(asset.id, [beta.id]).map((tag) => tag.id)).toEqual([beta.id]);
-      // Asking for the check without a token is a caller error, never unconditional.
-      expect(() => app.locals.assetTagService.replaceAssetTags(asset.id, [], { expectedReview: undefined }))
-        .toThrow(AssetTagReviewInvalidError);
-      expect(tagIdsOf(asset.id)).toEqual([beta.id]);
+      for (const expectedReview of [undefined, '', 't1.short']) {
+        const { assetTagService } = app.locals;
+        await expect(assetTagService.replaceAssetTags({ projectId, assetId: asset.id, tagIds: [], expectedReview }))
+          .rejects.toThrow(AssetTagReviewInvalidError);
+      }
+      expect(tagIdsOf(asset.id)).toEqual([alpha.id]);
     });
 
     it('H10. renders an advanced witness after a save, so a follow-up save from a fresh form succeeds', async () => {
@@ -1246,7 +1264,7 @@ describe('asset tags — HTTP', () => {
       const { projectId, asset, alpha, beta, url } = await fixture('F3 Catalog');
       assignAssetTags(asset.id, [alpha.id]);
       const reviewed = review(projectId, asset.id, [alpha.id]);
-      app.locals.tagService.deleteTag(beta.id);
+      catalogueRecords(db).deleteTag(beta.id);
 
       const response = await postJson(url, {
         origin: 'asset-edit', tagIds: [String(alpha.id), String(beta.id)], tagReview: reviewed, _csrf: csrfToken,

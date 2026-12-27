@@ -13,6 +13,16 @@
  */
 
 /**
+ * The name of the application's time zone: the runtime's own, which follows
+ * the deployment's `TZ` or its host, never a browser or a stored setting. A
+ * release's schedule is identified under this name, so it goes with every
+ * request to CreatorCrate Core that is about one.
+ */
+export function effectiveTimeZone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local';
+}
+
+/**
  * Format a Date as a YYYY-MM-DD string using the date's local year, month,
  * and day. Pure function of its input — useful for tests that need to pin
  * down a specific moment.

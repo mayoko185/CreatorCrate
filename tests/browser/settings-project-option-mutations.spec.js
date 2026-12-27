@@ -6,6 +6,7 @@ import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueRecords } from '../helpers/catalogue-records.js';
 
 test('WP6B2 add, color, delete and authoritative catalogue reconciliation', async ({ page }) => {
   page.setDefaultTimeout(10_000);
@@ -22,7 +23,7 @@ test('WP6B2 add, color, delete and authoritative catalogue reconciliation', asyn
       { appName: 'CreatorCrate', db, projectsRoot },
       { appDataRoot, authentication },
     );
-    app.locals.projectOptionCatalogueService.addOption('status', {
+    catalogueRecords(db).addOption('status', {
       name: 'Referenced Status',
       color: '#123456',
     });

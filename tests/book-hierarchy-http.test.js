@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
 import { BookHierarchyValidationError } from '../src/services/book-hierarchy.js';
@@ -59,14 +59,14 @@ describe('Book hierarchy HTTP integration', () => {
   });
 
   function createHierarchy(title = 'Hierarchy Book') {
-    const book = app.locals.bookService.createBook({ title });
-    const rootA = app.locals.noteService.createNote({ bookId: book.id, title: 'Root Page A', content: '' });
-    const chapterA = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter A' });
-    const pageA1 = app.locals.noteService.createNote({ chapterId: chapterA.id, title: 'Chapter A Page 1', content: '' });
-    const pageA2 = app.locals.noteService.createNote({ chapterId: chapterA.id, title: 'Chapter A Page 2', content: '' });
-    const rootB = app.locals.noteService.createNote({ bookId: book.id, title: 'Root Page B', content: '' });
-    const chapterB = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Chapter B' });
-    const pageB1 = app.locals.noteService.createNote({ chapterId: chapterB.id, title: 'Chapter B Page 1', content: '' });
+    const book = shelfOf(app).createBook({ title });
+    const rootA = pagesOf(app).createNote({ bookId: book.id, title: 'Root Page A', content: '' });
+    const chapterA = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter A' });
+    const pageA1 = pagesOf(app).createNote({ chapterId: chapterA.id, title: 'Chapter A Page 1', content: '' });
+    const pageA2 = pagesOf(app).createNote({ chapterId: chapterA.id, title: 'Chapter A Page 2', content: '' });
+    const rootB = pagesOf(app).createNote({ bookId: book.id, title: 'Root Page B', content: '' });
+    const chapterB = shelfOf(app).createChapter({ bookId: book.id, title: 'Chapter B' });
+    const pageB1 = pagesOf(app).createNote({ chapterId: chapterB.id, title: 'Chapter B Page 1', content: '' });
     return { book, rootA, rootB, chapterA, chapterB, pageA1, pageA2, pageB1 };
   }
 
@@ -127,7 +127,7 @@ describe('Book hierarchy HTTP integration', () => {
       const initial = await loadSubmission(fixture.book.id);
       const target = targetFor(fixture);
       await save(fixture.book.id, { ...initial, target }).expect('Location', `/notes/books/${fixture.book.id}`);
-      expect(app.locals.noteService.getBookHierarchy(fixture.book.id), label).toEqual(target);
+      expect(pagesOf(app).getBookHierarchy(fixture.book.id), label).toEqual(target);
       const reloaded = await loadSubmission(fixture.book.id);
       expect(reloaded, label).toEqual({ version: 1, expected: target, target });
     }
@@ -135,7 +135,7 @@ describe('Book hierarchy HTTP integration', () => {
 
   it('returns canonical JSON authority for immediate saves and stale reconciliation', async () => {
     const fixture = createHierarchy('Immediate Hierarchy Book');
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(fixture.book.id, {
+    shelfOf(app).setPreviews(fixture.book.id, {
       mode: 'selected',
       randomCount: 5,
       selectedPageIds: [fixture.rootA.id, fixture.pageA1.id],
@@ -153,11 +153,11 @@ describe('Book hierarchy HTTP integration', () => {
       hierarchy: target,
       refreshUrl: `/notes/books/${fixture.book.id}`,
     });
-    expect(app.locals.noteService.getBookHierarchy(fixture.book.id)).toEqual(target);
-    expect(app.locals.bookPagePreviewSettingsService.getBookPagePreviewSettings(fixture.book.id).selectedPageIds)
+    expect(pagesOf(app).getBookHierarchy(fixture.book.id)).toEqual(target);
+    expect(shelfOf(app).previewsOf(fixture.book.id).selectedPageIds)
       .toEqual([fixture.rootA.id, fixture.pageA1.id]);
 
-    const concurrent = app.locals.noteService.createNote({
+    const concurrent = pagesOf(app).createNote({
       bookId: fixture.book.id,
       title: 'Concurrent Page',
       content: '',
@@ -178,12 +178,12 @@ describe('Book hierarchy HTTP integration', () => {
       refreshUrl: `/notes/books/${fixture.book.id}`,
     });
     expect(conflict.body.hierarchy.at(-1)).toEqual({ type: 'page', id: concurrent.id });
-    expect(app.locals.noteService.getBookHierarchy(fixture.book.id)).toEqual(conflict.body.hierarchy);
+    expect(pagesOf(app).getBookHierarchy(fixture.book.id)).toEqual(conflict.body.hierarchy);
   });
 
   it('accepts an unchanged hierarchy as a successful no-op', async () => {
     const fixture = createHierarchy('No-op Book');
-    const emptyChapter = app.locals.chapterService.createChapter({
+    const emptyChapter = shelfOf(app).createChapter({
       bookId: fixture.book.id,
       title: 'Empty Chapter',
     });
@@ -215,7 +215,7 @@ describe('Book hierarchy HTTP integration', () => {
     const before = db.prepare('SELECT total_changes() AS count').get().count;
     await save(fixture.book.id, submission).expect('Location', `/notes/books/${fixture.book.id}`);
     expect(db.prepare('SELECT total_changes() AS count').get().count).toBe(before);
-    expect(app.locals.noteService.getBookHierarchy(fixture.book.id)).toEqual(renderedHierarchy);
+    expect(pagesOf(app).getBookHierarchy(fixture.book.id)).toEqual(renderedHierarchy);
   });
 
   it('rejects missing, repeated, malformed, and unsupported hierarchy transport values', async () => {
@@ -239,19 +239,19 @@ describe('Book hierarchy HTTP integration', () => {
     const fixture = createHierarchy('Stale Book');
     const stale = await loadSubmission(fixture.book.id);
     stale.target = [...stale.target].reverse();
-    const added = app.locals.noteService.createNote({ bookId: fixture.book.id, title: 'Concurrent Page', content: '' });
+    const added = pagesOf(app).createNote({ bookId: fixture.book.id, title: 'Concurrent Page', content: '' });
 
     const response = await save(fixture.book.id, stale, 409);
     expect(response.text).toContain('Nothing was saved because the Book hierarchy changed. The current hierarchy has been refreshed.');
     const refreshed = hierarchySubmission(response.text);
     expect(refreshed.expected).toEqual(refreshed.target);
     expect(refreshed.target.at(-1)).toEqual({ type: 'page', id: added.id });
-    expect(app.locals.noteService.getBookHierarchy(fixture.book.id)).toEqual(refreshed.target);
+    expect(pagesOf(app).getBookHierarchy(fixture.book.id)).toEqual(refreshed.target);
   });
 
   it('preserves a safe valid draft with authoritative labels on a 422 rerender', async () => {
     const fixture = createHierarchy('Trusted Book');
-    app.locals.noteService.updateNote(fixture.rootA.id, { title: '<Trusted Page>', content: '' });
+    pagesOf(app).updateNote(fixture.rootA.id, { title: '<Trusted Page>', content: '' });
     const submission = await loadSubmission(fixture.book.id);
     submission.target = [...submission.target].reverse();
     vi.spyOn(app.locals.noteService, 'reorderBookHierarchy').mockImplementationOnce(() => {

@@ -120,6 +120,9 @@ export function createProjectAssetCategoryService({
   applicationLogger = null,
   nativeCategoryDeletion = null,
   nativePendingPaths = null,
+  // What the pages show of a project's categories, read by CreatorCrate Core
+  // (src/native/catalogue-client.js).
+  catalogueReads = null,
 } = {}) {
   if (!db) throw new Error('createProjectAssetCategoryService requires a db dependency.');
   if (!projectRepository) throw new Error('createProjectAssetCategoryService requires a projectRepository dependency.');
@@ -342,7 +345,18 @@ export function createProjectAssetCategoryService({
      * List a project's categories (enabled and disabled), in deterministic
      * order. Read-only — works for archived projects too.
      */
-    list(projectId) {
+    async list(projectId) {
+      assertPositiveIntegerId(projectId, 'projectId');
+      const found = await catalogueReads.projects.categories(projectId);
+      if (!found) throw new ProjectNotFoundError(projectId);
+      return found.categories;
+    },
+
+    /**
+     * The same, read in the caller's own tick: an order made from it and
+     * saved at once is made from the one it replaces.
+     */
+    listForReorder(projectId) {
       requireProject(projectId);
       return assetCategoryRepository.listProjectCategories(projectId);
     },

@@ -9,6 +9,8 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord } from '../helpers/catalogue-records.js';
+import { savedSettingsOf } from '../helpers/saved-settings.js';
 
 // Project Assets List title information cards in real Chromium: the shared
 // Dashboard hover/pin lifecycle, and the row selection and ordering
@@ -55,10 +57,10 @@ test.afterAll(async () => {
 async function createProject(title, { extras = false } = {}) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
-  const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+  const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
   fs.mkdirSync(categoryDir, { recursive: true });
   for (const [index, filename] of FILES.entries()) {
@@ -286,7 +288,7 @@ test('Missing, broken and video assets show placeholders; archived rows stay rea
   await expect(missing.info).toContainText('Missing at last scan');
   await page.keyboard.press('Escape');
 
-  app.locals.projectService.archive(f.id);
+  archiveProjectRecord(db, f.id);
   await page.goto(`${baseURL}/projects/${f.id}/assets?view=list`);
   const archived = rowParts(page, f.ids['02-beta.png']);
   await expect(page.locator('input[name="selectedAssetIds"]')).toHaveCount(0);
@@ -403,7 +405,7 @@ test('Project Assets List Modified column matches the card under 12h and 24h', a
   const undated = f.ids['02-beta.png'];
   db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2026-10-15T13:17:01.910Z', Number(dated));
   db.prepare('UPDATE assets SET modified_at = NULL WHERE id = ?').run(Number(undated));
-  const clock = app.locals.clockFormatSettingsService;
+  const clock = savedSettingsOf(db);
   const original = clock.getClockFormat();
   try {
     for (const [preference, pattern] of [['12h', /^2026-10-1[456] \d{1,2}:\d{2} [AP]M$/], ['24h', /^2026-10-1[456] \d{2}:\d{2}$/]]) {

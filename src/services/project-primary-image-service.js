@@ -1,9 +1,22 @@
+/**
+ * The primary image of a project: one of its own assets, or none.
+ *
+ * CreatorCrate Core tells which it is, and selects and clears it as far as
+ * the database alone decides it
+ * (native/creatorcrate-native/src/persistence/primary_images.rs). Selecting a
+ * Krita document needs its file, which alone tells whether it holds a merged
+ * image, and stays one operation of this process, over its own repositories.
+ * An image is only ever referred to: nothing here stores or deletes a file.
+ */
 import { createProjectRepository } from '../data/project-repository.js';
 import { createAssetRepository } from '../data/asset-repository.js';
 import {
   createProjectPrimaryImageRepository,
   PRIMARY_IMAGE_PROVENANCE,
 } from '../data/project-primary-image-repository.js';
+import { CatalogueChangeError, CatalogueChangeRefusal } from '../native/catalogue-changes.js';
+import { CatalogueReadError } from '../native/catalogue-client.js';
+import { refusesAuthority } from '../native/request-authority.js';
 import { classifyPreviewable } from './preview-service.js';
 
 export const PRIMARY_IMAGE_ERROR_CODES = Object.freeze({
@@ -50,19 +63,59 @@ function isArchived(project) {
   return Boolean(project.archived_at) || project.status === 'archived';
 }
 
+const MESSAGES = Object.freeze({
+  PROJECT_NOT_FOUND: (projectId) => `Project ${projectId} not found.`,
+  PROJECT_ARCHIVED: (projectId) => `Project ${projectId} is archived and cannot be modified.`,
+  ASSET_NOT_FOUND: (_, assetId) => `Asset ${assetId} not found.`,
+  ASSET_MISSING: (_, assetId) => `Asset ${assetId} is marked missing and cannot be selected.`,
+  ASSET_UNSUPPORTED: (_, assetId) => `Asset ${assetId} is not supported as a primary image.`,
+  STALE_CLEAR: (projectId, assetId) => `Primary image selection for project ${projectId} no longer matches asset ${assetId}.`,
+});
+
+const problem = (code, projectId, assetId, cause) => (
+  new ProjectPrimaryImageError(MESSAGES[code](projectId, assetId), { code, cause })
+);
+
+// Core's refusals, in this service's terms.
+const REFUSALS = Object.freeze({
+  project_not_found: 'PROJECT_NOT_FOUND',
+  project_archived: 'PROJECT_ARCHIVED',
+  ASSET_NOT_FOUND: 'ASSET_NOT_FOUND',
+  ASSET_MISSING: 'ASSET_MISSING',
+  ASSET_UNSUPPORTED: 'ASSET_UNSUPPORTED',
+  STALE_CLEAR: 'STALE_CLEAR',
+});
+
+function refused(err, projectId, assetId) {
+  if (!(err instanceof CatalogueChangeRefusal) || !Object.hasOwn(REFUSALS, err.code)) return err;
+  return problem(REFUSALS[err.code], projectId, assetId, err);
+}
+
+// What Core could not answer, or answered about the request itself, keeps its
+// own meaning.
+function databaseFailure(err) {
+  if (err instanceof ProjectPrimaryImageError || err instanceof CatalogueReadError
+    || err instanceof CatalogueChangeError || refusesAuthority(err)) return err;
+  return new ProjectPrimaryImageError(
+    'Primary image operation failed due to a database error.',
+    { code: PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR, cause: err }
+  );
+}
+
 /**
- * Project primary-image domain service.
- *
- * Database mutations use the injected database handle's transaction boundary;
- * no filesystem or manifest operation is part of this service.
- *
  * @param {object} deps
- * @param {import('better-sqlite3').Database} deps.db
+ * @param {object} deps.reads - Core's project reads (catalogue-client.js)
+ * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
+ * @param {import('better-sqlite3').Database} deps.db - for selecting a Krita document, with the repositories
  * @param {ReturnType<typeof createProjectRepository>} [deps.projectRepository]
  * @param {ReturnType<typeof createAssetRepository>} [deps.assetRepository]
  * @param {ReturnType<typeof createProjectPrimaryImageRepository>} [deps.projectPrimaryImageRepository]
+ * @param {(project: object, asset: object) => {quality?: string}|Promise<{quality?: string}>} [deps.previewProbe]
+ * @param {object} [deps.applicationLogger]
  */
 export function createProjectPrimaryImageService({
+  reads,
+  changes,
   db,
   projectRepository,
   assetRepository,
@@ -70,6 +123,9 @@ export function createProjectPrimaryImageService({
   previewProbe,
   applicationLogger = null,
 } = {}) {
+  if (typeof reads?.primaryImage !== 'function' || typeof changes?.selectPrimaryImage !== 'function') {
+    throw new Error('createProjectPrimaryImageService requires the Core project reads and changes.');
+  }
   if (!db || typeof db.transaction !== 'function') {
     throw new Error('createProjectPrimaryImageService requires a db dependency.');
   }
@@ -77,103 +133,6 @@ export function createProjectPrimaryImageService({
   const projects = projectRepository ?? createProjectRepository(db);
   const assets = assetRepository ?? createAssetRepository(db);
   const primaryImages = projectPrimaryImageRepository ?? createProjectPrimaryImageRepository(db);
-
-  function requireProject(projectId) {
-    const project = projects.findById(projectId);
-    if (!project) {
-      throw new ProjectPrimaryImageError(
-        `Project ${projectId} not found.`,
-        { code: PRIMARY_IMAGE_ERROR_CODES.PROJECT_NOT_FOUND }
-      );
-    }
-    return project;
-  }
-
-  function requireMutableProject(projectId) {
-    const project = requireProject(projectId);
-    if (isArchived(project)) {
-      throw new ProjectPrimaryImageError(
-        `Project ${projectId} is archived and cannot be modified.`,
-        { code: PRIMARY_IMAGE_ERROR_CODES.PROJECT_ARCHIVED }
-      );
-    }
-    return project;
-  }
-
-  function requireOwnedAsset(projectId, assetId) {
-    const asset = assets.findById(assetId);
-    if (!asset || asset.project_id !== projectId) {
-      throw new ProjectPrimaryImageError(
-        `Asset ${assetId} not found.`,
-        { code: PRIMARY_IMAGE_ERROR_CODES.ASSET_NOT_FOUND }
-      );
-    }
-    return asset;
-  }
-
-  function unsupportedAsset(assetId, cause) {
-    return new ProjectPrimaryImageError(
-      `Asset ${assetId} is not supported as a primary image.`,
-      { code: PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED, cause }
-    );
-  }
-
-  function requireEligiblePresentAsset(projectId, assetId, { kritaQuality = null } = {}) {
-    const asset = requireOwnedAsset(projectId, assetId);
-    if (asset.is_present !== 1 && asset.is_present !== true) {
-      throw new ProjectPrimaryImageError(
-        `Asset ${assetId} is marked missing and cannot be selected.`,
-        { code: PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING }
-      );
-    }
-
-    const classification = classifyPreviewable(asset);
-    if (!classification.supported) {
-      throw unsupportedAsset(assetId);
-    }
-    if (classification.kind === 'image') {
-      return asset;
-    }
-    if (
-      classification.kind === 'krita'
-      && classification.extension === 'kra'
-      && kritaQuality === 'merged'
-    ) {
-      return asset;
-    }
-    throw unsupportedAsset(assetId);
-  }
-
-  function databaseFailure(err) {
-    if (err instanceof ProjectPrimaryImageError) return err;
-    return new ProjectPrimaryImageError(
-      'Primary image operation failed due to a database error.',
-      { code: PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR, cause: err }
-    );
-  }
-
-  const setPrimaryImageTx = db.transaction((projectId, assetId, kritaQuality = null) => {
-    requireMutableProject(projectId);
-    const asset = requireEligiblePresentAsset(projectId, assetId, { kritaQuality });
-    const previous = primaryImages.findByProjectId(projectId);
-    const stored = primaryImages.setPrimaryImage(
-      projectId,
-      asset.id,
-      PRIMARY_IMAGE_PROVENANCE.MANUAL,
-    );
-    if (
-      !stored
-      || stored.project_id !== projectId
-      || stored.asset_id !== assetId
-      || stored.provenance !== PRIMARY_IMAGE_PROVENANCE.MANUAL
-    ) {
-      throw new Error('Primary image repository returned an invalid selection.');
-    }
-    return {
-      stored,
-      changed: previous?.asset_id !== assetId || previous?.provenance !== PRIMARY_IMAGE_PROVENANCE.MANUAL,
-    };
-  });
 
   function logActivity(event, projectId, context = {}) {
     try {
@@ -190,137 +149,113 @@ export function createProjectPrimaryImageService({
     }
   }
 
-  function completeSet(projectId, result) {
-    if (result.changed) logActivity('asset.primary_image.changed', projectId, { primaryImageSet: true });
-    return result.stored;
+  // The project and its present Krita document, as recorded now.
+  function requireKrita(projectId, assetId) {
+    const project = projects.findById(projectId);
+    if (!project) throw problem('PROJECT_NOT_FOUND', projectId, assetId);
+    if (isArchived(project)) throw problem('PROJECT_ARCHIVED', projectId, assetId);
+    const asset = assets.findById(assetId);
+    if (!asset || asset.project_id !== projectId) throw problem('ASSET_NOT_FOUND', projectId, assetId);
+    if (asset.is_present !== 1 && asset.is_present !== true) throw problem('ASSET_MISSING', projectId, assetId);
+    const { supported, kind, extension } = classifyPreviewable(asset);
+    if (!supported || kind !== 'krita' || extension !== 'kra') throw problem('ASSET_UNSUPPORTED', projectId, assetId);
+    return { project, asset };
   }
 
-  function setPrimaryImage(projectId, assetId) {
-    assertCanonicalPositiveId(projectId, 'projectId');
-    assertCanonicalPositiveId(assetId, 'assetId');
-
-    const project = requireMutableProject(projectId);
-    const asset = requireOwnedAsset(projectId, assetId);
-    if (asset.is_present !== 1 && asset.is_present !== true) {
-      // Preserve the domain-specific missing-asset error and avoid probing a
-      // path that the authoritative asset record already says is absent.
-      return completeSet(projectId, setPrimaryImageTx(projectId, assetId));
+  // The probe took its time: what it was asked about is decided again in the
+  // transaction that selects it.
+  const selectKritaTx = db.transaction((projectId, assetId) => {
+    requireKrita(projectId, assetId);
+    const previous = primaryImages.findByProjectId(projectId);
+    const stored = primaryImages.setPrimaryImage(projectId, assetId, PRIMARY_IMAGE_PROVENANCE.MANUAL);
+    if (
+      !stored
+      || stored.project_id !== projectId
+      || stored.asset_id !== assetId
+      || stored.provenance !== PRIMARY_IMAGE_PROVENANCE.MANUAL
+    ) {
+      throw new Error('Primary image repository returned an invalid selection.');
     }
-    const classification = classifyPreviewable(asset);
-    const isMergedKraCandidate = classification.supported
-      && classification.kind === 'krita'
-      && classification.extension === 'kra';
+    return previous?.asset_id !== assetId || previous?.provenance !== PRIMARY_IMAGE_PROVENANCE.MANUAL;
+  });
 
-    if (!isMergedKraCandidate) {
-      return completeSet(projectId, setPrimaryImageTx(projectId, assetId));
-    }
-
-    if (typeof previewProbe !== 'function') {
-      throw unsupportedAsset(assetId);
-    }
-
-    const acceptMerged = (result) => {
-      if (result?.quality !== 'merged') {
-        throw unsupportedAsset(assetId);
-      }
-      try {
-        return completeSet(projectId, setPrimaryImageTx(projectId, assetId, 'merged'));
-      } catch (err) {
-        throw databaseFailure(err);
-      }
-    };
-
-    const mapProbeFailure = (err) => {
-      if (err instanceof ProjectPrimaryImageError) throw err;
-      throw unsupportedAsset(assetId, err);
-    };
-
+  async function selectKrita(projectId, assetId) {
+    if (typeof previewProbe !== 'function') throw problem('ASSET_UNSUPPORTED', projectId, assetId);
+    const { project, asset } = requireKrita(projectId, assetId);
+    let probed;
     try {
-      const result = previewProbe(project, asset);
-      if (result && typeof result.then === 'function') {
-        // Keep probe failures distinct from the commit transaction: an
-        // unexpected extractor error is unsupported, while a database error
-        // remains the existing database error after the probe succeeds.
-        return Promise.resolve(result).then(acceptMerged, mapProbeFailure);
-      }
-      return acceptMerged(result);
+      probed = await previewProbe(project, asset);
     } catch (err) {
-      throw err instanceof ProjectPrimaryImageError ? err : unsupportedAsset(assetId, err);
+      throw err instanceof ProjectPrimaryImageError ? err : problem('ASSET_UNSUPPORTED', projectId, assetId, err);
     }
+    if (probed?.quality !== 'merged') throw problem('ASSET_UNSUPPORTED', projectId, assetId);
+    return selectKritaTx(projectId, assetId);
   }
 
-  const clearPrimaryImageTx = db.transaction((projectId, expectedAssetId) => {
-    requireMutableProject(projectId);
-    const removed = primaryImages.clearPrimaryImageIfMatches(projectId, expectedAssetId);
-    if (!removed) {
-      throw new ProjectPrimaryImageError(
-        `Primary image selection for project ${projectId} no longer matches asset ${expectedAssetId}.`,
-        { code: PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR }
-      );
+  // Core refuses a Krita document, which it cannot read, and nothing else of
+  // what this process could select. Whether the selection is another one.
+  async function select(projectId, assetId) {
+    try {
+      return (await changes.selectPrimaryImage(projectId, assetId)).changed;
+    } catch (err) {
+      if (err instanceof CatalogueChangeRefusal && err.code === 'ASSET_NEEDS_PROBE') return selectKrita(projectId, assetId);
+      throw refused(err, projectId, assetId);
     }
-    return true;
-  });
-
-  const getPrimaryImageTx = db.transaction((projectId) => {
-    requireProject(projectId);
-    const selection = primaryImages.findByProjectId(projectId);
-    if (!selection) return undefined;
-
-    const asset = assets.findById(selection.asset_id);
-    if (!asset || asset.project_id !== projectId) {
-      throw new Error('Primary image selection references an unavailable asset.');
-    }
-    return {
-      ...asset,
-      provenance: selection.provenance ?? PRIMARY_IMAGE_PROVENANCE.MANUAL,
-    };
-  });
+  }
 
   return {
     /**
-     * Return the retained selected asset, including when it is marked missing.
+     * The selected asset with the `provenance` of its selection, also when
+     * the asset is marked missing; undefined without one.
      * @param {number} projectId
-     * @returns {object|undefined}
+     * @returns {Promise<object|undefined>}
      */
-    getPrimaryImage(projectId) {
+    async getPrimaryImage(projectId) {
       assertCanonicalPositiveId(projectId, 'projectId');
       try {
-        return getPrimaryImageTx(projectId);
+        const found = await reads.primaryImage(projectId);
+        if (!found) throw problem('PROJECT_NOT_FOUND', projectId);
+        return found.selection ? { ...found.asset, provenance: found.selection.provenance } : undefined;
       } catch (err) {
         throw databaseFailure(err);
       }
     },
 
     /**
-     * Validate and atomically set or replace a project's primary image.
+     * Make an asset the project's primary image, chosen by hand.
      * @param {number} projectId
      * @param {number} assetId
-     * @returns {{project_id: number, asset_id: number}}
+     * @returns {Promise<{project_id: number, asset_id: number, provenance: 'manual'}>}
      */
-    setPrimaryImage(projectId, assetId) {
+    async setPrimaryImage(projectId, assetId) {
+      assertCanonicalPositiveId(projectId, 'projectId');
+      assertCanonicalPositiveId(assetId, 'assetId');
+      let changed;
       try {
-        return setPrimaryImage(projectId, assetId);
+        changed = await select(projectId, assetId);
       } catch (err) {
         throw databaseFailure(err);
       }
+      if (changed) logActivity('asset.primary_image.changed', projectId, { primaryImageSet: true });
+      return { project_id: projectId, asset_id: assetId, provenance: PRIMARY_IMAGE_PROVENANCE.MANUAL };
     },
 
     /**
-     * Atomically clear only the still-current expected selection.
+     * Clear only the still-current expected selection.
      * @param {number} projectId
      * @param {number} expectedAssetId
-     * @returns {boolean}
+     * @returns {Promise<true>}
      */
-    clearPrimaryImage(projectId, expectedAssetId) {
+    async clearPrimaryImage(projectId, expectedAssetId) {
       assertCanonicalPositiveId(projectId, 'projectId');
       assertCanonicalPositiveId(expectedAssetId, 'expectedAssetId');
       try {
-        const cleared = clearPrimaryImageTx(projectId, expectedAssetId);
-        logActivity('asset.primary_image.cleared', projectId, { primaryImageSet: false });
-        return cleared;
+        await changes.clearPrimaryImage(projectId, expectedAssetId);
       } catch (err) {
-        throw databaseFailure(err);
+        throw databaseFailure(refused(err, projectId, expectedAssetId));
       }
+      logActivity('asset.primary_image.cleared', projectId, { primaryImageSet: false });
+      return true;
     },
   };
 }

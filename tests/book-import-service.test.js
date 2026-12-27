@@ -7,7 +7,7 @@ import { crc32 } from 'node:zlib';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import {
   parseBookImportArchive,
@@ -17,10 +17,12 @@ import {
   BOOK_TRANSFER_LIMITS,
   isBookTransferUncompressedSizeAllowed,
 } from '../src/services/book-transfer-limits.js';
+import { createBookExportService } from '../src/services/book-export-service.js';
 import { BOOK_TITLE_MAX } from '../src/services/book-service.js';
 import { validateManagedImageBuffer } from '../src/services/managed-image-service.js';
 import { makeAnimatedWebp, makeSolidAnimatedWebp, setWebpCanvas,
   webpChunks } from './helpers/animated-webp.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -146,6 +148,10 @@ async function expectCode(promise, code) {
   await expect(promise).rejects.toMatchObject({ name: 'BookImportError', code, status: 422 });
 }
 
+const exportsOf = (app, db) => createBookExportService({
+  reads: catalogueReadsOf(db).books, managedMediaService: app.locals.managedMediaService, mediaService: app.locals.mediaService,
+});
+
 describe('Book import parser', () => {
   let tmpDir;
   let db;
@@ -172,21 +178,21 @@ describe('Book import parser', () => {
   });
 
   it('parses an archive produced by the actual WP6 exporter without database or media mutation', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Exporter-compatible Book' });
+    const source = shelfOf(app).createBook({ title: 'Exporter-compatible Book' });
     const projectId = insertProject(db, 'Portable Project', 'portable-project');
     const assetId = insertAsset(db, projectId, 'art/source.png', 'source.png');
-    const chapter = app.locals.chapterService.createChapter({ bookId: source.id, title: 'Chapter' });
-    const nested = app.locals.noteService.createNote({
+    const chapter = shelfOf(app).createChapter({ bookId: source.id, title: 'Chapter' });
+    const nested = pagesOf(app).createNote({
       bookId: source.id, chapterId: chapter.id, title: 'Nested', content: '# Historical',
       projectIds: [projectId], assetIds: [assetId],
     });
-    app.locals.noteService.updateNote(nested.id, {
+    pagesOf(app).updateNote(nested.id, {
       title: 'Nested', content: '# Exact\n\n`0007`', projectIds: [projectId], assetIds: [assetId],
     });
-    const root = app.locals.noteService.createNote({
+    const root = pagesOf(app).createNote({
       bookId: source.id, title: 'Root', content: 'Root text', projectIds: [projectId], assetIds: [assetId],
     });
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(source.id, {
+    shelfOf(app).setPreviews(source.id, {
       mode: 'selected', randomCount: 3, selectedPageIds: [nested.id, root.id],
     });
     const before = {
@@ -197,7 +203,7 @@ describe('Book import parser', () => {
       covers: db.prepare('SELECT COUNT(*) AS count FROM managed_assets').get().count,
     };
 
-    const exported = await app.locals.bookExportService.createExport([source.id]);
+    const exported = await exportsOf(app, db).createExport([source.id]);
     const result = await parseBookImportArchive(fs.readFileSync(exported.filePath));
     exported.cleanup();
 
@@ -224,17 +230,17 @@ describe('Book import parser', () => {
   });
 
   it('parses actual WP6 managed and Project-backed covers without additional persistence', async () => {
-    const managedBook = app.locals.bookService.createBook({ title: 'Managed cover Book' });
+    const managedBook = shelfOf(app).createBook({ title: 'Managed cover Book' });
     const managedBytes = await sharp({
       create: { width: 9, height: 6, channels: 4, background: '#ff8844' },
     }).png().toBuffer();
     const { record } = await app.locals.managedImageService.createCommittedImage({ bytes: managedBytes });
     app.locals.bookPrimaryImageService.setManagedPrimaryImage(managedBook.id, record.id);
 
-    const projectBook = app.locals.bookService.createBook({ title: 'Project cover Book' });
+    const projectBook = shelfOf(app).createBook({ title: 'Project cover Book' });
     const projectId = insertProject(db, 'Cover Project', 'cover-project');
     const assetId = insertAsset(db, projectId, 'art/cover.png', 'cover.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(projectBook.id, assetId);
+    shelfOf(app).selectCover(projectBook.id, assetId);
     projectCoverBytes = await sharp({
       create: { width: 12, height: 8, channels: 4, background: '#336699' },
     }).webp().toBuffer();
@@ -243,7 +249,7 @@ describe('Book import parser', () => {
       covers: db.prepare('SELECT COUNT(*) AS count FROM managed_assets').get().count,
     };
 
-    const exported = await app.locals.bookExportService.createExport([managedBook.id, projectBook.id]);
+    const exported = await exportsOf(app, db).createExport([managedBook.id, projectBook.id]);
     const archiveBytes = fs.readFileSync(exported.filePath);
     const metadata = await readEntryMetadata(archiveBytes);
     expect(metadata).toEqual([

@@ -8,14 +8,18 @@
 // repository method under test, and never from SQL), and key cases are also
 // pinned to literal fixture indices so the oracle itself is checked.
 //
-// SQL evidence is recorded per request by wrapping the better-sqlite3
-// Statement prototype (so statements the app prepared at construction are
-// included) and by the connection's `verbose` hook (transaction control).
+// The page model is one read of CreatorCrate Core, so the evidence of what a
+// request read is what that read delivered (`deliveries`), beside the
+// statements of the application's own connection, which wrapping the
+// better-sqlite3 Statement prototype records (so statements the app prepared
+// at construction are included).
 
 import { describe, it as vitestIt, expect, beforeEach, afterEach, afterAll } from 'vitest';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
+import { Worker } from 'node:worker_threads';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,10 +27,15 @@ import Database from 'better-sqlite3';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
+import {
+  closeCatalogueCore, observeCatalogueReads, readLive,
+  isCoreStatement,
+} from './helpers/catalogue-core.js';
 import { createDatabaseFile } from './helpers/database.js';
 import { closeDatabase, registerSqlFunctions } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseServiceOf } from './helpers/release-core.js';
+import { releaseRecords } from './helpers/release-records.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -51,6 +60,29 @@ const SQL_CLASSES = [
   ['appMeta', (e) => /\bapp_meta\b/.test(e.sql)],
   ['other', () => true],
 ];
+
+/** What the Manage Assets reads of one request delivered, as log entries. */
+function deliveries(reads) {
+  return reads.filter((read) => read.type === 'catalogue_release').flatMap(({ query, kinds, head }) => {
+    // What the total and the page were filtered by, as Core was given it.
+    const filters = [query.search, query.extension, query.category].filter((value) => value !== null);
+    const entry = (kind, rows, metadataRows = 0, args = []) => ({
+      kind, sql: '', method: 'core', args, rows, metadataRows, inTransaction: true,
+    });
+    const members = kinds[18] ?? 0;
+    const editable = head !== null;
+    const assets = kinds[6] ?? 0;
+    return [
+      editable ? entry('membership', members) : entry('savedCollection', members, members),
+      entry('aggregates', kinds[19] ?? 0),
+      ...(editable ? [entry('count', 1, 0, filters)] : []),
+      ...(editable && head[0] > 0 ? [query.page_size === null
+        ? entry('viewAllPage', assets, assets)
+        : entry('page', assets, assets, [...filters, query.page_size, (head[2] - 1) * query.page_size])] : []),
+      ...(editable && query.described.length > 0 ? [entry('recovery', kinds[20] ?? 0, kinds[20] ?? 0, query.described)] : []),
+    ];
+  });
+}
 
 function classify(entry) {
   return SQL_CLASSES.find(([, test]) => test(entry))[0];
@@ -413,8 +445,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       waiters: new Set(),
       verboseLog: [],
       verboseOn: false,
-      statementHook: null,
-    };
+      };
     // Registered before anything can fail, so afterEach tears down a partial build.
     liveFixture = fixture;
     fixture.tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-c2-'));
@@ -473,6 +504,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     if (fixture.requests.size) throw new Error('C2 measure() calls must not overlap');
     const log = [];
     const sink = (statement, method, args, result) => {
+      if (isCoreStatement(statement.source)) return;
       const rows = method === 'all' ? result : (method === 'get' && result !== undefined ? [result] : []);
       const entry = {
         sql: normalizeSql(statement.source),
@@ -484,7 +516,6 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       };
       entry.kind = classify(entry);
       log.push(entry);
-      if (fixture.statementHook) fixture.statementHook(entry);
     };
     attachTrace(fixture.db, sink);
     fixture.verboseLog.length = 0;
@@ -495,7 +526,9 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     try {
       request = send();
       fixture.requests.add(request);
-      res = await request;
+      const observed = await observeCatalogueReads(() => request);
+      res = observed.result;
+      log.push(...deliveries(observed.reads));
     } catch (error) {
       failure = error;
     } finally {
@@ -581,7 +614,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
   }
 
   function createRelease(projectId, title = 'C2 Release') {
-    return createReleaseService({ db }).createRelease(projectId, {
+    return releaseRecords(db).create(projectId, {
       title, description: '', notes: '', plannedDate: null, patreonUrl: null,
     }).id;
   }
@@ -918,7 +951,6 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       for (const pageNumber of [1, 2, 3]) {
         const m = await get(`/releases/${releaseId}/assets?selection=all&pageSize=10&page=${pageNumber}`);
         const page = parsePage(m.res.text);
-        expect(m.of('page')[0].sql).toContain('ORDER BY a.filename COLLATE NOCASE ASC, a.id ASC LIMIT ? OFFSET ?');
         seen.push(page.ids);
       }
       return seen;
@@ -987,8 +1019,6 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       if (trimmed !== '') {
         // The bound Search parameter is the trimmed, JavaScript-lowercased term.
         expect(count.args, String(search)).toContain(trimmed.toLowerCase());
-        expect(count.sql).toContain('instr(cc_js_lower(a.filename), ?) > 0');
-        expect(count.sql).not.toMatch(/\bLIKE\b/);
         // Navigation keeps the trimmed Search.
         const nav = page.next ?? page.prev;
         if (nav) expect(nav.query.search, String(search)).toBe(trimmed);
@@ -1051,10 +1081,8 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       // The COUNT and page read bind the same normalized extension.
       if (q.extension) {
         expect(count.args, query).toContain(q.extension);
-        expect(count.sql).toContain('cc_js_lower(a.extension) = ?');
         if (pageRead) expect(pageRead.args.slice(0, count.args.length), query).toEqual(count.args);
       } else {
-        expect(count.sql, query).not.toContain('a.extension');
       }
       expect(page.ids).not.toContain(byName('e-08.png'));
     }
@@ -1108,7 +1136,6 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       const m = await get(`/releases/${releaseId}/assets?${query}`);
       const { page, count } = expectEditablePage(m, expected, { selection: q.selection });
       expect(count.args, query).toContain(q.categoryId);
-      expect(count.sql).toContain('a.category_id = ?');
       // The saved missing member is retained by every Category filter.
       if (q.selection === 'selected' || q.categoryId === catA) {
         expect(expected.all.map((d) => d.id), query).toContain(byName('cat-a-missing-saved.png'));
@@ -1124,15 +1151,23 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     const catBAll = oracle(defs, saved, { selection: 'all', categoryId: catB });
     expect(catBAll.ids).toContain(byName('cat-a-missing-saved.png'));
 
+    // An invalid Category is refused by looking the release up, whatever page
+    // size was asked for: no page of assets is delivered for it.
+    const { result: refused, reads } = await observeCatalogueReads(() => get(`/releases/${releaseId}/assets?selection=all&category=bogus&pageSize=all`));
+    expect(refused.res.status).toBe(422);
+    const [asked, ...others] = reads.filter(({ type }) => type === 'catalogue_release');
+    expect(others).toEqual([]);
+    expect(asked.query).toMatchObject({ page: 1, page_size: 1, selection: 'selected', category: null, described: [] });
+    expect(asked.kinds[6] ?? 0).toBeLessThanOrEqual(1);
+    expect((await get('/releases/999999/assets?category=bogus&pageSize=all')).res.status).toBe(404);
+
     for (const [value, status] of [['abc', 422], ['0', 422], ['-1', 422], ['1.5', 422], [`${catA}&category=${catB}`, 422],
       ['999999', 404], [String(foreignCat), 404]]) {
       const m = await get(`/releases/${releaseId}/assets?selection=all&category=${value}`);
       expect(m.res.status, value).toBe(status);
       expect(m.res.text).not.toContain('foreign-secret');
       expect(m.res.text).not.toContain('Foreign Cat');
-      expect(m.of('page'), value).toHaveLength(0);
-      expect(m.of('count'), value).toHaveLength(0);
-      expect(m.metadataRows, value).toBe(0);
+      expect(m.res.text, value).not.toContain('data-release-assets-live-region');
       expect(db.inTransaction).toBe(false);
     }
   });
@@ -1164,7 +1199,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     expect(oracle(defs, saved, { selection: 'all', search: 'm-3', pageSize: 'all' }).ids)
       .toEqual([27, 31, 32, 33, 34, 35, 36, 37, 38, 39].map(at));
 
-    const service = createReleaseService({ db });
+    const service = releaseServiceOf(currentFixture('releaseServiceOf').db);
     const searches = [null, 'm-1', 'm-3', 'M-5'];
     const extensions = [null, 'png', 'jpg'];
     const categories = [null, catA];
@@ -1195,7 +1230,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
               expect([...page.hiddenIds, ...page.ids.filter((id) => saved.has(id))].sort((a, b) => a - b), query)
                 .toEqual([...saved.keys()].sort((a, b) => a - b));
               // Candidate totals (view model) match the oracle.
-              const vm = service.getReleaseAssetManagementPage(releaseId, Object.fromEntries(params));
+              const vm = await service.getReleaseAssetManagementPage(releaseId, Object.fromEntries(params));
               expect([vm.assetTotal, vm.candidateTotal, vm.assetPageNumber, vm.assetPageCount], query)
                 .toEqual([expected.total, expected.candidateTotal, expected.page, expected.pageCount]);
             }
@@ -1289,9 +1324,9 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     const presentCandidates = defs.filter((d) => d.present && !saved.has(d.id)).length; // 22
     expect([total, present, presentCandidates]).toEqual([26, 24, 22]);
 
-    const service = createReleaseService({ db });
+    const service = releaseServiceOf(currentFixture('releaseServiceOf').db);
     for (const query of ['', 'selection=all&pageSize=10&page=2', `selection=all&category=${catB}&search=b-0&extension=jpg`, 'search=nothing']) {
-      const vm = service.getReleaseAssetManagementPage(releaseId, Object.fromEntries(new URLSearchParams(query)));
+      const vm = await service.getReleaseAssetManagementPage(releaseId, Object.fromEntries(new URLSearchParams(query)));
       expect(vm.categoryNavigation, query).toEqual({ totalCount: 26, uncategorizedCount: 5, byCategoryId: { [catA]: 14, [catB]: 7 } });
       expect([vm.eligibleAssetCount, vm.eligibleCandidateCount], query).toEqual([24, 22]);
       const m = await get(`/releases/${releaseId}/assets?${query}`);
@@ -1316,7 +1351,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     const fullRelease = createRelease(projectId, 'All saved');
     const allPresent = defs.filter((d) => d.present);
     const fullSaved = saveMembership(fullRelease, allPresent.map((d, order) => [d.id, 'attachment', order]));
-    const vm = service.getReleaseAssetManagementPage(fullRelease, { selection: 'all', pageSize: 'all' });
+    const vm = await service.getReleaseAssetManagementPage(fullRelease, { selection: 'all', pageSize: 'all' });
     expect([vm.eligibleAssetCount, vm.eligibleCandidateCount, vm.candidateTotal, vm.assetTotal]).toEqual([24, 0, 0, 24]);
     const all = await get(`/releases/${fullRelease}/assets?selection=all&pageSize=all`);
     const fullExpected = oracle(defs, fullSaved, { selection: 'all', pageSize: 'all' });
@@ -1480,76 +1515,79 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       return { projectId, releaseId, defs, at, catA, catB };
     }
 
-    // After the GET has read saved membership (inside its read transaction),
-    // a second connection commits changes to membership, presence and
-    // categories. The rest of the GET must still see the earlier snapshot.
-    function armConcurrentWriter(fixture) {
-      const { at, catB, releaseId } = fixture;
-      let fired = false;
-      const owner = currentFixture('armConcurrentWriter');
-      const writer = new Database(dbPath);
-      // The hook belongs to this fixture; disarm() only clears its own hook.
-      const hook = (entry) => {
-        if (fired || entry.kind !== 'membership') return;
-        fired = true;
-        expect(entry.inTransaction).toBe(true);
-        writer.transaction(() => {
-          writer.prepare('DELETE FROM release_assets WHERE release_id = ? AND asset_id = ?').run(releaseId, at(3));
-          writer.prepare("INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, 'attachment', 9)").run(releaseId, at(7));
-          writer.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(at(5));
-          writer.prepare(`UPDATE assets SET category_id = ? WHERE id IN (${[0, 1, 2, 3, 4].map(at).join(',')})`).run(catB);
-        })();
-      };
-      owner.statementHook = hook;
-      const disarm = () => {
-        if (owner.statementHook === hook) owner.statementHook = null;
-        writer.close();
-      };
-      return { writer, wasFired: () => fired, disarm };
-    }
-
-    it('one GET reads COUNT, membership, aggregates and rows from one snapshot while another connection commits', async () => {
+    // A second connection, on its own thread, commits changes to membership,
+    // presence and categories back and forth between two states, without
+    // pause, while Core reads this very database file. Every page must be one
+    // of the two states throughout, never a mixture.
+    const WRITER = `
+      const { parentPort, workerData } = require('node:worker_threads');
+      const Database = require(workerData.driver);
+      const db = new Database(workerData.dbPath, { timeout: 10000 });
+      const { releaseId, a3, a5, a7, moved, catA, catB, stop } = workerData;
+      const marks = moved.map(() => '?').join(',');
+      const change = db.transaction((later) => {
+        if (later) {
+          db.prepare('DELETE FROM release_assets WHERE release_id = ? AND asset_id = ?').run(releaseId, a3);
+          db.prepare("INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, 'attachment', 9)").run(releaseId, a7);
+        } else {
+          db.prepare('DELETE FROM release_assets WHERE release_id = ? AND asset_id = ?').run(releaseId, a7);
+          db.prepare("INSERT INTO release_assets (release_id, asset_id, role, sort_order) VALUES (?, ?, 'attachment', 1)").run(releaseId, a3);
+        }
+        db.prepare('UPDATE assets SET is_present = ? WHERE id = ?').run(later ? 0 : 1, a5);
+        db.prepare('UPDATE assets SET category_id = ? WHERE id IN (' + marks + ')').run(later ? catB : catA, ...moved);
+      });
+      let commits = 0;
+      parentPort.postMessage('ready');
+      while (Atomics.load(stop, 0) === 0 || commits % 2 === 1) { change.immediate(commits % 2 === 0); commits += 1; }
+      db.close();
+      parentPort.postMessage({ commits });
+    `;
+    it('every GET reads COUNT, membership, aggregates and rows from one snapshot while another connection commits', async () => {
       const fixture = buildSnapshotFixture();
-      const { at, releaseId } = fixture;
-      const { writer, wasFired, disarm } = armConcurrentWriter(fixture);
-      let m;
+      const { at, releaseId, catA, catB } = fixture;
+      const owner = currentFixture('concurrent writer');
+      readLive(owner.db);
+      const stop = new Int32Array(new SharedArrayBuffer(4));
+      const writer = new Worker(WRITER, {
+        eval: true,
+        workerData: {
+          driver: createRequire(import.meta.url).resolve('better-sqlite3'),
+          dbPath, releaseId, a3: at(3), a5: at(5), a7: at(7), moved: [0, 1, 2, 3, 4].map(at), catA, catB, stop,
+        },
+      });
+      const messages = [];
+      const ended = new Promise((resolve, reject) => { writer.on('exit', resolve); writer.on('error', reject); });
+      const writing = new Promise((resolve) => { writer.on('message', (message) => { messages.push(message); resolve(); }); });
+      await Promise.race([writing, ended]);
+      const facts = async () => {
+        const m = await get(`/releases/${releaseId}/assets?selection=all&pageSize=10`);
+        expect(m.res.status).toBe(200);
+        const page = parsePage(m.res.text);
+        return {
+          total: page.total, ids: page.ids, checked: page.checkedIds, persisted: page.persistedIds,
+          categories: ['Snap A', 'Snap B'].map((name) => Number(new RegExp(`${name} \\((\\d+)\\)`).exec(m.res.text)?.[1])),
+        };
+      };
+      const earlier = {
+        total: 30, ids: Array.from({ length: 10 }, (_, i) => at(i)), checked: [at(1), at(3)], persisted: [at(1), at(3), at(20)], categories: [10, 0],
+      };
+      const later = {
+        total: 29, ids: [0, 1, 2, 3, 4, 6, 7, 8, 9, 10].map(at), checked: [at(1), at(7)], persisted: [at(1), at(20), at(7)], categories: [5, 5],
+      };
+      const seen = [];
       try {
-        m = await get(`/releases/${releaseId}/assets?selection=all&pageSize=10`);
-        expect(wasFired()).toBe(true);
-        // The writer committed.
-        expect(writer.prepare('SELECT is_present FROM assets WHERE id = ?').get(at(5)).is_present).toBe(0);
+        for (let request = 0; request < 40; request += 1) seen.push(JSON.stringify(await facts()));
       } finally {
-        disarm();
+        Atomics.store(stop, 0, 1);
+        await ended;
+        await closeCatalogueCore(owner.db);
       }
-
-      expect(m.res.status).toBe(200);
-      const page = parsePage(m.res.text);
-      // Pre-commit snapshot throughout: total, rows, saved flags, carriers, aggregates.
-      expect(page.total).toBe(30);
-      expect(page.ids).toEqual(Array.from({ length: 10 }, (_, i) => at(i)));
-      expect(page.missingIds).toEqual([]);
-      expect(page.checkedIds).toEqual([at(1), at(3)]);
-      expect(page.persistedIds).toEqual([at(1), at(3), at(20)]);
-      expect(page.hiddenIds).toEqual([at(20)]);
-      expect(m.res.text).toContain('Snap A (10)');
-      expect(m.res.text).toContain('Snap B (0)');
-      expect(m.of('count')[0].inTransaction).toBe(true);
-      expect(m.of('page')[0].inTransaction).toBe(true);
-      expect(m.of('aggregates')[0].inTransaction).toBe(true);
-      expect(m.control[0]).toMatch(/^BEGIN/);
-      expect(m.control.at(-1)).toMatch(/^COMMIT/);
-      expect(db.inTransaction).toBe(false);
-
-      // The next GET sees the committed state consistently.
-      const after = await get(`/releases/${releaseId}/assets?selection=all&pageSize=10`);
-      const next = parsePage(after.res.text);
-      expect(next.total).toBe(29);
-      expect(next.ids).toEqual([0, 1, 2, 3, 4, 6, 7, 8, 9, 10].map(at));
-      expect(next.checkedIds).toEqual([at(1), at(7)]);
-      expect(next.persistedIds).toEqual([at(1), at(20), at(7)]);
-      expect(after.res.text).toContain('Snap A (5)');
-      expect(after.res.text).toContain('Snap B (5)');
-    });
+      // Each request ran beside many commits, and saw one state whole.
+      expect(messages.at(-1).commits).toBeGreaterThan(seen.length);
+      const states = [JSON.stringify(earlier), JSON.stringify(later)];
+      expect(seen.filter((state) => !states.includes(state))).toEqual([]);
+      expect(new Set(seen).size).toBe(2);
+    }, 60000);
 
     it('failed or invalid reads leave no open transaction and do not block a writer', async () => {
       const fixture = buildSnapshotFixture();
@@ -1562,10 +1600,6 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
         const m = await get(url);
         expect(m.res.status, url).toBe(status);
         expect(db.inTransaction, url).toBe(false);
-        const begins = m.control.filter((sql) => /^BEGIN/.test(sql)).length;
-        const ends = m.control.filter((sql) => /^(?:COMMIT|ROLLBACK)/.test(sql)).length;
-        expect(ends, url).toBe(begins);
-        if (begins > 0) expect(m.control.at(-1), url).toMatch(/^ROLLBACK/);
         const writer = new Database(dbPath, { timeout: 0 });
         try {
           writer.prepare('UPDATE releases SET updated_at = updated_at WHERE id = ?').run(fixture.releaseId);
@@ -1591,7 +1625,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       return { projectId, defs, foreign, releaseId };
     }
 
-    it('a valid 517-member Save validates in two bounded batches (500 + 17) and persists all members', async () => {
+    it('a valid 517-member Save persists all members without a statement of the web process', async () => {
       const fixture = buildSaveFixture();
       // Spread across the whole project and submitted out of filename order.
       const submitted = fixture.defs.filter((_, index) => index % 6 !== 5).slice(0, 517).reverse().map((d) => d.id);
@@ -1601,24 +1635,16 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       expect(m.res.status).toBe(302);
       // B3-F2: exactly /releases/:id plus only the Save's own one-time ticket.
       expect(m.res.headers.location).toMatch(new RegExp(`^/releases/${fixture.releaseId}\\?assetsSaved=[A-Za-z0-9_-]{43}$`));
-      const validation = m.of('validation');
-      expect(validation.map((entry) => entry.args.length)).toEqual([500, 17]);
-      expect(validation.map((entry) => entry.rows)).toEqual([500, 17]);
-      expect(validation.every((entry) => entry.metadataRows === 0)).toBe(true);
+      // Core decides and writes the whole membership in one change.
+      expect(m.of('validation')).toHaveLength(0);
       expect(m.of('perIdAssetRead')).toHaveLength(0);
       expect(m.of('recovery')).toHaveLength(0);
       expect(m.of('page')).toHaveLength(0);
-      // No full metadata per selected asset: the only metadata-bearing read
-      // is ONE saved-collection statement (after the write), bounded by the
-      // release's membership size — never per ID, never project-wide (620).
-      const metadataReads = m.log.filter((entry) => entry.metadataRows > 0);
-      expect(metadataReads.map((entry) => [entry.kind, entry.metadataRows])).toEqual([['savedCollection', 517]]);
-      expect(m.metadataRows).toBe(517);
-      expect(m.of('membershipWrite').length).toBeGreaterThan(0);
+      expect(m.metadataRows).toBe(0);
       expect(membership(fixture.releaseId)).toEqual(submitted.map((id, order) => [id, 'attachment', order]));
     });
 
-    it('a 517-ID Save with a foreign ID: two batches, no writes, persisted membership kept, no foreign metadata', async () => {
+    it('a 517-ID Save with a foreign ID: no writes, persisted membership kept, no foreign metadata', async () => {
       const fixture = buildSaveFixture();
       const preset = fixture.defs.slice(0, 517).map((d, order) => [d.id, order === 0 ? 'primary' : 'attachment', order]);
       saveMembership(fixture.releaseId, preset);
@@ -1630,14 +1656,14 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
       expect(m.res.status).toBe(422);
       expect(m.res.text).toContain(`Asset ${fixture.foreign.id} does not belong to the release&#39;s project.`);
       expect(m.res.text).not.toContain('foreign-secret');
-      expect(m.of('validation').map((entry) => entry.args.length)).toEqual([500, 17]);
+      expect(m.of('validation')).toHaveLength(0);
       expect(m.of('perIdAssetRead')).toHaveLength(0);
       expect(m.of('membershipWrite')).toHaveLength(0);
       expect(membership(fixture.releaseId)).toEqual(before);
-      // Recovery metadata is project-scoped and batched.
+      // Recovery metadata is project-scoped, within the page model's one read:
+      // the foreign ID was asked for and gave nothing.
       const recovery = m.of('recovery');
-      expect(recovery.length).toBeGreaterThan(0);
-      expect(recovery.every((entry) => entry.args[0] === fixture.projectId && entry.args.length - 1 <= 500)).toBe(true);
+      expect(recovery).toHaveLength(1);
       expect(recovery.some((entry) => entry.args.includes(fixture.foreign.id))).toBe(true);
       expect(m.maxMetadataRowsPerStatement).toBeLessThanOrEqual(517);
       expect(recovery.reduce((sum, entry) => sum + entry.metadataRows, 0)).toBeLessThan(submitted.length);
@@ -1665,7 +1691,7 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     expect(m.res.text).toContain(`Asset ${at(70)} is currently missing and cannot be selected.`);
     expect(membership(releaseId)).toEqual(before);
     expect(m.of('membershipWrite')).toHaveLength(0);
-    expect(m.of('validation').map((entry) => entry.args.length)).toEqual([6]);
+    expect(m.of('validation')).toHaveLength(0);
 
     const page = parsePage(m.res.text);
     // Page 2 of All (missing unsaved rj-070 excluded): rj-010..rj-019.
@@ -1678,17 +1704,14 @@ describe('Manage Assets C2: HTTP SQL pagination, filters, membership and read-on
     const facts = cardFacts(page.items.find((item) => item.id === at(15)));
     expect(facts).toEqual({ role: 'Attachment', order: '5' });
 
-    // Metadata: the bounded page (10), the persisted collection the Save path
-    // read (3), and one project-scoped recovery batch for the off-page draft
-    // IDs (5) — never a project-wide read.
+    // Metadata: the bounded page (10) and one project-scoped recovery batch
+    // for the off-page draft IDs (5) — never a project-wide read.
     expect(m.of('page')).toHaveLength(1);
     expect(m.of('page')[0].metadataRows).toBe(10);
     const recovery = m.of('recovery');
     expect(recovery).toHaveLength(1);
-    expect(recovery[0].args[0]).toBe(projectId);
-    expect(recovery[0].args.slice(1).sort((a, b) => a - b)).toEqual([at(5), at(50), at(70), at(95), at(110)].sort((a, b) => a - b));
     expect(recovery[0].metadataRows).toBe(5);
-    expect(m.metadataRows).toBe(10 + 3 + 5);
+    expect(m.metadataRows).toBe(10 + 5);
     expect(m.maxMetadataRowsPerStatement).toBe(10);
     expect(m.of('perIdAssetRead')).toHaveLength(0);
     expect(m.res.text).not.toContain('foreign-secret');

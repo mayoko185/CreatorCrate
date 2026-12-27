@@ -10,6 +10,7 @@ import {
 } from '../src/services/nsfw-filter-settings-service.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 const APP_NAME = 'CreatorCrate';
 
@@ -233,7 +234,7 @@ describe('settings — NSFW Filter HTTP', () => {
   });
 
   it('is idempotent when enabling with an existing NSFW tag', async () => {
-    const existing = app.locals.tagService.createTag({ name: NSFW_TAG_NAME });
+    const existing = catalogueRecords(db).createTag({ name: NSFW_TAG_NAME });
 
     await setFilter(true);
     await setFilter(true);
@@ -247,7 +248,7 @@ describe('settings — NSFW Filter HTTP', () => {
   });
 
   it('does not duplicate an equivalent differently-cased tag when enabling', async () => {
-    const existing = app.locals.tagService.createTag({ name: 'nSfW' });
+    const existing = catalogueRecords(db).createTag({ name: 'nSfW' });
 
     await setFilter(true);
 
@@ -260,7 +261,7 @@ describe('settings — NSFW Filter HTTP', () => {
   });
 
   it('persists disabling without deleting the NSFW tag', async () => {
-    const existing = app.locals.tagService.createTag({ name: NSFW_TAG_NAME });
+    const existing = catalogueRecords(db).createTag({ name: NSFW_TAG_NAME });
     await setFilter(true);
 
     const res = await setFilter(false);

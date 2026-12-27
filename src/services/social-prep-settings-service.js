@@ -1,3 +1,5 @@
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
+
 export const SOCIAL_PREP_ENABLED_KEY = 'social_prep.enabled';
 export const SOCIAL_PREP_PLATFORMS_KEY = 'social_prep.platforms';
 export const SOCIAL_PREP_SUPPORTED_PLATFORMS = Object.freeze([
@@ -7,7 +9,6 @@ export const SOCIAL_PREP_SUPPORTED_PLATFORMS = Object.freeze([
 ]);
 
 const ENABLED_VALUE = '1';
-const DISABLED_VALUE = '0';
 
 export class SocialPrepSettingsValidationError extends Error {
   constructor(errors) {
@@ -57,44 +58,21 @@ function parseStoredPlatforms(value) {
 }
 
 /**
- * Owns app-wide Social Preparation enablement and platform selection only.
- * Release preparation, persistence, and manual companion behavior stay outside this
- * service.
+ * Whether the application prepares social posts and for which platforms. The
+ * settings are those the request was given; CreatorCrate Core writes them.
+ * What a release has prepared is told with the release.
+ *
+ * @param {object} deps
+ * @param {{ getValue: Function, refresh?: Function }} deps.settings - the stored settings
+ * @param {object} [deps.changes] - src/native/catalogue-changes.js
  */
-export function createSocialPrepSettingsService({ appMetaRepository } = {}) {
-  if (!appMetaRepository || typeof appMetaRepository.getValue !== 'function'
-    || typeof appMetaRepository.setValue !== 'function') {
-    throw new Error('createSocialPrepSettingsService requires an appMetaRepository dependency.');
+export function createSocialPrepSettingsService({ settings, changes = null } = {}) {
+  if (typeof settings?.getValue !== 'function') {
+    throw new Error('createSocialPrepSettingsService requires a settings dependency.');
   }
 
-  function isEnabled() {
-    return appMetaRepository.getValue(SOCIAL_PREP_ENABLED_KEY) === ENABLED_VALUE;
-  }
-
-  function getPlatforms() {
-    return parseStoredPlatforms(appMetaRepository.getValue(SOCIAL_PREP_PLATFORMS_KEY));
-  }
-
-  function setEnabledWithOutcome(enabled) {
-    if (typeof enabled !== 'boolean') {
-      throw new TypeError('Social Preparation enabled state must be a boolean.');
-    }
-
-    return appMetaRepository.setValueWithOutcome(
-      SOCIAL_PREP_ENABLED_KEY,
-      enabled ? ENABLED_VALUE : DISABLED_VALUE,
-      { fallbackValue: DISABLED_VALUE },
-    );
-  }
-
-  function setPlatformsWithOutcome(platforms) {
-    const canonicalPlatforms = canonicalizePlatforms(platforms);
-    return appMetaRepository.setValueWithOutcome(
-      SOCIAL_PREP_PLATFORMS_KEY,
-      canonicalPlatforms.join(','),
-      { fallbackValue: '' },
-    );
-  }
+  const isEnabled = () => settings.getValue(SOCIAL_PREP_ENABLED_KEY) === ENABLED_VALUE;
+  const getPlatforms = () => parseStoredPlatforms(settings.getValue(SOCIAL_PREP_PLATFORMS_KEY));
 
   return {
     isEnabled,
@@ -105,26 +83,18 @@ export function createSocialPrepSettingsService({ appMetaRepository } = {}) {
       return { enabled: isEnabled(), platforms: getPlatforms() };
     },
 
-    setEnabled(enabled) {
+    /** Stores both, or neither. */
+    async save({ enabled, platforms }) {
       if (typeof enabled !== 'boolean') {
         throw new TypeError('Social Preparation enabled state must be a boolean.');
       }
-      return appMetaRepository.setValue(
-        SOCIAL_PREP_ENABLED_KEY,
-        enabled ? ENABLED_VALUE : DISABLED_VALUE,
-      );
+      try {
+        await changes.setSocialPreparation({ enabled, platforms: canonicalizePlatforms(platforms) });
+      } catch (error) {
+        if (error instanceof CatalogueChangeRefusal && error.fields) invalid(error.fields);
+        throw error;
+      }
+      await settings.refresh();
     },
-
-    setEnabledWithOutcome,
-
-    setPlatforms(platforms) {
-      const canonicalPlatforms = canonicalizePlatforms(platforms);
-      return appMetaRepository.setValue(
-        SOCIAL_PREP_PLATFORMS_KEY,
-        canonicalPlatforms.join(','),
-      );
-    },
-
-    setPlatformsWithOutcome,
   };
 }

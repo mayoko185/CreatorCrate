@@ -35,7 +35,7 @@ beforeEach(async () => {
     context: await import('./helpers/app.js'),
     app: await import('./helpers/app.js'),
     double: await import('./helpers/native-authentication-double.js'),
-    assets: await import('../src/data/asset-repository.js'),
+    assets: await import('./helpers/stored-assets.js'),
     scheduler: await import('../src/services/automatic-project-scan-scheduler.js'),
   };
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-admitted-'));

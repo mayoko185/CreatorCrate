@@ -6,9 +6,10 @@ import request from 'supertest';
 import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { createBookExportService } from '../src/services/book-export-service.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { parseBookImportArchive } from '../src/services/book-import-service.js';
 import { BOOK_TRANSFER_LIMITS } from '../src/services/book-transfer-limits.js';
@@ -83,7 +84,13 @@ function createCountedStream(chunks) {
   return { stream, consumedChunks: () => consumedChunks };
 }
 
+// The application's own service, for what no response tells of an export.
+const exportServiceOf = (app, db, options) => createBookExportService({
+  reads: catalogueReadsOf(db).books, managedMediaService: app.locals.managedMediaService, ...options,
+});
+
 describe('Book export HTTP contract', () => {
+  const exportService = () => exportServiceOf(app, db, { mediaService, tempRoot: exportTempRoot });
   let db;
   let app;
   let agent;
@@ -140,14 +147,14 @@ describe('Book export HTTP contract', () => {
   }
 
   it('exports complete Books in shelf order with archive-local hierarchy, revisions, previews, and portable associations', async () => {
-    const first = app.locals.bookService.createBook({ title: 'First shelf Book' });
-    const second = app.locals.bookService.createBook({ title: 'Second shelf Book' });
-    app.locals.bookService.reorderBooks([second.id, first.id]);
+    const first = shelfOf(app).createBook({ title: 'First shelf Book' });
+    const second = shelfOf(app).createBook({ title: 'Second shelf Book' });
+    shelfOf(app).reorderBooks([second.id, first.id]);
 
     const projectId = insertProject(db, 'Portable Project', 'portable-project');
     const assetId = insertAsset(db, projectId, 'covers/source.png', 'source.png');
-    const chapter = app.locals.chapterService.createChapter({ bookId: second.id, title: 'Chapter A' });
-    const nested = app.locals.noteService.createNote({
+    const chapter = shelfOf(app).createChapter({ bookId: second.id, title: 'Chapter A' });
+    const nested = pagesOf(app).createNote({
       bookId: second.id,
       chapterId: chapter.id,
       title: 'Nested Page',
@@ -155,26 +162,26 @@ describe('Book export HTTP contract', () => {
       projectIds: [projectId],
       assetIds: [assetId],
     });
-    const root = app.locals.noteService.createNote({
+    const root = pagesOf(app).createNote({
       bookId: second.id,
       title: 'Root Page',
       content: 'Root **Markdown**',
       projectIds: [projectId],
       assetIds: [assetId],
     });
-    app.locals.noteService.updateNote(nested.id, {
+    pagesOf(app).updateNote(nested.id, {
       title: 'Nested Page v2',
       content: '# Middle\n\nDo not rewrite 123.',
       projectIds: [projectId],
       assetIds: [assetId],
     });
-    app.locals.noteService.updateNote(nested.id, {
+    pagesOf(app).updateNote(nested.id, {
       title: 'Nested Page current',
       content: '# Current\n\n[link](/notes/456)',
       projectIds: [],
       assetIds: [],
     });
-    app.locals.bookPagePreviewSettingsService.replaceBookPagePreviewSettings(second.id, {
+    shelfOf(app).setPreviews(second.id, {
       mode: 'selected', randomCount: 7, selectedPageIds: [root.id, nested.id],
     });
 
@@ -228,17 +235,17 @@ describe('Book export HTTP contract', () => {
   });
 
   it('packages managed and Project/Asset-backed covers without source storage authority', async () => {
-    const managedBook = app.locals.bookService.createBook({ title: 'Managed cover Book' });
+    const managedBook = shelfOf(app).createBook({ title: 'Managed cover Book' });
     const managedBytes = await sharp({
       create: { width: 9, height: 6, channels: 4, background: '#ff8844' },
     }).png().toBuffer();
     const { record } = await app.locals.managedImageService.createCommittedImage({ bytes: managedBytes });
     app.locals.bookPrimaryImageService.setManagedPrimaryImage(managedBook.id, record.id);
 
-    const projectBook = app.locals.bookService.createBook({ title: 'Project cover Book' });
+    const projectBook = shelfOf(app).createBook({ title: 'Project cover Book' });
     const projectId = insertProject(db, 'Cover Project', 'cover-project');
     const assetId = insertAsset(db, projectId, 'art/cover.png', 'cover.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(projectBook.id, assetId);
+    shelfOf(app).selectCover(projectBook.id, assetId);
 
     const entries = await exportBooks([managedBook.id, projectBook.id]);
     const manifest = JSON.parse(entries.get('creatorcrate-books.json').toString('utf8'));
@@ -267,10 +274,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('rejects a Project cover whose authoritative media revision changes during export', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Changing cover Book' });
+    const book = shelfOf(app).createBook({ title: 'Changing cover Book' });
     const projectId = insertProject(db, 'Changing Cover Project', 'changing-cover-project');
     const assetId = insertAsset(db, projectId, 'art/changing.png', 'changing.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     const cleanup = vi.fn();
     mediaService.prepareDerivativeResponse.mockImplementationOnce(async () => {
       db.prepare(`
@@ -295,7 +302,7 @@ describe('Book export HTTP contract', () => {
   });
 
   it('rejects empty, malformed, missing, CSRF-less, and unavailable Project-cover exports', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Failure Book' });
+    const book = shelfOf(app).createBook({ title: 'Failure Book' });
     await agent.post('/notes/books/export').type('form').send({ _csrf: csrfToken })
       .expect(422).expect(({ body }) => expect(body.code).toBe('EMPTY_SELECTION'));
     await agent.post('/notes/books/export').type('form').send({ _csrf: csrfToken, bookIds: '01' })
@@ -306,7 +313,7 @@ describe('Book export HTTP contract', () => {
 
     const projectId = insertProject(db, 'Missing Cover Project', 'missing-cover-project');
     const assetId = insertAsset(db, projectId, 'missing.png', 'missing.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     mediaService.prepareDerivativeResponse.mockRejectedValueOnce(new MediaNotFoundError('Asset is not available.'));
     const unavailable = await agent.post('/notes/books/export').type('form')
       .send({ _csrf: csrfToken, bookIds: String(book.id) }).expect(409);
@@ -317,7 +324,7 @@ describe('Book export HTTP contract', () => {
   });
 
   it('maps an unavailable managed cover to COVER_UNAVAILABLE', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Missing managed cover Book' });
+    const book = shelfOf(app).createBook({ title: 'Missing managed cover Book' });
     const managedBytes = await sharp({
       create: { width: 9, height: 6, channels: 4, background: '#ff8844' },
     }).png().toBuffer();
@@ -338,10 +345,10 @@ describe('Book export HTTP contract', () => {
     ['unavailable preview', new MediaUnavailableError('Preview unavailable')],
     ['unsupported preview', new MediaUnsupportedError('Unsupported media type')],
   ])('maps a recognized Project-cover %s to COVER_UNAVAILABLE', async (_label, error) => {
-    const book = app.locals.bookService.createBook({ title: 'Unavailable Project cover Book' });
+    const book = shelfOf(app).createBook({ title: 'Unavailable Project cover Book' });
     const projectId = insertProject(db, 'Unavailable Cover Project', 'unavailable-cover-project');
     const assetId = insertAsset(db, projectId, 'unavailable.png', 'unavailable.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     mediaService.prepareDerivativeResponse.mockRejectedValueOnce(error);
 
     const response = await agent.post('/notes/books/export').type('form')
@@ -354,10 +361,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('keeps unexpected Project-cover failures as controlled export 500s', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Unexpected cover failure Book' });
+    const book = shelfOf(app).createBook({ title: 'Unexpected cover failure Book' });
     const projectId = insertProject(db, 'Unexpected Cover Project', 'unexpected-cover-project');
     const assetId = insertAsset(db, projectId, 'unexpected.png', 'unexpected.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     mediaService.prepareDerivativeResponse.mockRejectedValueOnce(new TypeError('secret media bug'));
 
     const response = await agent.post('/notes/books/export').type('form')
@@ -389,9 +396,9 @@ describe('Book export HTTP contract', () => {
   });
 
   it('removes its owned temporary directory when archive creation fails', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Archive failure Book' });
+    const book = shelfOf(app).createBook({ title: 'Archive failure Book' });
     const service = createBookExportService({
-      db,
+      reads: catalogueReadsOf(db).books,
       managedMediaService: app.locals.managedMediaService,
       mediaService,
       tempRoot: exportTempRoot,
@@ -404,10 +411,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('fails instead of returning a different set when a selected Book disappears during cover resolution', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Disappearing Book' });
+    const book = shelfOf(app).createBook({ title: 'Disappearing Book' });
     const projectId = insertProject(db, 'Transient Cover Project', 'transient-cover-project');
     const assetId = insertAsset(db, projectId, 'transient.png', 'transient.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     mediaService.prepareDerivativeResponse.mockImplementationOnce(async () => {
       db.prepare('DELETE FROM books WHERE id = ?').run(book.id);
       return { stream: Readable.from(mediaBytes), cleanup: vi.fn() };
@@ -424,11 +431,11 @@ describe('Book export HTTP contract', () => {
     expect(fs.readdirSync(exportTempRoot)).toEqual([]);
   });
 
-  it('keeps an unexpected verification database failure as a controlled export 500', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Verification failure Book' });
+  it('tells a verification that Core could not make as such, and leaves no archive', async () => {
+    const book = shelfOf(app).createBook({ title: 'Verification failure Book' });
     const projectId = insertProject(db, 'Verification Cover Project', 'verification-cover-project');
     const assetId = insertAsset(db, projectId, 'verification.png', 'verification.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     const cleanup = vi.fn();
     mediaService.prepareDerivativeResponse.mockImplementationOnce(async () => {
       const activeDb = db;
@@ -438,9 +445,9 @@ describe('Book export HTTP contract', () => {
     });
 
     const response = await agent.post('/notes/books/export').type('form')
-      .send({ _csrf: csrfToken, bookIds: String(book.id) }).expect(500);
+      .send({ _csrf: csrfToken, bookIds: String(book.id) }).expect(503);
     expect(response.body).toEqual({
-      status: 'error', code: 'EXPORT_ASSEMBLY_FAILED', message: 'The Book export could not be assembled.',
+      status: 'error', code: 'catalogue_unavailable', message: 'The catalogue cannot be read right now. Try again in a moment.',
     });
     expect(response.text).not.toContain('database connection is not open');
     expect(response.headers['content-disposition']).toBeUndefined();
@@ -449,11 +456,11 @@ describe('Book export HTTP contract', () => {
   });
 
   it('fails the whole deduplicated multi-Book export when one selected Book disappears', async () => {
-    const stableBook = app.locals.bookService.createBook({ title: 'Stable Book' });
-    const disappearingBook = app.locals.bookService.createBook({ title: 'Disappearing Book' });
+    const stableBook = shelfOf(app).createBook({ title: 'Stable Book' });
+    const disappearingBook = shelfOf(app).createBook({ title: 'Disappearing Book' });
     const projectId = insertProject(db, 'Transient Cover Project', 'transient-cover-project');
     const assetId = insertAsset(db, projectId, 'transient.png', 'transient.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(disappearingBook.id, assetId);
+    shelfOf(app).selectCover(disappearingBook.id, assetId);
     mediaService.prepareDerivativeResponse.mockImplementationOnce(async () => {
       db.prepare('DELETE FROM books WHERE id = ?').run(disappearingBook.id);
       return { stream: Readable.from(mediaBytes), cleanup: vi.fn() };
@@ -477,9 +484,9 @@ describe('Book export HTTP contract', () => {
 
   it('exports the maximum supported Book count and produces a WP7-parsable archive', async () => {
     const ids = Array.from({ length: BOOK_TRANSFER_LIMITS.maximumBooks }, (_, index) => (
-      app.locals.bookService.createBook({ title: `Boundary Book ${index + 1}` }).id
+      shelfOf(app).createBook({ title: `Boundary Book ${index + 1}` }).id
     ));
-    const exported = await app.locals.bookExportService.createExport(ids);
+    const exported = await exportService().createExport(ids);
     try {
       const parsed = await parseBookImportArchive(fs.readFileSync(exported.filePath));
       expect(parsed.books).toHaveLength(BOOK_TRANSFER_LIMITS.maximumBooks);
@@ -491,7 +498,7 @@ describe('Book export HTTP contract', () => {
 
   it('rejects the reviewer 257-Book selection before cover or archive work', async () => {
     const ids = Array.from({ length: BOOK_TRANSFER_LIMITS.maximumBooks + 1 }, (_, index) => (
-      app.locals.bookService.createBook({ title: `Rejected Book ${index + 1}` }).id
+      shelfOf(app).createBook({ title: `Rejected Book ${index + 1}` }).id
     ));
     const response = await agent.post('/notes/books/export').type('form')
       .send({ _csrf: csrfToken, bookIds: ids.map(String) }).expect(422);
@@ -505,15 +512,15 @@ describe('Book export HTTP contract', () => {
   });
 
   it('exports and re-parses the reviewer manifest above 4 MiB', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Large manifest Book' });
+    const source = shelfOf(app).createBook({ title: 'Large manifest Book' });
     for (let index = 0; index < 42; index += 1) {
-      app.locals.noteService.createNote({
+      pagesOf(app).createNote({
         bookId: source.id,
         title: `Large Page ${index + 1}`,
         content: 'x'.repeat(102_400),
       });
     }
-    const exported = await app.locals.bookExportService.createExport([source.id]);
+    const exported = await exportService().createExport([source.id]);
     try {
       const entries = await readZipEntries(fs.readFileSync(exported.filePath));
       const manifestBytes = entries.get('creatorcrate-books.json');
@@ -527,22 +534,22 @@ describe('Book export HTTP contract', () => {
   });
 
   it('rejects an actual serialized manifest over the shared UTF-8 byte limit', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Oversized manifest Book' });
-    const note = app.locals.noteService.createNote({ bookId: source.id, title: 'Large Page', content: '' });
+    const source = shelfOf(app).createBook({ title: 'Oversized manifest Book' });
+    const note = pagesOf(app).createNote({ bookId: source.id, title: 'Large Page', content: '' });
     db.prepare('UPDATE notes SET content = ? WHERE id = ?')
       .run('😀'.repeat(Math.ceil(BOOK_TRANSFER_LIMITS.manifestBytes / 2)), note.id);
 
-    await expect(app.locals.bookExportService.createExport([source.id])).rejects.toMatchObject({
+    await expect(exportService().createExport([source.id])).rejects.toMatchObject({
       code: 'EXPORT_LIMIT_EXCEEDED', status: 422,
     });
     expect(fs.readdirSync(exportTempRoot)).toEqual([]);
   });
 
   it('stops an oversized Project-cover response while streaming', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Oversized cover Book' });
+    const source = shelfOf(app).createBook({ title: 'Oversized cover Book' });
     const projectId = insertProject(db, 'Oversized Cover Project', 'oversized-cover-project');
     const assetId = insertAsset(db, projectId, 'oversized.png', 'oversized.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(source.id, assetId);
+    shelfOf(app).selectCover(source.id, assetId);
     const counted = createCountedStream(Array.from(
       { length: 12 },
       () => Buffer.alloc(1024 * 1024),
@@ -568,10 +575,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('rejects a one-byte overflow without consuming the remaining Project-cover body', async () => {
-    const source = app.locals.bookService.createBook({ title: 'One-byte overflow Book' });
+    const source = shelfOf(app).createBook({ title: 'One-byte overflow Book' });
     const projectId = insertProject(db, 'One-byte Overflow Project', 'one-byte-overflow-project');
     const assetId = insertAsset(db, projectId, 'one-byte-overflow.png', 'one-byte-overflow.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(source.id, assetId);
+    shelfOf(app).selectCover(source.id, assetId);
     const counted = createCountedStream([
       Buffer.alloc(BOOK_TRANSFER_LIMITS.coverBytes),
       Buffer.alloc(1),
@@ -583,7 +590,7 @@ describe('Book export HTTP contract', () => {
     });
     mediaService.prepareDerivativeResponse.mockResolvedValueOnce({ stream: counted.stream, cleanup });
 
-    await expect(app.locals.bookExportService.createExport([source.id])).rejects.toMatchObject({
+    await expect(exportService().createExport([source.id])).rejects.toMatchObject({
       code: 'EXPORT_LIMIT_EXCEEDED', status: 422,
     });
     expect(counted.consumedChunks()).toBe(2);
@@ -593,10 +600,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('rejects an oversized declared Project-cover length before consuming its body', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Declared oversized cover Book' });
+    const source = shelfOf(app).createBook({ title: 'Declared oversized cover Book' });
     const projectId = insertProject(db, 'Declared Oversized Project', 'declared-oversized-project');
     const assetId = insertAsset(db, projectId, 'declared-oversized.png', 'declared-oversized.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(source.id, assetId);
+    shelfOf(app).selectCover(source.id, assetId);
     const counted = createCountedStream([Buffer.alloc(1)]);
     const cleanup = vi.fn(() => {
       if (!counted.stream.destroyed) counted.stream.destroy();
@@ -607,7 +614,7 @@ describe('Book export HTTP contract', () => {
       cleanup,
     });
 
-    await expect(app.locals.bookExportService.createExport([source.id])).rejects.toMatchObject({
+    await expect(exportService().createExport([source.id])).rejects.toMatchObject({
       code: 'EXPORT_LIMIT_EXCEEDED', status: 422,
     });
     expect(counted.consumedChunks()).toBe(0);
@@ -617,10 +624,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('bounds a generated PNG cover before conversion', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Oversized PNG preview' });
+    const book = shelfOf(app).createBook({ title: 'Oversized PNG preview' });
     const projectId = insertProject(db, 'PNG Preview Project', 'png-preview-project');
     const assetId = insertAsset(db, projectId, 'preview.png', 'preview.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     const counted = createCountedStream([Buffer.alloc(1)]);
     const cleanup = vi.fn(() => counted.stream.destroy());
     mediaService.prepareDerivativeResponse.mockResolvedValueOnce({
@@ -631,7 +638,7 @@ describe('Book export HTTP contract', () => {
       stream: counted.stream, cleanup,
     });
 
-    await expect(app.locals.bookExportService.createExport([book.id])).rejects.toMatchObject({
+    await expect(exportService().createExport([book.id])).rejects.toMatchObject({
       code: 'EXPORT_LIMIT_EXCEEDED', status: 422,
     });
     expect(counted.consumedChunks()).toBe(0);
@@ -640,17 +647,17 @@ describe('Book export HTTP contract', () => {
   });
 
   it('rejects invalid generated PNG bytes through export error handling', async () => {
-    const book = app.locals.bookService.createBook({ title: 'Invalid PNG preview' });
+    const book = shelfOf(app).createBook({ title: 'Invalid PNG preview' });
     const projectId = insertProject(db, 'Invalid PNG Project', 'invalid-png-project');
     const assetId = insertAsset(db, projectId, 'preview.png', 'preview.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    shelfOf(app).selectCover(book.id, assetId);
     const cleanup = vi.fn();
     mediaService.prepareDerivativeResponse.mockResolvedValueOnce({
       headers: { 'Content-Type': 'image/png' },
       stream: Readable.from(Buffer.from('not a PNG')), cleanup,
     });
 
-    await expect(app.locals.bookExportService.createExport([book.id])).rejects.toMatchObject({
+    await expect(exportService().createExport([book.id])).rejects.toMatchObject({
       code: 'EXPORT_ASSEMBLY_FAILED', status: 500,
     });
     expect(cleanup).toHaveBeenCalledOnce();
@@ -658,10 +665,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('cleans up a Project-cover response when its source stream fails', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Failing stream cover Book' });
+    const source = shelfOf(app).createBook({ title: 'Failing stream cover Book' });
     const projectId = insertProject(db, 'Failing Stream Project', 'failing-stream-project');
     const assetId = insertAsset(db, projectId, 'failing-stream.png', 'failing-stream.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(source.id, assetId);
+    shelfOf(app).selectCover(source.id, assetId);
     const stream = Readable.from((async function* failingSource() {
       yield Buffer.alloc(1);
       throw new Error('simulated source failure');
@@ -671,7 +678,7 @@ describe('Book export HTTP contract', () => {
     });
     mediaService.prepareDerivativeResponse.mockResolvedValueOnce({ stream, cleanup });
 
-    await expect(app.locals.bookExportService.createExport([source.id])).rejects.toMatchObject({
+    await expect(exportService().createExport([source.id])).rejects.toMatchObject({
       code: 'EXPORT_ASSEMBLY_FAILED', status: 500,
     });
     expect(cleanup).toHaveBeenCalledOnce();
@@ -679,15 +686,15 @@ describe('Book export HTTP contract', () => {
   });
 
   it('cleans up a Project-cover response when chunk conversion fails', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Invalid chunk cover Book' });
+    const source = shelfOf(app).createBook({ title: 'Invalid chunk cover Book' });
     const projectId = insertProject(db, 'Invalid Chunk Project', 'invalid-chunk-project');
     const assetId = insertAsset(db, projectId, 'invalid-chunk.png', 'invalid-chunk.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(source.id, assetId);
+    shelfOf(app).selectCover(source.id, assetId);
     const stream = createCountedStream([Symbol('invalid binary chunk')]).stream;
     const cleanup = vi.fn(() => stream.destroy());
     mediaService.prepareDerivativeResponse.mockResolvedValueOnce({ stream, cleanup });
 
-    await expect(app.locals.bookExportService.createExport([source.id])).rejects.toMatchObject({
+    await expect(exportService().createExport([source.id])).rejects.toMatchObject({
       code: 'EXPORT_ASSEMBLY_FAILED', status: 500,
     });
     expect(cleanup).toHaveBeenCalledOnce();
@@ -695,10 +702,10 @@ describe('Book export HTTP contract', () => {
   });
 
   it('exports and re-parses a valid cover at the authoritative byte limit', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Boundary cover Book' });
+    const source = shelfOf(app).createBook({ title: 'Boundary cover Book' });
     const projectId = insertProject(db, 'Boundary Cover Project', 'boundary-cover-project');
     const assetId = insertAsset(db, projectId, 'boundary.png', 'boundary.png');
-    app.locals.bookPrimaryImageService.setPrimaryImage(source.id, assetId);
+    shelfOf(app).selectCover(source.id, assetId);
     const base = await sharp({
       create: { width: 1, height: 1, channels: 4, background: '#ffffff' },
     }).webp().toBuffer();
@@ -714,7 +721,7 @@ describe('Book export HTTP contract', () => {
       stream: Readable.from(boundaryBytes), cleanup,
     });
 
-    const exported = await app.locals.bookExportService.createExport([source.id]);
+    const exported = await exportService().createExport([source.id]);
     try {
       const parsed = await parseBookImportArchive(fs.readFileSync(exported.filePath));
       expect(parsed.books[0].cover.media.bytes).toHaveLength(BOOK_TRANSFER_LIMITS.coverBytes);
@@ -728,8 +735,8 @@ describe('Book export HTTP contract', () => {
     const projectId = insertProject(db, 'Aggregate Cover Project', 'aggregate-cover-project');
     const assetId = insertAsset(db, projectId, 'aggregate.png', 'aggregate.png');
     const ids = Array.from({ length: 7 }, (_, index) => {
-      const source = app.locals.bookService.createBook({ title: `Aggregate Cover Book ${index + 1}` });
-      app.locals.bookPrimaryImageService.setPrimaryImage(source.id, assetId);
+      const source = shelfOf(app).createBook({ title: `Aggregate Cover Book ${index + 1}` });
+      shelfOf(app).selectCover(source.id, assetId);
       return source.id;
     });
     const fullCover = Buffer.alloc(BOOK_TRANSFER_LIMITS.coverBytes);
@@ -749,7 +756,7 @@ describe('Book export HTTP contract', () => {
         : { stream: finalCounted.stream, cleanup: finalCleanup }
     ));
 
-    await expect(app.locals.bookExportService.createExport(ids)).rejects.toMatchObject({
+    await expect(exportService().createExport(ids)).rejects.toMatchObject({
       code: 'EXPORT_LIMIT_EXCEEDED', status: 422,
     });
     expect(mediaService.prepareDerivativeResponse).toHaveBeenCalledTimes(7);
@@ -760,9 +767,9 @@ describe('Book export HTTP contract', () => {
   });
 
   it('removes an archive that exceeds the final compressed-byte limit', async () => {
-    const source = app.locals.bookService.createBook({ title: 'Compressed limit Book' });
+    const source = shelfOf(app).createBook({ title: 'Compressed limit Book' });
     const service = createBookExportService({
-      db,
+      reads: catalogueReadsOf(db).books,
       managedMediaService: app.locals.managedMediaService,
       mediaService,
       tempRoot: exportTempRoot,
@@ -822,10 +829,11 @@ describe('Book export Project-cover processing admission', () => {
     const assetId = insertAsset(db, projectId, 'art/cover.png', 'cover.png');
     db.prepare('UPDATE assets SET size_bytes = ?, modified_at = ? WHERE id = ?')
       .run(stat.size, stat.mtime.toISOString(), assetId);
-    const book = app.locals.bookService.createBook({ title: 'Pool cover Book' });
-    app.locals.bookPrimaryImageService.setPrimaryImage(book.id, assetId);
+    const book = shelfOf(app).createBook({ title: 'Pool cover Book' });
+    shelfOf(app).selectCover(book.id, assetId);
 
-    const first = await app.locals.bookExportService.createExport([book.id]);
+    const exportService = () => exportServiceOf(app, db, { mediaService: app.locals.mediaService, tempRoot: path.join(tmpDir, 'exports') });
+    const first = await exportService().createExport([book.id]);
     try {
       const entries = await readZipEntries(fs.readFileSync(first.filePath));
       expect((await sharp(entries.get('covers/book-1/cover.webp')).metadata()).format).toBe('webp');
@@ -834,7 +842,7 @@ describe('Book export Project-cover processing admission', () => {
     }
     expect(admitted).toBe(1);
 
-    const second = await app.locals.bookExportService.createExport([book.id]);
+    const second = await exportService().createExport([book.id]);
     second.cleanup();
     expect(admitted).toBe(1);
   });

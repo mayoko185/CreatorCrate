@@ -2,10 +2,11 @@ import { expect, test } from '@playwright/test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { noteServiceOf } from '../helpers/note-records.js';
 
 // WP7.3: Project Detail "Reorder Notes". The button beside Create new note
 // opens an in-page dialog that reads the WP7.2 order (GET
@@ -30,14 +31,16 @@ async function withProject(page, run) {
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
 
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Order Project', status: 'tbd' });
     const other = projectService.create({ title: 'Other Project', status: 'tbd' });
     const single = projectService.create({ title: 'Single Project', status: 'tbd' });
     const empty = projectService.create({ title: 'Empty Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
-    const note = (title, projectIds) => noteService.createNote({
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const note = (title, projectIds) => noteRecords.createNote({
       chapterId: chapter.id, title, content: `${title} body text.`, projectIds,
     });
     const alpha = note('Alpha Page', [project.id]);
@@ -64,7 +67,7 @@ async function withProject(page, run) {
     const ids = (...notes) => notes.map((item) => String(item.id));
     const t = {
       app, db, origin, project, other, single, empty, book, chapter, alpha, beta, gamma, delta, lone,
-      noteService, log, hostPath, orderPath, dialog, ids,
+      noteRecords, log, hostPath, orderPath, dialog, ids,
       trigger: page.locator('[data-project-related-notes-reorder]'),
       create: page.locator('[data-project-related-note-create]'),
       rows: dialog.locator('[data-project-related-notes-order-item]'),
@@ -81,8 +84,8 @@ async function withProject(page, run) {
       pin: (item) => page.locator(`[data-project-related-note-pin="${item.id}"]`),
       cardIds: () => page.locator('[data-project-related-note]').evaluateAll((cards) => cards.map((card) => card.getAttribute('data-project-related-note'))),
       rowIds: () => dialog.locator('[data-project-related-notes-order-item]').evaluateAll((rows) => rows.map((row) => row.getAttribute('data-note-id'))),
-      serverOrder: (projectId = project.id) => noteService.listRelatedNotesForProject(projectId).notes.map((item) => String(item.id)),
-      hierarchy: () => noteService.listNotesForChapter(chapter.id).map((item) => String(item.id)),
+      serverOrder: async (projectId = project.id) => (await noteServiceOf(db).listRelatedNotesForProject(projectId)).notes.map((item) => String(item.id)),
+      hierarchy: () => noteRecords.listNotesForChapter(chapter.id).map((item) => String(item.id)),
       async open(projectId = project.id) {
         await page.goto(`${origin}/projects/${projectId}`);
         await expect(page.locator('[data-project-related-note]:not([data-project-related-note-bound="true"])')).toHaveCount(0);
@@ -160,7 +163,7 @@ test('B: the dialog opens in place on the authoritative order and reorders from 
     await expect(page.getByRole('dialog', { name: 'Reorder Notes' })).toBeVisible();
     await expect(t.dialog.locator('[data-project-related-notes-order-list]'))
       .toHaveAttribute('aria-label', 'Related Notes in Order Project');
-    expect(await t.rowIds()).toEqual(t.serverOrder());
+    expect(await t.rowIds()).toEqual(await t.serverOrder());
     expect(await t.rowIds()).toEqual(await t.cardIds());
     await expect(t.rows).toHaveCount(3);
     await expect(t.row(t.alpha)).toContainText('Alpha Page');
@@ -197,7 +200,7 @@ test('B: the dialog opens in place on the authoritative order and reorders from 
 test('C: Cancel, Close and Escape discard the draft; reopening reads the order again', async ({ page }) => {
   await withProject(page, async (t) => {
     await t.open();
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     const cards = await t.cardIds();
     await t.openDialog();
     const first = original[0];
@@ -209,7 +212,7 @@ test('C: Cancel, Close and Escape discard the draft; reopening reads the order a
     await expect(t.dialog).toBeHidden();
     await expect(t.trigger).toBeFocused();
     expect(await t.cardIds()).toEqual(cards);
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
     expect(t.log.orderPosts).toEqual([]);
 
     // Reopening reads again and shows the authoritative order.
@@ -226,7 +229,7 @@ test('C: Cancel, Close and Escape discard the draft; reopening reads the order a
     await expect(t.dialog).toBeHidden();
     expect(t.log.orderGets).toBe(3);
     expect(t.log.orderPosts).toEqual([]);
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
   });
 });
 
@@ -234,8 +237,8 @@ test('D: a dragged order saves once, moves the cards at once and persists for th
   await withProject(page, async (t) => {
     await t.open();
     const hierarchy = t.hierarchy();
-    const otherOrder = t.serverOrder(t.other.id);
-    const original = t.serverOrder();
+    const otherOrder = await t.serverOrder(t.other.id);
+    const original = await t.serverOrder();
     await t.openDialog();
     // Drag the last row above the first.
     const [first, , last] = original;
@@ -269,8 +272,8 @@ test('D: a dragged order saves once, moves the cards at once and persists for th
     expect(await t.cardIds()).toEqual(desired);
     await expect(t.refreshNote).toHaveCount(0);
 
-    expect(t.serverOrder()).toEqual(desired);
-    expect(t.serverOrder(t.other.id)).toEqual(otherOrder);
+    expect(await t.serverOrder()).toEqual(desired);
+    expect(await t.serverOrder(t.other.id)).toEqual(otherOrder);
     expect(t.hierarchy()).toEqual(hierarchy);
     expect(t.log.otherPosts).toEqual([]);
     await page.reload();
@@ -299,7 +302,7 @@ test('E: expansion and pins survive the immediate order and the reconciliation',
     };
     await expectStates();
 
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     let releaseRefresh;
     const refreshHeld = new Promise((resolve) => { releaseRefresh = resolve; });
     await page.route(`**${t.hostPath}`, async (route) => {
@@ -330,7 +333,7 @@ test('E: expansion and pins survive the immediate order and the reconciliation',
 test('F: a stale Save is refused, shows the current order for review, and can be saved again', async ({ page }) => {
   await withProject(page, async (t) => {
     await t.open();
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     await t.openDialog();
     await t.dialog.locator(`[data-note-id="${original[0]}"] [data-project-related-notes-order-handle]`).focus();
     await page.keyboard.press('End');
@@ -338,9 +341,9 @@ test('F: a stale Save is refused, shows the current order for review, and can be
 
     // Elsewhere: another order is saved and a Note joins the project.
     const elsewhere = [original[1], original[0], original[2]];
-    t.noteService.reorderRelatedNotesForProject(t.project.id, { expectedNoteIds: original.map(Number), orderedNoteIds: elsewhere.map(Number) });
-    const joined = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Joined Page', content: 'Joined.', projectIds: [t.project.id] });
-    const current = t.serverOrder();
+    t.noteRecords.orderRelated(t.project.id, elsewhere.map(Number));
+    const joined = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Joined Page', content: 'Joined.', projectIds: [t.project.id] });
+    const current = await t.serverOrder();
     expect(current).toContain(String(joined.id));
 
     const response = page.waitForResponse((r) => new URL(r.url()).pathname === t.orderPath && r.request().method() === 'POST');
@@ -351,7 +354,7 @@ test('F: a stale Save is refused, shows the current order for review, and can be
     await expect(t.error).toHaveAttribute('role', 'alert');
     await expect(t.error).toContainText('Related Notes changed while this dialog was open, so your order was not saved.');
     expect(await t.rowIds()).toEqual(current);
-    expect(t.serverOrder()).toEqual(current);
+    expect(await t.serverOrder()).toEqual(current);
     expect(await t.cardIds()).not.toEqual(draft);
     await expect(t.feedback).toBeHidden();
     await expect(t.save).toBeEnabled();
@@ -365,7 +368,7 @@ test('F: a stale Save is refused, shows the current order for review, and can be
     await t.save.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.orderPosts[1]).toEqual({ expectedNoteIds: current, orderedNoteIds: next });
-    expect(t.serverOrder()).toEqual(next);
+    expect(await t.serverOrder()).toEqual(next);
     await expect.poll(() => t.log.refreshes).toBe(1);
     await expect.poll(() => t.cardIds()).toEqual(next);
   });
@@ -374,7 +377,7 @@ test('F: a stale Save is refused, shows the current order for review, and can be
 test('G: validation, unreadable, network and refresh failures never claim or repeat a Save', async ({ page }) => {
   await withProject(page, async (t) => {
     await t.open();
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     const cards = await t.cardIds();
     await t.openDialog();
     await t.dialog.locator(`[data-note-id="${original[0]}"] [data-project-related-notes-order-handle]`).focus();
@@ -389,7 +392,7 @@ test('G: validation, unreadable, network and refresh failures never claim or rep
     await expect(t.error).toContainText('expectedNoteIds must be an array of Note IDs.');
     await expect(t.dialog).toBeVisible();
     expect(await t.rowIds()).toEqual(draft);
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
     await expect(t.save).toBeEnabled();
     await expect(t.feedback).toBeHidden();
 
@@ -419,13 +422,13 @@ test('G: validation, unreadable, network and refresh failures never claim or rep
     await expect(t.feedback).toBeHidden();
     expect(await t.cardIds()).toEqual(cards);
     expect(t.log.orderPosts).toHaveLength(3);
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
 
     // Confirmed Save, failed reconciliation: the order stays, Retry is GET-only.
     await page.route(`**${t.hostPath}`, (route) => (route.request().resourceType() === 'fetch' ? route.abort() : route.continue()));
     await t.save.click();
     await expect(t.dialog).toBeHidden();
-    expect(t.serverOrder()).toEqual(draft);
+    expect(await t.serverOrder()).toEqual(draft);
     expect(await t.cardIds()).toEqual(draft);
     await expect(t.feedback).toContainText('Note order saved.');
     await expect(t.refreshNote).toContainText('Related Notes could not be updated');
@@ -564,7 +567,7 @@ test('F1-A: only a complete 200 acknowledgement of the submitted order confirms 
   await withProject(page, async (t) => {
     await t.open();
     const savedEvents = await countSavedEvents(page);
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     const cards = await t.cardIds();
     await t.openDialog();
     const desired = await moveFirstToEnd(t, page);
@@ -610,7 +613,7 @@ test('F1-A: only a complete 200 acknowledgement of the submitted order confirms 
       expect(await savedEvents(), label).toBe(0);
       expect(t.log.refreshes, label).toBe(0);
     }
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
 
     // The GET-only check is available and changes nothing it was not asked to.
     const gets = t.log.orderGets;
@@ -626,7 +629,7 @@ test('F1-A: only a complete 200 acknowledgement of the submitted order confirms 
     await expect(t.dialog).toBeHidden();
     await expect(t.feedback).toContainText('Note order saved.');
     expect(await t.cardIds()).toEqual(desired);
-    expect(t.serverOrder()).toEqual(desired);
+    expect(await t.serverOrder()).toEqual(desired);
     expect(await savedEvents()).toBe(1);
   });
 });
@@ -635,25 +638,26 @@ test('F1-B: a JSON 500 after the reorder committed is uncertain, not a refusal',
   await withProject(page, async (t) => {
     await t.open();
     const savedEvents = await countSavedEvents(page);
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     const cards = await t.cardIds();
     await t.openDialog();
     const desired = await moveFirstToEnd(t, page);
 
-    // The real write commits; the route's following project lookup fails.
-    const { projectService } = t.app.locals;
-    const findById = projectService.findById;
-    projectService.findById = function failOnce() {
-      projectService.findById = findById;
-      throw new Error('lookup failed after commit');
+    // The real write commits; its answer never reaches the route.
+    const { noteService } = t.app.locals;
+    const reorder = noteService.reorderRelatedNotesForProject;
+    noteService.reorderRelatedNotesForProject = async (...args) => {
+      noteService.reorderRelatedNotesForProject = reorder;
+      await reorder.apply(noteService, args);
+      throw new Error('answer lost after commit');
     };
     const response = page.waitForResponse((r) => new URL(r.url()).pathname === t.orderPath && r.request().method() === 'POST');
     await t.save.click();
     const answer = await response;
-    projectService.findById = findById;
+    noteService.reorderRelatedNotesForProject = reorder;
     expect(answer.status()).toBe(500);
     expect(await answer.json()).toMatchObject({ status: 'error' });
-    expect(t.serverOrder()).toEqual(desired);
+    expect(await t.serverOrder()).toEqual(desired);
 
     await expect(t.status).toContainText('could not be confirmed, so it may or may not have been saved');
     await expect(t.error).toBeHidden();
@@ -687,7 +691,7 @@ test('F1-C: a late Check saved order keeps moves made while it read', async ({ p
     }, { times: 1 });
     await t.save.click();
     await expect(t.status).toContainText('could not be confirmed');
-    expect(t.serverOrder()).toEqual(submitted);
+    expect(await t.serverOrder()).toEqual(submitted);
 
     // Hold the check's read, move again meanwhile, then release it.
     let release;
@@ -708,14 +712,14 @@ test('F1-C: a late Check saved order keeps moves made while it read', async ({ p
     await expect(t.error).toContainText(`The saved order is now: ${savedText}.`);
     await expect(t.error).toContainText('Your arrangement is still shown and is not saved');
     expect(await t.rowIds()).toEqual(newer);
-    expect(t.serverOrder()).toEqual(submitted);
+    expect(await t.serverOrder()).toEqual(submitted);
     expect(t.log.orderPosts).toHaveLength(1);
 
     // Save measures the newer draft against the order the server holds.
     await t.save.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.orderPosts[1]).toEqual({ expectedNoteIds: submitted, orderedNoteIds: newer });
-    expect(t.serverOrder()).toEqual(newer);
+    expect(await t.serverOrder()).toEqual(newer);
     await expect.poll(() => t.cardIds()).toEqual(newer);
   });
 });
@@ -756,7 +760,7 @@ test('F1-D: changed Notes during a check never replace the arrangement without t
     await t.dialog.locator('[data-project-related-notes-order-check]').click();
     await expect.poll(() => t.log.orderGets).toBe(gets + 1);
     // Elsewhere a Note joins the project; here the user keeps arranging.
-    const joined = t.noteService.createNote({ chapterId: t.chapter.id, title: 'Joined Page', content: 'Joined.', projectIds: [t.project.id] });
+    const joined = t.noteRecords.createNote({ chapterId: t.chapter.id, title: 'Joined Page', content: 'Joined.', projectIds: [t.project.id] });
     const local = await moveFirstToEnd(t, page);
     release();
 
@@ -772,7 +776,7 @@ test('F1-D: changed Notes during a check never replace the arrangement without t
     expect(await t.rowIds()).toEqual(local);
 
     // The user's explicit choice reads (GET only) and shows the current order.
-    const current = t.serverOrder();
+    const current = await t.serverOrder();
     expect(current).toContain(String(joined.id));
     await reload.click();
     await expect(t.error).toContainText('The current saved order is shown');
@@ -786,14 +790,14 @@ test('F1-D: changed Notes during a check never replace the arrangement without t
     await t.save.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.orderPosts[1]).toEqual({ expectedNoteIds: current, orderedNoteIds: next });
-    expect(t.serverOrder()).toEqual(next);
+    expect(await t.serverOrder()).toEqual(next);
   });
 });
 
 test('F1-E: dragging a row announces its new position once, without saving', async ({ page }) => {
   await withProject(page, async (t) => {
     await t.open();
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     await t.openDialog();
     await expect(t.live).toHaveText('');
     const [first, , last] = original;
@@ -809,14 +813,14 @@ test('F1-E: dragging a row announces its new position once, without saving', asy
     await expect(t.live).toHaveText(`${titleOf(t, last)} moved to position 2 of 3.`);
     await page.waitForTimeout(200);
     expect(t.log.orderPosts).toEqual([]);
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
   });
 });
 
 test('F2-A: an arrangement moved back to the saved order is recognised as matching it', async ({ page }) => {
   await withProject(page, async (t) => {
     await t.open();
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     await t.openDialog();
     await moveFirstToEnd(t, page);
 
@@ -824,7 +828,7 @@ test('F2-A: an arrangement moved back to the saved order is recognised as matchi
     await page.route(`**${t.orderPath}`, (route) => (route.request().method() === 'POST' ? route.abort() : route.continue()), { times: 1 });
     await t.save.click();
     await expect(t.status).toContainText('could not be confirmed, so it may or may not have been saved');
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
 
     // The user moves the draft back to the order the dialog opened with.
     await t.dialog.locator(`[data-note-id="${original[0]}"] [data-project-related-notes-order-handle]`).focus();
@@ -841,21 +845,21 @@ test('F2-A: an arrangement moved back to the saved order is recognised as matchi
     expect(await t.rowIds()).toEqual(original);
     await page.waitForTimeout(200);
     expect(t.log.orderPosts).toHaveLength(1);
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
 
     // A later explicit Save is measured against the order the server holds.
     const next = await moveFirstToEnd(t, page);
     await t.save.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.orderPosts[1]).toEqual({ expectedNoteIds: original, orderedNoteIds: next });
-    expect(t.serverOrder()).toEqual(next);
+    expect(await t.serverOrder()).toEqual(next);
   });
 });
 
 test('F2-B: an unsaved arrangement over the unchanged saved order stays unsaved and can be saved', async ({ page }) => {
   await withProject(page, async (t) => {
     await t.open();
-    const original = t.serverOrder();
+    const original = await t.serverOrder();
     await t.openDialog();
     const draft = await moveFirstToEnd(t, page);
     expect(draft).toEqual([original[1], original[2], original[0]]);
@@ -872,11 +876,11 @@ test('F2-B: an unsaved arrangement over the unchanged saved order stays unsaved 
     await expect(t.save).toBeEnabled();
     await page.waitForTimeout(200);
     expect(t.log.orderPosts).toHaveLength(1);
-    expect(t.serverOrder()).toEqual(original);
+    expect(await t.serverOrder()).toEqual(original);
 
     await t.save.click();
     await expect(t.dialog).toBeHidden();
     expect(t.log.orderPosts[1]).toEqual({ expectedNoteIds: original, orderedNoteIds: draft });
-    expect(t.serverOrder()).toEqual(draft);
+    expect(await t.serverOrder()).toEqual(draft);
   });
 });

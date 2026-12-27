@@ -28,13 +28,20 @@ use super::catalogue;
 pub const JS_LOWER: &str = "cc_js_lower";
 pub const CATALOGUE_V1_VALID: &str = "is_project_option_catalogue_v1_valid";
 
+const FLAGS: FunctionFlags = FunctionFlags::SQLITE_UTF8.union(FunctionFlags::SQLITE_DETERMINISTIC);
+
+/// Registers `cc_js_lower` alone, for the connections the application's own
+/// catalogue is read through.
+pub fn register_lower(conn: &Connection) -> rusqlite::Result<()> {
+    conn.create_scalar_function(JS_LOWER, 1, FLAGS, |ctx| Ok(js_lower(ctx.get_raw(0))))
+}
+
 /// Registers both functions on `conn`: one argument each, deterministic,
 /// and not direct-only, as the application registers them, so an index or
 /// trigger expression may call them.
 pub fn register(conn: &Connection) -> rusqlite::Result<()> {
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
-    conn.create_scalar_function(JS_LOWER, 1, flags, |ctx| Ok(js_lower(ctx.get_raw(0))))?;
-    conn.create_scalar_function(CATALOGUE_V1_VALID, 1, flags, |ctx| {
+    register_lower(conn)?;
+    conn.create_scalar_function(CATALOGUE_V1_VALID, 1, FLAGS, |ctx| {
         Ok(catalogue_v1_valid(ctx.get_raw(0)))
     })
 }

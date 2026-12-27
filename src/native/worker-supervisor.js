@@ -57,7 +57,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
   AUTHENTICATION_CAPABILITY, AUTHENTICATION_CONTROL, AUTHENTICATION_REQUESTS, BULK_REQUESTS, CONTROL_REQUESTS,
-  CORRELATED_CAPABILITY, EXCHANGES, FrameReader, ISSUANCE_REQUESTS, JOB_CAPABILITY, READ_REQUESTS, RECOVERY_CAPABILITY, RECOVERY_REQUESTS,
+  ADMISSIONS, CORRELATED_CAPABILITY, EXCHANGES, FrameReader, JOB_CAPABILITY, READ_REQUESTS, RECOVERY_CAPABILITY, RECOVERY_REQUESTS,
   WorkerErrorResponse, WorkerProtocolError, decodeMessage, encodeFrame,
   encodeRequestBody, helloMessage, isCanonicalDecimal, pingMessage, readHelloReply, readJobReply, readPingReply,
   requestExpectation, requestFrame, routedId, scanEnvelope,
@@ -152,7 +152,7 @@ export const NODE_COMMUNICATION = Object.freeze({
 
 // Requests that start new work; every other request serves work already
 // under way or asks for status.
-const NEW_WORK = new Set(['job_submit', ...ISSUANCE_REQUESTS, 'auth_begin', ...READ_REQUESTS.keys()]);
+const NEW_WORK = new Set([...ADMISSIONS, 'auth_begin', ...READ_REQUESTS.keys()]);
 // Requests whose frames and replies carry credentials, session tokens or
 // CSRF tokens: their request bodies, frames and reply payloads are cleared
 // once the stream or the decoder is done with them.
@@ -163,7 +163,7 @@ const RAW_PAGES = new Map([['result_read', 'result_page'], ['report_read', 'repo
 // Requests a correlated session keeps in order with the job or read they name.
 const JOB_KEYED = new Set(['job_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report', 'job_release',
   'result_read', 'result_release', 'result_publish_report', 'report_read', 'report_release']);
-const READ_KEYED = new Set(['read_query', 'read_release']);
+const READ_KEYED = new Set(['read_query', 'read_page', 'read_release']);
 const AUTH_KEYED = new Set(['auth_input', 'auth_query', 'auth_release', 'auth_resolve']);
 // A waiting lower class is served after this many consecutive higher ones,
 // as the worker's own writer does (transport::FAIRNESS).
@@ -629,7 +629,7 @@ class NativeWorkerConnection {
 
   static #keyOf(type, fields) {
     // Issuances share the submission sequence, so they stay ordered with it.
-    if (type === 'job_submit' || ISSUANCE_REQUESTS.has(type)) return 'submission';
+    if (ADMISSIONS.has(type)) return 'submission';
     if (JOB_KEYED.has(type) && fields.job_id !== undefined) return `job:${fields.job_id}`;
     if (READ_KEYED.has(type) && fields.read_id !== undefined) return `read:${fields.read_id}`;
     if (AUTH_KEYED.has(type) && fields.auth_id !== undefined) return `auth:${fields.auth_id}`;

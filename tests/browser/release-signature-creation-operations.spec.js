@@ -6,8 +6,8 @@ import express from 'express';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords, signatureRecords } from '../helpers/release-records.js';
 
 // ID-07.2a — Add signature in Manage Signatures through the shared creation
 // controller, on the maintained surfaces that render the dialog. Each keyed
@@ -49,9 +49,9 @@ async function withApp(run) {
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot, authentication, creationOperationIntegrationRouter: responseDropper(control),
     });
-    app.locals.releaseSignatureSettingsService.add({ name: 'Existing', body: 'Existing body' });
+    signatureRecords(db).add({ name: 'Existing', body: 'Existing body' });
     const project = app.locals.projectService.create({ title: 'Signature creation project' });
-    const release = createReleaseRepository(db).create({ projectId: project.id, title: 'Signature release', description: '', notes: '' });
+    const release = releaseRecords(db).create({ projectId: project.id, title: 'Signature release', description: '', notes: '' });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
     await run({ origin: `http://127.0.0.1:${server.address().port}`, app, db, control, release });
@@ -65,8 +65,8 @@ async function withApp(run) {
   }
 }
 
-const catalogue = (app) => app.locals.releaseSignatureSettingsService.getConfiguration();
-const named = (app, name) => catalogue(app).entries.filter((entry) => entry.name === name);
+const catalogue = (db) => signatureRecords(db).getConfiguration();
+const named = (db, name) => catalogue(db).entries.filter((entry) => entry.name === name);
 const receipts = (db) => db.prepare(`SELECT operation_id, state FROM creation_operations
   WHERE operation_type = 'releases.signature.create' ORDER BY issued_at, operation_id`).all();
 const identities = (db) => db.prepare('SELECT signature_id, operation_id FROM release_signature_creation_operations ORDER BY id').all();
@@ -130,8 +130,8 @@ for (const [label, pathOf, opener] of [
       await expect(manager.locator('#release-signatures-add-name')).toHaveValue('');
       await expect(manager.locator('#release-signatures-add-body')).toHaveValue('');
       await expect(manager.locator('[data-creation-recovery]')).toBeHidden();
-      const [created] = named(app, 'Keyed');
-      expect(named(app, 'Keyed')).toHaveLength(1);
+      const [created] = named(db, 'Keyed');
+      expect(named(db, 'Keyed')).toHaveLength(1);
       expect(receipts(db)).toEqual([expect.objectContaining({ state: 'committed' })]);
       expect(identities(db)).toEqual([{ signature_id: created.id, operation_id: receipts(db)[0].operation_id }]);
       expect(posts).toHaveLength(1);
@@ -158,7 +158,7 @@ test('a lost answer keeps the draft and the operation; Add again resolves it wit
     await addSignature(manager, 'Lost', 'Lost body');
     await expect(panel).toBeVisible();
     await expect(panel).toContainText("We couldn't confirm whether your submission was completed.");
-    expect(named(app, 'Lost')).toHaveLength(1);
+    expect(named(db, 'Lost')).toHaveLength(1);
     await expect(manager.locator('#release-signatures-add-name')).toHaveValue('Lost');
     await expect(manager.locator('#release-signatures-add-body')).toHaveValue('Lost body');
     await expect(manager.locator('[data-dialog-status]')).not.toHaveText(/Could not/);
@@ -177,7 +177,7 @@ test('a lost answer keeps the draft and the operation; Add again resolves it wit
     await expect(manager.locator('[data-release-signature-item]')).toHaveCount(2);
     await expect(manager.locator('#release-signatures-add-name')).toHaveValue('');
     await expect(panel).toBeHidden();
-    expect(named(app, 'Lost')).toHaveLength(1);
+    expect(named(db, 'Lost')).toHaveLength(1);
     expect(receipts(db)).toEqual([expect.objectContaining({ state: 'committed' })]);
     const keys = new Set(posts.map((post) => post.key));
     expect(keys.size).toBe(1);
@@ -198,7 +198,7 @@ test('two intentional Adds of identical content are two signatures; a refusal ke
     await expect(cards).toHaveCount(2);
     await addSignature(manager, 'Twin', 'Same body');
     await expect(cards).toHaveCount(3);
-    const twins = named(app, 'Twin');
+    const twins = named(db, 'Twin');
     expect(twins).toHaveLength(2);
     expect(twins[0].id).not.toBe(twins[1].id);
     expect(new Set(posts.map((post) => post.key)).size).toBe(2);
@@ -214,7 +214,7 @@ test('two intentional Adds of identical content are two signatures; a refusal ke
     await manager.locator('#release-signatures-add-name').fill('Corrected');
     await manager.getByRole('button', { name: 'Add', exact: true }).click();
     await expect(cards).toHaveCount(4);
-    expect(named(app, 'Corrected')).toEqual([{ id: expect.any(String), name: 'Corrected', body: 'Refused body' }]);
+    expect(named(db, 'Corrected')).toEqual([{ id: expect.any(String), name: 'Corrected', body: 'Refused body' }]);
   });
   expect(pageErrors).toEqual([]);
 });

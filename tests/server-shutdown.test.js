@@ -1,3 +1,4 @@
+import { bookRecords } from './helpers/book-records.js';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -248,7 +249,7 @@ it.each(['new', 'edit'])('retains real %s durable Book/cover commit through susp
   const service = app.locals.managedImageService;
   const rollback = vi.spyOn(service, 'rollbackCommitted');
   const compensate = vi.spyOn(service, 'compensate');
-  const id = mode === 'edit' ? app.locals.bookService.createBook({ title: 'Before' }).id : null;
+  const id = mode === 'edit' ? bookRecords(db).createBook({ title: 'Before' }).id : null;
   const { createBookWithUploadedCover } = await import('../src/middleware/book-create-multipart.js');
   const { updateBookWithUploadedCover } = await import('../src/middleware/book-edit-multipart.js');
   const work = admitted(async (req, res) => {
@@ -317,14 +318,13 @@ it('stops release notification admission and drains an in-flight send before dat
   const { createReleaseNotificationRuntime } = await import('../src/services/release-notification-runtime.js');
   const { createReleaseNotificationScheduler } = await import('../src/services/release-notification-scheduler.js');
   const { createNtfySender } = await import('../src/services/release-notification-transports/ntfy.js');
+  const { createNotificationClientDouble } = await import('./helpers/notification-client-double.js');
+  const core = createNotificationClientDouble();
   const gate = deferred();
   const sends = [];
   const runtime = createReleaseNotificationRuntime({
     transportConfig: { ntfy: { server: 'https://ntfy.example.test', topic: 'releases' } },
-    getServices: () => ({
-      releaseNotificationService: app.locals.releaseNotificationService,
-      recentResultService: app.locals.releaseNotificationRecentResultService,
-    }),
+    client: core.client,
     senderFactories: {
       email: () => ({ getReadiness: () => ({ ready: false, reason: 'missing_host' }), send: async () => ({ outcome: 'accepted' }) }),
       gotify: () => ({ getReadiness: () => ({ ready: false, reason: 'missing_server' }), send: async () => ({ outcome: 'accepted' }) }),
@@ -339,8 +339,12 @@ it('stops release notification admission and drains an in-flight send before dat
     runCycle: () => runtime.runCycle(),
     setTimeoutFn: () => null, clearTimeoutFn: () => {}, setIntervalFn: () => null, clearIntervalFn: () => {},
   });
-  const inFlight = runtime.sendTest('ntfy');
+  core.queue('ntfy');
+  core.queue('ntfy');
+  await runtime.runCycle();
   await vi.waitFor(() => expect(sends).toEqual(['ntfy']));
+  const settling = core.hold('complete');
+  const returning = core.hold('relinquish');
 
   const events = [];
   const retireDatabase = vi.fn((connection) => { events.push('database'); closeDatabase(connection); });
@@ -356,16 +360,19 @@ it('stops release notification admission and drains an in-flight send before dat
   });
   const stopping = shutdown();
 
-  await expect(runtime.sendTest('ntfy')).resolves.toEqual({ outcome: 'transient_failure', failureCode: 'unexpected_error' });
+  await expect(runtime.settings.sendTest('ntfy')).resolves.toMatchObject({ outcome: 'transient_failure', sent: false });
   await expect(scheduler.runCycle()).resolves.toEqual({ skipped: true, reason: 'stopped' });
-  expect(runtime.runCycle()).toEqual({ skipped: true, reason: 'paused' });
-  await new Promise((resolve) => setImmediate(resolve));
-  expect(retireDatabase).not.toHaveBeenCalled();
-  expect(db.open).toBe(true);
-
-  gate.resolve({ outcome: 'accepted' });
-  await expect(inFlight).resolves.toEqual({ outcome: 'accepted' });
+  await expect(runtime.runCycle()).resolves.toEqual({ skipped: true, reason: 'paused' });
+  // The send, its settlement and the return of the claim nothing was sent for
+  // each keep the database until they have ended.
+  for (const release of [() => gate.resolve({ outcome: 'accepted' }), settling.release, returning.release]) {
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    expect(retireDatabase).not.toHaveBeenCalled();
+    expect(db.open).toBe(true);
+    release();
+  }
   await stopping;
+  expect(core.states()).toEqual(['accepted', 'pending']);
   expect(sends).toEqual(['ntfy']);
   expect(events.slice(-3)).toEqual(['runtime.shutdown.completed', 'database', 'exit']);
   expect(exit).toHaveBeenCalledWith(0);

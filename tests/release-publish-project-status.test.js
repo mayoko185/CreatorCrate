@@ -5,10 +5,12 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
-import { createReleaseService, ReleaseValidationError } from '../src/services/release-service.js';
+import { ReleaseValidationError } from '../src/services/release-service.js';
+import { releaseServiceOf } from './helpers/release-core.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 describe('Review & Publish optional Project status update', () => {
   let app;
@@ -35,15 +37,15 @@ describe('Review & Publish optional Project status update', () => {
   });
 
   function editableStatuses() {
-    return app.locals.projectOptionCatalogueService.getStatusCatalogue()
+    return catalogueRecords(db).getStatusCatalogue()
       .filter(({ value }) => value !== 'archived');
   }
 
   async function createProjectAndRelease() {
     const [initialStatus] = editableStatuses();
-    const projectTypes = app.locals.projectOptionCatalogueService.getProjectTypeCatalogue();
+    const projectTypes = catalogueRecords(db).getProjectTypeCatalogue();
     const projectType = projectTypes[projectTypes.length - 1].value;
-    const tag = app.locals.tagService.createTag({ name: 'Preserved tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Preserved tag' });
     const project = await agent
       .post('/projects')
       .type('form')
@@ -139,7 +141,7 @@ describe('Review & Publish optional Project status update', () => {
 
   it('rejects a previously rendered status that was removed from the catalogue without partial persistence', async () => {
     const { projectId, releaseId, initialStatus } = await createProjectAndRelease();
-    const catalogue = app.locals.projectOptionCatalogueService;
+    const catalogue = catalogueRecords(db);
     const added = catalogue.addOption('status', { name: 'Final Review', color: '#3366CC' });
     const rendered = await agent.get(`/releases/${releaseId}?publish=1`).expect(200);
     expect(extractPublishForm(rendered.text)).toContain(`type="radio" value="${added.value}"`);
@@ -176,26 +178,20 @@ describe('Review & Publish optional Project status update', () => {
   it('rolls back publication when the Project update fails after writing', async () => {
     const { projectId, releaseId, initialStatus } = await createProjectAndRelease();
     const target = editableStatuses().find(({ value }) => value !== initialStatus).value;
-    const projectService = {
-      update(...args) {
-        app.locals.projectService.update(...args);
-        throw new Error('Simulated Project update failure');
-      },
-    };
-    const releaseService = createReleaseService({ db, projectService });
+    db.exec(`CREATE TRIGGER fail_project_status AFTER UPDATE OF status ON projects
+      BEGIN SELECT RAISE(ABORT, 'Simulated Project update failure'); END`);
 
-    expect(() => releaseService.publishRelease(releaseId, '2026-01-15', { projectStatus: target }))
-      .toThrow('Simulated Project update failure');
+    await publish(releaseId, { projectStatus: target }).expect(500);
+    db.exec('DROP TRIGGER fail_project_status');
     expect(readPublishedDate(releaseId)).toBeNull();
     expect(readProject(projectId).status).toBe(initialStatus);
   });
 
   it('rejects a non-string target before publication', async () => {
     const { projectId, releaseId, initialStatus } = await createProjectAndRelease();
-    const releaseService = createReleaseService({ db, projectService: app.locals.projectService });
 
-    expect(() => releaseService.publishRelease(releaseId, '2026-01-15', { projectStatus: ['ready'] }))
-      .toThrow(ReleaseValidationError);
+    await expect(releaseServiceOf(db).publishRelease(releaseId, '2026-01-15', { projectStatus: ['ready'] }))
+      .rejects.toThrow(ReleaseValidationError);
     expect(readPublishedDate(releaseId)).toBeNull();
     expect(readProject(projectId).status).toBe(initialStatus);
   });

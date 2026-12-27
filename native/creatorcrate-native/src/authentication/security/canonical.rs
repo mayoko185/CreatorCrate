@@ -354,7 +354,7 @@ fn array_index(key: &str) -> Option<u64> {
 
 /// ECMAScript `Number::toString(10)` of a finite number, from its shortest
 /// round-trip decimal digits.
-pub(super) fn js_number(value: f64) -> String {
+pub(crate) fn js_number(value: f64) -> String {
     if value == 0.0 {
         return String::from("0");
     }

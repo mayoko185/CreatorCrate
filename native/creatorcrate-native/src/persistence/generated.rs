@@ -1459,7 +1459,7 @@ impl Write<'_> {
 
     /// Whether the project still exists, the precondition of every business
     /// row of the round.
-    fn project_exists(&self, project_id: i64) -> Result<bool, PersistenceError> {
+    pub(super) fn project_exists(&self, project_id: i64) -> Result<bool, PersistenceError> {
         Ok(self
             .conn
             .query_row("SELECT EXISTS (SELECT 1 FROM projects WHERE id = ?1)", [project_id], |row| row.get(0))?)

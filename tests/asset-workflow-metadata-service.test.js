@@ -20,7 +20,7 @@ vi.mock('sharp', async (importOriginal) => {
 import sharp from 'sharp';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { StorageError } from '../src/storage/path-manager.js';
 import {

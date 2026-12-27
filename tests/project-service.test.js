@@ -3,13 +3,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
+import { pageDefaultsOf } from './helpers/saved-settings.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createApplicationLogRepository } from '../src/data/application-log-repository.js';
-import { createTagRepository } from '../src/data/tag-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createApplicationLogger } from '../src/services/application-logger.js';
+import { applicationLogsOf, loggerOver } from './helpers/application-logs.js';
 import { createPageDefaultsService } from '../src/services/page-defaults-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import {
@@ -18,7 +18,7 @@ import {
   ProjectNotFoundError,
 } from '../src/services/project-service.js';
 import { MANIFEST_FILENAME, formatManifestJson, serializeManifest } from '../src/storage/manifest.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import {
   formatProjectDirName,
   resolveProjectDir,
@@ -28,6 +28,8 @@ import {
   verifyProjectDirOwnership,
 } from '../src/storage/project-storage.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { archiveProjectRecord, catalogueRecords } from './helpers/catalogue-records.js';
 
 const BUILT_IN_PROJECT_TYPES = ['images', 'comic', 'animation', 'wallpaper'];
 
@@ -48,9 +50,9 @@ describe('project service', () => {
     db = openTestDatabase(dbPath);
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
     assetBrowserPreferenceRepository = createAssetBrowserPreferenceRepository(db);
-    projectOptionCatalogueService = createTestProjectOptionCatalogueService(db);
+    projectOptionCatalogueService = createTestProjectOptionCatalogueReader(db);
     pageDefaultsService = createPageDefaultsService({
-      appMetaRepository: createAppMetaRepository(db),
+      settings: createAppMetaRepository(db),
       projectOptionCatalogueService,
     });
     service = createProjectService(db, projectsRoot, {
@@ -58,6 +60,7 @@ describe('project service', () => {
       assetBrowserPreferenceRepository,
       pageDefaultsService,
       projectOptionCatalogueService,
+      catalogueChanges: catalogueChangesOf(db),
     });
   });
 
@@ -101,7 +104,7 @@ describe('project service', () => {
         assetCategoryService: fake,
         assetBrowserPreferenceRepository,
         pageDefaultsService,
-        projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+        projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       });
 
       const project = fakeService.create(validInput({ title: 'Fake DI Project' }));
@@ -127,12 +130,12 @@ describe('project service', () => {
   });
 
   it('atomically rejects a missing requested tag before creating project state', () => {
-    const tagRepository = createTagRepository(db);
+    const tagRepository = catalogueRecords(db);
     const staleTag = tagRepository.create({
       displayName: 'Stale creation tag',
       normalizedName: 'stale creation tag',
     });
-    tagRepository.deleteById(staleTag.id);
+    tagRepository.deleteTag(staleTag.id);
     const expectedRoot = path.join(projectsRoot, formatProjectDirName(1, 'missing-requested-tag'));
 
     expect(() => service.create(validInput({ title: 'Missing Requested Tag' }), {
@@ -145,7 +148,7 @@ describe('project service', () => {
   });
 
   it('atomically rejects update fields and tag replacement when a requested tag is missing', () => {
-    const tagRepository = createTagRepository(db);
+    const tagRepository = catalogueRecords(db);
     const originalTag = tagRepository.create({
       displayName: 'Original update tag',
       normalizedName: 'original update tag',
@@ -161,7 +164,7 @@ describe('project service', () => {
     const project = service.create(validInput({ title: 'Atomic Tagged Update' }), {
       tagIds: [originalTag.id],
     });
-    tagRepository.deleteById(staleTag.id);
+    tagRepository.deleteTag(staleTag.id);
 
     expect(() => service.update(project.id, validInput({
       title: 'Atomic Tagged Update',
@@ -176,11 +179,11 @@ describe('project service', () => {
       status: 'tbd',
       project_type: 'images',
     }));
-    expect(tagRepository.listForProject(project.id).map((tag) => tag.id)).toEqual([originalTag.id]);
+    expect(tagRepository.listProjectTags(project.id).map((tag) => tag.id)).toEqual([originalTag.id]);
   });
 
   it('preserves omitted update tags and replaces or clears explicitly supplied tags', () => {
-    const tagRepository = createTagRepository(db);
+    const tagRepository = catalogueRecords(db);
     const originalTag = tagRepository.create({
       displayName: 'Original compatible tag',
       normalizedName: 'original compatible tag',
@@ -197,7 +200,7 @@ describe('project service', () => {
       title: 'Compatible Tagged Update',
       status: 'planned',
     }));
-    expect(tagRepository.listForProject(project.id).map((tag) => tag.id)).toEqual([originalTag.id]);
+    expect(tagRepository.listProjectTags(project.id).map((tag) => tag.id)).toEqual([originalTag.id]);
 
     service.update(project.id, validInput({
       title: 'Compatible Tagged Update',
@@ -205,18 +208,18 @@ describe('project service', () => {
     }), {
       tagIds: [replacementTag.id, replacementTag.id],
     });
-    expect(tagRepository.listForProject(project.id).map((tag) => tag.id)).toEqual([replacementTag.id]);
+    expect(tagRepository.listProjectTags(project.id).map((tag) => tag.id)).toEqual([replacementTag.id]);
 
     service.update(project.id, validInput({
       title: 'Compatible Tagged Update',
       status: 'ready',
     }), { tagIds: [] });
-    expect(tagRepository.listForProject(project.id)).toEqual([]);
+    expect(tagRepository.listProjectTags(project.id)).toEqual([]);
   });
 
   describe('project type', () => {
     it('accepts a newly added catalogue type without reconstructing the service', () => {
-      const { value } = projectOptionCatalogueService.addOption('projectType', {
+      const { value } = catalogueRecords(db).addOption('projectType', {
         name: 'Interactive Story',
         color: '#123456',
       });
@@ -225,8 +228,8 @@ describe('project service', () => {
     });
 
     it('resolves missing and empty create values from the saved Page Defaults', () => {
-      pageDefaultsService.saveDefault('new_project', 'status', 'ready');
-      pageDefaultsService.saveDefault('new_project', 'projectType', 'comic');
+      pageDefaultsOf(db).saveDefault('new_project', 'status', 'ready');
+      pageDefaultsOf(db).saveDefault('new_project', 'projectType', 'comic');
       const missing = service.create(validInput({ title: 'Missing Project Type' }));
       const empty = service.create(validInput({
         title: 'Empty Project Type',
@@ -241,16 +244,16 @@ describe('project service', () => {
     });
 
     it('observes changed Status and Type defaults without reconstructing the service', () => {
-      pageDefaultsService.saveDefault('new_project', 'status', 'planned');
-      pageDefaultsService.saveDefault('new_project', 'projectType', 'comic');
+      pageDefaultsOf(db).saveDefault('new_project', 'status', 'planned');
+      pageDefaultsOf(db).saveDefault('new_project', 'projectType', 'comic');
       const first = service.create(validInput({
         title: 'First Dynamic Defaults',
         status: undefined,
         projectType: undefined,
       }));
 
-      pageDefaultsService.saveDefault('new_project', 'status', 'ready');
-      pageDefaultsService.saveDefault('new_project', 'projectType', 'animation');
+      pageDefaultsOf(db).saveDefault('new_project', 'status', 'ready');
+      pageDefaultsOf(db).saveDefault('new_project', 'projectType', 'animation');
       const second = service.create(validInput({
         title: 'Second Dynamic Defaults',
         status: undefined,
@@ -262,8 +265,8 @@ describe('project service', () => {
     });
 
     it('keeps explicit valid Status and Type authoritative over configured defaults', () => {
-      pageDefaultsService.saveDefault('new_project', 'status', 'planned');
-      pageDefaultsService.saveDefault('new_project', 'projectType', 'comic');
+      pageDefaultsOf(db).saveDefault('new_project', 'status', 'planned');
+      pageDefaultsOf(db).saveDefault('new_project', 'projectType', 'comic');
 
       const project = service.create(validInput({ status: 'ready', projectType: 'wallpaper' }));
 
@@ -358,11 +361,11 @@ describe('project service', () => {
     });
 
     it('rejects a catalogue type after it is deleted', () => {
-      const { value } = projectOptionCatalogueService.addOption('projectType', {
+      const { value } = catalogueRecords(db).addOption('projectType', {
         name: 'Temporary Type',
         color: '#123456',
       });
-      projectOptionCatalogueService.deleteOption('projectType', value);
+      catalogueRecords(db).deleteOption('projectType', value);
 
       expect(() => service.create(validInput({ projectType: value }))).toThrow(ProjectValidationError);
     });
@@ -426,7 +429,7 @@ describe('project service', () => {
   it('lists scan-eligible projects through the canonical active-project query', () => {
     const active = service.create(validInput({ title: 'Scan Active' }));
     const archived = service.create(validInput({ title: 'Scan Archived' }));
-    service.archive(archived.id);
+    archiveProjectRecord(db, archived.id);
 
     expect(service.listScanEligibleProjects()).toEqual([
       { id: active.id, title: 'Scan Active' },
@@ -490,7 +493,7 @@ describe('project service', () => {
   });
 
   it('accepts a newly added catalogue status without reconstructing the service', () => {
-    const { value } = projectOptionCatalogueService.addOption('status', {
+    const { value } = catalogueRecords(db).addOption('status', {
       name: 'Awaiting Review',
       color: '#123456',
     });
@@ -500,11 +503,11 @@ describe('project service', () => {
 
   it('updates an existing project to current custom Status and Type values', () => {
     const project = service.create(validInput({ title: 'Custom Option Update' }));
-    const status = projectOptionCatalogueService.addOption('status', {
+    const status = catalogueRecords(db).addOption('status', {
       name: 'Client Approval',
       color: '#123456',
     });
-    const projectType = projectOptionCatalogueService.addOption('projectType', {
+    const projectType = catalogueRecords(db).addOption('projectType', {
       name: 'Interactive Novel',
       color: '#654321',
     });
@@ -616,17 +619,17 @@ describe('project service', () => {
     expect(fs.existsSync(resolveProjectDir(projectsRoot, originalDir))).toBe(true);
   });
 
-  it('archives an existing project', () => {
+  it('archives an existing project', async () => {
     expect(projectOptionCatalogueService.getStatusCatalogue().map(({ value }) => value))
       .not.toContain('archived');
     const created = service.create(validInput());
-    const archived = service.archive(created.id);
+    const archived = await service.archive(created.id);
     expect(archived.status).toBe('archived');
     expect(archived.archived_at).toBeTruthy();
   });
 
-  it('throws ProjectNotFoundError when archiving a missing project', () => {
-    expect(() => service.archive(999)).toThrow(ProjectNotFoundError);
+  it('throws ProjectNotFoundError when archiving a missing project', async () => {
+    await expect(service.archive(999)).rejects.toThrow(ProjectNotFoundError);
   });
 
   it('refuses rename, archive and deletion while a coordinated operation of the project is active', async () => {
@@ -637,16 +640,17 @@ describe('project service', () => {
       pageDefaultsService,
       projectOptionCatalogueService,
       projectOperationCoordinator,
+      catalogueChanges: catalogueChangesOf(db),
     });
     const project = coordinated.create(validInput({ title: 'Coordinated' }));
     let finish;
     const active = projectOperationCoordinator.runAsync(project.id, () => new Promise((resolve) => { finish = resolve; }));
     for (const attempt of [
-      () => coordinated.update(project.id, validInput({ title: 'Renamed' })),
+      async () => coordinated.update(project.id, validInput({ title: 'Renamed' })),
       () => coordinated.archive(project.id),
-      () => coordinated.deleteProject(project.id),
+      async () => coordinated.deleteProject(project.id),
     ]) {
-      expect(attempt).toThrow(expect.objectContaining({ code: 'PROJECT_OPERATION_IN_PROGRESS' }));
+      await expect(attempt()).rejects.toThrow(expect.objectContaining({ code: 'PROJECT_OPERATION_IN_PROGRESS' }));
     }
     const unchanged = coordinated.findById(project.id);
     expect([unchanged.title, unchanged.project_dir, unchanged.archived_at])
@@ -657,7 +661,7 @@ describe('project service', () => {
     await active;
     await vi.waitFor(() => expect(projectOperationCoordinator.isActive(project.id)).toBe(false));
     expect(coordinated.update(project.id, validInput({ title: 'Renamed' })).project_dir).not.toBe(project.project_dir);
-    expect(coordinated.archive(project.id).archived_at).toBeTruthy();
+    expect((await coordinated.archive(project.id)).archived_at).toBeTruthy();
     expect(coordinated.deleteProject(project.id)).toBeTruthy();
   });
 
@@ -1517,7 +1521,7 @@ describe('project service', () => {
       return service.create(validInput(overrides));
     }
 
-    it('archive is a database transition that preserves the flat project directory', () => {
+    it('archive is a database transition that preserves the flat project directory', async () => {
       const project = createTestProject({ title: 'Dir Preserve Archive' });
       const { absPath, relPath } = getProjectDir(project);
 
@@ -1525,14 +1529,14 @@ describe('project service', () => {
       const userFile = path.join(absPath, 'custom.txt');
       fs.writeFileSync(userFile, 'still here');
 
-      const archived = service.archive(project.id);
+      const archived = await service.archive(project.id);
 
       // DB transition happened
       expect(archived.status).toBe('archived');
       expect(archived.archived_at).toBeTruthy();
 
       // project_dir preserved � no archived/ move, no rename
-      expect(archived.project_dir).toBe(relPath);
+      expect(archived).not.toHaveProperty('project_dir');
       expect(service.findById(project.id).project_dir).toBe(relPath);
       expect(relPath.split(path.sep)).toHaveLength(1);
       expect(path.dirname(absPath)).toBe(path.resolve(projectsRoot));
@@ -1548,53 +1552,53 @@ describe('project service', () => {
       expect(fs.existsSync(path.join(projectsRoot, 'archived'))).toBe(false);
     });
 
-    it('archive succeeds when the project directory is missing', () => {
+    it('archive succeeds when the project directory is missing', async () => {
       const project = createTestProject({ title: 'Missing Dir Archive' });
       const { relPath } = getProjectDir(project);
 
       // Remove the directory entirely
       fs.rmSync(resolveProjectDir(projectsRoot, relPath), { recursive: true, force: true });
 
-      const archived = service.archive(project.id);
+      const archived = await service.archive(project.id);
 
       expect(archived.status).toBe('archived');
       expect(archived.archived_at).toBeTruthy();
-      expect(archived.project_dir).toBe(relPath);
+      expect(archived).not.toHaveProperty('project_dir');
       expect(service.findById(project.id).archived_at).toBeTruthy();
     });
 
-    it('status becomes archived', () => {
+    it('status becomes archived', async () => {
       const project = createTestProject({ title: 'Status Check' });
-      const archived = service.archive(project.id);
+      const archived = await service.archive(project.id);
       expect(archived.status).toBe('archived');
     });
 
-    it('archived_at is populated', () => {
+    it('archived_at is populated', async () => {
       const project = createTestProject({ title: 'Archived At' });
-      const archived = service.archive(project.id);
+      const archived = await service.archive(project.id);
       expect(archived.archived_at).toBeTruthy();
     });
 
-    it('already-archived project is rejected', () => {
+    it('already-archived project is rejected', async () => {
       const project = createTestProject({ title: 'Double Archive' });
-      service.archive(project.id);
+      await service.archive(project.id);
 
-      expect(() => service.archive(project.id)).toThrow('already archived');
+      await expect(service.archive(project.id)).rejects.toThrow('already archived');
     });
 
-    it('legacy status-only archived project is already archived without rewriting its marker', () => {
+    it('legacy status-only archived project is already archived without rewriting its marker', async () => {
       const project = createTestProject({ title: 'Legacy Double Archive' });
       db.prepare("UPDATE projects SET status = 'archived', archived_at = NULL WHERE id = ?").run(project.id);
 
-      expect(() => service.archive(project.id)).toThrow('already archived');
+      await expect(service.archive(project.id)).rejects.toThrow('already archived');
       expect(service.findById(project.id)).toMatchObject({
         status: 'archived',
         archived_at: null,
       });
     });
 
-    it('missing project throws ProjectNotFoundError', () => {
-      expect(() => service.archive(99999)).toThrow(ProjectNotFoundError);
+    it('missing project throws ProjectNotFoundError', async () => {
+      await expect(service.archive(99999)).rejects.toThrow(ProjectNotFoundError);
     });
   });
 
@@ -1676,7 +1680,7 @@ describe('project service', () => {
       expect(db.pragma('foreign_key_check')).toEqual([]);
     });
 
-    it('deletes an archived project and its releases', () => {
+    it('deletes an archived project and its releases', async () => {
       const project = service.create(validInput({ title: 'Archived Delete' }));
       db.prepare(`
         INSERT INTO releases (
@@ -1684,7 +1688,7 @@ describe('project service', () => {
           planned_date, planned_time, patreon_url, published_date
         ) VALUES (?, 'Archived Release', '', '', NULL, NULL, NULL, NULL)
       `).run(project.id);
-      service.archive(project.id);
+      await service.archive(project.id);
 
       expect(service.deleteProject(project.id)).toBe(true);
       expect(service.findById(project.id)).toBeUndefined();
@@ -1841,11 +1845,12 @@ describe('project service', () => {
         assetBrowserPreferenceRepository,
         applicationLogger,
         pageDefaultsService,
-        projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+        projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
+        catalogueChanges: catalogueChangesOf(db),
       });
     }
 
-    it('logs committed lifecycle changes once, skips semantic update no-ops, and keeps context safe', () => {
+    it('logs committed lifecycle changes once, skips semantic update no-ops, and keeps context safe', async () => {
       const applicationLogger = { info: vi.fn() };
       const loggedService = makeLoggedService(applicationLogger);
       const created = loggedService.create(validInput({ title: 'Private C:\\project-name' }));
@@ -1855,7 +1860,7 @@ describe('project service', () => {
         title: 'Private C:\\project-name',
         status: 'in-progress',
       }));
-      loggedService.archive(created.id);
+      await loggedService.archive(created.id);
       loggedService.deleteProject(created.id);
 
       expect(applicationLogger.info).toHaveBeenCalledTimes(4);
@@ -1885,23 +1890,19 @@ describe('project service', () => {
       expect(applicationLogger.info).toHaveBeenCalledOnce();
     });
 
-    it('persists safe project lifecycle context through the real logger and SQLite repository', () => {
-      const applicationLogRepository = createApplicationLogRepository(db);
-      const applicationLogger = createApplicationLogger({
-        repository: applicationLogRepository,
-        console: { error: vi.fn() },
-        now: () => 1,
-      });
+    it('persists safe project lifecycle context through the real logger and SQLite repository', async () => {
+      const applicationLogs = applicationLogsOf(db);
+      const applicationLogger = loggerOver(db, { now: () => 1 });
       const loggedService = makeLoggedService(applicationLogger);
       const created = loggedService.create(validInput({ title: 'C:\\private\\project' }));
       loggedService.update(created.id, validInput({
         title: 'C:\\private\\project',
         status: 'in-progress',
       }));
-      loggedService.archive(created.id);
+      await loggedService.archive(created.id);
       loggedService.deleteProject(created.id);
 
-      const records = applicationLogRepository.findPage({ kind: 'activity' });
+      const records = applicationLogs.findPage({ kind: 'activity' });
       expect(records.map(({ event }) => event).sort()).toEqual([
         'project.archived',
         'project.created',
@@ -1927,7 +1928,7 @@ describe('project service', () => {
   });
 
   describe('project update failure diagnostics', () => {
-    let applicationLogRepository;
+    let applicationLogs;
     let loggedService;
     let consoleSpy;
 
@@ -1937,7 +1938,7 @@ describe('project service', () => {
         assetBrowserPreferenceRepository,
         applicationLogger,
         pageDefaultsService,
-        projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+        projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       });
     }
 
@@ -1948,7 +1949,7 @@ describe('project service', () => {
     }
 
     function diagnostics(event) {
-      return applicationLogRepository.findPage({ kind: 'diagnostic' })
+      return applicationLogs.findPage({ kind: 'diagnostic' })
         .filter((record) => record.event === event)
         .map((record) => ({ ...record, context: JSON.parse(record.context_json) }));
     }
@@ -1966,12 +1967,8 @@ describe('project service', () => {
     }
 
     beforeEach(() => {
-      applicationLogRepository = createApplicationLogRepository(db);
-      loggedService = makeService(createApplicationLogger({
-        repository: applicationLogRepository,
-        console: { error: vi.fn() },
-        now: () => 1,
-      }));
+      applicationLogs = applicationLogsOf(db);
+      loggedService = makeService(loggerOver(db, { now: () => 1 }));
       consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     });
 
@@ -2013,7 +2010,7 @@ describe('project service', () => {
         compensation: { attempted: false },
       });
       expect(diagnostics('project.update.rollback_failed')).toEqual([]);
-      expectPathFree(applicationLogRepository.findPage({}));
+      expectPathFree(applicationLogs.findPage({}));
     });
 
     it('records DESTINATION_EXISTS without touching the destination or moving the project directory', () => {
@@ -2045,7 +2042,7 @@ describe('project service', () => {
         errno: null,
         compensation: { attempted: false },
       });
-      expectPathFree(applicationLogRepository.findPage({}));
+      expectPathFree(applicationLogs.findPage({}));
     });
 
     it('records rollback_failed when compensation fails, without changing compensation behavior', () => {
@@ -2092,7 +2089,7 @@ describe('project service', () => {
         errno: null,
         compensation: { attempted: true, outcome: 'failed' },
       });
-      expectPathFree(applicationLogRepository.findPage({}));
+      expectPathFree(applicationLogs.findPage({}));
     });
 
     it('keeps the diagnostic after the update transaction rolls back and records a restored compensation', () => {
@@ -2118,6 +2115,29 @@ describe('project service', () => {
         errorCode: 'SQLITE_BUSY',
         compensation: { attempted: true, outcome: 'restored' },
       });
+    });
+
+    it.each([['the same', 'g1', 1], ['another', 'g2', 0]])('records a deferred diagnostic only while %s database is served', async (_name, served, recorded) => {
+      const append = vi.fn(async () => {});
+      const logger = createApplicationLogger({ client: { append, prune: async () => 0 }, console: { error() {} } });
+      logger.bind('g1');
+      const service = makeService(logger);
+      const project = service.create(validInput({ title: 'Deferred' }));
+      await logger.waitForIdle();
+      append.mockClear();
+      vi.spyOn(service.repository, 'update').mockImplementation(() => {
+        throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' });
+      });
+      expect(() => db.transaction(() => {
+        service.update(project.id, validInput({ title: 'Deferred', status: 'ready' }));
+      })()).toThrow('Project update failed. Please try again.');
+      // As a Restore does between the event and the turn it is recorded in.
+      logger.bind(served);
+      await new Promise((resolve) => { setImmediate(resolve); });
+      await logger.waitForIdle();
+      expect(append.mock.calls.map(([generation, { event }]) => [generation, event])).toEqual(
+        Array.from({ length: recorded }, () => ['g1', 'project.update.failed']),
+      );
     });
 
     it('keeps the diagnostic when a caller-owned outer transaction also rolls back', async () => {
@@ -2179,7 +2199,7 @@ describe('project service', () => {
         errorCode: 'SQLITE_IOERR',
         compensation: { attempted: false },
       });
-      expectPathFree(applicationLogRepository.findPage({}));
+      expectPathFree(applicationLogs.findPage({}));
     });
 
     it('preserves the original failure and rollback when diagnostic logging throws', () => {

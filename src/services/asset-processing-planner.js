@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import sharp from 'sharp';
+import { CatalogueReadError } from '../native/catalogue-client.js';
+import { refusesAuthority } from '../native/request-authority.js';
 import { resolveContainedAssetPath } from '../storage/asset-file.js';
 import { createProjectDirectoryOwnershipVerifier } from './project-directory-ownership.js';
 import { deriveExtensionFromFilename } from './asset-metadata.js';
@@ -508,14 +510,17 @@ export function createAssetProcessingPlanner({
     return { ...resolved, ...context };
   }
 
-  function resolveManagedScaleMap() {
+  // Read for the request the plan is made for: the operation then runs with
+  // the map its plan was made with, which travels in the plan's options.
+  async function resolveManagedScaleMap() {
     if (!scaleMapService) return { definition: watermarkScaleMap, scaleMap: null };
     if (typeof scaleMapService.resolveForProcessing !== 'function') {
       throw plannerError('Managed scale maps are unavailable.', 'SCALE_MAP_UNAVAILABLE');
     }
     try {
-      return scaleMapService.resolveForProcessing();
+      return await scaleMapService.resolveForProcessing();
     } catch (cause) {
+      if (cause instanceof CatalogueReadError || refusesAuthority(cause)) throw cause;
       throw plannerError(cause?.message || 'Managed scale map is unavailable.', cause?.code || 'SCALE_MAP_INVALID', cause);
     }
   }
@@ -1191,7 +1196,7 @@ export function createAssetProcessingPlanner({
   }
 
   async function prepareWatermarkPlan(projectId, scope, rawOptions) {
-    const resolvedScaleMap = resolveManagedScaleMap();
+    const resolvedScaleMap = await resolveManagedScaleMap();
     let normalizedOptions;
     try {
       normalizedOptions = normalizeWatermarkOptions(rawOptions, { scaleMap: resolvedScaleMap.definition });

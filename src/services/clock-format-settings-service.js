@@ -15,14 +15,14 @@ export function validateClockFormat(value) {
   return value;
 }
 
-export function createClockFormatSettingsService({ appMetaRepository } = {}) {
-  if (!appMetaRepository || typeof appMetaRepository.getValue !== 'function'
-    || typeof appMetaRepository.setValue !== 'function') {
-    throw new Error('createClockFormatSettingsService requires an appMetaRepository dependency.');
+/** The saved clock format, over `settings` (src/native/request-settings.js). */
+export function createClockFormatSettingsService({ settings } = {}) {
+  if (typeof settings?.getValue !== 'function') {
+    throw new Error('createClockFormatSettingsService requires a settings dependency.');
   }
 
   function getClockFormatSetting() {
-    const stored = appMetaRepository.getValue(CLOCK_FORMAT_KEY);
+    const stored = settings.getValue(CLOCK_FORMAT_KEY);
     return stored === undefined
       ? { value: DEFAULT_CLOCK_FORMAT, isDefault: true }
       : { value: validateClockFormat(stored), isDefault: false };
@@ -32,10 +32,6 @@ export function createClockFormatSettingsService({ appMetaRepository } = {}) {
     getClockFormatSetting,
     getClockFormat() {
       return getClockFormatSetting().value;
-    },
-
-    setClockFormat(value) {
-      return appMetaRepository.setValue(CLOCK_FORMAT_KEY, validateClockFormat(value));
     },
   };
 }

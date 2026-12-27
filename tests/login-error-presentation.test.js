@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, TEST_PASSWORD, extractCsrfToken } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -87,10 +87,8 @@ describe('Login and error page presentation', () => {
 
   it('marks a 500 page as a server error with the generic message', async () => {
     const agent = await authenticatedAgent();
-    const book = app.locals.bookService.createBook({ title: 'Broken Book' });
-    vi.spyOn(app.locals.bookService, 'listBookContents').mockImplementation(() => {
-      throw new Error('secret internal detail');
-    });
+    const book = shelfOf(app).createBook({ title: 'Broken Book' });
+    vi.spyOn(app.locals.bookService, 'getBookContents').mockRejectedValue(new Error('secret internal detail'));
     const res = await agent.get(`/notes/books/${book.id}`).set('Accept', 'text/html').expect(500);
 
     expect(res.text).toContain('<div class="error-box" data-error-severity="server">');

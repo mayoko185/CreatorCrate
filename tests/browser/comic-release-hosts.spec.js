@@ -9,16 +9,16 @@ import { build } from 'vite';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { createProjectRepository } from '../../src/data/project-repository.js';
 import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
-import { createReleaseService } from '../../src/services/release-service.js';
 import { formatProjectDirName } from '../../src/storage/project-storage.js';
 import { bindTestProjectOwnership } from '../helpers/project-ownership.js';
 import { makeZip } from '../helpers/zip-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // C2c: Read Comic on Release Manage Assets and Release Detail, in real
 // Chromium against the compiled production bundle (built here into a temp
@@ -89,7 +89,7 @@ test.beforeAll(async () => {
   ];
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
-  const releaseService = createReleaseService({ db });
+  const releases = releaseRecords(db);
   let projects = 0;
 
   // One project per test: a three-page CBZ (selected), a two-page CBZ (an
@@ -138,7 +138,7 @@ test.beforeAll(async () => {
       ids,
       // A release with its saved selection, in saved order, and saved roles.
       createRelease(assetIds, roles = {}) {
-        const release = releaseService.createReleaseWithSelectedAssets(project.id, { title: `${title} Release` }, assetIds);
+        const release = releases.create(project.id, { title: `${title} Release` }, assetIds);
         Object.entries(roles).forEach(([assetId, role]) => {
           db.prepare('UPDATE release_assets SET role = ? WHERE release_id = ? AND asset_id = ?').run(role, release.id, Number(assetId));
         });

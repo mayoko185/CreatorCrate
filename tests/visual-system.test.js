@@ -24,9 +24,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 const VIEWS_DIR = fileURLToPath(new URL('../src/views', import.meta.url));
 const STYLESHEET_PATH = fileURLToPath(new URL('../src/static/creatorcrate.css', import.meta.url));
@@ -694,9 +695,9 @@ describe('Phase 10.6B: Visual-polish hardening', () => {
     it('presents project tag choices as chips without changing the submitted fields', async () => {
       const app = getApp();
       const project = app.locals.projectService.create({ title: 'Refined tags project' });
-      const assigned = app.locals.tagService.createTag({ name: 'Assigned tag' });
-      const other = app.locals.tagService.createTag({ name: 'Other tag' });
-      app.locals.projectTagService.replaceProjectTags(project.id, [assigned.id]);
+      const assigned = catalogueRecords(db).createTag({ name: 'Assigned tag' });
+      const other = catalogueRecords(db).createTag({ name: 'Other tag' });
+      catalogueRecords(db).replaceProjectTags(project.id, [assigned.id]);
       const res = await request(app).get(`/projects/${project.id}/tags`).expect(200);
       expect(res.text).toMatch(/<section class="settings-section project-tags-current">\s*<h2>Current tags<\/h2>\s*<ul class="tag-chip-list">\s*<li class="tag-chip">Assigned tag<\/li>/);
       const choices = res.text.match(/<fieldset class="project-tag-choices"[^>]*>[\s\S]*?<\/fieldset>/)?.[0] || '';
@@ -744,10 +745,10 @@ describe('Phase 10.6B: Visual-polish hardening', () => {
 
     it('opts the Notes shelf, Book Detail, and Chapter Detail into refined-page with their dialogs outside <main>', async () => {
       const app = getApp();
-      const book = app.locals.bookService.createBook({ title: 'Refined notes book' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Refined chapter' });
-      const page = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'First refined page' });
-      app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Second refined page' });
+      const book = shelfOf(app).createBook({ title: 'Refined notes book' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Refined chapter' });
+      const page = pagesOf(app).createNote({ chapterId: chapter.id, title: 'First refined page' });
+      pagesOf(app).createNote({ chapterId: chapter.id, title: 'Second refined page' });
       const shelf = await request(app).get('/notes').expect(200);
       const detail = await request(app).get(`/notes/books/${book.id}`).expect(200);
       const chapterPage = await request(app).get(`/notes/chapters/${chapter.id}`).expect(200);
@@ -786,11 +787,11 @@ describe('Phase 10.6B: Visual-polish hardening', () => {
 
     it('opts Page Detail and Revisions into refined-page with the edit dialog outside <main> and their actions intact', async () => {
       const app = getApp();
-      const book = app.locals.bookService.createBook({ title: 'Refined page book' });
-      const chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Refined page chapter' });
-      const page = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Refined page', content: 'First' });
-      app.locals.noteService.updateNote(page.id, { title: 'Refined page', content: 'Second' });
-      const revision = app.locals.noteService.listNoteRevisions(page.id)[0];
+      const book = shelfOf(app).createBook({ title: 'Refined page book' });
+      const chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Refined page chapter' });
+      const page = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Refined page', content: 'First' });
+      pagesOf(app).updateNote(page.id, { title: 'Refined page', content: 'Second' });
+      const revision = pagesOf(app).listNoteRevisions(page.id)[0];
       const pageDetail = await request(app).get(`/notes/${page.id}`).expect(200);
       const revisionView = await request(app).get(`/notes/${page.id}/revisions/${revision.id}`).expect(200);
       expect(pageDetail.text).toMatch(/<body class="refined-page notes-page-detail-page">/);

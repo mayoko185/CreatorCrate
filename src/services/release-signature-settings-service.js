@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 
 export const RELEASE_SIGNATURES_KEY = 'releases.description_signatures';
 const VERSION = 1;
@@ -17,6 +17,16 @@ export class ReleaseSignatureValidationError extends Error {
 export class ReleaseSignatureIntegrityError extends Error {
   constructor(cause) {
     super('Stored release signatures are invalid.', { cause });
+  }
+}
+
+/** The signatures are changed, but cannot be shown. */
+export class ReleaseSignaturesUnshownError extends Error {
+  constructor(cause) {
+    super('The signatures were changed, but cannot be shown right now. Reload the page before changing them again.', { cause });
+    this.name = 'ReleaseSignaturesUnshownError';
+    this.status = 503;
+    this.expose = true;
   }
 }
 
@@ -56,27 +66,9 @@ function validateDocument(document) {
   return document;
 }
 
-function validateInput(input) {
-  if (!hasKeys(input, ['name', 'body'])) invalid({ signature: 'Name and body are required.' });
-  const name = typeof input.name === 'string' ? input.name.trim() : '';
-  const errors = {};
-  if (!name || name.length > NAME_MAX) errors.name = `Name must be 1 to ${NAME_MAX} characters.`;
-  if (typeof input.body !== 'string' || input.body.length > BODY_MAX) {
-    errors.body = `Body must be text of at most ${BODY_MAX} characters.`;
-  }
-  if (Object.keys(errors).length) invalid(errors);
-  return { name, body: input.body };
-}
-
-function validateId(id) {
-  if (typeof id !== 'string' || !ID_PATTERN.test(id)) invalid({ id: 'Invalid signature ID.' });
-  return id;
-}
-
 /**
  * The validated catalogue held by a stored app_meta value (`undefined`: none
- * stored yet, the empty catalogue). Pure: ID-07.2a's creation adapter reads
- * the catalogue through it over a read-only handle.
+ * stored yet, the empty catalogue).
  */
 export function parseReleaseSignatureDocument(stored) {
   if (stored === undefined) return { version: VERSION, entries: [], defaultId: null };
@@ -88,73 +80,72 @@ export function parseReleaseSignatureDocument(stored) {
   }
 }
 
-export function createReleaseSignatureSettingsService({ db, appMetaRepository } = {}) {
-  if (!db || typeof db.transaction !== 'function'
-    || !appMetaRepository || typeof appMetaRepository.getValue !== 'function'
-    || typeof appMetaRepository.setValue !== 'function') {
-    throw new TypeError('Release signature settings require a database and app metadata repository.');
+/**
+ * The release signatures: the settings the request was given tell them, and
+ * CreatorCrate Core changes them, each change decided against the stored
+ * document in its own transaction. A stored document that is itself invalid is
+ * neither shown nor overwritten.
+ *
+ * @param {object} deps
+ * @param {{ getValue: Function, refresh: Function }} deps.settings - the stored settings
+ * @param {object} deps.changes - src/native/catalogue-changes.js
+ */
+export function createReleaseSignatureSettingsService({ settings, changes } = {}) {
+  if (typeof settings?.getValue !== 'function' || typeof changes?.changeSignatures !== 'function') {
+    throw new TypeError('Release signature settings require the settings and the catalogue changes.');
   }
 
-  function read() {
-    return parseReleaseSignatureDocument(appMetaRepository.getValue(RELEASE_SIGNATURES_KEY));
+  const read = () => parseReleaseSignatureDocument(settings.getValue(RELEASE_SIGNATURES_KEY));
+
+  // The whole catalogue as a change that was made left it.
+  function changed() {
+    try {
+      return read();
+    } catch (error) {
+      throw new ReleaseSignaturesUnshownError(error);
+    }
   }
 
-  function write(document) {
-    validateDocument(document);
-    appMetaRepository.setValue(RELEASE_SIGNATURES_KEY, JSON.stringify(document));
-    return document;
+  async function change(what, members) {
+    try {
+      await changes.changeSignatures(what, members);
+    } catch (error) {
+      if (error instanceof CatalogueChangeRefusal && error.fields) invalid(error.fields);
+      throw error;
+    }
+    await settings.refresh();
+    return changed();
   }
 
-  const mutate = db.transaction((change) => write(change(read())));
-  const save = (change) => mutate.immediate(change);
+  // Exactly a name and a body; what of them is accepted is Core's to say, of
+  // any other value as of an empty name and a body too long.
+  function submitted(input) {
+    if (!hasKeys(input, ['name', 'body'])) invalid({ signature: 'Name and body are required.' });
+    return {
+      name: typeof input.name === 'string' ? input.name : '',
+      body: typeof input.body === 'string' ? input.body : ' '.repeat(BODY_MAX + 1),
+    };
+  }
+
+  const named = (id) => (typeof id === 'string' ? id : '');
 
   return {
     getConfiguration: read,
-    add(input) {
-      const values = validateInput(input);
-      return save((document) => ({ ...document, entries: [
-        ...document.entries, { id: randomUUID(), ...values },
-      ] }));
+    /** Reads the signatures again after a change of theirs that was not made here, which `getChangedConfiguration` then tells. */
+    refresh: () => settings.refresh(),
+    getChangedConfiguration: changed,
+    add: async (input) => change('add', submitted(input)),
+    async edit(id, input) {
+      if (typeof id !== 'string' || !ID_PATTERN.test(id)) invalid({ id: 'Invalid signature ID.' });
+      return change('edit', { signature: id, ...submitted(input) });
     },
-    edit(id, input) {
-      validateId(id);
-      const values = validateInput(input);
-      return save((document) => {
-        if (!document.entries.some((entry) => entry.id === id)) invalid({ id: 'Signature does not exist.' });
-        return { ...document, entries: document.entries.map((entry) => (
-          entry.id === id ? { id, ...values } : entry
-        )) };
-      });
-    },
-    delete(id) {
-      validateId(id);
-      return save((document) => {
-        if (!document.entries.some((entry) => entry.id === id)) invalid({ id: 'Signature does not exist.' });
-        return { ...document, entries: document.entries.filter((entry) => entry.id !== id),
-          defaultId: document.defaultId === id ? null : document.defaultId };
-      });
-    },
-    reorder(orderedIds) {
-      if (!Array.isArray(orderedIds) || orderedIds.some((id) => typeof id !== 'string')
-        || new Set(orderedIds).size !== orderedIds.length) {
+    delete: async (id) => change('delete', { signature: named(id) }),
+    async reorder(orderedIds) {
+      if (!Array.isArray(orderedIds) || orderedIds.some((id) => typeof id !== 'string')) {
         invalid({ orderedIds: 'Order must contain unique signature IDs.' });
       }
-      return save((document) => {
-        const entries = new Map(document.entries.map((entry) => [entry.id, entry]));
-        if (orderedIds.length !== entries.size || orderedIds.some((id) => !entries.has(id))) {
-          invalid({ orderedIds: 'Order must contain every current signature ID exactly once.' });
-        }
-        return { ...document, entries: orderedIds.map((id) => entries.get(id)) };
-      });
+      return change('reorder', { signatures: orderedIds });
     },
-    setDefault(id) {
-      if (id !== null) validateId(id);
-      return save((document) => {
-        if (id !== null && !document.entries.some((entry) => entry.id === id)) {
-          invalid({ id: 'Default signature must exist in the catalogue.' });
-        }
-        return { ...document, defaultId: id };
-      });
-    },
+    setDefault: async (id) => change('choose', { signature: id === null ? null : named(id) }),
   };
 }

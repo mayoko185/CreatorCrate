@@ -7136,6 +7136,13 @@
         color: var(--text);
         margin-top: var(--space-xs);
       }
+      .settings-stat-detail {
+        display: block;
+        margin-top: var(--space-xs);
+        color: var(--muted);
+        font-size: 0.75rem;
+        line-height: 1.4;
+      }
       .settings-stat.ok .settings-stat-value {
         color: var(--success);
       }
@@ -7607,6 +7614,21 @@
       .backups-table td:first-child {
         min-width: 16rem;
         white-space: normal;
+      }
+      .backups-verification-summary {
+        margin: 0 0 var(--space-sm);
+        color: var(--muted);
+        font-size: 0.875rem;
+      }
+      .backup-verification-time {
+        display: block;
+        margin-top: var(--space-xs);
+        color: var(--muted);
+        font-size: 0.75rem;
+      }
+      .backup-verification-errors {
+        margin: 0;
+        padding-left: 1.125rem;
       }
       .backups-table tbody tr:last-child td {
         border-bottom: 0;

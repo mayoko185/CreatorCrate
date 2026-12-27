@@ -132,7 +132,9 @@
  * delivery.
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { ISSUANCE_REQUESTS, READ_REQUESTS, WorkerErrorResponse, readReadResult } from './worker-protocol.js';
+import {
+  ADMISSIONS, HELPER_CHANGE, ISSUANCE_REQUESTS, NOTIFICATION_PROCEED, NOTIFICATION_SUBMIT, OBSERVATIONS, READ_REQUESTS, WorkerErrorResponse, readPagedResult, readReadResult,
+} from './worker-protocol.js';
 import { authorityAction, authorityTarget, currentRequestAuthority } from './request-authority.js';
 import { NODE_COMMUNICATION, NativeWorkerError } from './worker-supervisor.js';
 import { ResultConsumption, ResultConsumptionError } from './result-consumer.js';
@@ -214,15 +216,28 @@ const ACTIVE_OWNERS = 256;
 // so the worker never refuses one for capacity; and reads waiting for a slot.
 const READS_IN_FLIGHT = 8;
 const MAX_READ_WAITERS = 64;
-// Backup reads, which may each take one Backup's integrity check: in flight,
-// the worker's Backup read share (BACKUP_READS in reads.rs), so the worker
+// Backup reads, whose listing passes the whole Backup directory: in flight, the worker's Backup read share (BACKUP_READS in reads.rs), so the worker
 // never refuses one for capacity either; waiting, the same share of the
 // waiting places. Ordinary reads always keep the rest of both, and a slot is
 // handed to the oldest waiter that may take it, so no ordinary read waits
 // behind a Backup read that may not be sent yet.
-const BACKUP_READ_TYPES = new Set(['backup_list', 'backup_validate']);
+const BACKUP_READ_TYPES = new Set(['backup_list', 'backup_inspect']);
 const BACKUP_READS_IN_FLIGHT = 4;
 const MAX_BACKUP_READ_WAITERS = 32;
+// Reads whose complete result the worker retains and delivers in pages: in
+// flight, the worker's share for them (PAGED_READS in jobs/resources.rs);
+// waiting, half of the waiting places. Every other read keeps the rest.
+const PAGED_READS_IN_FLIGHT = 4;
+const MAX_PAGED_READ_WAITERS = 32;
+// The shares of the read slots and waiting places, by what a read is.
+const READ_SHARES = Object.freeze({
+  ordinary: Object.freeze({ inFlight: READS_IN_FLIGHT, waiting: MAX_READ_WAITERS }),
+  backup: Object.freeze({ inFlight: BACKUP_READS_IN_FLIGHT, waiting: MAX_BACKUP_READ_WAITERS }),
+  paged: Object.freeze({ inFlight: PAGED_READS_IN_FLIGHT, waiting: MAX_PAGED_READ_WAITERS }),
+});
+// How soon a paged read is asked for again while it runs: most take a few
+// milliseconds.
+const PAGED_POLL_MS = [0, 1, 2, 5, 10, 20];
 // Status queries no delivery owns, held at once from their creation until
 // every caller sharing them has consumed the answer, and the callers sharing
 // each of them.
@@ -263,10 +278,10 @@ const PAGE_REFUSALS = new Set([
 ]);
 // Requests about one job that its delivery owner presents its token with.
 const OWNED_JOB_REQUESTS = new Set([
-  'job_query', 'job_status', 'job_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
+  'job_query', 'job_status', 'job_proceed', NOTIFICATION_PROCEED, 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
   'job_release', 'recovery_result',
 ]);
-const OWNED_READ_REQUESTS = new Set(['read_query', 'read_release']);
+const OWNED_READ_REQUESTS = new Set(['read_query', 'read_page', 'read_release']);
 
 export class NativeJobError extends Error {
   constructor(code, message, { cause, jobId } = {}) {
@@ -319,6 +334,43 @@ function outcomeUnavailable(jobId, err) {
     `Native job ${jobId} settled, but the worker no longer retained its record; what it did is unknown.`,
     { cause: err, jobId },
   );
+}
+
+function invalidPage(detail) {
+  return new NativeJobError('read_page_invalid', `A page of a retained result is not consistent: ${detail}.`);
+}
+
+// The records of a paged result with their continued strings joined
+// (reads/snapshot.rs): a string too long for its record comes ahead of it in
+// records of one string each, and its place holds how many. Only the strings
+// of the record being completed are ever held.
+function continuing(taker) {
+  let parts = [];
+  return {
+    record(values) {
+      if (typeof values[0] === 'string') {
+        if (values.length !== 1) throw invalidPage('a continued string is not alone in its record');
+        parts.push(values[0]);
+        return;
+      }
+      if (parts.length > 0) {
+        let taken = 0;
+        values.forEach((value, index) => {
+          if (!Array.isArray(value)) return;
+          values[index] = parts.slice(taken, taken + value[0]).join('');
+          taken += value[0];
+        });
+        if (taken !== parts.length) throw invalidPage('a continued string belongs to no record');
+        parts = [];
+      } else if (values.some(Array.isArray)) {
+        throw invalidPage('a record continues a string that did not precede it');
+      }
+      taker.record(values);
+    },
+    end() {
+      if (parts.length > 0) throw invalidPage('the result ends within a continued string');
+    },
+  };
 }
 
 function isHighSurrogate(code) {
@@ -385,9 +437,9 @@ function createChannel(worker) {
   // Admitted jobs followed by a delivery, by job ID, with their project.
   const following = new Map();
   let readsInFlight = 0;
-  let backupReadsInFlight = 0;
-  let backupReadWaiters = 0;
-  // Waiting reads, oldest first: `{ backup, resolve }`.
+  const sharesInFlight = { ordinary: 0, backup: 0, paged: 0 };
+  const sharesWaiting = { ordinary: 0, backup: 0, paged: 0 };
+  // Waiting reads, oldest first: `{ share, resolve }`.
   const readWaiters = [];
   // Owner tokens the worker issued to this channel: of admitted jobs (their
   // delivery owner, until released or no longer recorded) and of accepted
@@ -498,7 +550,7 @@ function createChannel(worker) {
 
   // Keeps the owner tokens a reply issues, passes on or ends.
   function observe(type, fields, reply, slot) {
-    if ((type === 'job_submit' || ISSUANCE_REQUESTS.has(type)) && reply.owner !== undefined) {
+    if (ADMISSIONS.has(type) && reply.owner !== undefined) {
       if (slot !== null) {
         slot.bind(reply.job_id, reply.owner);
       } else {
@@ -582,8 +634,13 @@ function createChannel(worker) {
           throw unauthorized(err);
         });
       };
-      if (type !== 'job_submit' && !ISSUANCE_REQUESTS.has(type)) return authorized(undefined);
+      if (!ADMISSIONS.has(type)) return authorized(undefined);
       return submitInOrder(authorized);
+    }
+    // It has no authorization to wait for, but earlier submissions may, and
+    // the worker refuses one that a later one overtook.
+    if (type === NOTIFICATION_SUBMIT || OBSERVATIONS.has(type)) {
+      return submitInOrder((queued) => writeRequest(type, fields, { owner, consume, raw, onWrite, queued }));
     }
     return writeRequest(type, fields, { owner, consume, raw, onWrite });
   }
@@ -606,7 +663,7 @@ function createChannel(worker) {
     owner, consume = identity, raw = false, onWrite, queued,
   } = {}) {
     let slot = null;
-    const beforeWrite = (type === 'job_submit' || ISSUANCE_REQUESTS.has(type))
+    const beforeWrite = ADMISSIONS.has(type)
       ? () => {
         slot = reserveOwner();
         return slot === null ? ownersHeld() : null;
@@ -709,42 +766,41 @@ function createChannel(worker) {
     liveQueries.delete(descriptor);
   }
 
-  function readSlotFree(backup) {
-    return readsInFlight < READS_IN_FLIGHT && (!backup || backupReadsInFlight < BACKUP_READS_IN_FLIGHT);
+  function readSlotFree(share) {
+    return readsInFlight < READS_IN_FLIGHT && sharesInFlight[share] < READ_SHARES[share].inFlight;
   }
 
-  function takeReadSlot(backup) {
+  function takeReadSlot(share) {
     readsInFlight += 1;
-    if (backup) backupReadsInFlight += 1;
+    sharesInFlight[share] += 1;
   }
 
   // A read slot, handed directly to the oldest waiter that may take it when
   // one is released.
-  async function readSlot(backup) {
-    if (readSlotFree(backup)) {
-      takeReadSlot(backup);
+  async function readSlot(share) {
+    if (readSlotFree(share)) {
+      takeReadSlot(share);
       return;
     }
-    if (readWaiters.length >= MAX_READ_WAITERS) throw busy();
-    if (backup && backupReadWaiters >= MAX_BACKUP_READ_WAITERS) throw busy();
-    if (backup) backupReadWaiters += 1;
-    await new Promise((resolve) => { readWaiters.push({ backup, resolve }); });
+    if (readWaiters.length >= MAX_READ_WAITERS || sharesWaiting[share] >= READ_SHARES[share].waiting) throw busy();
+    sharesWaiting[share] += 1;
+    await new Promise((resolve) => { readWaiters.push({ share, resolve }); });
   }
 
-  function releaseReadSlot(backup) {
+  function releaseReadSlot(share) {
     readsInFlight -= 1;
-    if (backup) backupReadsInFlight -= 1;
-    const next = readWaiters.findIndex((waiter) => readSlotFree(waiter.backup));
+    sharesInFlight[share] -= 1;
+    const next = readWaiters.findIndex((waiter) => readSlotFree(waiter.share));
     if (next === -1) return;
     const [waiter] = readWaiters.splice(next, 1);
-    if (waiter.backup) backupReadWaiters -= 1;
-    takeReadSlot(waiter.backup);
+    sharesWaiting[waiter.share] -= 1;
+    takeReadSlot(waiter.share);
     waiter.resolve();
   }
 
   /**
    * A records-only read (`recovery_view`, `recovery_obligations`,
-   * `backup_list` or `backup_validate`): the
+   * `backup_list` or `backup_inspect`): the
    * worker accepts it at once, its result is asked for until complete, then
    * released. Resolves with what `consume` returns for the result's fields,
    * the result charged until it has finished; a read the worker answered
@@ -752,39 +808,95 @@ function createChannel(worker) {
    * request itself would. A read establishes nothing, so a failure to
    * release it leaves only what the worker's retention expires.
    */
-  async function read(type, fields, { pollMs = 20, consume = identity } = {}) {
-    const backup = BACKUP_READ_TYPES.has(type);
-    await readSlot(backup);
+  function read(type, fields, { pollMs = 20, consume = identity } = {}) {
+    const request_ = { ...fields, type };
+    return served(BACKUP_READ_TYPES.has(type) ? 'backup' : 'ordinary', type, fields, (readId) => (
+      completion(readId, () => pollMs, (reply) => consume(readReadResult(reply.result, request_)))
+    ));
+  }
+
+  /**
+   * A read whose complete result the worker retains (a catalogue read): one
+   * snapshot, taken page by page. `begin()` gives what takes it,
+   * `{ record(values), end() }`: `record` is called with each record's values
+   * in order, and the read resolves with what `end` returns once every one
+   * was. Each page is charged to the decoding allowance only until its
+   * records were taken, and the next is asked for only then, so a result of
+   * any size is never held whole here. A result that expired before its last
+   * page is read again from its beginning, with another `begin()`: records of
+   * two results are never mixed, and none of a failed read is ever returned.
+   *
+   * What takes it may pass it on as it comes: `drained()` is awaited after
+   * each page, which is charged no longer, before the next is asked for. A
+   * read whose records were passed on is not read again: `repeatable` tells
+   * whether none was. `signal` ends it at the next page, or the next look at
+   * whether it is complete; it is released then as at every other end.
+   */
+  function readPaged(type, fields, begin, { repeatable = () => true, signal = null } = {}) {
+    return served('paged', type, fields, (readId) => completion(
+      readId,
+      (polls) => {
+        signal?.throwIfAborted();
+        return PAGED_POLL_MS[Math.min(polls, PAGED_POLL_MS.length - 1)];
+      },
+      (reply) => readPagedResult(reply.result),
+      (bytes) => takePages(readId, bytes, begin(), signal),
+    ), repeatable);
+  }
+
+  // Every page of the retained result of `bytes` bytes, in order.
+  async function takePages(readId, bytes, taker, signal) {
+    const joined = continuing(taker);
+    let offset = 0;
+    while (offset < bytes) {
+      signal?.throwIfAborted();
+      offset = await request('read_page', { read_id: readId, offset }, ({ next, records }) => {
+        if (next > bytes) throw invalidPage(`it ends at ${next} of ${bytes} bytes`);
+        for (const record of records) joined.record(record);
+        return next;
+      });
+      await taker.drained?.();
+    }
+    joined.end();
+    return taker.end();
+  }
+
+  // A read of `share`, accepted, retrieved by `retrieve` and released.
+  async function served(share, type, fields, retrieve, repeatable = () => true) {
+    await readSlot(share);
     try {
       for (let attempt = 0; ; attempt += 1) {
         const readId = await accepted(() => request(type, fields, (reply) => reply.read_id));
         let outcome;
         try {
-          outcome = await completion(readId, pollMs, { ...fields, type }, consume);
+          outcome = await retrieve(readId);
         } catch (err) {
           // Its result was not retained until it was retrieved: ask again.
-          if (err instanceof WorkerErrorResponse && err.code === 'read_expired' && attempt < READ_REACQUISITIONS) continue;
+          if (err instanceof WorkerErrorResponse && err.code === 'read_expired' && attempt < READ_REACQUISITIONS && repeatable()) continue;
           throw err;
         }
         if (outcome.failed === undefined) return outcome.value;
         throw new WorkerErrorResponse({ code: outcome.failed.code, message: outcome.failed.message, id: null });
       }
     } finally {
-      releaseReadSlot(backup);
+      releaseReadSlot(share);
     }
   }
 
-  // The accepted read `readId`, once complete or failed, consumed, then released.
-  async function completion(readId, pollMs, request_, consume) {
+  // The accepted read `readId`, once complete or failed, consumed (and, with
+  // `follow`, what `consume` returned followed once its reply is released),
+  // then released. `pollMs` gives the wait after each query still pending.
+  async function completion(readId, pollMs, consume, follow = identity) {
     try {
-      for (;;) {
+      for (let polls = 0; ; polls += 1) {
         const outcome = await request('read_query', { read_id: readId }, async (reply) => {
           if (reply.state === 'pending') return null;
-          if (reply.state === 'completed') return { value: await consume(readReadResult(reply.result, request_)) };
+          if (reply.state === 'completed') return { value: await consume(reply) };
           return { failed: { code: reply.error.code, message: reply.error.message } };
         });
-        if (outcome !== null) return outcome;
-        await sleep(pollMs);
+        if (outcome?.failed !== undefined) return outcome;
+        if (outcome !== null) return { value: await follow(outcome.value) };
+        await sleep(pollMs(polls));
       }
     } finally {
       try {
@@ -812,6 +924,15 @@ function createChannel(worker) {
         if (performance.now() + ADMISSION_RETRY_MS >= until) throw busy(err);
         await sleep(ADMISSION_RETRY_MS);
       }
+    }
+  }
+
+  // Sends new work once; a refusal for capacity is answered as busy.
+  async function asked(sendWork) {
+    try {
+      return await sendWork();
+    } catch (err) {
+      throw CAPACITY_REFUSALS.has(err?.code) ? busy(err) : err;
     }
   }
 
@@ -873,7 +994,8 @@ function createChannel(worker) {
    * the admission wait, then answered as `native_busy`, as is a submission
    * that could not wait here; any other worker refusal rejects with its
    * WorkerErrorResponse. A lost reply retires the session and rejects as
-   * `interrupted` once its exit is confirmed.
+   * `interrupted` once its exit is confirmed. Without a `job` it is one
+   * operation of the application's own notification work.
    */
   async function admit(projectId, job) {
     if (held.getStore()?.has(projectId)) {
@@ -889,7 +1011,9 @@ function createChannel(worker) {
         if (!available()) throw unavailable();
         submission += 1;
         number = submission;
-        return request('job_submit', { submission: number, job }, (reply) => reply.job_id);
+        return job === null
+          ? request(NOTIFICATION_SUBMIT, { submission: number }, (reply) => reply.job_id)
+          : request('job_submit', { submission: number, job }, (reply) => reply.job_id);
       });
     } catch (err) {
       // Refused before it was sent, or by the worker: nothing was admitted.
@@ -913,9 +1037,10 @@ function createChannel(worker) {
   /**
    * Accepts one creation-ticket issuance (`creation_issue`,
    * `creation_prepare`, `creation_recover` or `creation_resume`; NAA-TKT-D01
-   * to D06) under the calling web request's own authority, from this
+   * to D06), or the closing of an operation (`creation_close`), under the calling web request's own authority, from this
    * session's submission sequence, then follows its job as its delivery owner
-   * and resolves with its retained `creation_ticket` outcome once terminal.
+   * and resolves with its retained `creation_ticket` (or `creation_close`)
+   * outcome once terminal.
    * Only the delivery owner reads it (an owner-presented `job_query`), and the
    * owner releases it once read (`job_release`); a release that fails leaves
    * the owner held here, accounted until the session ends, and is never sent
@@ -934,31 +1059,95 @@ function createChannel(worker) {
    * `interrupted`, retiring the session unless the worker answered that it
    * no longer keeps the record.
    */
-  async function issue(type, fields) {
+  async function issue(type, { operationType, scope, issuance, operationId }) {
     if (!ISSUANCE_REQUESTS.has(type)) throw new TypeError(`${type} is not an issuance request`);
+    return ownJob(type, {
+      operation_type: operationType,
+      scope,
+      ...(issuance === undefined ? {} : { issuance }),
+      ...(operationId === undefined ? {} : { operation_id: operationId }),
+    }, (reply) => {
+      const closing = type === 'creation_close' ? reply.result?.creation_close : null;
+      if (closing) return structuredClone(closing);
+      const summary = reply.result?.creation_ticket;
+      return summary && typeof summary === 'object'
+        ? { ...summary, standing: summary.standing ? { ...summary.standing } : null, counts: summary.counts ? { ...summary.counts } : null }
+        : { disposition: reply.state === 'failed' ? 'failed' : 'outcome-unknown', failure: reply.failure ?? null };
+    });
+  }
+
+  /**
+   * A posting helper's change of its own Social Preparation session, under
+   * the capability the calling web request presents, delivered like an
+   * issuance: resolves with its retained `helper_change` outcome, or null
+   * for a job that ended without one.
+   */
+  const changeForHelper = (fields) => ownJob(HELPER_CHANGE, fields, (reply) => {
+    const told = reply.result?.[HELPER_CHANGE];
+    return { outcome: told && typeof told === 'object' ? structuredClone(told) : null };
+  }).then(({ outcome }) => outcome);
+
+  /**
+   * One operation of the application's own notification work, its
+   * `specification` a text: resolves with its retained outcome `kind`, or null
+   * for one that ended without. It has no authority behind it, whatever web
+   * request it runs beside. `delivery` is `follow`'s; its `authorized` tells a
+   * failure that did nothing from one that may have.
+   */
+  async function operate(delivery, kind, specification, pollMs) {
     const reservation = reserve(null);
     try {
-      return await issueReserved(type, fields);
+      const jobId = await admit(null, null);
+      return await follow(delivery, {
+        projectId: null,
+        jobId,
+        projectOperationCoordinator: null,
+        prepare: async () => ({ text: specification, paths: 0 }),
+        proceed: NOTIFICATION_PROCEED,
+        registration: null,
+        pollMs,
+        consume: (reply) => {
+          const told = reply.result?.[kind];
+          return told && typeof told === 'object' ? structuredClone(told) : null;
+        },
+      });
     } finally {
       reservation.release();
     }
   }
 
-  async function issueReserved(type, { operationType, scope, issuance, operationId }) {
+  /**
+   * One observation of the application about itself (`observation_append` or
+   * `observation_prune`): resolves with its retained outcome `kind`, or null
+   * for a job that ended without one. It has no authority behind it, and it
+   * never waits for room: what the worker or this channel has none for is
+   * `native_busy` at once.
+   */
+  const recordObservation = (type, fields, kind) => ownJob(type, fields, (reply) => {
+    const told = reply.result?.[kind];
+    return { outcome: told && typeof told === 'object' ? { ...told } : null };
+  }, { patient: false }).then(({ outcome }) => outcome);
+
+  // One request whose acceptance admits its own job, followed to `outcomeOf`
+  // its terminal reply. Unless `patient`, a refusal for want of room is final.
+  async function ownJob(type, members, outcomeOf, { patient = true } = {}) {
+    const reservation = reserve(null);
+    try {
+      return await ownJobReserved(type, members, outcomeOf, patient);
+    } finally {
+      reservation.release();
+    }
+  }
+
+  async function ownJobReserved(type, members, outcomeOf, patient) {
     let number;
     let jobId;
     try {
-      jobId = await accepted(() => {
+      jobId = await (patient ? accepted : asked)(() => {
         if (!available()) throw unavailable();
         submission += 1;
         number = submission;
-        return request(type, {
-          submission: number,
-          operation_type: operationType,
-          scope,
-          ...(issuance === undefined ? {} : { issuance }),
-          ...(operationId === undefined ? {} : { operation_id: operationId }),
-        }, (reply) => reply.job_id);
+        return request(type, { ...members, submission: number }, (reply) => reply.job_id);
       });
     } catch (err) {
       if (overloaded(err) || (err instanceof NativeJobError && err.code === 'native_unavailable')) throw err;
@@ -967,7 +1156,7 @@ function createChannel(worker) {
       await retire();
       throw new NativeJobError(
         'interrupted',
-        `Issuance submitted as ${number}, whose acceptance is unknown, did not report before the worker exited.`,
+        `"${type}" submitted as ${number}, whose acceptance is unknown, did not report before the worker exited.`,
         { cause: err },
       );
     }
@@ -977,12 +1166,7 @@ function createChannel(worker) {
         // eslint-disable-next-line no-await-in-loop
         const { reply, release } = await hold('job_query', { job_id: jobId });
         try {
-          if (TERMINAL.has(reply.state)) {
-            const summary = reply.result?.creation_ticket;
-            outcome = summary && typeof summary === 'object'
-              ? { ...summary, standing: summary.standing ? { ...summary.standing } : null, counts: summary.counts ? { ...summary.counts } : null }
-              : { disposition: reply.state === 'failed' ? 'failed' : 'outcome-unknown', failure: reply.failure ?? null };
-          }
+          if (TERMINAL.has(reply.state)) outcome = outcomeOf(reply);
         } finally {
           release();
         }
@@ -994,7 +1178,7 @@ function createChannel(worker) {
       if (!recordGone && !unsent(err)) await retire();
       throw new NativeJobError(
         'interrupted',
-        `Issuance ${number} was accepted as job ${jobId}, but its outcome could not be retrieved; what it issued is unknown.`,
+        `"${type}" ${number} was accepted as job ${jobId}, but its outcome could not be retrieved; what it did is unknown.`,
         { cause: err },
       );
     }
@@ -1057,7 +1241,7 @@ function createChannel(worker) {
   // declares itself. A stop observed before a page withholds it; the worker
   // refuses a page once a stop was accepted. Returns the last reply held, or
   // the worker's refusal of a page or of the declaration.
-  async function deliver(delivery, jobId, token, { text, paths, creation }) {
+  async function deliver(delivery, jobId, token, { text, paths, creation }, proceed) {
     const bytes = Buffer.byteLength(text, 'utf8');
     let index = 0;
     let offset = 0;
@@ -1072,8 +1256,8 @@ function createChannel(worker) {
       if (last) fields.proceed = true;
       // A keyed creation's authority goes with the authorizing page alone.
       const sent = last
-        ? hold('job_proceed', fields, creation === undefined ? undefined : { creation })
-        : request('job_proceed', fields, () => undefined);
+        ? hold(proceed, fields, creation === undefined ? undefined : { creation })
+        : request(proceed, fields, () => undefined);
       // Set with the request enqueued: a cancellation decided while it is in
       // flight follows the worker's answer, as the worker may still refuse it.
       if (last) delivery.authorizing = sent.then(() => true, () => false);
@@ -1218,7 +1402,7 @@ function createChannel(worker) {
   // Inside the project's coordination: validates and delivers, or abandons
   // the job, runs its legacy body if it has one, then follows it to its
   // terminal state. Returns the terminal reply held.
-  async function serveJob(delivery, jobId, { prepare, execute, registration, pollMs }) {
+  async function serveJob(delivery, jobId, { prepare, proceed, execute, registration, pollMs }) {
     let current = await hold('job_query', { job_id: jobId });
     try {
       const first = current.reply;
@@ -1233,7 +1417,7 @@ function createChannel(worker) {
           refusal = err;
         }
         if (refusal === undefined && !delivery.cancelRequested && !stopping) {
-          const delivered = await deliver(delivery, jobId, token, specification);
+          const delivered = await deliver(delivery, jobId, token, specification, proceed);
           if (delivered.refused) refusal = delivered.refused;
           if (delivered.held) {
             delivery.authorized = true;
@@ -1345,6 +1529,7 @@ function createChannel(worker) {
    *   the worker reports the job executing; its outcome is kept as
    *   `delivery.outcome` (`{ failed, value | error }`) and `delivery.onStarted`
    *   is called as it starts
+   * @param {string} [options.proceed] - the request type of its pages
    * @param {Function|null} options.registration
    * @param {number} options.pollMs
    * @param {(reply: object) => any} [options.consume] - takes what its caller
@@ -1361,7 +1546,7 @@ function createChannel(worker) {
   }
 
   async function followSelected(delivery, {
-    projectId, jobId, projectOperationCoordinator, prepare, execute = null, registration, pollMs,
+    projectId, jobId, projectOperationCoordinator, prepare, proceed = 'job_proceed', execute = null, registration, pollMs,
   }) {
     let queued = null;
     try {
@@ -1398,7 +1583,7 @@ function createChannel(worker) {
     queued.release();
     const serveSelected = async () => {
       try {
-        return await serve(delivery, jobId, { prepare, execute, registration, pollMs });
+        return await serve(delivery, jobId, { prepare, proceed, execute, registration, pollMs });
       } catch (err) {
         if (err instanceof NativeJobError) throw err;
         // Released only once the worker's exit is confirmed.
@@ -1762,9 +1947,13 @@ function createChannel(worker) {
     request,
     query,
     read,
+    readPaged,
     reserve,
     admit,
     issue,
+    changeForHelper,
+    operate,
+    recordObservation,
     follow,
     followUngated,
     followResult,
@@ -1834,7 +2023,8 @@ function createChannel(worker) {
         subscribers,
         reservations: reservations.size,
         readsInFlight,
-        backupReadsInFlight,
+        backupReadsInFlight: sharesInFlight.backup,
+        pagedReadsInFlight: sharesInFlight.paged,
         readWaiters: readWaiters.length,
         peaks: Object.freeze({ ...peaks }),
       });

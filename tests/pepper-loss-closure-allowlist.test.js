@@ -38,17 +38,19 @@ function nativeAllowlist() {
 function registeredAdapters() {
   return [
     ...createBookCreationAdapters(),
-    ...createChapterCreationAdapters(),
-    ...createNoteCreationAdapters(),
-    ...createProcessingPresetCreationAdapters(),
+    ...createChapterCreationAdapters({ reads: { find: async () => null } }),
+    ...createNoteCreationAdapters({
+      reads: { notes: { created: async () => new Map() }, books: { find: async () => null, chapter: async () => ({}) }, projects: { find: async () => null } },
+    }),
+    ...createProcessingPresetCreationAdapters({ reads: { createdPresets: async () => new Map() } }),
     // Both completions of the disabled category type are the database model.
     ...createProjectAssetCategoryCreationAdapters({ projectsRoot: '/unused-projects-root' }),
     ...createProjectAssetCategoryCreationAdapters({ projectsRoot: '/unused-projects-root', completion: 'native' }),
     ...createProjectOptionCreationAdapters(),
-    ...createReleaseCreationAdapters(),
+    ...createReleaseCreationAdapters({ reads: { projects: { find: async () => null }, assets: { context: async () => null } } }),
     ...createReleaseSignatureCreationAdapters(),
     ...createSettingsCreationAdapters(),
-    ...createSocialPrepCreationAdapters(),
+    ...createSocialPrepCreationAdapters({ reads: { find: async () => null } }),
   ];
 }
 

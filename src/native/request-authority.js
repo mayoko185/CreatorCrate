@@ -16,7 +16,7 @@
 // result retrieval, release) needs no authorization at all.
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { ISSUANCE_REQUESTS, WorkerErrorResponse } from './worker-protocol.js';
+import { CATALOGUE_REQUESTS, CREATION_READS, HELPER_CHANGE, ISSUANCE_REQUESTS, WorkerErrorResponse } from './worker-protocol.js';
 
 const store = new AsyncLocalStorage();
 
@@ -51,10 +51,11 @@ export function authorityAction(type, fields = {}, owner = undefined) {
     case 'recovery_obligations':
     case 'recovery_result':
     case 'backup_list':
-    case 'backup_validate':
+    case 'backup_inspect':
+    case HELPER_CHANGE:
       return type;
     default:
-      return ISSUANCE_REQUESTS.has(type) ? type : null;
+      return ISSUANCE_REQUESTS.has(type) || CATALOGUE_REQUESTS.has(type) || CREATION_READS.has(type) ? type : null;
   }
 }
 
@@ -77,9 +78,15 @@ export function authorityTarget(action, fields = {}) {
     case 'recovery_view':
     case 'recovery_obligations':
     case 'backup_list':
-    case 'backup_validate':
+    case 'backup_inspect':
       return {};
+    case HELPER_CHANGE:
+      return { submission: fields.submission, kind: fields.change, project: fields.session };
     default:
+      // A catalogue or helper's read: its name and what it is about.
+      if (CATALOGUE_REQUESTS.has(action)) return { kind: fields.read, project: fields.subject };
+      // About its owner's creations: a read has no submission, and only an
+      // original issuance its kind.
       return {
         submission: fields.submission,
         operationType: fields.operation_type,
@@ -88,6 +95,18 @@ export function authorityTarget(action, fields = {}) {
         operation: fields.operation_id,
       };
   }
+}
+
+// Refusals of a request's own authority, by the owner that resolves it or by
+// the worker the request is presented to. They say nothing of what was asked.
+const AUTHORITY_REFUSALS = new Set([
+  'unauthenticated', 'session_expired', 'csrf_invalid', 'authority_stale', 'authority_required', 'authority_mismatch',
+  'authorization_consumed', 'denied', 'capability_invalid',
+]);
+
+/** Whether `err` refuses the authority of the request, not what it asked for. */
+export function refusesAuthority(err) {
+  return err instanceof WorkerErrorResponse && AUTHORITY_REFUSALS.has(err.code);
 }
 
 /**

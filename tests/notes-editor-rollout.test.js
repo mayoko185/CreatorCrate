@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { EditorState } from '@codemirror/state';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
@@ -395,8 +395,8 @@ describe('WP04A-1..WP04A-4: Notes forms declare CodeMirror', () => {
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
     project = app.locals.projectService.create({ title: 'Rollout Project', status: 'tbd' });
-    book = app.locals.bookService.createBook({ title: 'Rollout Book' });
-    chapter = app.locals.chapterService.createChapter({ bookId: book.id, title: 'Rollout Chapter' });
+    book = shelfOf(app).createBook({ title: 'Rollout Book' });
+    chapter = shelfOf(app).createChapter({ bookId: book.id, title: 'Rollout Chapter' });
   });
 
   afterEach(() => {
@@ -408,7 +408,7 @@ describe('WP04A-1..WP04A-4: Notes forms declare CodeMirror', () => {
   const declares = (tag) => /\sdata-notes-editor-engine="codemirror"/.test(tag);
 
   it('Page Detail’s in-place Edit Page declares it, and so do the direct and validation renders (WP04A-4)', async () => {
-    const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page', content: 'a\r\nb' });
+    const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page', content: 'a\r\nb' });
 
     const detail = noteForms((await agent.get(`/notes/${note.id}`).expect(200)).text);
     expect(detail).toHaveLength(1);
@@ -430,7 +430,7 @@ describe('WP04A-1..WP04A-4: Notes forms declare CodeMirror', () => {
     expect(invalidForms).toHaveLength(1);
     expect(declares(invalidForms[0])).toBe(true);
     // The body was left unsent, so the saved source is shown and kept.
-    expect(app.locals.noteService.getNote(note.id).content).toBe('a\r\nb');
+    expect(pagesOf(app).getNote(note.id).content).toBe('a\r\nb');
   });
 
   // WP04A-2: Book Detail's and Chapter Detail's New Page, which create in place.
@@ -460,11 +460,11 @@ describe('WP04A-1..WP04A-4: Notes forms declare CodeMirror', () => {
       expect(declares(invalidForms[0])).toBe(true);
       expect(invalidForms[0]).toMatch(/\sdata-notes-editor-new-content[\s>]/);
     }
-    expect(app.locals.noteService.listNotes()).toHaveLength(0);
+    expect(pagesOf(app).listNotes()).toHaveLength(0);
   });
 
   it('Edit Page forms never carry the new-content declaration', async () => {
-    const note = app.locals.noteService.createNote({ chapterId: chapter.id, title: 'Page', content: 'x' });
+    const note = pagesOf(app).createNote({ chapterId: chapter.id, title: 'Page', content: 'x' });
     const detail = noteForms((await agent.get(`/notes/${note.id}`).expect(200)).text);
     expect(detail).toHaveLength(1);
     expect(declares(detail[0])).toBe(true);
@@ -513,7 +513,7 @@ describe('WP04A-1..WP04A-4: Notes forms declare CodeMirror', () => {
       const response = await keyedNotesPost(agent).set('Accept', 'application/json').type('form')
         .send({ _csrf: csrfToken, title: 'Exact', content, ...parent })
         .expect(201);
-      expect(app.locals.noteService.getNote(response.body.page.id).content).toBe(content);
+      expect(pagesOf(app).getNote(response.body.page.id).content).toBe(content);
     }
   });
 });

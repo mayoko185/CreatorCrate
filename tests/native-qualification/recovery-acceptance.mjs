@@ -438,7 +438,7 @@ async function main() {
       console.log(`setup pass of ${project.title}: ${json(checked.result)}`);
     }
     fs.renameSync(projects.offline.dir, path.join(OFFLINE, projects.offline.dirName));
-    projectService.archive(projects.archived.id);
+    db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(projects.archived.id);
     projects.archive = await archiveProject(projectService);
     assetScanner.scanProjectAssets(projects.archive.id);
     for (const project of Object.values(projects)) console.log(`project ${project.id}: ${project.title}`);

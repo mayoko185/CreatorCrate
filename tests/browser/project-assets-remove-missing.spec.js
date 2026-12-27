@@ -121,7 +121,7 @@ async function writeImage(filePath, shade = 90) {
 async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  const ensure = (slug, name) => categories.list(project.id).find((c) => c.directory_slug === slug)
+  const ensure = (slug, name) => categories.listForReorder(project.id).find((c) => c.directory_slug === slug)
     || categories.add(project.id, { displayName: name, directorySlug: slug });
   const wip = ensure('wip', 'WIP');
   const renders = ensure('renders', 'Renders');

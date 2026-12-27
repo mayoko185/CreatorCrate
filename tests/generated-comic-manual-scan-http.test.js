@@ -8,7 +8,7 @@ import sharp from 'sharp';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
-import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
+import { createGeneratedArtifactRepository } from './helpers/generated-artifacts.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { makeZip } from './helpers/zip-fixture.js';

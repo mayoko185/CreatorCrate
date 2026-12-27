@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { closeDatabase, openDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
@@ -20,7 +20,6 @@ import { createPreviewCategorySettingsService } from '../src/services/preview-ca
 import { createAssetActionService } from '../src/services/asset-action-service.js';
 import { createAssetScanner } from '../src/services/asset-scanner.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
-import { createReleaseService } from '../src/services/release-service.js';
 import { createPreviewService, PreviewPublicationJournalError } from '../src/services/preview-service.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
@@ -33,9 +32,10 @@ import { createMediaService } from '../src/services/media-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { createNativePendingPaths, pathsIntersect, NativePathPendingError } from '../src/native/pending-paths.js';
-import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
+import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
+import { archiveProjectRecord } from './helpers/catalogue-records.js';
 
 const ROOT_LABEL = 'project';
 const hex = () => randomBytes(16).toString('hex');
@@ -137,7 +137,7 @@ describe('native pending paths through existing callers', () => {
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-      projectOptionCatalogueService: createTestProjectOptionCatalogueService(db),
+      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     projectRepo = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
@@ -286,7 +286,7 @@ describe('native pending paths through existing callers', () => {
         assetCategoryService,
         projectOperationCoordinator: coordinator,
         previewCategorySettingsService: createPreviewCategorySettingsService({
-          appMetaRepository: createAppMetaRepository(db), assetCategoryService,
+          settings: createAppMetaRepository(db), assetCategoryService,
         }),
         projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
         projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
@@ -522,7 +522,7 @@ describe('native pending paths through existing callers', () => {
         { path: 'gone.png', state: 'uncertain' },
       ] });
       const requested = request(legacy, [0, 1]);
-      projectService.archive(project.id);
+      archiveProjectRecord(db, project.id);
       const before = nativeSnapshot();
 
       expect(() => scanner(fence).scanProjectAssets(project.id, { reconcileNativeOperation: requested }))
@@ -756,21 +756,6 @@ describe('native pending paths through existing callers', () => {
     expect(sources.reconcileSource(free)).toMatchObject({ size_bytes: 13, source_generation: 1 });
   });
 
-  it('refuses to attach a protected asset to a Release and attaches unrelated ones', () => {
-    const pending = indexAsset('pending.png');
-    const free = indexAsset('free.png');
-    seedOperation({ items: [{ path: 'pending.png' }] });
-    const releases = createReleaseService({ db, nativePendingPaths: fence });
-    const release = releases.createRelease(project.id, { title: 'Fenced release' });
-
-    expect(() => releases.addAssetToRelease(release.id, pending.id))
-      .toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
-    expect(() => releases.addAssetsToRelease(release.id, project.id, [free.id, pending.id]))
-      .toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
-    expect(releases.addAssetToRelease(release.id, free.id)).toMatchObject({ asset_id: free.id });
-    expect(createReleaseService({ db }).addAssetToRelease(release.id, pending.id)).toMatchObject({ asset_id: pending.id });
-  });
-
   it('keeps ordinary original delivery available for a protected asset', async () => {
     writeFile('pending.png', 'original bytes');
     const pending = indexAsset('pending.png', { sizeBytes: 14 });
@@ -856,7 +841,7 @@ describe('native pending paths through existing callers', () => {
     beforeEach(() => {
       previewRoot = path.join(tmpDir, 'previews');
       fs.mkdirSync(previewRoot);
-      imageSettings = createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(db) });
+      imageSettings = createProjectImageSettingsService({ settings: createAppMetaRepository(db) });
       publications = createGeneratedImagePublicationRepository(db);
     });
 

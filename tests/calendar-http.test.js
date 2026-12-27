@@ -10,6 +10,12 @@ import { getDisabledModeCsrf } from './helpers/auth.js';
 import { calendarResetFiltersDestination } from '../src/static/client/calendar-filters-defaults.js';
 import { getLocalTodayIso } from '../src/util/date.js';
 import { openTestDatabase } from './helpers/database.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
+import { releaseRecords } from './helpers/release-records.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 const css = fs.readFileSync(fileURLToPath(new URL('../src/static/creatorcrate.css', import.meta.url)), 'utf8');
 
@@ -380,8 +386,8 @@ describe('Calendar presentation', () => {
     const none = release(db, parent.id, 'No platforms');
     const one = release(db, parent.id, 'One platform');
     const several = release(db, parent.id, 'Several platforms');
-    const repository = app.locals.socialPrepRepository;
-    app.locals.socialPrepSettingsService.setPlatforms(['x']);
+    const repository = socialPrepRecords(db);
+    releaseRecords(db).savePreparation({ platforms: ['x'] });
     repository.replaceSelectedPlatforms(one.id, ['x']);
     repository.replaceSelectedPlatforms(several.id, ['bluesky', 'patreon', 'x']);
     repository.replaceSelectedPlatforms(several.id, ['bluesky', 'patreon']);
@@ -403,7 +409,7 @@ describe('Calendar presentation', () => {
     release(db, parent.id, 'Untimed event');
 
     for (const [preference, visible] of [['12h', '1:05 PM'], ['24h', '13:05']]) {
-      app.locals.clockFormatSettingsService.setClockFormat(preference);
+      savedSettingsOf(db).setClockFormat(preference);
       const html = (await agent.get('/calendar?month=2025-06').expect(200)).text;
       expect((html.match(new RegExp(`class="calendar-release-time" datetime="2025-06-15T13:05">${visible}</time>`, 'g')) || [])).toHaveLength(2);
       expect((html.match(new RegExp(`datetime="2025-06-15T13:05">2025-06-15 ${visible}</time>`, 'g')) || [])).toHaveLength(2);
@@ -415,7 +421,7 @@ describe('Calendar presentation', () => {
   it('uses only the selected project primary image in details', async () => {
     const parent = project(db, 'Image Project');
     const item = release(db, parent.id, 'Image Release');
-    const addAsset = (filename) => app.locals.assetScanner.repository.upsert(parent.id, filename, {
+    const addAsset = (filename) => createAssetRepository(db).upsert(parent.id, filename, {
       filename, extension: 'png', mimeType: 'image/png', sizeBytes: 2048,
       modifiedAt: '2026-08-04 12:00:00',
     });
@@ -428,7 +434,7 @@ describe('Calendar presentation', () => {
     expect(html).not.toContain('class="calendar-release-info-media"');
 
     const primaryAsset = addAsset('project-primary.png');
-    app.locals.projectPrimaryImageService.setPrimaryImage(parent.id, primaryAsset.id);
+    await primaryImagesOf(db).setPrimaryImage(parent.id, primaryAsset.id);
     html = (await agent.get('/calendar?month=2025-06').expect(200)).text;
     const images = html.match(/<img class="calendar-release-info-image[^>]+>/g) || [];
     expect(images).toHaveLength(2);
@@ -443,14 +449,14 @@ describe('Calendar presentation', () => {
   it('applies the established NSFW blur to a tagged project primary image', async () => {
     const parent = project(db, 'Sensitive project');
     release(db, parent.id, 'Sensitive release');
-    const asset = app.locals.assetScanner.repository.upsert(parent.id, 'cover.png', {
+    const asset = createAssetRepository(db).upsert(parent.id, 'cover.png', {
       filename: 'cover.png', extension: 'png', mimeType: 'image/png', sizeBytes: 2048,
       modifiedAt: '2026-08-04 12:00:00',
     });
-    app.locals.projectPrimaryImageService.setPrimaryImage(parent.id, asset.id);
-    const tag = app.locals.tagService.createTag({ name: 'NSFW' });
-    app.locals.projectTagService.replaceProjectTags(parent.id, [tag.id]);
-    app.locals.nsfwFilterSettingsService.setEnabled(true);
+    await primaryImagesOf(db).setPrimaryImage(parent.id, asset.id);
+    const tag = catalogueRecords(db).createTag({ name: 'NSFW' });
+    catalogueRecords(db).replaceProjectTags(parent.id, [tag.id]);
+    catalogueRecords(db).setNsfwFilter(true);
 
     const html = (await agent.get('/calendar?month=2025-06').expect(200)).text;
     expect((html.match(/class="calendar-release-info-image project-image--nsfw-blurred"/g) || [])).toHaveLength(2);
@@ -751,8 +757,8 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
   });
 
   it('renders the authoritative values, saved-key presence, fallbacks and generation of the page (A, B)', async () => {
-    service().saveDefault('calendar', 'status', 'all');
-    service().saveDefault('calendar', 'weekStart', 'sunday');
+    pageDefaultsOf(db).saveDefault('calendar', 'status', 'all');
+    pageDefaultsOf(db).saveDefault('calendar', 'weekStart', 'sunday');
     const first = project(db, 'Authority A');
     const second = project(db, 'Authority B');
     const html = (await agent
@@ -797,8 +803,8 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
   });
 
   it('saves exactly the three keys in one fenced transaction, fallback values included (C, D, R, S)', async () => {
-    service().saveDefault('releases', 'sort', 'title');
-    service().saveDefault('projects', 'sort', 'title');
+    pageDefaultsOf(db).saveDefault('releases', 'sort', 'title');
+    pageDefaultsOf(db).saveDefault('projects', 'sort', 'title');
     const owner = project(db, 'Save context');
     const before = allMeta();
     const response = await postSave({
@@ -822,8 +828,8 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
     const after = allMeta();
     const changed = Object.keys(after).filter((key) => after[key] !== before[key]).sort();
     expect(changed).toEqual([KEYS.status, KEYS.view, KEYS.weekStart, 'page_defaults_generation.calendar'].sort());
-    expect(service().resolve('releases', 'sort')).toBe('title');
-    expect(service().getMutationGeneration('releases')).toBe(0);
+    expect(pageDefaultsOf(db).resolve('releases', 'sort')).toBe('title');
+    expect(pageDefaultsOf(db).getMutationGeneration('releases')).toBe(0);
 
     // The native fallback redirects to the same month and temporary filters
     // (View/status/week start then resolve from the saved defaults).
@@ -852,7 +858,7 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
       operation: { id: 'op-invalid', kind: 'save', result: 'invalid', committed: false },
     });
     expect([meta(KEYS.view), meta(KEYS.status), meta(KEYS.weekStart)]).toEqual(['list', 'planned', 'sunday']);
-    expect(service().getMutationGeneration('calendar')).toBe(1);
+    expect(pageDefaultsOf(db).getMutationGeneration('calendar')).toBe(1);
 
     const nativeInvalid = await postSave({
       view: 'nope', status: 'all', weekStart: 'monday', defaultsGeneration: '1', returnTo: '/calendar?month=2025-03',
@@ -861,11 +867,8 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
     expect(nativeInvalid.text).toContain('Calendar defaults were not saved.');
 
     // A failure after the first write rolls back every key and the generation.
-    const original = service().saveDefault;
-    service().saveDefault = (page, option, value, catalogue) => {
-      if (page === 'calendar' && option === 'weekStart') throw new Error('forced write failure');
-      return original(page, option, value, catalogue);
-    };
+    db.exec(`CREATE TRIGGER forced_write_failure BEFORE INSERT ON app_meta WHEN NEW.key = '${KEYS.weekStart}'
+      BEGIN SELECT RAISE(ABORT, 'forced write failure'); END`);
     try {
       const failed = await postSave({
         view: 'grid', status: 'all', weekStart: 'monday', defaultsGeneration: '1', defaultsOperation: 'op-failed',
@@ -874,10 +877,10 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
         status: 'error', operation: { id: 'op-failed', result: 'failed', committed: false },
       });
     } finally {
-      service().saveDefault = original;
+      db.exec('DROP TRIGGER forced_write_failure');
     }
     expect([meta(KEYS.view), meta(KEYS.status), meta(KEYS.weekStart)]).toEqual(['list', 'planned', 'sunday']);
-    expect(service().getMutationGeneration('calendar')).toBe(1);
+    expect(pageDefaultsOf(db).getMutationGeneration('calendar')).toBe(1);
   });
 
   it('enforces CSRF on Save and Reset defaults (F)', async () => {
@@ -885,7 +888,7 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
       .send({ view: 'list', status: 'all', weekStart: 'monday', defaultsGeneration: '0' }).expect(403);
     await agent.post('/calendar/defaults/reset').type('form').send({ defaultsGeneration: '0' }).expect(403);
     expect(meta(KEYS.view)).toBeUndefined();
-    expect(service().getMutationGeneration('calendar')).toBe(0);
+    expect(pageDefaultsOf(db).getMutationGeneration('calendar')).toBe(0);
   });
 
   it('rejects a missing, malformed or stale generation with a correlated 409 and writes nothing (G, H)', async () => {
@@ -925,7 +928,7 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
     // A duplicate delivery of the committed request is rejected, not replayed.
     const duplicate = await postSave({ ...body, defaultsOperation: 'op-a' }).expect(409);
     expect(duplicate.body.operation).toMatchObject({ id: 'op-a', result: 'conflict', committed: false });
-    expect(service().getMutationGeneration('calendar')).toBe(1);
+    expect(pageDefaultsOf(db).getMutationGeneration('calendar')).toBe(1);
     expect(meta(KEYS.view)).toBe('list');
     // A malformed identity is never echoed as another request's.
     const malformed = await postSave({ ...body, defaultsGeneration: '1', defaultsOperation: 'bad id!' }).expect(200);
@@ -935,14 +938,14 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
   it('Reset defaults deletes only the Calendar keys and keeps the month and temporary filters (K, L, R, S, U)', async () => {
     const first = project(db, 'Reset A');
     const second = project(db, 'Reset B');
-    service().saveDefault('calendar', 'view', 'list');
-    service().saveDefault('calendar', 'status', 'planned');
-    service().saveDefault('calendar', 'weekStart', 'sunday');
-    service().saveDefault('releases', 'sort', 'title');
-    service().saveDefault('projects', 'sort', 'title');
-    service().saveDefault('assetViewer', 'sort', 'size');
-    service().saveDefault('projectAssets', 'sort', 'modified');
-    service().saveDefault('logs', 'pageSize', '25');
+    pageDefaultsOf(db).saveDefault('calendar', 'view', 'list');
+    pageDefaultsOf(db).saveDefault('calendar', 'status', 'planned');
+    pageDefaultsOf(db).saveDefault('calendar', 'weekStart', 'sunday');
+    pageDefaultsOf(db).saveDefault('releases', 'sort', 'title');
+    pageDefaultsOf(db).saveDefault('projects', 'sort', 'title');
+    pageDefaultsOf(db).saveDefault('assetViewer', 'sort', 'size');
+    pageDefaultsOf(db).saveDefault('projectAssets', 'sort', 'modified');
+    pageDefaultsOf(db).saveDefault('logs', 'pageSize', '25');
     db.prepare(`INSERT INTO app_meta (key, value) VALUES ('display.clock_format', '24h')
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run();
     const before = allMeta();
@@ -976,7 +979,7 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
     // A no-op Reset still advances the generation; a stale one deletes nothing.
     const noop = await postReset({ defaultsGeneration: '1', defaultsOperation: 'op-reset-2' }).expect(200);
     expect(noop.body).toMatchObject({ reset: { changed: false }, refreshUrl: '/calendar', operation: { generation: 2 } });
-    service().saveDefault('calendar', 'view', 'list');
+    pageDefaultsOf(db).saveDefault('calendar', 'view', 'list');
     const stale = await postReset({ defaultsGeneration: '1', defaultsOperation: 'op-reset-stale' }).expect(409);
     expect(stale.body.operation).toMatchObject({ kind: 'resetDefaults', result: 'conflict', generation: 2 });
     expect(meta(KEYS.view)).toBe('list');
@@ -1018,7 +1021,7 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
     // authority: the generation proves the write moved past the request.
     const check = await agent.get('/calendar/defaults').set('Accept', 'application/json').expect(200);
     expect(check.body.authority).toMatchObject({ generation: 2, savedKeys: [] });
-    expect(service().getMutationGeneration('calendar')).toBe(2);
+    expect(pageDefaultsOf(db).getMutationGeneration('calendar')).toBe(2);
   });
 
   it('keeps legacy /settings/defaults Calendar writes working and fences them (P, Q)', async () => {
@@ -1040,8 +1043,8 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
 
   it('exposes a GET-only Reset filters destination that keeps the month and applies the saved defaults (T, U, V)', async () => {
     const owner = project(db, 'Filter owner');
-    service().saveDefault('calendar', 'view', 'list');
-    service().saveDefault('calendar', 'status', 'published');
+    pageDefaultsOf(db).saveDefault('calendar', 'view', 'list');
+    pageDefaultsOf(db).saveDefault('calendar', 'status', 'published');
     const before = allMeta();
     const html = (await agent
       .get(`/calendar?month=2025-04&view=grid&status=planned&weekStart=sunday&project=${owner.id}&type=comic`)
@@ -1069,8 +1072,8 @@ describe('Calendar explicit defaults transport (WP14a)', () => {
 
   it('C4: without a page authority, the client Reset filters fallback is the route\'s own month-only destination', async () => {
     const owner = project(db, 'Fallback owner');
-    service().saveDefault('calendar', 'view', 'list');
-    service().saveDefault('calendar', 'weekStart', 'sunday');
+    pageDefaultsOf(db).saveDefault('calendar', 'view', 'list');
+    pageDefaultsOf(db).saveDefault('calendar', 'weekStart', 'sunday');
     const before = allMeta();
     const filtered = `/calendar?month=2025-04&view=grid&status=planned&weekStart=monday&project=${owner.id}&type=comic`;
     const withAuthority = authorityOf((await agent.get(filtered).expect(200)).text);

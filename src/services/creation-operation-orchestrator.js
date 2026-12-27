@@ -58,6 +58,12 @@
  * worker's decision as the usual typed disposition. Issuance, status,
  * recovery, Close and listing are unchanged for it: each is one transaction
  * of its own whose guarded transitions the native transactions recheck.
+ *
+ * A type whose adapter also declares `ledger: 'native'` (for example a
+ * tag or a processing preset) has no row read or written here at all: its status, listing, Close
+ * and recovery are the worker's too (services/native-creation-operations.js),
+ * and `ticketClaims` and `operationTarget` only establish what they are asked
+ * about. Its `presentNativeResult` is given no database.
  */
 import {
   CreationOperationIntegrityError,
@@ -382,6 +388,10 @@ export function defineCreationAdapter(adapter) {
   // orchestrator only verifies its deliveries (`verifyNativeDelivery`) and
   // presents what the worker decided (`completeNatively`), and never admits
   // or completes one itself.
+  // `readNativeResults` (optional, `ledger: 'native'` only) reads what the
+  // worker's receipts leave out of the results of several operations:
+  // `async (operationIds) => Map(operation id → presented result)`, without
+  // those whose result no longer exists.
   const completion = adapter.completion ?? 'node';
   if (completion !== 'node' && completion !== 'native') {
     throw new CreationAdapterContractError('Adapter completion is invalid.');
@@ -389,17 +399,24 @@ export function defineCreationAdapter(adapter) {
   if (completion === 'native' && (adapter.create !== undefined || execution !== 'database')) {
     throw new CreationAdapterContractError('A natively completed adapter has no create() and the database execution model.');
   }
-  const required = completion === 'native'
-    ? ['parseScope', 'authorizeScope', 'canonicalize', 'resolveResult', 'presentNativeResult']
-    : ['parseScope', 'authorizeScope', 'canonicalize', 'create', 'resolveResult'];
+  const ledger = adapter.ledger ?? 'node';
+  if (ledger !== 'node' && (ledger !== 'native' || completion !== 'native' || adapter.resolveResult !== undefined)) {
+    throw new CreationAdapterContractError('Adapter ledger is invalid.');
+  }
+  if (adapter.readNativeResults !== undefined && (ledger !== 'native' || typeof adapter.readNativeResults !== 'function')) {
+    throw new CreationAdapterContractError('Adapter native result reader is invalid.');
+  }
+  const required = ['parseScope', 'authorizeScope', 'canonicalize',
+    ...(completion === 'native' ? ['presentNativeResult'] : ['create']), ...(ledger === 'native' ? [] : ['resolveResult'])];
   for (const name of required) requireSync(adapter, name);
   // ID-03 presentation hooks for the native recovery page (all optional):
-  // describeScope({ db, scope, context }) → short label of the target, and
-  // nativeFormLocation({ scope, operationId }) → a same-origin path of the
+  // describeScope({ db, scope, context }) → short label of the target (of a
+  // `ledger: 'native'` type without a database, and possibly a promise of
+  // it), and nativeFormLocation({ scope, operationId }) → a same-origin path of the
   // domain's native create form that can resume that operation (operation id
   // only; never the ticket).
   for (const name of ['afterFirstCommit', 'describeRefusal', 'resultLocation', 'closeEligibility',
-    'describeScope', 'nativeFormLocation']) {
+    ...(ledger === 'native' ? [] : ['describeScope']), 'nativeFormLocation']) {
     requireSync(adapter, name, { optional: true });
   }
   if (adapter.label !== undefined && (typeof adapter.label !== 'string' || adapter.label.length === 0 || adapter.label.length > 80)) {
@@ -410,7 +427,7 @@ export function defineCreationAdapter(adapter) {
     // accepted operation is safely unexecuted before it can be fenced.
     adapter = { ...adapter, closeEligibility: () => 'recovery-required' };
   }
-  return Object.freeze({ ...adapter, execution, keyEnforcement, issuance, refusalCodes, completion });
+  return Object.freeze({ ...adapter, execution, keyEnforcement, issuance, refusalCodes, completion, ledger });
 }
 
 function sanitizeRefusalFields(fields) {
@@ -837,17 +854,43 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     });
   }
 
-  // The owned row `operationId` names for a recovery read or Close, after
-  // the scope's authorization; or a final disposition.
-  function ownedRow({ ownerKey, operationType, scope: rawScope, operationId, context: rawContext }) {
+  // The registered type and authorized scope a recovery request names, or a
+  // final disposition.
+  function recoveryTarget({ ownerKey, operationType, scope: rawScope, context: rawContext = {} }) {
     const context = ownedContext(ownerKey, rawContext);
     if (!context) return { disposition: 'not-found' };
     const adapter = registry.get(operationType);
     if (!adapter) return { disposition: 'unsupported-type' };
     const scope = adapter.parseScope(rawScope);
     if (!isCreationTargetScope(scope)) return { disposition: 'invalid-scope' };
-    if (typeof operationId !== 'string' || !/^[0-9a-f]{32}$/.test(operationId)) return { disposition: 'input-invalid' };
     if (authorize(adapter, scope, context, 'recover') !== true) return { disposition: 'scope-not-found' };
+    return { adapter, scope, context };
+  }
+
+  // The verified claims of a ticket a status read or Close carries, with its
+  // registered type, or a final disposition.
+  function ticketClaims({ ticket, ownerKey, context: rawContext = {} }) {
+    // A later request is authorized as itself: its own context, never an
+    // earlier admission's snapshot.
+    const context = ownedContext(ownerKey, rawContext);
+    if (!context) return { disposition: 'not-found' };
+    const target = peekTicketTarget(ticket);
+    if (!target) return { disposition: 'ticket-invalid', code: 'TICKET_MALFORMED' };
+    const adapter = registry.get(target.operationType);
+    if (!adapter) return { disposition: 'not-found' };
+    const verified = verify(ticket, ownerKey, target.operationType, target.targetScope);
+    if (!verified.ok) return verified.disposition;
+    return { adapter, claims: verified.claims, context };
+  }
+
+  // The owned row `operationId` names for a recovery read or Close, after
+  // the scope's authorization; or a final disposition.
+  function ownedRow({ ownerKey, operationId, ...request }) {
+    const target = recoveryTarget({ ownerKey, ...request });
+    if (!target.adapter) return target;
+    const { adapter, scope, context } = target;
+    const { operationType } = adapter;
+    if (typeof operationId !== 'string' || !/^[0-9a-f]{32}$/.test(operationId)) return { disposition: 'input-invalid' };
     const row = db.transaction(() => repository.findOwnedOperationById({ operationId, ownerKey }))();
     if (!row || row.operationType !== operationType || row.targetScope !== scope) return { disposition: 'not-found' };
     return { adapter, scope, row, context };
@@ -883,10 +926,13 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
      * terminal rows).
      */
     issuedDisposition({ adapter, operationType, scope, issued }) {
-      try {
-        repository.deleteExpiredUnadmitted({ now: service.now(), limit: ISSUE_CLEANUP_BATCH });
-      } catch (error) {
-        log('warn', 'creation.cleanup.failed', { errorName: error?.name });
+      // The native issuance removed its own batch in its transaction.
+      if (adapter.ledger !== 'native') {
+        try {
+          repository.deleteExpiredUnadmitted({ now: service.now(), limit: ISSUE_CLEANUP_BATCH });
+        } catch (error) {
+          log('warn', 'creation.cleanup.failed', { errorName: error?.name });
+        }
       }
       return {
         disposition: 'issued', operationId: issued.operationId, operationType, scope,
@@ -1129,9 +1175,8 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
       }
       if (!canonical || typeof canonical !== 'object') throw new CreationAdapterContractError('canonicalize() must return an object.');
       const intentSnapshot = detachIntent(canonical.intent, { freeze: true });
-      const fingerprint = service.computeFingerprint(
-        adapter.operationType, Buffer.from(encodeFingerprintFields(canonical.fingerprintFields)),
-      );
+      const canonicalBytes = Buffer.from(encodeFingerprintFields(canonical.fingerprintFields));
+      const fingerprint = service.computeFingerprint(adapter.operationType, canonicalBytes);
       const delivery = Object.freeze(Object.create(null, {
         operationId: { value: claims.operationId, enumerable: true },
         operationType: { value: claims.operationType, enumerable: true },
@@ -1141,6 +1186,7 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
         adapter,
         claims: Object.freeze({ ...claims }),
         fingerprint: Object.freeze({ version: fingerprint.fingerprintVersion, digest: fingerprint.payloadFingerprint }),
+        canonicalBytes,
         intentSnapshot,
         context: admittedContext,
       }));
@@ -1150,8 +1196,9 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     /**
      * Delivers a verified native delivery and presents the worker's
      * decision as the same typed disposition `deliver` returns. `deliver`
-     * receives `{ claims, fingerprint, intent }` (the verified claims, the
-     * fingerprint and a fresh frozen copy of the intent snapshot) and
+     * receives `{ claims, fingerprint, intent, canonical }` (the verified
+     * claims, the fingerprint, a fresh frozen copy of the intent snapshot and
+     * a copy of the canonical bytes the fingerprint is of) and
      * resolves with the worker's ledger outcome:
      * `{ disposition, replayed, state, outcomeCode, fields, result }`, where
      * `disposition` is a ledger disposition (`committed`, `rejected`,
@@ -1169,11 +1216,13 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     async completeNatively(delivery, deliver) {
       const record = (delivery !== null && typeof delivery === 'object') ? nativeDeliveries.get(delivery) : undefined;
       if (!record) throw new CreationAdmissionError();
-      const { adapter, claims, fingerprint, intentSnapshot, context } = record;
+      const {
+        adapter, claims, fingerprint, canonicalBytes, intentSnapshot, context,
+      } = record;
       let outcome;
       try {
         outcome = await deliver(Object.freeze({
-          claims, fingerprint, intent: detachIntent(intentSnapshot, { freeze: true }),
+          claims, fingerprint, intent: detachIntent(intentSnapshot, { freeze: true }), canonical: Buffer.from(canonicalBytes),
         }));
       } catch (error) {
         log('error', 'creation.native.delivery_failed', { operationType: claims.operationType, errorName: error?.name });
@@ -1181,6 +1230,7 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
       }
       const present = (result, exact) => {
         if (!result) return { state: 'unavailable' };
+        if (adapter.ledger === 'native') return orchestrator.presentStoredResult(adapter, result);
         try {
           const presented = readScoped(`${adapter.operationType} presentNativeResult()`, (scoped) => adapter.presentNativeResult({
             db: scoped, scope: claims.targetScope, operationId: claims.operationId, result, exact,
@@ -1203,7 +1253,9 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
       const replayed = outcome?.replayed !== false;
       switch (outcome?.disposition) {
         case 'committed':
-          return base(claims, { disposition: 'committed', replayed, result: present(outcome.result, true) });
+          return orchestrator.completeStoredResults(
+            adapter, base(claims, { disposition: 'committed', replayed, result: present(outcome.result, true) }),
+          );
         case 'rejected':
           return base(claims, {
             disposition: 'rejected', replayed, outcomeCode: outcome.outcomeCode ?? null,
@@ -1213,10 +1265,10 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
           });
         case 'closed': return base(claims, { disposition: 'closed', replayed: true, outcomeCode: outcome.outcomeCode ?? null });
         case 'historical':
-          return base(claims, {
+          return orchestrator.completeStoredResults(adapter, base(claims, {
             disposition: 'historical', executable: false, state: outcome.state ?? null, outcomeCode: outcome.outcomeCode ?? null,
             result: outcome.state === 'committed' ? present(outcome.result, false) : null,
-          });
+          }));
         case 'replaced-timeline': return base(claims, { disposition: 'replaced-timeline', executable: false, outcomeKnown: false });
         case 'expired': return base(claims, { disposition: 'expired', executable: false });
         case 'missing': return base(claims, { disposition: 'missing', executable: false });
@@ -1235,22 +1287,62 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     },
 
     /**
+     * A committed result of a `ledger: 'native'` type, which the worker
+     * resolved by itself (`{ state, entity }`), as a disposition presents it.
+     */
+    presentStoredResult(adapter, result) {
+      if (!result) return null;
+      if (result.state !== 'available') return { state: result.state === 'deleted' ? 'deleted' : 'unavailable' };
+      const presented = adapter.presentNativeResult({ entity: result.entity });
+      return { state: 'available', result: presented, location: adapter.resultLocation?.(presented) ?? null };
+    },
+
+    /**
+     * Completes the presented results of `told` (a disposition, or a list of
+     * operations) with what the worker's receipts leave out of them, where
+     * the type reads that (`readNativeResults`). What a receipt told stands
+     * while it cannot be read now; a result that is gone by then is deleted,
+     * but never the one this very delivery committed.
+     */
+    async completeStoredResults(adapter, told) {
+      if (!adapter.readNativeResults) return told;
+      const operations = (Array.isArray(told) ? told : [told]).filter(({ result }) => result?.state === 'available');
+      if (operations.length === 0) return told;
+      let results;
+      try {
+        results = await adapter.readNativeResults(operations.map(({ operationId }) => operationId));
+      } catch (error) {
+        log('warn', 'creation.result.resolve_failed', { operationType: adapter.operationType, errorName: error?.name });
+        return told;
+      }
+      for (const operation of operations) {
+        const result = results.get(operation.operationId);
+        if (result !== undefined) operation.result = { ...operation.result, result };
+        else if (operation.replayed !== false) operation.result = { state: 'deleted' };
+      }
+      return told;
+    },
+
+    /**
      * Authoritative, read-only status (one consistent read snapshot). Never
      * admits, binds, executes or changes state.
      */
-    status({ ticket, ownerKey, context: rawContext = {} }) {
-      // A later request is authorized as itself: its own context, never an
-      // earlier admission's snapshot.
-      const context = ownedContext(ownerKey, rawContext);
-      if (!context) return { disposition: 'not-found' };
-      const target = peekTicketTarget(ticket);
-      if (!target) return { disposition: 'ticket-invalid', code: 'TICKET_MALFORMED' };
-      const adapter = registry.get(target.operationType);
-      if (!adapter) return { disposition: 'not-found' };
-      const verified = verify(ticket, ownerKey, target.operationType, target.targetScope);
-      if (!verified.ok) return verified.disposition;
-      return statusOfClaims(adapter, verified.claims, context);
+    status(request) {
+      const found = ticketClaims(request);
+      return found.claims ? statusOfClaims(found.adapter, found.claims, found.context) : found;
     },
+
+    /**
+     * What a ticket carried by a status read or Close is about, without the
+     * ledger: `{ adapter, claims, context }` or a final disposition.
+     */
+    ticketClaims,
+
+    /**
+     * What a recovery request names, without the ledger: `{ adapter, scope,
+     * context }` or a final disposition.
+     */
+    operationTarget: recoveryTarget,
 
     /**
      * ID-03 — native recovery Close by operation id (no ticket in the page or
@@ -1268,15 +1360,17 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
     },
 
     /** Presentation helpers of a registered adapter (native recovery page). */
-    describeTarget({ operationType, scope, context: rawContext = {} }) {
+    async describeTarget({ operationType, scope, context: rawContext = {} }) {
       const context = snapshotContext(rawContext);
       const adapter = registry.get(operationType);
       if (!adapter) return null;
       let scopeLabel = null;
       try {
-        const described = adapter.describeScope
-          ? readScoped(`${operationType} describeScope()`, (scoped) => adapter.describeScope({ db: scoped, scope, context }))
-          : undefined;
+        let described;
+        if (adapter.ledger === 'native') described = await adapter.describeScope?.({ scope, context });
+        else if (adapter.describeScope) {
+          described = readScoped(`${operationType} describeScope()`, (scoped) => adapter.describeScope({ db: scoped, scope, context }));
+        }
         if (typeof described === 'string' && described.length > 0) scopeLabel = described.slice(0, 120);
       } catch (error) {
         log('warn', 'creation.scope.describe_failed', { operationType, errorName: error?.name });
@@ -1301,16 +1395,9 @@ function buildOrchestrator({ db, repository, service, registry, applicationLogge
      * closed; an operation whose execution cannot be proven unexecuted
      * returns 'recovery-required' (reserved for external execution models).
      */
-    close({ ticket, ownerKey, context: rawContext = {} }) {
-      const context = ownedContext(ownerKey, rawContext);
-      if (!context) return { disposition: 'not-found' };
-      const target = peekTicketTarget(ticket);
-      if (!target) return { disposition: 'ticket-invalid', code: 'TICKET_MALFORMED' };
-      const adapter = registry.get(target.operationType);
-      if (!adapter) return { disposition: 'not-found' };
-      const verified = verify(ticket, ownerKey, target.operationType, target.targetScope);
-      if (!verified.ok) return verified.disposition;
-      return closeClaims(adapter, verified.claims, context);
+    close(request) {
+      const found = ticketClaims(request);
+      return found.claims ? closeClaims(found.adapter, found.claims, found.context) : found;
     },
 
     /**

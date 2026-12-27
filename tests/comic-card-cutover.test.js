@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createComicAdmission } from '../src/services/comic-admission.js';
 import { createComicRenditionSupervisor } from '../src/services/comic-rendition-process.js';
@@ -14,6 +14,7 @@ import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { savedSettingsOf } from './helpers/saved-settings.js';
 
 let h;
 const binary = (res, done) => { const chunks = []; res.on('data', chunk => chunks.push(chunk)); res.on('end', () => done(null, Buffer.concat(chunks))); };
@@ -55,7 +56,7 @@ describe('atomic comic card cutover', () => {
       mimeType: 'application/vnd.comicbook+zip', sizeBytes: stat.size, modifiedAt: stat.mtime.toISOString() });
     for (const [key, value] of Object.entries({ 'thumbnail.format': 'png', 'thumbnail.max_dimension': '64',
       'preview.format': format, 'preview.max_dimension': '960', 'preview.webp_quality': '35' })) h.meta.setValue('images.'+key, value);
-    const descriptor = buildAssetPreviewModel(asset, h.app.locals.projectImageSettingsService.getPresentationPolicy()).comic.cover;
+    const descriptor = buildAssetPreviewModel(asset, savedSettingsOf(h.db).getPresentationPolicy()).comic.cover;
     expect(descriptor.revisionHint).toMatch(/^[a-f0-9]{16}$/);
     expect(descriptor.urls.preview).toBe(`/projects/${h.project.id}/assets/${asset.id}/preview?v=${descriptor.revisionHint}`);
     const base = `/projects/${h.project.id}/assets/${asset.id}`;

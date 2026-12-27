@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -67,9 +67,9 @@ const saveState = (page, state) => expect(editDialog(page).locator('form[data-bo
 
 test('edits a Book in place, keeps the shelf order and returns focus', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const first = app.locals.bookService.createBook({ title: 'First' });
-    const second = app.locals.bookService.createBook({ title: 'Second' });
-    const third = app.locals.bookService.createBook({ title: 'Third' });
+    const first = shelfOf(app).createBook({ title: 'First' });
+    const second = shelfOf(app).createBook({ title: 'Second' });
+    const third = shelfOf(app).createBook({ title: 'Third' });
     const log = await openShelf(page, base);
     const before = await shelfTitles(page);
     await page.evaluate(() => { window.scrollTo(0, 40); });
@@ -83,7 +83,7 @@ test('edits a Book in place, keeps the shelf order and returns focus', async ({ 
     await page.keyboard.press('Escape');
     await expect(editDialog(page)).toBeHidden();
     await expect(editTrigger(page, second.id)).toBeFocused();
-    app.locals.bookService.updateBook(second.id, { title: 'Second elsewhere' });
+    shelfOf(app).updateBook(second.id, { title: 'Second elsewhere' });
     await editTrigger(page, second.id).click();
     await expect(titleInput(page)).toHaveValue('Second elsewhere');
 
@@ -91,7 +91,7 @@ test('edits a Book in place, keeps the shelf order and returns focus', async ({ 
     await titleInput(page).press('Tab');
     await saveState(page, 'saved');
     await expect(editDialog(page).locator('[data-book-edit-save-status]')).toHaveText('Book saved.');
-    expect(app.locals.bookService.getBook(second.id).title).toBe('Second renamed');
+    expect(shelfOf(app).getBook(second.id).title).toBe('Second renamed');
     expect(log.posts).toEqual([`/notes/books/${second.id}`]);
     expect(log.gets).toContain('/notes');
     await expect(page.locator('.notes-book-card-title a', { hasText: 'Second renamed' })).toHaveCount(1);
@@ -118,7 +118,7 @@ test('edits a Book in place, keeps the shelf order and returns focus', async ({ 
 
 test('keeps a refused title in the dialog and uses non-conflicting field IDs', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Kept' });
+    const book = shelfOf(app).createBook({ title: 'Kept' });
     const log = await openShelf(page, base);
     await editTrigger(page, book.id).click();
     await expect(titleInput(page)).toHaveValue('Kept');
@@ -128,7 +128,7 @@ test('keeps a refused title in the dialog and uses non-conflicting field IDs', a
     const error = editDialog(page).locator('#book-edit-title-error');
     await expect(error).toHaveText('Title is required.');
     await expect(titleInput(page)).toHaveAttribute('aria-describedby', 'book-edit-title-error');
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Kept');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Kept');
 
     const duplicates = await page.evaluate(() => {
       const ids = [...document.querySelectorAll('[id]')].map((element) => element.id);
@@ -148,8 +148,8 @@ test('keeps a refused title in the dialog and uses non-conflicting field IDs', a
 
 test('adds, confirms and rejects cover replacement without leaking between Books', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const covered = app.locals.bookService.createBook({ title: 'Covered' });
-    const plain = app.locals.bookService.createBook({ title: 'Plain' });
+    const covered = shelfOf(app).createBook({ title: 'Covered' });
+    const plain = shelfOf(app).createBook({ title: 'Plain' });
     const log = await openShelf(page, base);
     const cover = editDialog(page).locator('[name="cover"]');
 
@@ -161,7 +161,7 @@ test('adds, confirms and rejects cover replacement without leaking between Books
     await expect(editDialog(page).locator('[data-book-current-cover-presentation] img')).toHaveCount(1);
     await expect(editDialog(page).locator('input[name="expectedCoverKind"]')).toHaveValue('managed_asset');
     await expect(page.locator('.notes-book-card', { hasText: 'Covered' }).locator('img')).toHaveCount(1);
-    const firstSource = app.locals.bookPrimaryImageService.getPrimaryImageSource(covered.id).id;
+    const firstSource = shelfOf(app).coverOf(covered.id).id;
 
     // Declined replacement posts nothing.
     const postsBefore = log.posts.length;
@@ -173,7 +173,7 @@ test('adds, confirms and rejects cover replacement without leaking between Books
 
     await cover.setInputFiles(await png('blue'));
     await confirmDialog.getByRole('button', { name: 'Replace cover' }).click();
-    await expect.poll(() => app.locals.bookPrimaryImageService.getPrimaryImageSource(covered.id).id).not.toBe(firstSource);
+    await expect.poll(() => shelfOf(app).coverOf(covered.id).id).not.toBe(firstSource);
     await saveState(page, 'saved');
 
     await cover.setInputFiles({ name: 'bad.png', mimeType: 'image/png', buffer: Buffer.from('not an image') });
@@ -194,8 +194,8 @@ test('adds, confirms and rejects cover replacement without leaking between Books
 
 test('a delayed load never fills another Book or reopens a dismissed dialog', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const a = app.locals.bookService.createBook({ title: 'Book A' });
-    const b = app.locals.bookService.createBook({ title: 'Book B' });
+    const a = shelfOf(app).createBook({ title: 'Book A' });
+    const b = shelfOf(app).createBook({ title: 'Book B' });
     const log = await openShelf(page, base);
     let releaseA;
     const holdA = new Promise((resolve) => { releaseA = resolve; });
@@ -224,7 +224,7 @@ test('a delayed load never fills another Book or reopens a dismissed dialog', as
     await titleInput(page).press('Tab');
     await saveState(page, 'saved');
     expect(log.posts).toEqual([`/notes/books/${b.id}`]);
-    expect(app.locals.bookService.getBook(a.id).title).toBe('Book A');
+    expect(shelfOf(app).getBook(a.id).title).toBe('Book A');
     await page.keyboard.press('Escape');
     await expect(editDialog(page)).toBeHidden();
     await page.waitForTimeout(100);
@@ -235,7 +235,7 @@ test('a delayed load never fills another Book or reopens a dismissed dialog', as
 
 test('reopening waits for a write still in flight when the dialog closed', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Before' });
+    const book = shelfOf(app).createBook({ title: 'Before' });
     const log = await openShelf(page, base);
     let releasePost;
     const holdPost = new Promise((resolve) => { releasePost = resolve; });
@@ -259,8 +259,8 @@ test('reopening waits for a write still in flight when the dialog closed', async
 
 test('a saved edit whose shelf refresh fails reports truthfully and recovers with GET only', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Saved' });
-    const other = app.locals.bookService.createBook({ title: 'Other' });
+    const book = shelfOf(app).createBook({ title: 'Saved' });
+    const other = shelfOf(app).createBook({ title: 'Other' });
     const log = await openShelf(page, base);
     let failShelf = true;
     await page.route('**/notes', async (route) => {
@@ -275,7 +275,7 @@ test('a saved edit whose shelf refresh fails reports truthfully and recovers wit
     await saveState(page, 'saved-refresh-error');
     await expect(editDialog(page).locator('[data-book-edit-save-status]'))
       .toContainText('The Book was saved, but the Books shelf could not refresh.');
-    expect(app.locals.bookService.getBook(book.id).title).toBe('Saved twice');
+    expect(shelfOf(app).getBook(book.id).title).toBe('Saved twice');
     await expect(page.locator('.notes-book-card-title a', { hasText: 'Saved twice' })).toHaveCount(0);
 
     // Retried inside the dialog, then dismissed with the shelf still stale.
@@ -301,7 +301,7 @@ test('a saved edit whose shelf refresh fails reports truthfully and recovers wit
 
 test('an uncertain write is reconciled from the server and never repeated', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Uncertain' });
+    const book = shelfOf(app).createBook({ title: 'Uncertain' });
     const log = await openShelf(page, base);
     let loseResponse = true;
     let failReads = false;
@@ -335,8 +335,8 @@ test('an uncertain write is reconciled from the server and never repeated', asyn
 
 test('reports load failures in the dialog and drops a Book deleted elsewhere', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Fragile' });
-    const gone = app.locals.bookService.createBook({ title: 'Gone' });
+    const book = shelfOf(app).createBook({ title: 'Fragile' });
+    const gone = shelfOf(app).createBook({ title: 'Gone' });
     const log = await openShelf(page, base);
     let failRead = true;
     await page.route(`**/notes/books/${book.id}`, async (route) => {
@@ -352,7 +352,7 @@ test('reports load failures in the dialog and drops a Book deleted elsewhere', a
     await expect(titleInput(page)).toHaveValue('Fragile');
     await page.keyboard.press('Escape');
 
-    app.locals.bookService.deleteBook(gone.id);
+    shelfOf(app).deleteBook(gone.id);
     await editTrigger(page, gone.id).click();
     await expect(load).toContainText('This Book is no longer available.');
     await expect(editTrigger(page, gone.id)).toHaveCount(0);
@@ -366,7 +366,7 @@ test('reports load failures in the dialog and drops a Book deleted elsewhere', a
 
 test('New Book and Edit Book coexist, and a created Book can be edited in place', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const existing = app.locals.bookService.createBook({ title: 'Existing' });
+    const existing = shelfOf(app).createBook({ title: 'Existing' });
     const log = await openShelf(page, base);
     await editTrigger(page, existing.id).click();
     await expect(titleInput(page)).toHaveValue('Existing');
@@ -399,7 +399,7 @@ test('New Book and Edit Book coexist, and a created Book can be edited in place'
 
 test('Book Detail keeps its own Edit Book and direct edit links open there', async ({ page }) => {
   await withBooksApp(async (base, app) => {
-    const book = app.locals.bookService.createBook({ title: 'Detail' });
+    const book = shelfOf(app).createBook({ title: 'Detail' });
     await page.goto(`${base}/notes/books/${book.id}/edit`);
     const dialog = editDialog(page);
     await expect(dialog).toBeVisible();

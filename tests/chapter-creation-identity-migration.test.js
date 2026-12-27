@@ -8,10 +8,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createChapterCreationIdentityRecorder,
-  createChapterCreationResultReader,
-} from '../src/data/chapter-creation-identity.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -61,24 +57,26 @@ describe('migration 053 — chapter creation identity', () => {
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('constrains, freezes and cascades identity rows; the reader trusts only the pairing', () => {
+  it('constrains, freezes and cascades identity rows; a receipt resolves only by the pairing', () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const [first, second] = seedChapters();
-    const recorder = createChapterCreationIdentityRecorder(db);
-    const reader = createChapterCreationResultReader(db);
-    recorder.record(first, OP);
-    expect(() => recorder.record(second, OP)).toThrow(/UNIQUE/);
-    expect(() => recorder.record(second, 'XYZ')).toThrow(/invalid/);
-    expect(() => recorder.record(0, 'cd'.repeat(16))).toThrow(/invalid/);
+    const record = db.prepare('INSERT INTO chapter_creation_operations (chapter_id, operation_id) VALUES (?, ?)');
+    // As Core resolves a receipt (persistence/books.rs, `created_chapter`).
+    const created = (id, operationId) => db.prepare(`SELECT id FROM chapters
+      WHERE id = (SELECT chapter_id FROM chapter_creation_operations WHERE chapter_id = ? AND operation_id = ?)`).pluck().get(id, operationId);
+    record.run(first, OP);
+    expect(() => record.run(second, OP)).toThrow(/UNIQUE/);
+    expect(() => record.run(second, 'XYZ')).toThrow(/CHECK/);
+    expect(() => record.run(0, 'cd'.repeat(16))).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO chapter_creation_operations (chapter_id, operation_id) VALUES (?, ?)').run(second, 'A'.repeat(32))).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO chapter_creation_operations (chapter_id, operation_id) VALUES (?, ?)').run(9999, 'cd'.repeat(16))).toThrow(/FOREIGN KEY/);
     expect(() => db.prepare('UPDATE chapter_creation_operations SET operation_id = ? WHERE chapter_id = ?').run('ef'.repeat(16), first)).toThrow(/immutable/);
     const bookId = db.prepare('SELECT book_id FROM chapters WHERE id = ?').pluck().get(first);
-    expect(reader.findCreatedChapter(first, OP)).toEqual({ id: first, title: 'C1', book_id: bookId });
-    expect(reader.findCreatedChapter(second, OP)).toBeUndefined();
+    expect(created(first, OP)).toBe(first);
+    expect(created(second, OP)).toBeUndefined();
     db.prepare('DELETE FROM chapters WHERE id = ?').run(first);
     expect(db.prepare('SELECT COUNT(*) FROM chapter_creation_operations').pluck().get()).toBe(0);
     db.prepare("INSERT INTO chapters (id, book_id, title, sort_order) VALUES (?, ?, 'Reused', 9)").run(first, bookId);
-    expect(reader.findCreatedChapter(first, OP)).toBeUndefined();
+    expect(created(first, OP)).toBeUndefined();
   });
 });

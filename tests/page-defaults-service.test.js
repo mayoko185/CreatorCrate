@@ -5,14 +5,46 @@ import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
-import { createProjectPageDefaultRepository } from '../src/data/project-page-default-repository.js';
 import {
-  createPageDefaultsService,
+  createPageDefaultsService as createService,
   PageDefaultsGenerationConflictError,
   PageDefaultValidationError,
   PAGE_DEFAULT_DEFINITIONS,
 } from '../src/services/page-defaults-service.js';
 import { openTestDatabase } from './helpers/database.js';
+import { projectPageDefaultsOf } from './helpers/saved-settings.js';
+
+// The service over the stored values of `settings` and of a project's own, with
+// what a test starts from written as records. CreatorCrate Core checks and
+// writes a save (application-settings-service.test.js, persistence/defaults).
+function serviceOver({ settings, projectPageDefaultRepository: own, projectOptionCatalogueService }) {
+  // A selection as Core tells and stores it: distinct values, or `all`.
+  const selection = (page, option, value) => {
+    if (!PAGE_DEFAULT_DEFINITIONS[page][option].multi) return value;
+    const selected = [...new Set([value].flat())];
+    return selected.length === 1 && selected[0] === 'all' ? 'all' : selected;
+  };
+  const stored = (value) => (Array.isArray(value) ? JSON.stringify(value) : value);
+  const saveDefault = (page, option, value) => {
+    const chosen = selection(page, option, value);
+    settings.setValue(PAGE_DEFAULT_DEFINITIONS[page][option].key, stored(chosen));
+    return chosen;
+  };
+  return {
+    ...createService({
+      settings: { getValue: settings.getValue, ...(own ? { getPageOption: own.getOption, getPageScope: own.getPageScope } : {}) },
+      projectOptionCatalogueService,
+    }),
+    saveDefault,
+    saveGlobalDefault: saveDefault,
+    saveProjectDefault(page, option, value, _catalogue, { projectId }) {
+      const chosen = selection(page, option, value);
+      own.setOption(projectId, page, option, stored(chosen));
+      return chosen;
+    },
+    setPageDefaultScope: (page, scope, { projectId }) => own.setPageScope(projectId, page, scope),
+  };
+}
 
 function createInMemoryProjectPageDefaultRepository() {
   const values = new Map();
@@ -75,8 +107,8 @@ describe('page defaults service', () => {
       { value: 'animation', label: 'Animation', color: '#34D399' },
       { value: 'wallpaper', label: 'Wallpaper', color: '#A78BFA' },
     ];
-    service = createPageDefaultsService({
-      appMetaRepository: repository,
+    service = serviceOver({
+      settings: repository,
       projectPageDefaultRepository,
       projectOptionCatalogueService: {
         getStatusCatalogue: () => statusCatalogue.map((entry) => ({ ...entry })),
@@ -116,29 +148,6 @@ describe('page defaults service', () => {
     expect(service.resolve('assetViewer', 'tag')).toBe('all');
     expect(service.resolve('new_project', 'status')).toBe('tbd');
     expect(service.resolve('new_project', 'projectType')).toBe('images');
-  });
-
-  it('defines, persists, and safely validates the Book detail navigation default', () => {
-    const definition = PAGE_DEFAULT_DEFINITIONS.bookDetail.navigation;
-    expect(definition).toEqual({
-      key: 'page_defaults.book_detail.navigation',
-      values: ['expanded', 'collapsed'],
-      fallback: 'collapsed',
-    });
-    expect(service.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'collapsed' });
-
-    expect(service.saveDefault('bookDetail', 'navigation', 'expanded')).toBe('expanded');
-    expect(repository.getValue(definition.key)).toBe('expanded');
-    expect(service.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'expanded' });
-
-    expect(service.saveDefault('bookDetail', 'navigation', 'collapsed')).toBe('collapsed');
-    expect(service.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'collapsed' });
-
-    repository.setValue(definition.key, 'partially-expanded');
-    expect(service.resolvePageDefaults('bookDetail')).toEqual({ navigation: 'collapsed' });
-    expect(repository.getValue(definition.key)).toBe('partially-expanded');
-    expect(() => service.validatePageDefaults('bookDetail', { navigation: 'partially-expanded' }))
-      .toThrow(PageDefaultValidationError);
   });
 
   it('defines the exact Project Assets option allowlists, keys, and fallbacks', () => {
@@ -322,8 +331,6 @@ describe('page defaults service', () => {
     expect(service.saveDefault('projects', 'gridStyle', 'cropped')).toBe('cropped');
     expect(repository.getValue(key)).toBe('cropped');
     expect(service.resolve('projects', 'gridStyle')).toBe('cropped');
-    expect(() => service.saveDefault('projects', 'gridStyle', 'stretched'))
-      .toThrow(PageDefaultValidationError);
     expect(repository.getValue(key)).toBe('cropped');
   });
 
@@ -342,8 +349,6 @@ describe('page defaults service', () => {
     expect(repository.getValue(key)).toBe('cropped');
     expect(service.resolve('assetViewer', 'gridStyle')).toBe('cropped');
     expect(service.resolve('projects', 'gridStyle')).toBe('uncropped');
-    expect(() => service.saveDefault('assetViewer', 'gridStyle', 'stretched'))
-      .toThrow(PageDefaultValidationError);
     expect(repository.getValue(key)).toBe('cropped');
   });
 
@@ -569,8 +574,6 @@ describe('page defaults service', () => {
     expect(service.saveDefault('projects', 'status', 'archived')).toEqual(['archived']);
     expect(service.getSavedDefault('projects', 'status')).toEqual(['archived']);
     expect(service.resolvePageDefaults('projects').status).toEqual(['archived']);
-    expect(() => service.saveDefault('new_project', 'status', 'archived'))
-      .toThrow(PageDefaultValidationError);
   });
 
   it('ignores an obsolete stored New Release status default without rewriting it', () => {
@@ -659,27 +662,7 @@ describe('page defaults service', () => {
   });
 
   it('rejects a value that belongs to another page allowlist', () => {
-    expect(() => service.saveDefault('projects', 'sort', 'bogus'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('projects', 'view', 'published'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('projectAssets', 'sort', 'title'))
-      .toThrow(PageDefaultValidationError);
     expect(service.saveDefault('assetViewer', 'sort', 'project')).toBe('project');
-    expect(() => service.saveDefault('projectAssets', 'sort', 'project'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('projectAssets', 'pageSize', '20'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('projectAssets', 'gridSize', 'extra-large'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('projectAssets', 'gridDetails', 'hidden'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('projectAssets', 'listSize', 'default'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('releaseManagement', 'view', 'grid'))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('releaseManagement', 'sort', 'published'))
-      .toThrow(PageDefaultValidationError);
   });
 
   it('saves a valid value and replaces the prior value', () => {
@@ -721,8 +704,6 @@ describe('page defaults service', () => {
     ).gridStyle;
 
     expect(effective(1)).toBe('uncropped');
-    expect(() => service.saveProjectDefault('projectAssets', 'gridStyle', 'square', undefined, { projectId: 1 }))
-      .toThrow(PageDefaultValidationError);
 
     expect(service.saveProjectDefault('projectAssets', 'gridStyle', 'cropped', undefined, { projectId: 1 }))
       .toBe('cropped');
@@ -804,101 +785,6 @@ describe('page defaults service', () => {
     });
   });
 
-  it('validates every page option before any defaults are written', () => {
-    repository.setValue(PAGE_DEFAULT_DEFINITIONS.projects.view.key, 'list');
-    repository.setValue(PAGE_DEFAULT_DEFINITIONS.projects.sort.key, 'title');
-    repository.setValue(PAGE_DEFAULT_DEFINITIONS.projects.order.key, 'asc');
-
-    expect(() => service.validatePageDefaults('projects', {
-      view: 'grid',
-      sort: 'unsupported',
-      order: 'desc',
-    })).toThrow(PageDefaultValidationError);
-
-    expect(repository.getValue(PAGE_DEFAULT_DEFINITIONS.projects.view.key)).toBe('list');
-    expect(repository.getValue(PAGE_DEFAULT_DEFINITIONS.projects.sort.key)).toBe('title');
-    expect(repository.getValue(PAGE_DEFAULT_DEFINITIONS.projects.order.key)).toBe('asc');
-  });
-
-  it('returns definition-backed values when every submitted option is valid', () => {
-    expect(service.validatePageDefaults('releases', {
-      sort: 'updated',
-      order: 'asc',
-    })).toEqual({
-      sort: 'updated',
-      order: 'asc',
-    });
-
-    expect(service.validatePageDefaults('projectAssets', {
-      view: 'grid',
-      gridStyle: 'cropped',
-      gridSize: 'large',
-      listSize: 'compact',
-      sort: 'modified',
-      order: 'desc',
-      pageSize: '50',
-      extension: 'all',
-      tag: 'all',
-    })).toEqual({
-      view: 'grid',
-      gridStyle: 'cropped',
-      gridSize: 'large',
-      listSize: 'compact',
-      sort: 'modified',
-      order: 'desc',
-      pageSize: '50',
-      extension: 'all',
-      tag: 'all',
-    });
-
-    expect(service.validatePageDefaults('assetViewer', {
-      view: 'list',
-      gridStyle: 'cropped',
-      sort: 'project',
-      order: 'desc',
-      pageSize: '100',
-      extension: 'all',
-      category: 'all',
-      presence: 'all',
-      tag: 'all',
-    })).toEqual({
-      view: 'list',
-      gridStyle: 'cropped',
-      sort: 'project',
-      order: 'desc',
-      pageSize: '100',
-      extension: 'all',
-      category: 'all',
-      presence: 'all',
-      tag: 'all',
-    });
-  });
-
-
-  it('uses a supplied live catalogue for dynamic validation, persistence, and resolution', () => {
-    const catalogue = [
-      { value: 'all', label: 'All projects' },
-      { value: 'recent', label: 'Recently updated' },
-    ];
-    const values = {
-      view: 'grid',
-      gridStyle: 'uncropped',
-      sort: 'recent',
-      order: 'desc',
-      status: 'all',
-      projectType: 'all',
-      tag: 'all',
-    };
-
-    expect(service.validatePageDefaults('projects', values, { sort: catalogue })).toEqual(values);
-    expect(service.saveDefault('projects', 'sort', 'recent', catalogue)).toBe('recent');
-    expect(service.resolve('projects', 'sort', undefined, catalogue)).toBe('recent');
-    expect(() => service.validatePageDefaults('projects', {
-      ...values,
-      sort: 'title',
-    }, { sort: catalogue })).toThrow(PageDefaultValidationError);
-  });
-
   it('uses the dynamic fallback for stale stored values without rewriting storage', () => {
     const key = PAGE_DEFAULT_DEFINITIONS.projects.sort.key;
     const catalogue = [{ value: 'all', label: 'All projects' }];
@@ -907,100 +793,6 @@ describe('page defaults service', () => {
     expect(service.getSavedDefault('projects', 'sort', catalogue)).toBeUndefined();
     expect(service.resolve('projects', 'sort', undefined, catalogue)).toBe('created');
     expect(repository.getValue(key)).toBe('retired');
-  });
-
-  it('uses dynamic Project Assets catalogues for live values and stale fallbacks without rewriting storage', () => {
-    const extensionKey = PAGE_DEFAULT_DEFINITIONS.projectAssets.extension.key;
-    const tagKey = PAGE_DEFAULT_DEFINITIONS.projectAssets.tag.key;
-    const optionCatalogues = {
-      extension: [{ value: 'all', label: 'All extensions' }, { value: 'png', label: '.png' }],
-      tag: [{ value: 'all', label: 'All tags' }, { value: '42', label: 'Design' }],
-    };
-    repository.setValue(extensionKey, 'retired');
-    repository.setValue(tagKey, '99');
-
-    expect(service.resolvePageDefaults('projectAssets', {}, optionCatalogues)).toMatchObject({
-      extension: 'all',
-      tag: 'all',
-    });
-    expect(repository.getValue(extensionKey)).toBe('retired');
-    expect(repository.getValue(tagKey)).toBe('99');
-    expect(service.validatePageDefaults('projectAssets', {
-      view: 'grid',
-      gridStyle: 'uncropped',
-      gridSize: 'default',
-      listSize: 'large',
-      sort: 'filename',
-      order: 'asc',
-      pageSize: '25',
-      extension: 'png',
-      tag: '42',
-    }, optionCatalogues)).toMatchObject({ extension: ['png'], tag: ['42'] });
-    expect(() => service.validatePageDefaults('projectAssets', {
-      view: 'grid',
-      gridStyle: 'uncropped',
-      gridSize: 'default',
-      listSize: 'large',
-      sort: 'filename',
-      order: 'asc',
-      pageSize: '25',
-      extension: 'jpg',
-      tag: '99',
-    }, optionCatalogues)).toThrow(PageDefaultValidationError);
-  });
-
-  it('normalizes Project Assets Extension and Tag selections with neutral all semantics', () => {
-    const optionCatalogues = {
-      extension: [
-        { value: 'all', label: 'All extensions' },
-        { value: 'png', label: '.png' },
-        { value: 'jpg', label: '.jpg' },
-      ],
-      tag: [
-        { value: 'all', label: 'All tags' },
-        { value: '42', label: 'Design' },
-        { value: '77', label: 'Reference' },
-      ],
-    };
-    const values = {
-      view: 'grid',
-      gridStyle: 'uncropped',
-      gridSize: 'default',
-      listSize: 'large',
-      sort: 'filename',
-      order: 'asc',
-      pageSize: '25',
-      extension: ['png', 'jpg', 'png'],
-      tag: ['42', '77', '42'],
-    };
-
-    expect(service.validatePageDefaults('projectAssets', values, optionCatalogues)).toMatchObject({
-      extension: ['png', 'jpg'],
-      tag: ['42', '77'],
-    });
-    expect(service.validatePageDefaults('projectAssets', {
-      ...values,
-      extension: ['all'],
-      tag: ['all'],
-    }, optionCatalogues)).toMatchObject({ extension: 'all', tag: 'all' });
-    expect(() => service.validatePageDefaults('projectAssets', {
-      ...values,
-      extension: ['all', 'png'],
-      tag: ['all'],
-    }, optionCatalogues)).toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault(
-      'projectAssets',
-      'extension',
-      ['png', 'unsupported'],
-      optionCatalogues.extension,
-    )).toThrow(PageDefaultValidationError);
-    expect(() => service.saveProjectDefault(
-      'projectAssets',
-      'tag',
-      ['42', '99'],
-      optionCatalogues.tag,
-      { projectId: 1 },
-    )).toThrow(PageDefaultValidationError);
   });
 
   it('persists Project Assets multi selections as JSON arrays and reads legacy scalar selections', () => {
@@ -1092,12 +884,6 @@ describe('page defaults service', () => {
       tag: ['42'],
     });
 
-    expect(() => service.saveDefault(
-      'assetViewer', 'extension', ['png', 'unsupported'], optionCatalogues.extension,
-    )).toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault(
-      'assetViewer', 'tag', ['42', '99'], optionCatalogues.tag,
-    )).toThrow(PageDefaultValidationError);
     expect(service.saveDefault('assetViewer', 'extension', 'all', optionCatalogues.extension)).toBe('all');
     expect(repository.getValue(extensionKey)).toBe('all');
 
@@ -1107,46 +893,8 @@ describe('page defaults service', () => {
       .toBe('["png","jpg"]');
   });
 
-  it('keeps unrelated page-default options scalar', () => {
-    expect(service.saveDefault('projects', 'view', 'list')).toBe('list');
-    expect(repository.getValue(PAGE_DEFAULT_DEFINITIONS.projects.view.key)).toBe('list');
-    expect(service.resolve('projects', 'view')).toBe('list');
-    expect(service.validatePageDefaults('projects', {
-      view: 'grid',
-      gridStyle: 'uncropped',
-      sort: 'created',
-      order: 'desc',
-      status: 'all',
-      projectType: 'all',
-      tag: 'all',
-    }).view).toBe('grid');
-  });
-
-  it('keeps static definitions unchanged when no live catalogue is supplied', () => {
-    repository.setValue(PAGE_DEFAULT_DEFINITIONS.projects.sort.key, 'title');
-
-    expect(service.resolve('projects', 'sort')).toBe('title');
-    expect(service.validatePageDefaults('projects', {
-      view: 'grid',
-      gridStyle: 'uncropped',
-      sort: 'updated',
-      order: 'desc',
-      status: 'all',
-      projectType: 'all',
-      tag: 'all',
-    })).toEqual({
-      view: 'grid',
-      gridStyle: 'uncropped',
-      sort: 'updated',
-      order: 'desc',
-      status: 'all',
-      projectType: 'all',
-      tag: 'all',
-    });
-  });
-
   it('keeps no-context reads and writes global without a project repository', () => {
-    const globalOnlyService = createPageDefaultsService({ appMetaRepository: repository });
+    const globalOnlyService = serviceOver({ settings: repository });
 
     expect(globalOnlyService.resolvePageDefaults('projects')).toEqual({
       view: 'grid',
@@ -1195,25 +943,6 @@ describe('page defaults service', () => {
     ).sort).toBe('category');
   });
 
-  it('uses partial Project values with Global fallback only while Project is active', () => {
-    repository.setValue(PAGE_DEFAULT_DEFINITIONS.projectAssets.view.key, 'grid');
-    repository.setValue(PAGE_DEFAULT_DEFINITIONS.projectAssets.sort.key, 'modified');
-    service.saveProjectDefault('projectAssets', 'view', 'list', undefined, { projectId: 1 });
-
-    service.setPageDefaultScope('projectAssets', 'project', { projectId: 1 });
-    expect(service.resolvePageDefaults('projectAssets', {}, {}, { projectId: 1 })).toMatchObject({
-      view: 'list',
-      sort: 'modified',
-    });
-
-    service.clearProjectPageDefaults('projectAssets', { projectId: 1 });
-    expect(service.getPageDefaultScope('projectAssets', { projectId: 1 })).toBe('project');
-    expect(service.resolvePageDefaults('projectAssets', {}, {}, { projectId: 1 })).toMatchObject({
-      view: 'grid',
-      sort: 'modified',
-    });
-  });
-
   it('falls back safely for invalid stored scope and rejects invalid scope writes', () => {
     repository.setValue(PAGE_DEFAULT_DEFINITIONS.projectAssets.sort.key, 'modified');
     projectPageDefaultRepository.setOption(1, 'projectAssets', 'sort', 'size');
@@ -1221,8 +950,6 @@ describe('page defaults service', () => {
 
     expect(service.getPageDefaultScope('projectAssets', { projectId: 1 })).toBe('global');
     expect(service.resolvePageDefaults('projectAssets', {}, {}, { projectId: 1 }).sort).toBe('modified');
-    expect(() => service.setPageDefaultScope('projectAssets', 'retired', { projectId: 1 }))
-      .toThrow(PageDefaultValidationError);
     expect(projectPageDefaultRepository.getPageScope(1, 'projectAssets')).toBe('retired');
   });
 
@@ -1259,28 +986,11 @@ describe('page defaults service', () => {
       .toBe('recent');
   });
 
-  it('writes global and project values independently without coupling scope to clearing', () => {
-    expect(service.saveProjectDefault('projects', 'view', 'list', undefined, { projectId: 1 }))
-      .toBe('list');
-    expect(service.saveGlobalDefault('projects', 'view', 'grid')).toBe('grid');
-    expect(service.setPageDefaultScope('projects', 'project', { projectId: 1 })).toBe('project');
+  it('rejects project reads over settings without the page defaults of projects', () => {
+    const globalOnlyService = createService({ settings: { getValue: repository.getValue } });
 
-    expect(projectPageDefaultRepository.getOption(1, 'projects', 'view')).toBe('list');
-    expect(repository.getValue(PAGE_DEFAULT_DEFINITIONS.projects.view.key)).toBe('grid');
-    expect(service.clearProjectPageDefaults('projects', { projectId: 1 })).toBe(true);
-    expect(service.getPageDefaultScope('projects', { projectId: 1 })).toBe('project');
-    expect(service.resolvePageDefaults('projects', {}, {}, { projectId: 1 }).view).toBe('grid');
-    expect(service.resolveProjectPageDefaults('projects', {}, { projectId: 1 }).view).toBe('grid');
-  });
-
-  it('rejects invalid project contexts and project writes without a configured repository', () => {
-    const globalOnlyService = createPageDefaultsService({ appMetaRepository: repository });
-
-    expect(() => service.saveProjectDefault('projects', 'view', 'list', undefined, { projectId: 0 }))
-      .toThrow(PageDefaultValidationError);
-    expect(() => globalOnlyService.saveProjectDefault(
-      'projects', 'view', 'list', undefined, { projectId: 1 }
-    )).toThrow('projectPageDefaultRepository');
+    expect(() => globalOnlyService.resolveProjectPageDefaults('projects', {}, { projectId: 1 }))
+      .toThrow('requires settings with the page defaults of projects');
   });
 });
 
@@ -1303,7 +1013,7 @@ describe('page defaults saved-state metadata and scoped reset (WP1)', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-page-default-reset-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     appMeta = createAppMetaRepository(db);
-    projectDefaults = createProjectPageDefaultRepository(db);
+    projectDefaults = projectPageDefaultsOf(db);
     const projects = createProjectRepository(db);
     const create = (title) => projects.create({
       title,
@@ -1319,8 +1029,8 @@ describe('page defaults saved-state metadata and scoped reset (WP1)', () => {
     }).id;
     firstId = create('Reset First');
     secondId = create('Reset Second');
-    service = createPageDefaultsService({
-      appMetaRepository: appMeta,
+    service = serviceOver({
+      settings: appMeta,
       projectPageDefaultRepository: projectDefaults,
     });
   });
@@ -1414,325 +1124,14 @@ describe('page defaults saved-state metadata and scoped reset (WP1)', () => {
       .toBe('none');
   });
 
-  it('resets only the page recognized Global keys and is an accurate no-op when repeated', () => {
-    service.saveDefault('projectAssets', 'sort', 'modified');
-    service.saveDefault('projectAssets', 'view', assetKeys.view.fallback);
-    service.saveDefault('projects', 'view', 'list');
-    writeRaw('page_defaults.project_assets.legacy_option', 'kept');
-    writeRaw('settings.unrelated', 'kept');
-    service.saveProjectDefault('projectAssets', 'sort', 'size', undefined, { projectId: firstId });
-    service.setPageDefaultScope('projectAssets', 'project', { projectId: firstId });
-
-    expect(service.resetGlobalPageDefaults('projectAssets')).toEqual({
-      page: 'projectAssets', scope: 'global', changed: true, deletedOptions: ['view', 'sort'],
-    });
-    expect(appMeta.getValue(assetKeys.sort.key)).toBeUndefined();
-    expect(appMeta.getValue(assetKeys.view.key)).toBeUndefined();
-    expect(appMeta.getValue(PAGE_DEFAULT_DEFINITIONS.projects.view.key)).toBe('list');
-    expect(appMeta.getValue('page_defaults.project_assets.legacy_option')).toBe('kept');
-    expect(appMeta.getValue('settings.unrelated')).toBe('kept');
-    expect(projectDefaults.getPageOptions(firstId, 'projectAssets')).toEqual({ sort: 'size' });
-    expect(service.getPageDefaultScope('projectAssets', { projectId: firstId })).toBe('project');
-    expect(service.resolveGlobalPageDefaults('projectAssets').sort).toBe(assetKeys.sort.fallback);
-    expect(service.resolvePageDefaults('projectAssets', {}, {}, { projectId: firstId }).sort).toBe('size');
-
-    expect(service.resetGlobalPageDefaults('projectAssets')).toEqual({
-      page: 'projectAssets', scope: 'global', changed: false, deletedOptions: [],
-    });
-    expect(() => service.resetGlobalPageDefaults('settings')).toThrow(PageDefaultValidationError);
-    expect(() => service.resetGlobalPageDefaults('__proto__')).toThrow(PageDefaultValidationError);
-  });
-
   // WP12: Releases Reset defaults deletes exactly its two keys (Sort, Order);
   // its durable mutation generation lives beside them, is never deleted or
   // reported as a saved setting, and fences only Releases mutations.
-  it('resets only the Releases Sort/Order keys and fences them with a separate releases generation', () => {
-    const releasesKeys = PAGE_DEFAULT_DEFINITIONS.releases;
-    expect(Object.keys(releasesKeys)).toEqual(['sort', 'order']);
-    service.saveDefault('releases', 'sort', 'title');
-    service.saveDefault('releases', 'order', releasesKeys.order.fallback);
-    service.saveDefault('projects', 'sort', 'title');
-    service.saveDefault('assetViewer', 'sort', 'size');
-    writeRaw('page_defaults.releases.legacy_option', 'kept');
-
-    expect(service.getMutationGeneration('releases')).toBe(0);
-    expect(service.advanceMutationGeneration('releases', 0)).toBe(1);
-    expect(() => service.advanceMutationGeneration('releases', 0)).toThrow(PageDefaultsGenerationConflictError);
-    expect(() => service.advanceMutationGeneration('releases', null)).toThrow(PageDefaultsGenerationConflictError);
-    // Each page's generation is independent.
-    expect(service.getMutationGeneration('projects')).toBe(0);
-    expect(service.getMutationGeneration('assetViewer')).toBe(0);
-    expect(appMeta.getValue('page_defaults_generation.releases')).not.toBeUndefined();
-
-    // An explicitly saved fallback-equal value is stored (saved), not inferred.
-    const described = service.describeSavedDefaults('releases');
-    expect(described.options.order.global).toMatchObject({ stored: true, valid: true });
-    expect(Object.keys(described.options)).toEqual(['sort', 'order']);
-
-    expect(service.resetGlobalPageDefaults('releases')).toEqual({
-      page: 'releases', scope: 'global', changed: true, deletedOptions: ['sort', 'order'],
-    });
-    expect(appMeta.getValue(releasesKeys.sort.key)).toBeUndefined();
-    expect(appMeta.getValue(releasesKeys.order.key)).toBeUndefined();
-    expect(appMeta.getValue(PAGE_DEFAULT_DEFINITIONS.projects.sort.key)).toBe('title');
-    expect(appMeta.getValue(PAGE_DEFAULT_DEFINITIONS.assetViewer.sort.key)).toBe('size');
-    expect(appMeta.getValue('page_defaults.releases.legacy_option')).toBe('kept');
-    // Reset defaults never deletes the generation it is fenced by.
-    expect(service.getMutationGeneration('releases')).toBe(1);
-    expect(service.resolveGlobalPageDefaults('releases')).toEqual({
-      sort: releasesKeys.sort.fallback, order: releasesKeys.order.fallback,
-    });
-    expect(service.resetGlobalPageDefaults('releases')).toEqual({
-      page: 'releases', scope: 'global', changed: false, deletedOptions: [],
-    });
-  });
 
   // WP14a: Calendar's three Global keys (View, Release status, Week start)
   // get their own durable generation; Reset defaults deletes exactly those
   // keys and never the generation.
-  it('resets only the three Calendar keys and fences them with a separate calendar generation', () => {
-    const calendarKeys = PAGE_DEFAULT_DEFINITIONS.calendar;
-    expect(Object.keys(calendarKeys)).toEqual(['view', 'status', 'weekStart']);
-    expect([calendarKeys.view.key, calendarKeys.status.key, calendarKeys.weekStart.key]).toEqual([
-      'page_defaults.calendar.view', 'page_defaults.calendar.status', 'page_defaults.calendar.week_start',
-    ]);
-    service.saveDefault('calendar', 'view', 'list');
-    service.saveDefault('calendar', 'status', calendarKeys.status.fallback);
-    service.saveDefault('calendar', 'weekStart', 'sunday');
-    service.saveDefault('releases', 'sort', 'title');
-    service.saveDefault('projects', 'sort', 'title');
 
-    expect(service.getMutationGeneration('calendar')).toBe(0);
-    expect(service.advanceMutationGeneration('calendar', 0)).toBe(1);
-    expect(() => service.advanceMutationGeneration('calendar', 0)).toThrow(PageDefaultsGenerationConflictError);
-    expect(() => service.advanceMutationGeneration('calendar', null)).toThrow(PageDefaultsGenerationConflictError);
-    expect(service.getMutationGeneration('releases')).toBe(0);
-    expect(appMeta.getValue('page_defaults_generation.calendar')).toBe('1');
-
-    // A saved fallback-equal value is still a saved value.
-    const described = service.describeSavedDefaults('calendar');
-    expect(described.options.status.global).toMatchObject({ stored: true, valid: true });
-    expect(Object.keys(described.options)).toEqual(['view', 'status', 'weekStart']);
-
-    expect(service.resetGlobalPageDefaults('calendar')).toEqual({
-      page: 'calendar', scope: 'global', changed: true, deletedOptions: ['view', 'status', 'weekStart'],
-    });
-    expect(service.resolveGlobalPageDefaults('calendar')).toEqual({ view: 'grid', status: 'all', weekStart: 'monday' });
-    expect(appMeta.getValue(PAGE_DEFAULT_DEFINITIONS.releases.sort.key)).toBe('title');
-    expect(appMeta.getValue(PAGE_DEFAULT_DEFINITIONS.projects.sort.key)).toBe('title');
-    expect(service.getMutationGeneration('calendar')).toBe(1);
-  });
-
-  it('records an unfenced legacy write by advancing only that page generation', () => {
-    expect(service.recordUnfencedMutation('calendar')).toBe(1);
-    expect(service.recordUnfencedMutation('calendar')).toBe(2);
-    // An explicit request prepared before the legacy write is now stale.
-    expect(() => service.advanceMutationGeneration('calendar', 1)).toThrow(PageDefaultsGenerationConflictError);
-    expect(service.advanceMutationGeneration('calendar', 2)).toBe(3);
-    expect(service.getMutationGeneration('releases')).toBe(0);
-    // A page without a generation is untouched; an unknown page is rejected.
-    expect(service.recordUnfencedMutation('new_project')).toBeNull();
-    expect(appMeta.getValue('page_defaults_generation.new_project')).toBeUndefined();
-    expect(() => service.recordUnfencedMutation('settings')).toThrow(PageDefaultValidationError);
-    // Inside a rolled-back transaction the advance is rolled back too.
-    expect(() => db.transaction(() => {
-      service.recordUnfencedMutation('calendar');
-      throw new Error('rollback');
-    })()).toThrow('rollback');
-    expect(service.getMutationGeneration('calendar')).toBe(3);
-  });
-
-  // C2: the same unfenced-write record applies to the Releases generation.
-  it('records an unfenced legacy Releases write without touching the Calendar generation', () => {
-    service.saveDefault('releases', 'sort', 'title');
-    expect(service.recordUnfencedMutation('releases')).toBe(1);
-    expect(() => service.advanceMutationGeneration('releases', 0)).toThrow(PageDefaultsGenerationConflictError);
-    expect(service.getMutationGeneration('calendar')).toBe(0);
-    expect(service.resolve('releases', 'sort')).toBe('title');
-    expect(() => db.transaction(() => {
-      service.recordUnfencedMutation('releases');
-      throw new Error('rollback');
-    })()).toThrow('rollback');
-    expect(service.getMutationGeneration('releases')).toBe(1);
-  });
-
-  it('leaves every Global key in place when one deletion fails', () => {
-    service.saveDefault('projectAssets', 'view', 'list');
-    service.saveDefault('projectAssets', 'sort', 'modified');
-    db.exec(`
-      CREATE TRIGGER fail_sort_delete BEFORE DELETE ON app_meta
-      WHEN OLD.key = '${assetKeys.sort.key}'
-      BEGIN SELECT RAISE(ABORT, 'forced'); END;
-    `);
-
-    expect(() => service.resetGlobalPageDefaults('projectAssets')).toThrow('forced');
-    expect(appMeta.getValue(assetKeys.view.key)).toBe('list');
-    expect(appMeta.getValue(assetKeys.sort.key)).toBe('modified');
-  });
-
-  it('resets one project overrides to Global without touching Global or other projects', () => {
-    service.saveDefault('projectAssets', 'sort', 'modified');
-    for (const projectId of [firstId, secondId]) {
-      service.saveProjectDefault('projectAssets', 'view', 'list', undefined, { projectId });
-      service.setPageDefaultScope('projectAssets', 'project', { projectId });
-    }
-    projectDefaults.setOption(firstId, 'projects', 'view', 'list');
-
-    expect(service.resetProjectPageDefaults('projectAssets', { projectId: firstId })).toEqual({
-      page: 'projectAssets',
-      scope: 'project',
-      projectId: firstId,
-      changed: true,
-      deletedOptions: ['view'],
-      previousScope: 'project',
-      activeScope: 'global',
-      scopeChanged: true,
-    });
-    expect(projectDefaults.getPageOptions(firstId, 'projectAssets')).toEqual({});
-    expect(projectDefaults.getPageScope(firstId, 'projectAssets')).toBe('global');
-    expect(projectDefaults.getPageOptions(firstId, 'projects')).toEqual({ view: 'list' });
-    expect(projectDefaults.getPageOptions(secondId, 'projectAssets')).toEqual({ view: 'list' });
-    expect(projectDefaults.getPageScope(secondId, 'projectAssets')).toBe('project');
-    expect(appMeta.getValue(assetKeys.sort.key)).toBe('modified');
-    expect(service.resolvePageDefaults('projectAssets', {}, {}, { projectId: firstId }))
-      .toMatchObject({ view: assetKeys.view.fallback, sort: 'modified' });
-
-    // Nothing left to reset: no rows deleted and no scope row written.
-    db.prepare('DELETE FROM project_page_default_scopes WHERE project_id = ?').run(firstId);
-    expect(service.resetProjectPageDefaults('projectAssets', { projectId: firstId })).toMatchObject({
-      changed: false, deletedOptions: [], previousScope: 'global', scopeChanged: false,
-    });
-    expect(projectDefaults.getPageScope(firstId, 'projectAssets')).toBeUndefined();
-  });
-
-  it('keeps the project overrides and Project-only scope when restoring Global fails', () => {
-    service.saveProjectDefault('projectAssets', 'view', 'list', undefined, { projectId: firstId });
-    service.setPageDefaultScope('projectAssets', 'project', { projectId: firstId });
-    db.exec(`
-      CREATE TRIGGER fail_scope_update BEFORE UPDATE ON project_page_default_scopes
-      BEGIN SELECT RAISE(ABORT, 'forced'); END;
-    `);
-
-    expect(() => service.resetProjectPageDefaults('projectAssets', { projectId: firstId }))
-      .toThrow('forced');
-    expect(projectDefaults.getPageOptions(firstId, 'projectAssets')).toEqual({ view: 'list' });
-    expect(projectDefaults.getPageScope(firstId, 'projectAssets')).toBe('project');
-  });
-
-  describe('scope activation (WP3)', () => {
-    const optionRows = () => db.prepare(`
-      SELECT project_id, page_key, option_key, value, updated_at FROM project_page_defaults
-      ORDER BY project_id, page_key, option_key
-    `).all();
-    const scopeRows = () => db.prepare(`
-      SELECT project_id, page_key, active_scope, updated_at FROM project_page_default_scopes
-      ORDER BY project_id, page_key
-    `).all();
-    const metaRows = () => db.prepare('SELECT key, value FROM app_meta ORDER BY key').all();
-    const first = () => ({ projectId: firstId });
-
-    it('activates Project only without creating override rows; missing values inherit Global', () => {
-      service.saveDefault('projectAssets', 'sort', 'modified');
-      service.saveDefault('projects', 'view', 'list');
-      const optionsBefore = optionRows();
-      const metaBefore = metaRows();
-
-      const activation = service.activatePageDefaultScope('projectAssets', 'project', first());
-
-      expect(activation).toEqual({
-        page: 'projectAssets', projectId: firstId, previousScope: 'global', activeScope: 'project', changed: true,
-      });
-      expect(optionRows()).toEqual(optionsBefore);
-      expect(metaRows()).toEqual(metaBefore);
-      expect(projectDefaults.getPageOptions(firstId, 'projectAssets')).toEqual({});
-      expect(service.resolvePageDefaults('projectAssets', {}, {}, first()).sort).toBe('modified');
-      expect(service.describeSavedDefaults('projectAssets', {}, first())).toMatchObject({
-        activeScope: 'project',
-        global: { saved: true, active: false },
-        project: { storedScope: 'project', active: true, saved: false, inheritance: 'full' },
-      });
-    });
-
-    it('activates Global keeping dormant overrides stored but inactive, and reactivates them', () => {
-      service.saveDefault('projectAssets', 'sort', 'modified');
-      service.saveProjectDefault('projectAssets', 'view', 'list', undefined, first());
-      service.saveProjectDefault('projectAssets', 'sort', 'size', undefined, first());
-      service.setPageDefaultScope('projectAssets', 'project', first());
-      const optionsBefore = optionRows();
-      const metaBefore = metaRows();
-
-      const toGlobal = service.activatePageDefaultScope('projectAssets', 'global', first());
-      expect(toGlobal).toMatchObject({ previousScope: 'project', activeScope: 'global', changed: true });
-      expect(optionRows()).toEqual(optionsBefore);
-      expect(metaRows()).toEqual(metaBefore);
-      expect(service.resolvePageDefaults('projectAssets', {}, {}, first())).toMatchObject({
-        view: 'grid', sort: 'modified',
-      });
-      const dormant = service.describeSavedDefaults('projectAssets', {}, first());
-      expect(dormant).toMatchObject({
-        activeScope: 'global',
-        global: { active: true },
-        project: { active: false, saved: true, inheritance: 'full' },
-      });
-      expect(dormant.options.view).toMatchObject({ project: { stored: true, valid: true }, source: 'fallback' });
-
-      const toProject = service.activatePageDefaultScope('projectAssets', 'project', first());
-      expect(toProject).toMatchObject({ previousScope: 'global', activeScope: 'project', changed: true });
-      expect(optionRows()).toEqual(optionsBefore);
-      expect(service.resolvePageDefaults('projectAssets', {}, {}, first())).toMatchObject({
-        view: 'list', sort: 'size', order: 'asc',
-      });
-      expect(service.describeSavedDefaults('projectAssets', {}, first()).project)
-        .toMatchObject({ active: true, saved: true, inheritance: 'partial' });
-    });
-
-    it('treats a repeated activation as a no-op that writes nothing', () => {
-      const global = service.activatePageDefaultScope('projectAssets', 'global', first());
-      expect(global).toMatchObject({ previousScope: 'global', activeScope: 'global', changed: false });
-      expect(scopeRows()).toEqual([]);
-
-      service.activatePageDefaultScope('projectAssets', 'project', first());
-      const before = scopeRows();
-      const repeated = service.activatePageDefaultScope('projectAssets', 'project', first());
-      expect(repeated).toMatchObject({ previousScope: 'project', activeScope: 'project', changed: false });
-      expect(scopeRows()).toEqual(before);
-    });
-
-    it('leaves other projects and startup preferences untouched', () => {
-      service.saveProjectDefault('projectAssets', 'view', 'list', undefined, { projectId: secondId });
-      service.setPageDefaultScope('projectAssets', 'project', { projectId: secondId });
-      const secondBefore = { options: optionRows(), scope: projectDefaults.getPageScope(secondId, 'projectAssets') };
-
-      service.activatePageDefaultScope('projectAssets', 'project', first());
-      service.activatePageDefaultScope('projectAssets', 'global', first());
-
-      expect(optionRows()).toEqual(secondBefore.options);
-      expect(projectDefaults.getPageScope(secondId, 'projectAssets')).toBe(secondBefore.scope);
-    });
-
-    it('rejects an unsupported scope or project before any write', () => {
-      const before = [optionRows(), scopeRows(), metaRows()];
-      for (const call of [
-        () => service.activatePageDefaultScope('projectAssets', 'everything', first()),
-        () => service.activatePageDefaultScope('projectAssets', undefined, first()),
-        () => service.activatePageDefaultScope('projectAssets', 'project', { projectId: 0 }),
-        () => service.activatePageDefaultScope('projectAssets', 'project', undefined),
-      ]) expect(call).toThrow(PageDefaultValidationError);
-      expect(() => service.activatePageDefaultScope('nope', 'project', first())).toThrow();
-      expect([optionRows(), scopeRows(), metaRows()]).toEqual(before);
-    });
-
-    it('surfaces a storage failure and keeps the previous scope', () => {
-      service.setPageDefaultScope('projectAssets', 'project', first());
-      db.exec(`
-        CREATE TRIGGER fail_scope_activation BEFORE UPDATE ON project_page_default_scopes
-        BEGIN SELECT RAISE(ABORT, 'forced'); END;
-      `);
-
-      expect(() => service.activatePageDefaultScope('projectAssets', 'global', first())).toThrow('forced');
-      expect(projectDefaults.getPageScope(firstId, 'projectAssets')).toBe('project');
-    });
-  });
 });
 
 describe('page defaults multivalue compatibility (WP2)', () => {
@@ -1779,7 +1178,7 @@ describe('page defaults multivalue compatibility (WP2)', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-page-default-multi-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     appMeta = createAppMetaRepository(db);
-    projectDefaults = createProjectPageDefaultRepository(db);
+    projectDefaults = projectPageDefaultsOf(db);
     projectId = createProjectRepository(db).create({
       title: 'Multi Project',
       slug: 'multi-project',
@@ -1792,8 +1191,8 @@ describe('page defaults multivalue compatibility (WP2)', () => {
       publishedDate: null,
       patreonUrl: null,
     }).id;
-    service = createPageDefaultsService({
-      appMetaRepository: appMeta,
+    service = serviceOver({
+      settings: appMeta,
       projectPageDefaultRepository: projectDefaults,
       projectOptionCatalogueService: {
         getStatusCatalogue: () => statusCatalogue.map((entry) => ({ ...entry })),
@@ -1885,10 +1284,6 @@ describe('page defaults multivalue compatibility (WP2)', () => {
     }
     writeRaw(keys.category, '["videos","deleted-category"]');
     expect(service.resolve('assetViewer', 'category', undefined, categoryCatalogue)).toBe('all');
-    expect(() => service.saveDefault('projects', 'status', ['planned', 'retired']))
-      .toThrow(PageDefaultValidationError);
-    expect(() => service.saveDefault('projects', 'status', ['all', 'planned']))
-      .toThrow(PageDefaultValidationError);
   });
 
   it('keeps explicit selections ahead of saved selections and invalid explicit values at the fallback', () => {

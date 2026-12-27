@@ -4,13 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createReleaseRepository } from '../../src/data/release-repository.js';
-import { createWorkflowQueryService } from '../../src/services/workflow-query-service.js';
+import { createWorkflowQueryService } from '../helpers/workflow-queries.js';
 import {
   THREE, calendarUrl, closeDialog, closeDropdown, createCalendarFixture, dialog, enhanced, expectEntries, expectRepeated,
   openDialog, openDropdown, pageAuthority, query, settled, watch,
 } from './calendar-filters-defaults-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { catalogueReadsOf } from '../helpers/catalogue-core.js';
+import { releaseRecords } from '../helpers/release-records.js';
 
 // R6: while a monthless Today GET is pending (or failed), the month picker
 // opens on the month the server resolves Today to — never the abandoned
@@ -42,7 +43,9 @@ test.beforeAll(async () => {
       return typeof value === 'function' ? value.bind(service) : value;
     },
   });
-  const base = createWorkflowQueryService({ db: state.db, projectOptionCatalogueService: catalogue });
+  const base = createWorkflowQueryService({
+    db: state.db, catalogueReads: catalogueReadsOf(state.db), projectOptionCatalogueService: catalogue,
+  });
   const workflowQueryService = {
     ...base,
     getReleaseCalendar: (month, options = {}) => base.getReleaseCalendar(month, { ...options, today: clock.today }),
@@ -52,7 +55,7 @@ test.beforeAll(async () => {
     { appDataRoot, authentication, workflowQueryService },
   );
   state.app = app;
-  state.releases = createReleaseRepository(state.db);
+  state.releases = releaseRecords(state.db);
   state.server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => state.server.once('listening', resolve));
   state.baseURL = `http://127.0.0.1:${state.server.address().port}`;

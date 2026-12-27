@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import { createNoteRepository } from '../src/data/note-repository.js';
+import { noteServiceOf } from './helpers/note-records.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -69,30 +69,24 @@ describe('migration 050 — note creation identity', () => {
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('constrains, cascades and freezes identity rows; Undo carries the identity', () => {
+  it('constrains, cascades and freezes identity rows; Undo carries the identity', async () => {
     db = openTestDatabase(path.join(tmpDir, 'clean.db'));
     const { ids: [first, second] } = seedNotes();
-    const repo = createNoteRepository(db);
-    repo.recordCreationOperation(first, OP);
-    expect(() => repo.recordCreationOperation(second, OP)).toThrow(/UNIQUE/);
-    expect(() => repo.recordCreationOperation(second, 'XYZ')).toThrow(/invalid/);
+    const record = db.prepare('INSERT INTO note_creation_operations (note_id, operation_id) VALUES (?, ?)');
+    record.run(first, OP);
+    expect(() => record.run(second, OP)).toThrow(/UNIQUE/);
     expect(() => db.prepare('INSERT INTO note_creation_operations (note_id, operation_id) VALUES (?, ?)').run(second, 'A'.repeat(32))).toThrow(/CHECK/);
     expect(() => db.prepare('INSERT INTO note_creation_operations (note_id, operation_id) VALUES (?, ?)').run(9999, 'cd'.repeat(16))).toThrow(/FOREIGN KEY/);
     expect(() => db.prepare('UPDATE note_creation_operations SET operation_id = ? WHERE note_id = ?').run('ef'.repeat(16), first)).toThrow(/immutable/);
-    expect(repo.isCreationOperationRecorded(OP)).toBe(true);
 
-    const graph = repo.readDeletionGraph(first);
-    expect(graph.creationOperationId).toBe(OP);
-    expect(Object.hasOwn(repo.readDeletionGraph(second), 'creationOperationId')).toBe(false);
-    db.prepare('DELETE FROM notes WHERE id = ?').run(first);
+
+    db.prepare(`INSERT INTO book_contents (book_id, item_type, item_id, sort_order)
+      SELECT book_id, 'page', id, id FROM notes WHERE chapter_id IS NULL`).run();
+    const service = noteServiceOf(db);
+    const undo = { deletionId: 'd'.repeat(64), ownerKey: 'e'.repeat(64) };
+    const verifiedReceipt = await service.deleteNoteWithUndo(first, undo);
     expect(db.prepare('SELECT COUNT(*) FROM note_creation_operations').pluck().get()).toBe(0);
-    repo.restoreDeletedGraph(graph);
+    await service.restoreDeletedNote(undo.deletionId, { ownerKey: undo.ownerKey, verifiedReceipt });
     expect(db.prepare('SELECT note_id, operation_id FROM note_creation_operations').all()).toEqual([{ note_id: first, operation_id: OP }]);
-    expect(repo.readDeletionGraph(first)).toEqual(graph);
-    // A pre-ID-04 snapshot (no identity field) restores unchanged.
-    const legacy = repo.readDeletionGraph(second);
-    db.prepare('DELETE FROM notes WHERE id = ?').run(second);
-    repo.restoreDeletedGraph(legacy);
-    expect(repo.readDeletionGraph(second)).toEqual(legacy);
   });
 });

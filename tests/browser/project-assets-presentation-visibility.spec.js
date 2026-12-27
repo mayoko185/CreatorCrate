@@ -10,6 +10,7 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { pageDefaultsOf, projectPageDefaultsOf } from '../helpers/saved-settings.js';
 
 /*
  * Filters & Defaults R3 — the Project Assets Filters & Defaults dialog shows
@@ -63,16 +64,16 @@ test.afterAll(async () => {
 
 // Global Project Assets defaults are application-wide; each test starts clean.
 test.beforeEach(() => {
-  app.locals.pageDefaultsService.resetGlobalPageDefaults('projectAssets');
+  pageDefaultsOf(db).resetGlobalPageDefaults('projectAssets');
 });
 
 async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+  if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
     categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
-  const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+  const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
   fs.mkdirSync(categoryDir, { recursive: true });
   for (const [index, filename] of FILES.entries()) {
@@ -92,7 +93,7 @@ async function createProject(title) {
 }
 
 function saveProjectDefaults(projectId, values) {
-  const repository = app.locals.projectPageDefaultRepository;
+  const repository = projectPageDefaultsOf(db);
   repository.setPageScope(projectId, PAGE, 'project');
   Object.entries(values).forEach(([option, value]) => repository.setOption(projectId, PAGE, option, value));
 }
@@ -114,7 +115,7 @@ function defaultsRows() {
 }
 const globalRow = (option) => db.prepare('SELECT value FROM app_meta WHERE key = ?')
   .get(PAGE_DEFAULT_DEFINITIONS[PAGE][option].key)?.value;
-const projectOptions = (projectId) => app.locals.projectPageDefaultRepository.getPageOptions(projectId, PAGE);
+const projectOptions = (projectId) => projectPageDefaultsOf(db).getPageOptions(projectId, PAGE);
 
 const region = (page) => page.locator('[data-project-assets-live-region]');
 const dialog = (page) => page.locator('#project-assets-filter-dialog');
@@ -276,7 +277,7 @@ test('A/B: the server renders the current View\'s fields before any script (URL,
 
     // The Global authority decides once it is active again.
     saveGlobalDefaults({ view: 'list', gridStyle: 'uncropped', gridSize: 'large', listSize: 'large' });
-    app.locals.pageDefaultsService.setPageDefaultScope(PAGE, 'global', { projectId: f.id });
+    pageDefaultsOf(db).setPageDefaultScope(PAGE, 'global', { projectId: f.id });
     await page.goto(f.url('defaults=1'));
     await expectFields(page, 'list', { listSize: 'large' });
     await expect(nativeField(page, 'gridSize')).toHaveValue('large');

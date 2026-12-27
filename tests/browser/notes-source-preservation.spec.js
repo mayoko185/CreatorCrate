@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
@@ -63,10 +63,12 @@ async function withProject(page, run) {
     });
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
-    const { projectService, bookService, chapterService, noteService } = app.locals;
+    const { projectService } = app.locals;
+    const noteRecords = pagesOf(app);
+    const shelf = shelfOf(app);
     const project = projectService.create({ title: 'Host Project', status: 'tbd' });
-    const book = bookService.createBook({ title: 'Lore' });
-    const chapter = chapterService.createChapter({ bookId: book.id, title: 'First Chapter' });
+    const book = shelf.createBook({ title: 'Lore' });
+    const chapter = shelf.createChapter({ bookId: book.id, title: 'First Chapter' });
     const origin = `http://127.0.0.1:${server.address().port}`;
     const hostPath = `/projects/${project.id}`;
 
@@ -85,7 +87,7 @@ async function withProject(page, run) {
 
     const dialog = page.locator('#note-edit-dialog');
     const t = {
-      app, origin, hostPath, project, chapter, noteService, posts, dialog,
+      app, origin, hostPath, project, chapter, noteRecords, posts, dialog,
       editor: dialog.locator('#content-editor .cm-content[contenteditable="true"]'),
       title: dialog.locator('[name="title"]'),
       save: dialog.getByRole('button', { name: 'Save', exact: true }),
@@ -93,10 +95,10 @@ async function withProject(page, run) {
       undo: dialog.getByRole('toolbar', { name: 'Markdown formatting' }).getByRole('button', { name: 'Undo', exact: true }),
       summary: dialog.locator('[data-dialog-error]'),
       confirmation: page.locator('#app-confirmation-dialog'),
-      create: (name, content) => noteService.createNote({
+      create: (name, content) => noteRecords.createNote({
         chapterId: chapter.id, title: name, content, projectIds: [project.id],
       }),
-      stored: (note) => noteService.getNote(note.id).content,
+      stored: (note) => noteRecords.getNote(note.id).content,
       markdown: () => dialog.locator('#note-form').evaluate((form) => form.__creatorCrateNotesEditor.getMarkdown()),
       baselineContent: () => dialog.locator('#note-form').evaluate((form) => JSON.parse(form.querySelector('[data-note-dialog-baseline]').textContent).content),
       // The last request's body, exactly as the browser encoded it.
@@ -169,10 +171,10 @@ test('WP02: each fixture opens clean, closes without asking, and a title-only sa
         expect(body.title).toBe(`${note.title} renamed`);
         expect(body.has).toBe(false);
         expect(esc(t.stored(note))).toBe(esc(source));
-        expect(t.noteService.getNote(note.id).title).toBe(`${note.title} renamed`);
+        expect(t.noteRecords.getNote(note.id).title).toBe(`${note.title} renamed`);
         // Its revision of the earlier version holds the same exact source.
-        const [revision] = t.noteService.listNoteRevisions(note.id);
-        expect(esc(t.noteService.getNoteRevision(note.id, revision.id).content)).toBe(esc(source));
+        const [revision] = t.noteRecords.listNoteRevisions(note.id);
+        expect(esc(t.noteRecords.getNoteRevision(note.id, revision.id).content)).toBe(esc(source));
 
         // 10. Reopening after the save: the same LF baseline of the same source.
         await t.open(note);
@@ -245,7 +247,7 @@ test('WP02: intentional edits save with LF, Undo back to the baseline saves the 
     expect(esc(t.lastBody().content)).toBe(esc(`${edited}Z`));
     expect(esc(t.stored(note))).toBe(esc(`${edited}Z`));
     // One revision for each save that changed something.
-    expect(t.noteService.listNoteRevisions(note.id)).toHaveLength(4);
+    expect(t.noteRecords.listNoteRevisions(note.id)).toHaveLength(4);
   });
 });
 
@@ -266,7 +268,7 @@ test('WP02: validation failure, retry, network failure and Discard keep the draf
     expect(esc(await t.markdown())).toBe(esc(lf(source)));
     expect(esc(await t.baselineContent())).toBe(esc(source));
     expect(esc(t.stored(note))).toBe(esc(source));
-    expect(t.noteService.getNote(note.id).title).toBe('Leading Page');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Leading Page');
     await t.title.fill('Leading Page fixed');
     await t.saveAndClose();
     expect(t.lastBody().has).toBe(false);
@@ -320,7 +322,7 @@ test('WP02: validation failure, retry, network failure and Discard keep the draf
     await t.saveAndClose();
     expect(t.lastBody().has).toBe(false);
     expect(esc(t.stored(note))).toBe(esc(source));
-    expect(t.noteService.getNote(note.id).title).toBe('After network failure');
+    expect(t.noteRecords.getNote(note.id).title).toBe('After network failure');
   });
 });
 
@@ -364,7 +366,7 @@ test('WP02: a committed save whose answer was lost reconciles against the exact 
     await arrived;
     expect(t.lastBody().has).toBe(false);
     expect(esc(t.stored(note))).toBe(esc(source));
-    expect(t.noteService.getNote(note.id).title).toBe('CRLF Page saved');
+    expect(t.noteRecords.getNote(note.id).title).toBe('CRLF Page saved');
 
     // A newer draft typed while the read is held.
     await t.atEnd('newer');
@@ -427,7 +429,7 @@ async function holdNextRead(page, note) {
   return { seen, release };
 }
 
-const revisions = (t, note) => t.noteService.listNoteRevisions(note.id).length;
+const revisions = (t, note) => t.noteRecords.listNoteRevisions(note.id).length;
 
 test('WP02-F1 F1: a retry after a lost title-only answer keeps another client’s body, round after round', async ({ page }) => {
   await withProject(page, async (t) => {
@@ -440,7 +442,7 @@ test('WP02-F1 F1: a retry after a lost title-only answer keeps another client’
     await t.open(note);
     await t.title.fill('Renamed');
     await dropNextAnswer(page, note, {
-      between: () => t.noteService.updateNote(note.id, { content: '\r\nConcurrent edit  \r\n' }),
+      between: () => t.noteRecords.updateNote(note.id, { content: '\r\nConcurrent edit  \r\n' }),
     });
     await t.save.click();
     await expect(t.summary).toContainText('Could not confirm whether the Page was saved.');
@@ -457,7 +459,7 @@ test('WP02-F1 F1: a retry after a lost title-only answer keeps another client’
     await t.saveAndClose();
     expect(t.lastBody().has).toBe(false);
     expect(esc(t.stored(note))).toBe(esc('\r\nConcurrent edit  \r\n'));
-    expect(t.noteService.getNote(note.id).title).toBe('Renamed');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Renamed');
     // A save that changes nothing writes no revision.
     expect(revisions(t, note)).toBe(before);
 
@@ -465,7 +467,7 @@ test('WP02-F1 F1: a retry after a lost title-only answer keeps another client’
     await t.open(note);
     expect(esc(await t.markdown())).toBe(esc('\nConcurrent edit  \n'));
     await t.title.fill('Renamed twice');
-    await dropNextAnswer(page, note, { between: () => t.noteService.updateNote(note.id, { content: 'second\r\nround\r\n' }) });
+    await dropNextAnswer(page, note, { between: () => t.noteRecords.updateNote(note.id, { content: 'second\r\nround\r\n' }) });
     await t.save.click();
     await expect.poll(() => page.evaluate(() => window.__reconciled)).toEqual([String(note.id), String(note.id)]);
     expect(esc(await t.markdown())).toBe(esc('second\nround\n'));
@@ -492,7 +494,7 @@ test('WP02-F1 F1: while the read is pending, a newer title keeps the body refres
     // A newer title only.
     await t.open(note);
     await t.title.fill('Sent title');
-    await dropNextAnswer(page, note, { between: () => t.noteService.updateNote(note.id, { content: 'concurrent\r\n' }) });
+    await dropNextAnswer(page, note, { between: () => t.noteRecords.updateNote(note.id, { content: 'concurrent\r\n' }) });
     let read = await holdNextRead(page, note);
     await t.save.click();
     await read.seen;
@@ -505,12 +507,12 @@ test('WP02-F1 F1: while the read is pending, a newer title keeps the body refres
     await t.saveAndClose();
     expect(t.lastBody()).toMatchObject({ has: false, title: 'Newer title' });
     expect(esc(t.stored(note))).toBe(esc('concurrent\r\n'));
-    expect(t.noteService.getNote(note.id).title).toBe('Newer title');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Newer title');
 
     // A body edit after submission, before the read completes: kept as typed.
     await t.open(note);
     await t.title.fill('Third title');
-    await dropNextAnswer(page, note, { between: () => t.noteService.updateNote(note.id, { content: 'other client\r\n' }) });
+    await dropNextAnswer(page, note, { between: () => t.noteRecords.updateNote(note.id, { content: 'other client\r\n' }) });
     read = await holdNextRead(page, note);
     await t.save.click();
     await read.seen;
@@ -537,7 +539,7 @@ test('WP02-F1 F3: a read holding only the LF form of a sent body confirms nothin
     // writes its CRLF form under the same title.
     await t.open(note);
     await t.atEnd('\nnew\nlast');
-    await dropNextAnswer(page, note, { commit: false, between: () => t.noteService.updateNote(note.id, { content: 'old\r\nnew\r\nlast' }) });
+    await dropNextAnswer(page, note, { commit: false, between: () => t.noteRecords.updateNote(note.id, { content: 'old\r\nnew\r\nlast' }) });
     await t.save.click();
     await expect(t.summary).toContainText('Could not confirm whether the Page was saved.');
     expect(esc(t.lastBody().content)).toBe(esc('old\nnew\nlast'));
@@ -560,7 +562,7 @@ test('WP02-F1 F3: a read holding only the LF form of a sent body confirms nothin
     await t.editor.click();
     await page.keyboard.press('Control+End');
     await page.keyboard.insertText('\nmore');
-    await dropNextAnswer(page, note, { commit: false, between: () => t.noteService.updateNote(note.id, { content: 'old\r\nnew\rlast\nmore' }) });
+    await dropNextAnswer(page, note, { commit: false, between: () => t.noteRecords.updateNote(note.id, { content: 'old\r\nnew\rlast\nmore' }) });
     await t.save.click();
     await expect.poll(() => t.baselineContent()).toBe('old\r\nnew\rlast\nmore');
     await page.waitForTimeout(500);
@@ -585,7 +587,7 @@ test('WP02-F1 F3: a read holding only the LF form of a sent body confirms nothin
     await expect(t.dialog).toBeHidden();
     await t.open(note);
     await t.atEnd('?');
-    await dropNextAnswer(page, note, { commit: false, between: () => t.noteService.updateNote(note.id, { content: 'someone else' }) });
+    await dropNextAnswer(page, note, { commit: false, between: () => t.noteRecords.updateNote(note.id, { content: 'someone else' }) });
     await t.save.click();
     await expect.poll(() => t.baselineContent()).toBe('someone else');
     await page.waitForTimeout(500);
@@ -726,7 +728,7 @@ test('WP02-F1 native fallback: without fetch, the Save is refused and nothing is
     await expect(t.dialog).toBeVisible();
     await expect(t.title).toHaveValue('Native rename');
     expect(esc(t.stored(note))).toBe(esc('a\nb\n'));
-    expect(t.noteService.getNote(note.id).title).toBe('Old');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Old');
   });
 });
 
@@ -763,7 +765,7 @@ test('WP04A-1 / WP04B: Page Detail’s Edit Page and the direct /edit form both 
     await expect.poll(() => new URL(page.url()).pathname).toBe(`/notes/${note.id}`);
     expect(t.lastBody()).toMatchObject({ has: false, title: 'Toast Page direct' });
     expect(esc(t.stored(note))).toBe(esc('Toast body\r\n'));
-    expect(t.noteService.getNote(note.id).title).toBe('Toast Page direct');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Toast Page direct');
   });
 });
 
@@ -807,7 +809,7 @@ test('WP02-F2 A: an Undo made while the reconciliation read is pending survives 
     // and the untouched body still follows the authoritative read.
     await t.open(note);
     await t.title.fill('Sent title');
-    await dropNextAnswer(page, note, { between: () => t.noteService.updateNote(note.id, { content: 'concurrent\r\n' }) });
+    await dropNextAnswer(page, note, { between: () => t.noteRecords.updateNote(note.id, { content: 'concurrent\r\n' }) });
     const second = await holdNextRead(page, note);
     await t.save.click();
     await second.seen;
@@ -821,7 +823,7 @@ test('WP02-F2 A: an Undo made while the reconciliation read is pending survives 
     await t.saveAndClose();
     expect(t.lastBody()).toMatchObject({ has: false, title: 'Undo Page' });
     expect(esc(t.stored(note))).toBe(esc('concurrent\r\n'));
-    expect(t.noteService.getNote(note.id).title).toBe('Undo Page');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Undo Page');
     expect(await t.violations()).toEqual([]);
   });
 });
@@ -835,7 +837,7 @@ test('WP02-F2 B: an unconfirmed LF write over an equivalent CRLF source stays ou
     // The reported case: aborted before the server; another client writes CRLF.
     await t.open(note);
     await t.atEnd('\nnew\nlast');
-    await dropNextAnswer(page, note, { commit: false, between: () => t.noteService.updateNote(note.id, { content: 'old\r\nnew\r\nlast' }) });
+    await dropNextAnswer(page, note, { commit: false, between: () => t.noteRecords.updateNote(note.id, { content: 'old\r\nnew\r\nlast' }) });
     await t.save.click();
     await expect(t.summary).toContainText('Could not confirm whether the Page was saved.');
     await expect.poll(() => t.baselineContent()).toBe('old\r\nnew\r\nlast');
@@ -874,7 +876,7 @@ test('WP02-F2 B: an unconfirmed LF write over an equivalent CRLF source stays ou
     // authoritative source restored and kept by the next save.
     await t.open(note);
     await t.atEnd('\nmore');
-    await dropNextAnswer(page, note, { commit: false, between: () => t.noteService.updateNote(note.id, { content: 'old\r\nnew\rlast\nmore' }) });
+    await dropNextAnswer(page, note, { commit: false, between: () => t.noteRecords.updateNote(note.id, { content: 'old\r\nnew\rlast\nmore' }) });
     await t.save.click();
     await expect.poll(() => t.baselineContent()).toBe('old\r\nnew\rlast\nmore');
     await page.waitForTimeout(300);
@@ -896,7 +898,7 @@ test('WP02-F2 B: an unconfirmed LF write over an equivalent CRLF source stays ou
     // A newer body edit supersedes the outstanding write: the new draft is sent.
     await t.open(note);
     await t.atEnd('!');
-    await dropNextAnswer(page, note, { commit: false, between: () => t.noteService.updateNote(note.id, { content: 'old\r\nnew\rlast\r\nmore!' }) });
+    await dropNextAnswer(page, note, { commit: false, between: () => t.noteRecords.updateNote(note.id, { content: 'old\r\nnew\rlast\r\nmore!' }) });
     await t.save.click();
     await expect.poll(() => t.baselineContent()).toBe('old\r\nnew\rlast\r\nmore!');
     await page.waitForTimeout(300);
@@ -1064,8 +1066,8 @@ async function failNextRead(page, note) {
   return { done };
 }
 
-const revisionContents = (t, note) => t.noteService.listNoteRevisions(note.id)
-  .map((revision) => t.noteService.getNoteRevision(note.id, revision.id).content);
+const revisionContents = (t, note) => t.noteRecords.listNoteRevisions(note.id)
+  .map((revision) => t.noteRecords.getNoteRevision(note.id, revision.id).content);
 
 test('WP02-F3 A: an Undo retried while the reconciliation read is held is sent and stored exactly', async ({ page }) => {
   await withProject(page, async (t) => {
@@ -1325,7 +1327,7 @@ test('WP02-F3 B: without fetch, Save fails safely with the draft, baseline and e
     // An outstanding exact write survives a refused attempt, in a replaced dialog.
     await t.open(owed);
     await t.atEnd('\nnew');
-    await dropNextAnswer(page, owed, { commit: false, between: () => t.noteService.updateNote(owed.id, { content: 'old\r\nnew' }) });
+    await dropNextAnswer(page, owed, { commit: false, between: () => t.noteRecords.updateNote(owed.id, { content: 'old\r\nnew' }) });
     await t.save.click();
     await expect.poll(() => t.baselineContent()).toBe('old\r\nnew');
     await page.waitForTimeout(300);
@@ -1392,7 +1394,7 @@ test('WP02-F3 B / WP04A-1-F1 / WP04B: every Notes form refuses native submission
     expect(t.posts).toHaveLength(0);
     await expect(t.dialog).toBeVisible();
     await expect(t.title).toHaveValue('Toast native');
-    expect(t.noteService.getNote(note.id).title).toBe('Toast Page');
+    expect(t.noteRecords.getNote(note.id).title).toBe('Toast Page');
     expect(esc(t.stored(note))).toBe(esc(source));
     // A changed body: refused too, kept exactly as typed (LF), never CRLF-encoded.
     await t.atEnd('more');
@@ -1439,8 +1441,8 @@ test('WP02-F3 B / WP04A-1-F1 / WP04B: every Notes form refuses native submission
     await expect(createDialog).toBeVisible();
     await expect(createDialog.locator('[name="title"]')).toHaveValue('Native New Page');
     expect(createPosts).toHaveLength(0);
-    expect(t.noteService.listNotesForChapter(t.chapter.id).map((entry) => entry.title)).not.toContain('Native New Page');
-    expect(t.noteService.listNotesForChapter(t.chapter.id).map((entry) => entry.title)).not.toContain('Refused New Page');
+    expect(t.noteRecords.listNotesForChapter(t.chapter.id).map((entry) => entry.title)).not.toContain('Native New Page');
+    expect(t.noteRecords.listNotesForChapter(t.chapter.id).map((entry) => entry.title)).not.toContain('Refused New Page');
 
     await page.goto(`${t.origin}/notes/chapters/${t.chapter.id}`);
     await page.locator('[data-dialog-open="chapter-edit-dialog"]').first().click();
@@ -1450,6 +1452,6 @@ test('WP02-F3 B / WP04A-1-F1 / WP04B: every Notes form refuses native submission
     await chapterDialog.locator('[name="title"]').fill('Native Chapter');
     await Promise.all([page.waitForNavigation(), chapterDialog.locator('[data-dialog-submit]').first().click()]);
     expect(chapterPosts).toHaveLength(1);
-    expect(t.app.locals.chapterService.getChapter(t.chapter.id).title).toBe('Native Chapter');
+    expect(shelfOf(t.app).getChapter(t.chapter.id).title).toBe('Native Chapter');
   });
 });

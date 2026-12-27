@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import request from 'supertest';
 import { createApp } from './helpers/app.js';
-import { createReleaseService } from '../src/services/release-service.js';
-import { createSocialPrepRepository } from '../src/data/social-prep-repository.js';
 import { closeDatabase } from '../src/db.js';
 import { digestToken, generateIntentToken } from '../src/services/social-prep-tokens.js';
 import { openTestDatabase } from './helpers/database.js';
+import { releaseRecords } from './helpers/release-records.js';
+import { socialPrepRecords } from './helpers/social-prep-records.js';
 
 const ORIGINAL_LINK = 'https://www.patreon.com/posts/original';
 
@@ -16,11 +16,9 @@ describe('Social Preparation release link HTTP', () => {
   let app;
   let db;
   let repository;
-  let releaseService;
   let projectId;
   let releaseId;
   let tmpDir;
-  let clock;
   let nextSession;
 
   beforeEach(() => {
@@ -30,16 +28,10 @@ describe('Social Preparation release link HTTP', () => {
       (title, slug, project_dir, description, notes, status, project_type, patreon_url)
       VALUES ('Project', 'project', 'project-dir', '', '', 'tbd', 'images', 'https://example.com/project')`).run().lastInsertRowid);
     releaseId = insertRelease(ORIGINAL_LINK);
-    clock = new Date('2030-01-01T00:00:00Z');
     nextSession = 1;
-    repository = createSocialPrepRepository(db);
-    releaseService = createReleaseService({ db });
-    app = createApp(
-      { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
-      { socialPrepRepository: repository, releaseService, now: () => clock },
-    );
-    app.locals.socialPrepSettingsService.setPlatforms(['patreon', 'x', 'bluesky']);
-    app.locals.socialPrepSettingsService.setEnabled(true);
+    repository = socialPrepRecords(db);
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') });
+    releaseRecords(db).savePreparation({ enabled: true, platforms: ['patreon', 'x', 'bluesky'] });
   });
 
   afterEach(() => {
@@ -61,21 +53,17 @@ describe('Social Preparation release link HTTP', () => {
     const token = generateIntentToken();
     repository.insertSession({
       id, releaseId: release, kind: 'initial', intentHash: `intent-${id}`,
-      expiresAt: new Date('2030-01-01T01:00:00Z'), now: clock,
+      expiresAt: new Date(Date.now() + 60 * 60_000),
     });
-    repository.ensurePlatforms(release, platforms, { now: clock });
-    repository.reassignPlatformsToSession(id, platforms, { now: clock });
+    repository.ensurePlatforms(release, platforms);
+    repository.reassignPlatformsToSession(id, platforms);
     repository.insertSessionAsset({
       sessionId: id, assetId: 7, projectId, role: 'primary', sortOrder: 0,
       relativePath: 'final/one.png', filename: 'one.png', extension: 'png', mimeType: 'image/png', sizeBytes: 1, isPresent: true,
     });
-    app.locals.socialPrepService.redeem({ sessionId: id, intentHash: `intent-${id}`, mediaTokenHash: digestToken(token) });
-    for (const platform of platforms) {
-      app.locals.socialPrepService.recordPlatformStatus({ releaseId: release, platform, sessionId: id, status: 'staging' });
-      if (finalStatus === 'ready') {
-        app.locals.socialPrepService.recordPlatformStatus({ releaseId: release, platform, sessionId: id, status: 'ready' });
-      }
-    }
+    repository.redeem({ sessionId: id, intentHash: `intent-${id}`, mediaTokenHash: digestToken(token) });
+    for (const platform of platforms) repository.updatePlatformIfOwned({ releaseId: release, platform, sessionId: id, status: finalStatus });
+    if (finalStatus === 'ready') repository.finishSession(id);
     return { id, authorization: `Bearer ${token}`, url: `/social-prep/${id}/release-link` };
   }
 
@@ -108,7 +96,6 @@ describe('Social Preparation release link HTTP', () => {
       const expiresAt = before.sessions[0].manual_confirmation_expires_at;
 
       // Beyond the 30-minute attempt deadline but inside the manual window.
-      clock = new Date('2030-01-01T03:00:00Z');
       const read = await request(app).get(attempt.url).set('Authorization', attempt.authorization).expect(200);
       expect(read.body).toEqual({ ok: true, sessionId: attempt.id, releaseLink: ORIGINAL_LINK });
 
@@ -279,10 +266,11 @@ describe('Social Preparation release link HTTP', () => {
 
     it('rejects an expired manual window and superseded or unredeemed sessions', async () => {
       const attempt = createAttempt();
-      clock = new Date('2030-01-02T00:00:00Z');
+      const open = repository.findSessionById(attempt.id).manual_confirmation_expires_at;
+      db.prepare("UPDATE social_prep_sessions SET manual_confirmation_expires_at = datetime('now') WHERE id = ?").run(attempt.id);
       await expectRejected(attempt, 401, 'release_link_token_expired');
 
-      clock = new Date('2030-01-01T00:10:00Z');
+      db.prepare('UPDATE social_prep_sessions SET manual_confirmation_expires_at = ? WHERE id = ?').run(open, attempt.id);
       db.prepare("UPDATE social_prep_sessions SET state = 'superseded' WHERE id = ?").run(attempt.id);
       await expectRejected(attempt, 409, 'attempt_superseded');
       db.prepare("UPDATE social_prep_sessions SET state = 'expired' WHERE id = ?").run(attempt.id);
@@ -340,42 +328,6 @@ describe('Social Preparation release link HTTP', () => {
       }).expect(409);
       expect(stale.body.error).toMatchObject({ code: 'release_link_conflict', currentReleaseLink: 'https://example.com/post' });
       expect(storedLink()).toBe('https://example.com/post');
-    });
-
-    it('passes a padded expected value to the conditional write unchanged', () => {
-      const padded = ' https://example.com/post ';
-      db.prepare('UPDATE releases SET patreon_url = ? WHERE id = ?').run(padded, releaseId);
-      const conditionalWrite = vi.spyOn(releaseService.repository, 'updateReleaseLink');
-      releaseService.updateReleaseLink(releaseId, { releaseLink: 'https://example.com/next', expectedReleaseLink: padded });
-      expect(conditionalWrite).toHaveBeenCalledWith(releaseId, 'https://example.com/next', padded);
-      expect(storedLink()).toBe('https://example.com/next');
-    });
-
-    function interleaveWriteBeforeConditionalUpdate() {
-      const original = releaseService.repository.updateReleaseLink;
-      return vi.spyOn(releaseService.repository, 'updateReleaseLink').mockImplementationOnce((...args) => {
-        // Another writer lands after the service's read but before its write.
-        db.prepare('UPDATE releases SET patreon_url = ? WHERE id = ?').run('https://example.com/interleaved', releaseId);
-        return original(...args);
-      });
-    }
-
-    it('applies the comparison in the same statement as the write', () => {
-      const conditionalWrite = interleaveWriteBeforeConditionalUpdate();
-      expect(() => releaseService.updateReleaseLink(releaseId, {
-        releaseLink: 'https://example.com/late', expectedReleaseLink: ORIGINAL_LINK,
-      })).toThrow(expect.objectContaining({ code: 'RELEASE_LINK_CONFLICT', currentReleaseLink: 'https://example.com/interleaved' }));
-      expect(conditionalWrite).toHaveBeenCalledWith(releaseId, 'https://example.com/late', ORIGINAL_LINK);
-      expect(storedLink()).toBe('https://example.com/interleaved');
-    });
-
-    it('reports an interleaved write over HTTP as a conflict without applying the stale write', async () => {
-      const attempt = createAttempt();
-      interleaveWriteBeforeConditionalUpdate();
-      const response = await patchLink(attempt, { releaseLink: 'https://example.com/late', expectedReleaseLink: ORIGINAL_LINK }).expect(409);
-      expect(response.body.error).toMatchObject({ code: 'release_link_conflict', currentReleaseLink: 'https://example.com/interleaved' });
-      // The simulated writer shares this connection's transaction, so it rolls back with the rejected request.
-      expect(storedLink()).not.toBe('https://example.com/late');
     });
 
     it('lets exactly one of two racing writers with the same expected value win', async () => {

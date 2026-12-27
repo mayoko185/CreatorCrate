@@ -563,4 +563,28 @@ describe('request-bound native authority', () => {
       expect(disposition).toEqual({ disposition: 'outcome-unknown' });
     });
   });
+
+  // An attempt whose confirmation was lost finds the operation closed: by the
+  // attempt itself, or before it and for a reason of its own.
+  it.each([
+    ['CLOSED_BY_OWNER', { replayed: false, outcomeCode: 'CLOSED_BY_OWNER' }],
+    ['CLOSED_AFTER_PEPPER_LOSS', { replayed: true, outcomeCode: 'CLOSED_AFTER_PEPPER_LOSS' }],
+  ])('a Close found done as %s says so', async (code, told) => {
+    const { createNativeCreationOperations } = await import('../src/services/native-creation-operations.js');
+    const issue = vi.fn(async () => ({
+      outcome: 'unchanged', recovered: true, standing: { operation_id: operationId, disposition: 'closed', state: 'rejected', outcome_code: code },
+    }));
+    const operations = createNativeCreationOperations({
+      authority: {}, orchestrator: {}, repository: {}, evidenceOf: () => ({}), channel: () => ({ issue }),
+    });
+    const operationId = 'a'.repeat(32);
+    const scoped = {
+      operationTarget: () => ({ adapter: { operationType: 'settings.tag.create', ledger: 'native' }, scope: 'tags' }),
+      completeStoredResults: async (_adapter, disposition) => disposition,
+    };
+    expect(await operations.closeById(scoped, { operationId })).toEqual({
+      disposition: 'closed', operationId, operationType: 'settings.tag.create', scope: 'tags', ...told,
+    });
+    expect(issue).toHaveBeenCalledTimes(1);
+  });
 });

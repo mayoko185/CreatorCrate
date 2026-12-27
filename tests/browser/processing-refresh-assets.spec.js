@@ -12,6 +12,8 @@ import { createProcessingJobService } from '../../src/services/processing-job-se
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { createPngChunk } from '../../src/services/workflow-prompt-editor.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord } from '../helpers/catalogue-records.js';
+import { processingServicesOf, storePreset } from '../helpers/processing-configuration.js';
 
 // WP12B: a Processing result's Refresh assets re-reads Project Assets through
 // the WP09A GET-only refresh. It never reloads the document, repeats Apply,
@@ -108,10 +110,10 @@ async function createFixture(page) {
     });
     const project = app.locals.projectService.create({ title: 'WP12B Refresh Assets', status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
-    if (!categories.list(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
+    if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
       categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     }
-    const category = categories.list(project.id).find((candidate) => candidate.directory_slug === 'wip');
+    const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
     const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
     fs.mkdirSync(categoryDir, { recursive: true });
     for (const [index, filename] of FILES.entries()) {
@@ -125,8 +127,8 @@ async function createFixture(page) {
     fs.mkdirSync(path.join(projectsRoot, 'watermarks'), { recursive: true });
     fs.writeFileSync(path.join(projectsRoot, 'watermarks', 'wp12b-mark.png'), await png(250, 0.6));
     await app.locals.watermarkService.scanWatermarks();
-    const [watermark] = app.locals.watermarkService.listWatermarks();
-    app.locals.processingPresetService.createPreset({
+    const [watermark] = await processingServicesOf(db).watermarks({ projectsRoot }).listWatermarks();
+    storePreset(db, {
       operationType: 'workflow-prompt',
       displayName: 'WP12B Workflow',
       config: { positive: [{ type: 'append', text: ', wp12b' }], negative: [{ type: 'remove', text: 'blurry' }] },
@@ -198,7 +200,7 @@ async function createFixture(page) {
         db.prepare('UPDATE assets SET filename = ?, relative_path = ? WHERE id = ?').run(to, `wip/${to}`, id(from));
       },
       archiveProject() {
-        app.locals.projectService.archive(project.id);
+        archiveProjectRecord(db, project.id);
       },
       async close() {
         if (server) {

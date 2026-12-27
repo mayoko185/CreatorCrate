@@ -1,15 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
-  PROJECT_IMAGE_FIELDS,
   PROJECT_IMAGE_SETTINGS,
   createProjectImageSettingsService,
+  validateProjectImageSetting,
 } from '../src/services/project-image-settings-service.js';
 
 describe('project image settings policy', () => {
   function fixture() {
     const values = new Map();
     const service = createProjectImageSettingsService({
-      appMetaRepository: {
+      settings: {
         getValue: (key) => values.get(key),
         setValue: (key, value) => values.set(key, value),
       },
@@ -29,45 +29,28 @@ describe('project image settings policy', () => {
     }
   });
 
-  it('validates and persists a single effective policy', () => {
+  it('reads the stored settings, and the default of one that is not valid', () => {
     const { values, service } = fixture();
-    const submitted = {
-      imagesThumbnailFormat: 'png',
-      imagesThumbnailWebpQuality: '95',
-      imagesThumbnailMaxDimension: '64',
-      imagesPreviewFormat: 'original',
-      imagesPreviewWebpQuality: '1',
-      imagesPreviewMaxDimension: '2560',
-    };
-    const result = service.validateSubmitted(submitted);
-    expect(result.errors).toEqual({});
-    expect(service.saveValidated(result.values)).toBe(6);
+    const stored = ['png', '95', '64', 'original', '1', '2560'];
+    Object.values(PROJECT_IMAGE_SETTINGS).forEach(({ key }, index) => values.set(key, stored[index]));
     expect(service.getPolicy()).toEqual({
       thumbnail: { format: 'png', webpQuality: 95, maxDimension: 64 },
       preview: { format: 'original', webpQuality: 1, maxDimension: 2560 },
     });
-    for (const [name, definition] of Object.entries(PROJECT_IMAGE_SETTINGS)) {
-      expect(values.get(definition.key)).toBe(submitted[PROJECT_IMAGE_FIELDS[name]]);
-    }
+    values.set(PROJECT_IMAGE_SETTINGS.previewFormat.key, 'gif');
+    expect(service.getSetting('previewFormat')).toEqual({ value: 'webp', isDefault: true });
   });
 
   it.each([
-    ['imagesThumbnailFormat', 'original'],
-    ['imagesPreviewFormat', 'gif'],
-    ['imagesThumbnailWebpQuality', '0'],
-    ['imagesThumbnailWebpQuality', '96'],
-    ['imagesThumbnailWebpQuality', '1.5'],
-    ['imagesPreviewWebpQuality', '0'],
-    ['imagesPreviewWebpQuality', '96'],
-    ['imagesPreviewWebpQuality', '2.5'],
-    ['imagesThumbnailMaxDimension', '63'],
-    ['imagesThumbnailMaxDimension', '513'],
-    ['imagesThumbnailMaxDimension', '64.5'],
-    ['imagesPreviewMaxDimension', '319'],
-    ['imagesPreviewMaxDimension', '2561'],
-    ['imagesPreviewMaxDimension', '320.5'],
-  ])('rejects %s = %s', (field, value) => {
-    const { service } = fixture();
-    expect(service.validateSubmitted({ [field]: value }).errors).toHaveProperty(field);
+    ['thumbnailFormat', 'original'],
+    ['previewFormat', 'gif'],
+    ['thumbnailWebpQuality', '0'],
+    ['thumbnailWebpQuality', '96'],
+    ['thumbnailWebpQuality', '1.5'],
+    ['thumbnailMaxDimension', '513'],
+    ['previewMaxDimension', '319'],
+    ['previewMaxDimension', '320.5'],
+  ])('rejects %s = %s', (name, value) => {
+    expect(() => validateProjectImageSetting(name, value)).toThrow();
   });
 });

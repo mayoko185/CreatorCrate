@@ -3,18 +3,18 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, logsOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
+import { requireRecovery } from './helpers/processing-recovery-evidence.js';
 import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
-import { createReleaseService } from '../src/services/release-service.js';
+import { releaseRecords } from './helpers/release-records.js';
 import { ASSET_BROWSER_SORT_VALUES } from '../src/services/workflow-query-service.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { AssetActionError, UNCATEGORIZED } from '../src/services/asset-action-service.js';
@@ -57,6 +57,9 @@ import slugify from '@sindresorhus/slugify';
 import { createPngChunk } from '../src/services/workflow-prompt-editor.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
+import { pageDefaultsOf, preferencesOf, projectPageDefaultsOf, savedSettingsOf } from './helpers/saved-settings.js';
+import { primaryImagesOf } from './helpers/project-primary-images.js';
 
 describe('asset browser HTTP workflow', () => {
   let db;
@@ -175,7 +178,7 @@ describe('asset browser HTTP workflow', () => {
   }
 
   function saveAssetDefault(option, value) {
-    return app.locals.pageDefaultsService.saveDefault('projectAssets', option, value);
+    return pageDefaultsOf(db).saveDefault('projectAssets', option, value);
   }
 
   function writeStoredAssetDefault(option, value) {
@@ -189,8 +192,8 @@ describe('asset browser HTTP workflow', () => {
 
   function saveProjectAssetDefault(projectId, option, value) {
     // These fixtures model an actively selected Project scope, not dormant rows.
-    app.locals.projectPageDefaultRepository.setPageScope(projectId, 'projectAssets', 'project');
-    return app.locals.projectPageDefaultRepository.setOption(projectId, 'projectAssets', option, value);
+    projectPageDefaultsOf(db).setPageScope(projectId, 'projectAssets', 'project');
+    return projectPageDefaultsOf(db).setOption(projectId, 'projectAssets', option, value);
   }
 
   async function setupOrderedImageAssets(projectTitle) {
@@ -427,7 +430,7 @@ describe('asset browser HTTP workflow', () => {
     assetReviewDb = db;
     assetRepo = createAssetRepository(db);
     assetCategoryRepo = createAssetCategoryRepository(db);
-    assetBrowserPreferenceRepo = createAssetBrowserPreferenceRepository(db);
+    assetBrowserPreferenceRepo = preferencesOf(db);
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
     const authentication = installationAuthentication(appDataRoot);
@@ -508,10 +511,10 @@ describe('asset browser HTTP workflow', () => {
     const id = Number(projectResponse.headers.location.replace('/projects/', ''));
     const projectDir = getProjectDir('Direct Rerender Enrichment');
     const asset = writeIndexedAsset(id, projectDir, 'ready.png', await makePng(80, 60));
-    const inheritedTag = app.locals.tagService.createTag({ name: 'Inherited information tag' });
-    const directTag = app.locals.tagService.createTag({ name: 'Direct information tag' });
-    app.locals.projectTagService.replaceProjectTags(id, [inheritedTag.id]);
-    app.locals.assetTagService.replaceAssetTags(asset.id, [directTag.id]);
+    const inheritedTag = catalogueRecords(db).createTag({ name: 'Inherited information tag' });
+    const directTag = catalogueRecords(db).createTag({ name: 'Direct information tag' });
+    catalogueRecords(db).replaceProjectTags(id, [inheritedTag.id]);
+    catalogueRecords(db).replaceAssetTags(asset.id, [directTag.id]);
     const releaseId = await createEmptyRelease(id, 'Direct Rerender Release');
 
     const getImageDimensions = vi.fn(async () => ({ width: 80, height: 60 }));
@@ -649,8 +652,7 @@ describe('asset browser HTTP workflow', () => {
       error: errorSpy,
       info: vi.fn(),
       warn: vi.fn(),
-      rebindRepository: vi.fn(),
-      prune: vi.fn(),
+      record: vi.fn(async () => false),
     };
     const appDataRoot = path.join(tmpDir, 'auto-rename-render-failure-app');
     fs.mkdirSync(appDataRoot, { recursive: true });
@@ -770,14 +772,14 @@ describe('asset browser HTTP workflow', () => {
       filename: 'private-source.png', extension: 'png', mimeType: 'image/png', sizeBytes: 10, modifiedAt: null,
     });
     assetRepo.markAllMissing(id);
-    app.locals.applicationLogRepository.clear();
+    logsOf(app).clear();
 
     await agent.post(`/projects/${id}/assets/remove-missing`).type('form').send({
       _csrf: csrfToken,
       returnTo: `/projects/${id}/assets`,
     }).expect(302);
 
-    const [record] = app.locals.applicationLogRepository.findPage({ kind: 'activity' });
+    const [record] = logsOf(app).findPage({ kind: 'activity' });
     expect(record).toMatchObject({
       event: 'project.missing_assets.removed',
       level: 'info',
@@ -799,14 +801,14 @@ describe('asset browser HTTP workflow', () => {
     const id = Number(res.headers.location.replace('/projects/', ''));
     const projectDir = getProjectDir('Manual Scan Activity Log');
     fs.writeFileSync(path.join(projectDir, 'private-source.png'), 'png');
-    app.locals.applicationLogRepository.clear();
+    logsOf(app).clear();
 
     await agent.post(`/projects/${id}/scan`).type('form').send({
       _csrf: csrfToken,
     }).expect(302);
 
-    expect(app.locals.applicationLogRepository.count({ kind: 'activity' })).toBe(1);
-    const [record] = app.locals.applicationLogRepository.findPage({ kind: 'activity' });
+    expect(logsOf(app).count({ kind: 'activity' })).toBe(1);
+    const [record] = logsOf(app).findPage({ kind: 'activity' });
     expect(record).toMatchObject({
       event: 'project.scan.completed',
       level: 'info',
@@ -830,7 +832,7 @@ describe('asset browser HTTP workflow', () => {
     const projectDir = getProjectDir('Primary Image Activity Log');
     const asset = writeIndexedAsset(projectId, projectDir, 'primary.png', await makePng());
 
-    app.locals.applicationLogRepository.clear();
+    logsOf(app).clear();
 
     await agent.post(`/projects/${projectId}/assets/${asset.id}/primary-image`).type('form').send({
       _csrf: csrfToken,
@@ -939,9 +941,9 @@ describe('asset browser HTTP workflow', () => {
       sizeBytes: 10,
       modifiedAt: null,
     }));
-    const firstTag = app.locals.tagService.createTag({ name: 'Assigned <Alpha>' });
-    const secondTag = app.locals.tagService.createTag({ name: 'Assigned Zebra' });
-    app.locals.assetTagService.replaceAssetTags(tagged.id, [secondTag.id, firstTag.id]);
+    const firstTag = catalogueRecords(db).createTag({ name: 'Assigned <Alpha>' });
+    const secondTag = catalogueRecords(db).createTag({ name: 'Assigned Zebra' });
+    catalogueRecords(db).replaceAssetTags(tagged.id, [secondTag.id, firstTag.id]);
 
     const page = await agent.get(`/projects/${id}/assets?view=list`).expect(200);
     const taggedCard = assetListCardHtml(page.text, tagged.id);
@@ -968,10 +970,10 @@ describe('asset browser HTTP workflow', () => {
     const video = writeIndexedAsset(id, projectDir, 'clip.mp4', Buffer.from('video'), {
       extension: 'mp4', mimeType: 'video/mp4',
     });
-    const assignedTag = app.locals.tagService.createTag({ name: 'Card Assigned' });
-    const inheritedTag = app.locals.tagService.createTag({ name: 'Card Inherited' });
-    app.locals.projectTagService.replaceProjectTags(id, [inheritedTag.id]);
-    app.locals.assetTagService.replaceAssetTags(image.id, [assignedTag.id]);
+    const assignedTag = catalogueRecords(db).createTag({ name: 'Card Assigned' });
+    const inheritedTag = catalogueRecords(db).createTag({ name: 'Card Inherited' });
+    catalogueRecords(db).replaceProjectTags(id, [inheritedTag.id]);
+    catalogueRecords(db).replaceAssetTags(image.id, [assignedTag.id]);
     const releaseId = await createReleaseUsingAsset(id, image.id, 'Card Release');
 
     const page = await agent.get(`/projects/${id}/assets?view=list`).expect(200);
@@ -1043,16 +1045,16 @@ describe('asset browser HTTP workflow', () => {
       sizeBytes: 10,
       modifiedAt: null,
     }));
-    const zebra = app.locals.tagService.createTag({ name: 'Zebra Filter' });
-    const shared = app.locals.tagService.createTag({ name: 'Shared Filter' });
-    const alpha = app.locals.tagService.createTag({ name: 'Alpha Filter' });
-    const projectOnly = app.locals.tagService.createTag({ name: 'Project Only Filter' });
+    const zebra = catalogueRecords(db).createTag({ name: 'Zebra Filter' });
+    const shared = catalogueRecords(db).createTag({ name: 'Shared Filter' });
+    const alpha = catalogueRecords(db).createTag({ name: 'Alpha Filter' });
+    const projectOnly = catalogueRecords(db).createTag({ name: 'Project Only Filter' });
 
-    app.locals.projectTagService.replaceProjectTags(id, [projectOnly.id]);
-    app.locals.assetTagService.replaceAssetTags(assets[0].id, [projectOnly.id]);
-    app.locals.assetTagService.replaceAssetTags(assets[1].id, [shared.id, zebra.id, alpha.id]);
-    app.locals.assetTagService.replaceAssetTags(assets[2].id, [shared.id]);
-    app.locals.assetTagService.replaceAssetTags(assets[3].id, [shared.id]);
+    catalogueRecords(db).replaceProjectTags(id, [projectOnly.id]);
+    catalogueRecords(db).replaceAssetTags(assets[0].id, [projectOnly.id]);
+    catalogueRecords(db).replaceAssetTags(assets[1].id, [shared.id, zebra.id, alpha.id]);
+    catalogueRecords(db).replaceAssetTags(assets[2].id, [shared.id]);
+    catalogueRecords(db).replaceAssetTags(assets[3].id, [shared.id]);
 
     const defaultPage = await agent.get(`/projects/${id}/assets?view=list`).expect(200);
     const defaultFilter = assetTagFilterHtml(defaultPage.text);
@@ -1170,10 +1172,10 @@ describe('asset browser HTTP workflow', () => {
     const missing = assetRepo.upsert(id, 'Hero-Missing.png', {
       filename: 'Hero-Missing.png', extension: 'png', mimeType: 'image/png', sizeBytes: 10, modifiedAt: null,
     });
-    const tag = app.locals.tagService.createTag({ name: 'Composed Asset Tag' });
-    app.locals.assetTagService.replaceAssetTags(matching.id, [tag.id]);
-    app.locals.assetTagService.replaceAssetTags(wrongExtension.id, [tag.id]);
-    app.locals.assetTagService.replaceAssetTags(missing.id, [tag.id]);
+    const tag = catalogueRecords(db).createTag({ name: 'Composed Asset Tag' });
+    catalogueRecords(db).replaceAssetTags(matching.id, [tag.id]);
+    catalogueRecords(db).replaceAssetTags(wrongExtension.id, [tag.id]);
+    catalogueRecords(db).replaceAssetTags(missing.id, [tag.id]);
     assetRepo.markMissingByProjectIdAndPathNotIn(id, ['Hero-Final.png', 'Hero-Final.jpg']);
     const releaseId = Number(db.prepare(`
       INSERT INTO releases (project_id, title, description, notes, planned_date, published_date, patreon_url)
@@ -1257,9 +1259,9 @@ describe('asset browser HTTP workflow', () => {
     assetRepo.upsert(id, 'untagged.txt', {
       filename: 'untagged.txt', extension: 'txt', mimeType: 'text/plain', sizeBytes: 10, modifiedAt: null,
     });
-    const tag = app.locals.tagService.createTag({ name: 'Existing Asset Tag' });
+    const tag = catalogueRecords(db).createTag({ name: 'Existing Asset Tag' });
     const taggedAsset = assetRepo.findByProjectIdAndPath(id, 'tagged.txt');
-    app.locals.assetTagService.replaceAssetTags(taggedAsset.id, [tag.id]);
+    catalogueRecords(db).replaceAssetTags(taggedAsset.id, [tag.id]);
 
     for (const rawTag of ['', '0', '-1', '1.5', '1junk', '999999']) {
       const response = await agent
@@ -1271,7 +1273,7 @@ describe('asset browser HTTP workflow', () => {
       expect(filter).not.toMatch(/name="tag" type="checkbox" value="(?!all")[^"]*"[^>]*checked/);
     }
 
-    app.locals.tagService.deleteTag(tag.id);
+    catalogueRecords(db).deleteTag(tag.id);
     const deleted = await agent
       .get(`/projects/${id}/assets?tag=${tag.id}&search=tagged&view=list`)
       .expect(200);
@@ -1295,8 +1297,8 @@ describe('asset browser HTTP workflow', () => {
     const asset = writeIndexedAsset(id, projectDir, 'old.png', 'png', {
       extension: 'png', mimeType: 'image/png',
     });
-    const tag = app.locals.tagService.createTag({ name: 'Action Context Tag' });
-    app.locals.assetTagService.replaceAssetTags(asset.id, [tag.id]);
+    const tag = catalogueRecords(db).createTag({ name: 'Action Context Tag' });
+    catalogueRecords(db).replaceAssetTags(asset.id, [tag.id]);
 
     const page = await agent.get(`/projects/${id}/assets?tag=${tag.id}&search=old`).expect(200);
     expectCheckedAssetFilter(page.text, 'sort', 'size');
@@ -1331,7 +1333,7 @@ describe('asset browser HTTP workflow', () => {
       const created = await createProject(title);
       const id = Number(created.headers.location.replace('/projects/', ''));
       const otherView = view === 'grid' ? 'list' : 'grid';
-      const tag = app.locals.tagService.createTag({ name: 'WP2 tag' });
+      const tag = catalogueRecords(db).createTag({ name: 'WP2 tag' });
       writeIndexedAsset(id, getProjectDir(title), 'chosen.png', 'png');
       writeStoredAssetDefault('view', otherView);
       const rendered = await agent.get(`/projects/${id}/assets?view=${view}&search=nomatch&sort=modified&order=asc&pageSize=100&page=3`).expect(200);
@@ -1351,9 +1353,9 @@ describe('asset browser HTTP workflow', () => {
       writeStoredAssetDefault('tag', String(tag.id));
       for (const projectOverride of [false, true]) {
         if (projectOverride) {
-          app.locals.pageDefaultsService.saveProjectDefault('projectAssets', 'sort', 'modified', undefined, { projectId: id });
-          app.locals.pageDefaultsService.saveProjectDefault('projectAssets', 'pageSize', '10', undefined, { projectId: id });
-          app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'project', { projectId: id });
+          pageDefaultsOf(db).saveProjectDefault('projectAssets', 'sort', 'modified', undefined, { projectId: id });
+          pageDefaultsOf(db).saveProjectDefault('projectAssets', 'pageSize', '10', undefined, { projectId: id });
+          pageDefaultsOf(db).setPageDefaultScope('projectAssets', 'project', { projectId: id });
         }
         // A legacy scalar View is accepted on a Reset URL but never chooses the destination.
         const reset = await agent.get(links[0] + `&view=${view}&search=discard&category=bad&tag=all&extension=jpg&sort=filename&order=asc&pageSize=25&page=9&notice=asset-renamed&defaults=1&manage_categories=1&inheritedFilterDefaults=bogus`).expect(302);
@@ -1389,7 +1391,7 @@ describe('asset browser HTTP workflow', () => {
       for (let i = 0; i < 12; i += 1) {
         writeIndexedAsset(id, getProjectDir(title), `asset-${String(i).padStart(2, '0')}.png`, 'png', { categoryId: category.id });
       }
-      const tag = app.locals.tagService.createTag({ name: 'WP2 category tag' });
+      const tag = catalogueRecords(db).createTag({ name: 'WP2 category tag' });
       writeStoredAssetDefault('tag', String(tag.id));
       writeStoredAssetDefault('extension', 'png');
       writeStoredAssetDefault('pageSize', '10');
@@ -1465,11 +1467,11 @@ describe('asset browser HTTP workflow', () => {
       writeIndexedAsset(id, getProjectDir(title), 'one.png', 'png');
       saveAssetDefault('view', 'list');
       saveAssetDefault('pageSize', '100');
-      app.locals.pageDefaultsService.saveProjectDefault('projectAssets', 'view', 'grid', undefined, { projectId: id });
+      pageDefaultsOf(db).saveProjectDefault('projectAssets', 'view', 'grid', undefined, { projectId: id });
       const before = () => ({
-        scope: app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: id }),
-        global: app.locals.pageDefaultsService.resolveGlobalPageDefaults('projectAssets'),
-        project: app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets'),
+        scope: pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: id }),
+        global: pageDefaultsOf(db).resolveGlobalPageDefaults('projectAssets'),
+        project: projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets'),
       });
       const resetTo = async (legacyView) => {
         const reset = await agent.get(`/projects/${id}/assets?resetFilters=1&view=${legacyView}`).expect(302);
@@ -1478,7 +1480,7 @@ describe('asset browser HTTP workflow', () => {
       };
 
       // Global active: the saved Global View, even with a Project-only override stored.
-      app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'global', { projectId: id });
+      pageDefaultsOf(db).setPageDefaultScope('projectAssets', 'global', { projectId: id });
       const globalSnapshot = before();
       const globalReset = await resetTo('grid');
       expect(globalReset.text).toContain('<input type="hidden" name="view" value="list">');
@@ -1487,7 +1489,7 @@ describe('asset browser HTTP workflow', () => {
       expect(before()).toEqual(globalSnapshot);
 
       // Project-only active: its View override wins; its missing page size inherits Global.
-      app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'project', { projectId: id });
+      pageDefaultsOf(db).setPageDefaultScope('projectAssets', 'project', { projectId: id });
       const projectSnapshot = before();
       const projectReset = await resetTo('list');
       expect(projectReset.url.searchParams.get('view') || 'grid').toBe('grid');
@@ -1495,17 +1497,17 @@ describe('asset browser HTTP workflow', () => {
       expect(projectReset.text).toContain('<input type="hidden" name="pageSize" value="100">');
       expect(projectReset.text).not.toContain('asset-list asset-list--project');
       expect(before()).toEqual(projectSnapshot);
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets').pageSize).toBeUndefined();
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets').pageSize).toBeUndefined();
     });
 
     it('is GET-only: a POST with Reset intent neither resets nor writes defaults', async () => {
       const id = Number((await createProject('Package B GET-only')).headers.location.replace('/projects/', ''));
       saveAssetDefault('view', 'list');
-      const snapshot = app.locals.pageDefaultsService.resolveGlobalPageDefaults('projectAssets');
+      const snapshot = pageDefaultsOf(db).resolveGlobalPageDefaults('projectAssets');
       const response = await agent.post(`/projects/${id}/assets?resetFilters=1`).type('form').send({ _csrf: csrfToken });
       expect(response.status).toBeGreaterThanOrEqual(400);
       expect(response.headers.location || '').not.toContain('/assets');
-      expect(app.locals.pageDefaultsService.resolveGlobalPageDefaults('projectAssets')).toEqual(snapshot);
+      expect(pageDefaultsOf(db).resolveGlobalPageDefaults('projectAssets')).toEqual(snapshot);
     });
   });
 
@@ -1515,11 +1517,11 @@ describe('asset browser HTTP workflow', () => {
       const title = 'Bare Project Defaults';
       const project = await createProject(title);
       const id = Number(project.headers.location.replace('/projects/', ''));
-      const tag = app.locals.tagService.createTag({ name: 'Bare Project Defaults tag' });
+      const tag = catalogueRecords(db).createTag({ name: 'Bare Project Defaults tag' });
       const projectDir = getProjectDir(title);
       const matching = writeIndexedAsset(id, projectDir, 'matching.png', 'png');
       writeIndexedAsset(id, projectDir, 'other.jpg', 'jpg');
-      app.locals.assetTagService.replaceAssetTags(matching.id, [tag.id]);
+      catalogueRecords(db).replaceAssetTags(matching.id, [tag.id]);
 
       for (const [option, value] of Object.entries({
         view: 'list',
@@ -1649,7 +1651,7 @@ describe('asset browser HTTP workflow', () => {
     it('resets to scoped defaults including the saved View, ignoring the request-time View', async () => {
       const project = await createProject('Reset Scoped Project Assets Defaults');
       const id = Number(project.headers.location.replace('/projects/', ''));
-      const tag = app.locals.tagService.createTag({ name: 'Reset scoped default tag' });
+      const tag = catalogueRecords(db).createTag({ name: 'Reset scoped default tag' });
       writeIndexedAsset(id, getProjectDir('Reset Scoped Project Assets Defaults'), 'available.png', 'png');
       for (const [option, value] of Object.entries({
         view: 'list',
@@ -1700,8 +1702,8 @@ describe('asset browser HTTP workflow', () => {
       }).expect(422);
 
       expect(rejected.text).toContain('does not match the loaded values');
-      expect(app.locals.pageDefaultsService.resolveGlobalPageDefaults('projectAssets').view).toBe('grid');
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets')).toEqual({ view: 'list' });
+      expect(pageDefaultsOf(db).resolveGlobalPageDefaults('projectAssets').view).toBe('grid');
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets')).toEqual({ view: 'list' });
     });
 
     it('persists a Project-scope submission and renders the scope payload consumed by J05', async () => {
@@ -1726,7 +1728,7 @@ describe('asset browser HTTP workflow', () => {
         _csrf: csrfToken,
       }).expect(302);
       expect(saved.headers.location).toContain('/projects/' + id + '/assets?');
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
 
       const rendered = await agent.get('/projects/' + id + '/assets?defaults=1').expect(200);
       const dialog = rendered.text.match(/<dialog id="project-assets-filter-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -1792,12 +1794,12 @@ describe('asset browser HTTP workflow', () => {
       // the dormant Project-only value of the other project.
       await submit(secondId, 'global', 'cropped');
       await submit(firstId, 'project', 'uncropped');
-      app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'global', { projectId: firstId });
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(firstId, 'projectAssets').gridStyle)
+      pageDefaultsOf(db).setPageDefaultScope('projectAssets', 'global', { projectId: firstId });
+      expect(projectPageDefaultsOf(db).getPageOptions(firstId, 'projectAssets').gridStyle)
         .toBe('uncropped');
       const globalFirst = await agent.get(`/projects/${firstId}/assets?view=grid`).redirects(2).expect(200);
       expect(gridTag(globalFirst.text)).toContain('data-grid-style="cropped"');
-      app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'project', { projectId: firstId });
+      pageDefaultsOf(db).setPageDefaultScope('projectAssets', 'project', { projectId: firstId });
       const projectFirst = await agent.get(`/projects/${firstId}/assets?view=grid`).redirects(2).expect(200);
       expect(gridTag(projectFirst.text)).toContain('data-grid-style="uncropped"');
 
@@ -1811,7 +1813,7 @@ describe('asset browser HTTP workflow', () => {
       expect(gridTag(list.text)).toBe('');
       expect(list.text).toContain('asset-list asset-list--project');
       expect(list.text).not.toContain('data-grid-style=');
-      expect(app.locals.pageDefaultsService.resolveGlobalPageDefaults('projectAssets').gridStyle).toBe('cropped');
+      expect(pageDefaultsOf(db).resolveGlobalPageDefaults('projectAssets').gridStyle).toBe('cropped');
     });
 
     it('R3: renders only the presentation fields of the effective View, keeping hidden values (URL, Project-only, Global)', async () => {
@@ -1866,11 +1868,11 @@ describe('asset browser HTTP workflow', () => {
       // The Global authority (its own saved Grid View) decides once active;
       // the dormant Project-only values stay stored.
       await submit('global', { view: 'grid', gridStyle: 'uncropped', gridSize: 'default', listSize: 'large' });
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: id })).toBe('global');
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: id })).toBe('global');
       const globalGrid = dialogOf(await agent.get(`/projects/${id}/assets`).redirects(2).expect(200));
       expect(visibility(globalGrid)).toEqual(GRID);
       expect(wrapper(globalGrid, 'listSize')).toMatch(/value="large" selected/);
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets'))
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets'))
         .toMatchObject({ view: 'list', gridStyle: 'cropped', gridSize: 'large', listSize: 'compact' });
       const explicitList = dialogOf(await agent.get(`/projects/${id}/assets?view=list`).redirects(2).expect(200));
       expect(visibility(explicitList)).toEqual(LIST);
@@ -1892,7 +1894,7 @@ describe('asset browser HTTP workflow', () => {
       const otherId = projectIdFrom(await createProject('Reset Global Defaults Other'));
       saveAssetDefault('sort', 'modified');
       saveAssetDefault('view', 'grid');
-      app.locals.pageDefaultsService.saveDefault('projects', 'view', 'list');
+      pageDefaultsOf(db).saveDefault('projects', 'view', 'list');
       saveProjectAssetDefault(otherId, 'order', 'desc');
 
       const res = await resetDefaults(id, { scope: 'global' }).expect(200);
@@ -1903,10 +1905,10 @@ describe('asset browser HTTP workflow', () => {
         savedDefaults: { activeScope: 'global', hasSavedDefaults: false, global: { saved: false } },
         defaults: { scope: 'global', effective: { sort: 'filename', view: 'grid' } },
       });
-      expect(app.locals.pageDefaultsService.getSavedDefault('projects', 'view')).toBe('list');
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(otherId, 'projectAssets'))
+      expect(pageDefaultsOf(db).getSavedDefault('projects', 'view')).toBe('list');
+      expect(projectPageDefaultsOf(db).getPageOptions(otherId, 'projectAssets'))
         .toEqual({ order: 'desc' });
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: otherId }))
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: otherId }))
         .toBe('project');
 
       const repeated = await resetDefaults(id, { scope: 'global' }).expect(200);
@@ -1935,10 +1937,10 @@ describe('asset browser HTTP workflow', () => {
         },
         defaults: { scope: 'global', effective: { sort: 'modified', view: 'grid' } },
       });
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets')).toEqual({});
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(otherId, 'projectAssets'))
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets')).toEqual({});
+      expect(projectPageDefaultsOf(db).getPageOptions(otherId, 'projectAssets'))
         .toEqual({ view: 'list' });
-      expect(app.locals.pageDefaultsService.getSavedDefault('projectAssets', 'sort')).toBe('modified');
+      expect(pageDefaultsOf(db).getSavedDefault('projectAssets', 'sort')).toBe('modified');
     });
 
     it('rejects an unknown scope without changing saved defaults', async () => {
@@ -1948,8 +1950,8 @@ describe('asset browser HTTP workflow', () => {
 
       const res = await resetDefaults(id, { scope: 'everything' }).expect(422);
       expect(res.body.errors).toHaveProperty('scope');
-      expect(app.locals.pageDefaultsService.getSavedDefault('projectAssets', 'sort')).toBe('modified');
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets')).toEqual({ view: 'list' });
+      expect(pageDefaultsOf(db).getSavedDefault('projectAssets', 'sort')).toBe('modified');
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets')).toEqual({ view: 'list' });
       await resetDefaults(999999, { scope: 'global' }).expect(404);
     });
 
@@ -1960,7 +1962,7 @@ describe('asset browser HTTP workflow', () => {
 
       const res = await resetDefaults(id, { scope: 'global', returnTo }, { json: false }).expect(302);
       expect(res.headers.location).toBe(returnTo);
-      expect(app.locals.pageDefaultsService.getSavedDefault('projectAssets', 'sort')).toBeUndefined();
+      expect(pageDefaultsOf(db).getSavedDefault('projectAssets', 'sort')).toBeUndefined();
     });
   });
 
@@ -1993,7 +1995,7 @@ describe('asset browser HTTP workflow', () => {
       const id = projectIdFrom(await createProject('Activate Global Scope'));
       const otherId = projectIdFrom(await createProject('Activate Global Scope Other'));
       saveAssetDefault('sort', 'modified');
-      app.locals.pageDefaultsService.saveDefault('projects', 'view', 'list');
+      pageDefaultsOf(db).saveDefault('projects', 'view', 'list');
       saveProjectAssetDefault(id, 'view', 'list');
       saveProjectAssetDefault(otherId, 'order', 'desc');
       const [category] = assetCategoryRepo.listProjectCategories(id);
@@ -2021,7 +2023,7 @@ describe('asset browser HTTP workflow', () => {
         },
       });
       expect(snapshot()).toEqual(before);
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: otherId }))
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: otherId }))
         .toBe('project');
     });
 
@@ -2044,14 +2046,14 @@ describe('asset browser HTTP workflow', () => {
         defaults: { scope: 'project', effective: { sort: 'modified', pageSize: '50', view: 'grid' } },
       });
       expect(snapshot()).toEqual(before);
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets')).toEqual({});
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets')).toEqual({});
     });
 
     it('reactivates saved Project-only overrides with partial inheritance', async () => {
       const id = projectIdFrom(await createProject('Activate Project Scope Overrides'));
       saveAssetDefault('sort', 'modified');
       saveProjectAssetDefault(id, 'view', 'list');
-      app.locals.pageDefaultsService.setPageDefaultScope('projectAssets', 'global', { projectId: id });
+      pageDefaultsOf(db).setPageDefaultScope('projectAssets', 'global', { projectId: id });
 
       const res = await activate(id, 'project').expect(200);
 
@@ -2060,7 +2062,7 @@ describe('asset browser HTTP workflow', () => {
         savedDefaults: { project: { active: true, saved: true, inheritance: 'partial' } },
         defaults: { scope: 'project', effective: { view: 'list', sort: 'modified' } },
       });
-      expect(app.locals.pageDefaultsService.getSavedDefault('projectAssets', 'sort')).toBe('modified');
+      expect(pageDefaultsOf(db).getSavedDefault('projectAssets', 'sort')).toBe('modified');
     });
 
     it('treats a repeated activation as an acknowledged no-op', async () => {
@@ -2097,14 +2099,14 @@ describe('asset browser HTTP workflow', () => {
       await activate(999999, 'global').expect(404);
 
       expect(snapshot()).toEqual(before);
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
     });
 
     it('reports a storage failure without success and keeps the previous scope', async () => {
       const id = projectIdFrom(await createProject('Activate Scope Storage Failure'));
       saveProjectAssetDefault(id, 'view', 'list');
-      const spy = vi.spyOn(app.locals.projectPageDefaultRepository, 'setPageScope')
-        .mockImplementation(() => { throw new Error('disk full'); });
+      db.exec(`CREATE TRIGGER forced_write_failure BEFORE INSERT ON project_page_default_scopes
+        BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
       try {
         const res = await activate(id, 'global').expect(500);
         expect(res.body).toEqual({
@@ -2112,9 +2114,9 @@ describe('asset browser HTTP workflow', () => {
           message: 'Project Assets defaults scope could not be changed. No changes were made.',
         });
       } finally {
-        spy.mockRestore();
+        db.exec('DROP TRIGGER forced_write_failure');
       }
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
     });
 
     it('distinguishes a committed activation whose follow-up read failed', async () => {
@@ -2132,7 +2134,7 @@ describe('asset browser HTTP workflow', () => {
       } finally {
         spy.mockRestore();
       }
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: id })).toBe('project');
     });
 
     it('returns a non-enhanced activation to the unchanged filtering context', async () => {
@@ -2141,7 +2143,7 @@ describe('asset browser HTTP workflow', () => {
 
       const res = await activate(id, 'project', { ...CONTROL_VALUES, returnTo }, { json: false }).expect(302);
       expect(res.headers.location).toBe(returnTo);
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets')).toEqual({});
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets')).toEqual({});
     });
 
     it('keeps the full save working with no intent or an explicit save intent', async () => {
@@ -2155,17 +2157,17 @@ describe('asset browser HTTP workflow', () => {
 
       const implicit = await save();
       expect(implicit.body).toMatchObject({ status: 'success', values: { view: 'list', sort: 'size' } });
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets'))
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets'))
         .toMatchObject({ view: 'list', sort: 'size', pageSize: '100' });
 
       await activate(id, 'global').expect(200);
-      expect(app.locals.projectPageDefaultRepository.getPageOptions(id, 'projectAssets'))
+      expect(projectPageDefaultsOf(db).getPageOptions(id, 'projectAssets'))
         .toMatchObject({ view: 'list', sort: 'size' });
 
       await postDefaults(id, { ...CONTROL_VALUES, intent: 'save', scope: 'global', loadedScope: 'global' })
         .expect(200);
-      expect(app.locals.pageDefaultsService.getSavedDefault('projectAssets', 'sort')).toBe('size');
-      expect(app.locals.pageDefaultsService.getPageDefaultScope('projectAssets', { projectId: id })).toBe('global');
+      expect(pageDefaultsOf(db).getSavedDefault('projectAssets', 'sort')).toBe('size');
+      expect(pageDefaultsOf(db).getPageDefaultScope('projectAssets', { projectId: id })).toBe('global');
     });
   });
 
@@ -2496,8 +2498,8 @@ describe('asset browser HTTP workflow', () => {
     if (!projectDir) throw new Error('projectDir not found for Canonical Asset URLs');
     const [category] = assetCategoryRepo.listProjectCategories(id);
     if (!category) throw new Error('project category not found for Canonical Asset URLs');
-    const firstTag = app.locals.tagService.createTag({ name: 'Canonical first tag' });
-    const secondTag = app.locals.tagService.createTag({ name: 'Canonical second tag' });
+    const firstTag = catalogueRecords(db).createTag({ name: 'Canonical first tag' });
+    const secondTag = catalogueRecords(db).createTag({ name: 'Canonical second tag' });
 
     for (let i = 0; i < 10; i++) {
       fs.writeFileSync(
@@ -2515,7 +2517,7 @@ describe('asset browser HTTP workflow', () => {
     // Leave one category asset untagged so the filters form a real subset
     // (11 matches) that paginates; complete-category matches render in full.
     for (const asset of assetRepo.findByProjectId(id).slice(1)) {
-      app.locals.assetTagService.replaceAssetTags(asset.id, [firstTag.id, secondTag.id]);
+      catalogueRecords(db).replaceAssetTags(asset.id, [firstTag.id, secondTag.id]);
     }
 
     const encodedSearch = encodeURIComponent('File &');
@@ -3110,8 +3112,8 @@ describe('asset browser HTTP workflow', () => {
     const projectDir = getProjectDir('Project Assets Defaults Multi Validation');
     writeIndexedAsset(id, projectDir, 'available.jpg', 'jpg');
     writeIndexedAsset(id, projectDir, 'available.png', 'png');
-    const firstTag = app.locals.tagService.createTag({ name: 'Project Assets defaults first tag' });
-    const secondTag = app.locals.tagService.createTag({ name: 'Project Assets defaults second tag' });
+    const firstTag = catalogueRecords(db).createTag({ name: 'Project Assets defaults first tag' });
+    const secondTag = catalogueRecords(db).createTag({ name: 'Project Assets defaults second tag' });
 
     const response = await agent.post(`/projects/${id}/assets/defaults`).type('form').send({
       view: 'grid', gridSize: 'default', listSize: 'large', sort: 'filename', order: 'asc', pageSize: '25',
@@ -3330,7 +3332,7 @@ describe('asset browser HTTP workflow', () => {
     });
     db.prepare('UPDATE assets SET last_seen_at = ?, missing_since = ? WHERE id = ?')
       .run('2026-08-01 13:05:42', '2026-08-01 13:05:42', asset.id);
-    app.locals.clockFormatSettingsService.setClockFormat('12h');
+    savedSettingsOf(db).setClockFormat('12h');
 
     const library = await agent.get('/asset-viewer?view=list').redirects(2).expect(200);
     const projectAssets = await agent.get(`/projects/${id}/assets?view=list`).expect(200);
@@ -3342,7 +3344,7 @@ describe('asset browser HTTP workflow', () => {
     const undatedAsset = writeIndexedAsset(id, projectDir, 'undated.png', 'png');
     db.prepare('UPDATE assets SET modified_at = NULL WHERE id = ?').run(undatedAsset.id);
     for (const preference of ['12h', '24h']) {
-      app.locals.clockFormatSettingsService.setClockFormat(preference);
+      savedSettingsOf(db).setClockFormat(preference);
       const listed = await agent.get(`/projects/${id}/assets?view=list`).expect(200);
       for (const [row, stored] of [[asset, modifiedAt], [legacyAsset, '2026-08-02 13:05:42']]) {
         const date = new Date(stored);
@@ -3355,7 +3357,7 @@ describe('asset browser HTTP workflow', () => {
       expect(listCardHtml(listed.text, undatedAsset.id)).toMatch(
         /asset-list-cell--modified[^"]*">\s*<dt>Modified<\/dt>\s*<dd><span class="dashboard-muted">—<\/span><\/dd>/);
     }
-    app.locals.clockFormatSettingsService.setClockFormat('12h');
+    savedSettingsOf(db).setClockFormat('12h');
     expect(viewer.text).toContain('<dt>Last seen</dt>');
     expect(viewer.text).toMatch(/<dt>Last seen<\/dt>\s*<dd>2026-08-01 1:05:42 PM<\/dd>/);
     expect(viewer.text).toMatch(/<dt>Missing since<\/dt>\s*<dd>2026-08-01 1:05:42 PM<\/dd>/);
@@ -3413,7 +3415,7 @@ describe('asset browser HTTP workflow', () => {
     });
     const releaseId = await createReleaseUsingAsset(id, asset.id, 'Hero Release', 'planned');
     const revision = buildAssetRevisionToken(asset, projectImagePolicyFingerprint(
-      createProjectImageSettingsService({ appMetaRepository: createAppMetaRepository(db) }).getPolicy(),
+      createProjectImageSettingsService({ settings: createAppMetaRepository(db) }).getPolicy(),
     ));
 
     const res2 = await agent
@@ -4832,8 +4834,8 @@ describe('asset browser HTTP workflow', () => {
     const id = Number(res.headers.location.replace('/projects/', ''));
     const projectDir = getProjectDir('Project List Contracts');
     const asset = writeIndexedAsset(id, projectDir, 'renders/archive.final.png', await makePng());
-    const tag = app.locals.tagService.createTag({ name: 'Project List Tag' });
-    app.locals.assetTagService.replaceAssetTags(asset.id, [tag.id]);
+    const tag = catalogueRecords(db).createTag({ name: 'Project List Tag' });
+    catalogueRecords(db).replaceAssetTags(asset.id, [tag.id]);
     const releaseId = await createReleaseUsingAsset(id, asset.id, 'Project List Release');
 
     const response = await agent.get(`/projects/${id}/assets?view=list`).expect(200);
@@ -5567,13 +5569,13 @@ describe('asset browser HTTP workflow', () => {
     ])('%s', async (_label, tagKeys, available) => {
       const { id, category, members, memberIds } = await seedCategory(`Capability tag ${tagKeys.join(' ')}`);
       const tags = Object.fromEntries(['every', 'subset', 'remainder', 'other'].map((key) => [
-        key, app.locals.tagService.createTag({ name: `Capability ${key} ${id}` }),
+        key, catalogueRecords(db).createTag({ name: `Capability ${key} ${id}` }),
       ]));
       members.forEach((asset, index) => {
         const assigned = [tags.every.id];
         if (index < 3) assigned.push(tags.subset.id);
         else assigned.push(tags.remainder.id);
-        app.locals.assetTagService.replaceAssetTags(asset.id, assigned);
+        catalogueRecords(db).replaceAssetTags(asset.id, assigned);
       });
       const tagQuery = tagKeys.map((key) => `tag=${tags[key].id}`).join('&');
 
@@ -5602,11 +5604,11 @@ describe('asset browser HTTP workflow', () => {
     it('matches inherited project tags alongside direct asset tags for membership and capabilities', async () => {
       const { id, category, members, memberIds } = await seedCategory('Capability inherited tag');
       const [alpha] = members;
-      const max = app.locals.tagService.createTag({ name: `Inherited Max ${id}` });
-      const benji = app.locals.tagService.createTag({ name: `Direct Benji ${id}` });
-      app.locals.projectTagService.replaceProjectTags(id, [max.id]);
+      const max = catalogueRecords(db).createTag({ name: `Inherited Max ${id}` });
+      const benji = catalogueRecords(db).createTag({ name: `Direct Benji ${id}` });
+      catalogueRecords(db).replaceProjectTags(id, [max.id]);
       // Alpha carries Max directly as well as by inheritance; it must render once.
-      app.locals.assetTagService.replaceAssetTags(alpha.id, [benji.id, max.id]);
+      catalogueRecords(db).replaceAssetTags(alpha.id, [benji.id, max.id]);
       const sorted = (ids) => [...ids].sort((a, b) => a - b);
       const view = async (query) => {
         const html = (await agent.get(`/projects/${id}/assets?${query}`).expect(200)).text;
@@ -5646,18 +5648,18 @@ describe('asset browser HTTP workflow', () => {
       expect(sorted(everything.ids)).toEqual(sorted([...memberIds, outside.id]));
 
       // Removing the project tag is reflected on the next request.
-      app.locals.projectTagService.replaceProjectTags(id, []);
+      catalogueRecords(db).replaceProjectTags(id, []);
       expect((await view(`category=all&tag=${max.id}`)).ids).toEqual([alpha.id]);
     });
 
     it('renders the same tag-filtered category membership for every sort, independent of capabilities', async () => {
       const { id, category, members } = await seedCategory('Capability tag membership');
       const [alpha, bravo, charlie, delta] = members;
-      const first = app.locals.tagService.createTag({ name: `Membership first ${id}` });
-      const second = app.locals.tagService.createTag({ name: `Membership second ${id}` });
-      app.locals.assetTagService.replaceAssetTags(alpha.id, [first.id]);
-      app.locals.assetTagService.replaceAssetTags(bravo.id, [second.id]);
-      app.locals.assetTagService.replaceAssetTags(delta.id, [first.id, second.id]);
+      const first = catalogueRecords(db).createTag({ name: `Membership first ${id}` });
+      const second = catalogueRecords(db).createTag({ name: `Membership second ${id}` });
+      catalogueRecords(db).replaceAssetTags(alpha.id, [first.id]);
+      catalogueRecords(db).replaceAssetTags(bravo.id, [second.id]);
+      catalogueRecords(db).replaceAssetTags(delta.id, [first.id, second.id]);
       const rendered = async (query) => {
         const html = (await agent.get(`/projects/${id}/assets?category=${category.id}&${query}`).expect(200)).text;
         return { html, ids: [...html.matchAll(/data-asset-id="(\d+)" role="option"/g)].map((match) => Number(match[1])) };
@@ -6339,9 +6341,9 @@ describe('asset browser HTTP workflow', () => {
       expect(redirect.searchParams.get('bulk_already')).toBe('0');
       expect(redirect.searchParams.has('view')).toBe(false);
 
-      const releaseService = createReleaseService({ db });
-      expect(releaseService.listReleaseAssets(releaseId).map((row) => row.asset_id)).toEqual([asset.id]);
-      expect(releaseService.listReleaseAssets(unintendedReleaseId)).toEqual([]);
+      const releases = releaseRecords(db);
+      expect(releases.listReleaseAssets(releaseId).map((row) => row.asset_id)).toEqual([asset.id]);
+      expect(releases.listReleaseAssets(unintendedReleaseId)).toEqual([]);
 
       const res3 = await agent.get(res2.headers.location).expect(200);
       expect(res3.text).toContain('Added 1 asset to the release.');
@@ -6594,8 +6596,8 @@ describe('asset browser HTTP workflow', () => {
       expect(rejected.text).toContain('At least one asset must be selected.');
       expect(rejected.text).toContain(`action="/projects/${id}/assets/add-to-release"`);
       expect(rejected.text).not.toContain('Releases — Create Release');
-      const releaseService = createReleaseService({ db });
-      expect(releaseService.listReleases(id, { includeArchived: true })).toEqual([]);
+      const releases = releaseRecords(db);
+      expect(releases.findByProjectId(id)).toEqual([]);
     });
 
     it('rejects malformed, missing, and cross-project selections without creating a release', async () => {
@@ -6638,8 +6640,8 @@ describe('asset browser HTTP workflow', () => {
       expect(crossProject.text).toContain(`action="/projects/${id}/assets/add-to-release"`);
       expect(crossProject.text).not.toContain('Releases — Create Release');
 
-      const releaseService = createReleaseService({ db });
-      expect(releaseService.listReleases(id, { includeArchived: true })).toEqual([]);
+      const releases = releaseRecords(db);
+      expect(releases.findByProjectId(id)).toEqual([]);
     });
 
     it('re-renders with the service validation status for an archived project', async () => {
@@ -6656,8 +6658,8 @@ describe('asset browser HTTP workflow', () => {
         .expect(422);
 
       expect(rejected.text).toContain('Cannot create release for archived project.');
-      const releaseService = createReleaseService({ db });
-      expect(releaseService.listReleases(id, { includeArchived: true })).toEqual([]);
+      const releases = releaseRecords(db);
+      expect(releases.findByProjectId(id)).toEqual([]);
     });
   });
 
@@ -6701,8 +6703,8 @@ describe('asset browser HTTP workflow', () => {
       const gate = createProcessingRecoveryGateRepository(db);
       const a = await createScannedProject('Recovery Gate A');
       const b = await createScannedProject('Recovery Gate B');
-      gate.markRecoveryRequired(a.id);
-      gate.markRecoveryRequired(b.id);
+      requireRecovery(db, a.id);
+      requireRecovery(db, b.id);
 
       expect((await processing(a.id, 'plan', a.body).expect(409)).body).toEqual(RECOVERY_REQUIRED);
       expect((await processing(a.id, 'apply', a.body).expect(409)).body).toEqual(RECOVERY_REQUIRED);
@@ -6758,7 +6760,7 @@ describe('asset browser HTTP workflow', () => {
     it('leaves the gate active when the manual scan fails', async () => {
       const gate = createProcessingRecoveryGateRepository(db);
       const a = await createScannedProject('Recovery Gate Failed Scan');
-      gate.markRecoveryRequired(a.id);
+      requireRecovery(db, a.id);
       // Another project's marker at the root makes the scan fail before reconciliation.
       fs.writeFileSync(path.join(getProjectDir('Recovery Gate Failed Scan'), '.creatorcrate-owner'), `creatorcrate-owner/1 ${'c'.repeat(64)}
 `);
@@ -6960,10 +6962,10 @@ describe('asset browser HTTP workflow', () => {
     describe('viewer rendering', () => {
       it('renders the server-rendered Edit Asset dialog with sibling Primary image and File action forms', async () => {
         const { id, asset } = await setupProjectWithAsset('Viewer Forms Mutable');
-        const selectedTag = app.locals.tagService.createTag({ name: 'Alpha dialog tag' });
-        const secondSelectedTag = app.locals.tagService.createTag({ name: 'Beta dialog tag' });
-        const availableTag = app.locals.tagService.createTag({ name: 'Available dialog tag' });
-        app.locals.assetTagService.replaceAssetTags(asset.id, [selectedTag.id, secondSelectedTag.id]);
+        const selectedTag = catalogueRecords(db).createTag({ name: 'Alpha dialog tag' });
+        const secondSelectedTag = catalogueRecords(db).createTag({ name: 'Beta dialog tag' });
+        const availableTag = catalogueRecords(db).createTag({ name: 'Available dialog tag' });
+        catalogueRecords(db).replaceAssetTags(asset.id, [selectedTag.id, secondSelectedTag.id]);
 
         const res = await agent.get(`/projects/${id}/assets/${asset.id}`).expect(200);
         const dialogStart = res.text.indexOf('<dialog id="asset-edit-dialog"');
@@ -7045,9 +7047,9 @@ describe('asset browser HTTP workflow', () => {
 
       it('supplies and renders Edit Asset dialog state without contaminating viewer navigation context', async () => {
         const { id, assets } = await setupOrderedImageAssets('Viewer Edit Dialog Model');
-        const selectedTag = app.locals.tagService.createTag({ name: 'Viewer model selected tag' });
-        const availableTag = app.locals.tagService.createTag({ name: 'Viewer model available tag' });
-        app.locals.assetTagService.replaceAssetTags(assets.bravo.id, [selectedTag.id]);
+        const selectedTag = catalogueRecords(db).createTag({ name: 'Viewer model selected tag' });
+        const availableTag = catalogueRecords(db).createTag({ name: 'Viewer model available tag' });
+        catalogueRecords(db).replaceAssetTags(assets.bravo.id, [selectedTag.id]);
         const renderSpy = vi.spyOn(app, 'render');
         const viewerUrl = `/projects/${id}/assets/${assets.bravo.id}?category=all&sort=modified&order=desc&view=list`;
 
@@ -7365,7 +7367,7 @@ describe('asset browser HTTP workflow', () => {
           .send({ _csrf: csrfToken })
           .expect(302);
         const other = writeIndexedAsset(merged.id, merged.projectDir, 'other.png', await makePng());
-        await app.locals.projectPrimaryImageService.setPrimaryImage(merged.id, other.id);
+        await primaryImagesOf(db).setPrimaryImage(merged.id, other.id);
         const primaryImageFailure = await agent
           .post(`/projects/${merged.id}/assets/${merged.asset.id}/primary-image/remove`)
           .type('form')
@@ -7417,7 +7419,7 @@ describe('asset browser HTTP workflow', () => {
           expect(firstLocation.searchParams.get('edit')).toBe('1');
           expect(firstLocation.searchParams.has('returnUrl')).toBe(false);
           expect(setPrimaryImage).toHaveBeenCalledExactlyOnceWith(first.id, first.asset.id);
-          expect(app.locals.projectPrimaryImageService.getPrimaryImage(first.id).id).toBe(first.asset.id);
+          expect((await primaryImagesOf(db).getPrimaryImage(first.id)).id).toBe(first.asset.id);
         } finally {
           setPrimaryImage.mockRestore();
         }
@@ -7496,7 +7498,7 @@ describe('asset browser HTTP workflow', () => {
         } finally {
           setPrimaryImage.mockRestore();
         }
-        expect(app.locals.projectPrimaryImageService.getPrimaryImage(id)).toBeUndefined();
+        expect(await primaryImagesOf(db).getPrimaryImage(id)).toBeUndefined();
       });
 
       it('hides unexpected primary-image failures behind the generic 500 page', async () => {
@@ -7540,7 +7542,7 @@ describe('asset browser HTTP workflow', () => {
         expect(location.searchParams.get('notice')).toBe('primary-image-removed');
         expect(location.searchParams.get('edit')).toBe('1');
         expect(location.searchParams.has('returnUrl')).toBe(false);
-        expect(app.locals.projectPrimaryImageService.getPrimaryImage(id)).toBeUndefined();
+        expect(await primaryImagesOf(db).getPrimaryImage(id)).toBeUndefined();
 
       });
 
@@ -7566,7 +7568,7 @@ describe('asset browser HTTP workflow', () => {
 
         expect(stale.text).toContain('The primary image changed before it could be removed.');
         expect(stale.text).not.toContain('no longer matches asset ' + first.asset.id);
-        expect(app.locals.projectPrimaryImageService.getPrimaryImage(first.id).id).toBe(second.id);
+        expect((await primaryImagesOf(db).getPrimaryImage(first.id)).id).toBe(second.id);
       });
 
       it('rejects removal from an archived project and preserves the selection', async () => {
@@ -7585,7 +7587,7 @@ describe('asset browser HTTP workflow', () => {
           .expect(409);
 
         expect(res.text).toContain('This project is archived and read-only.');
-        expect(app.locals.projectPrimaryImageService.getPrimaryImage(id).id).toBe(asset.id);
+        expect((await primaryImagesOf(db).getPrimaryImage(id)).id).toBe(asset.id);
       });
 
       it('rejects removal without CSRF', async () => {
@@ -7601,7 +7603,7 @@ describe('asset browser HTTP workflow', () => {
           .type('form')
           .send({})
           .expect(403);
-        expect(app.locals.projectPrimaryImageService.getPrimaryImage(id).id).toBe(asset.id);
+        expect((await primaryImagesOf(db).getPrimaryImage(id)).id).toBe(asset.id);
       });
     });
 
@@ -7609,7 +7611,7 @@ describe('asset browser HTTP workflow', () => {
     describe('book primary image actions', () => {
       it('sets the requested book selection, forwards exact IDs, and redirects to the viewer', async () => {
         const first = await setupProjectWithAsset('Book Primary Set', 'first.png');
-        const firstBook = app.locals.bookService.createBook({ title: 'First book' });
+        const firstBook = shelfOf(app).createBook({ title: 'First book' });
         const setPrimaryImage = vi.spyOn(app.locals.bookPrimaryImageService, 'setPrimaryImage');
 
         try {
@@ -7623,7 +7625,7 @@ describe('asset browser HTTP workflow', () => {
           expect(firstLocation.searchParams.get('notice')).toBe('book-primary-image-set');
           expect(firstLocation.searchParams.get('edit')).toBe('1');
           expect(setPrimaryImage).toHaveBeenCalledExactlyOnceWith(firstBook.id, first.asset.id);
-          expect(app.locals.bookPrimaryImageService.getPrimaryImage(firstBook.id).id).toBe(first.asset.id);
+          expect(shelfOf(app).coverOf(firstBook.id).id).toBe(first.asset.id);
         } finally {
           setPrimaryImage.mockRestore();
         }
@@ -7632,8 +7634,8 @@ describe('asset browser HTTP workflow', () => {
       it('removes only the matching book primary image and preserves a newer selection', async () => {
         const first = await setupProjectWithAsset('Book Primary Remove', 'first.png');
         const second = writeIndexedAsset(first.id, first.projectDir, 'second.png', await makePng());
-        const book = app.locals.bookService.createBook({ title: 'Remove book' });
-        await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, first.asset.id);
+        const book = shelfOf(app).createBook({ title: 'Remove book' });
+        shelfOf(app).selectCover(book.id, first.asset.id);
 
         const removed = await agent
           .post(`/projects/${first.id}/assets/${first.asset.id}/book-primary-image/remove`)
@@ -7643,22 +7645,22 @@ describe('asset browser HTTP workflow', () => {
         const location = new URL(removed.headers.location, 'http://localhost');
         expect(location.searchParams.get('notice')).toBe('book-primary-image-removed');
         expect(location.searchParams.get('edit')).toBe('1');
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id)).toBeUndefined();
+        expect(shelfOf(app).coverOf(book.id)).toBeNull();
 
-        await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, second.id);
+        shelfOf(app).selectCover(book.id, second.id);
         const stale = await agent
           .post(`/projects/${first.id}/assets/${first.asset.id}/book-primary-image/remove`)
           .type('form')
           .send({ bookId: String(book.id), _csrf: csrfToken })
           .expect(409);
         expect(stale.text).toContain('The book primary image changed before it could be removed.');
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id).id).toBe(second.id);
+        expect(shelfOf(app).coverOf(book.id).id).toBe(second.id);
       });
 
       it('rejects Book-primary removal with an invalid non-empty CSRF token before clearing the selection', async () => {
         const { id, asset } = await setupProjectWithAsset('Book Primary Remove CSRF', 'csrf.png');
-        const book = app.locals.bookService.createBook({ title: 'CSRF-protected removal' });
-        await app.locals.bookPrimaryImageService.setPrimaryImage(book.id, asset.id);
+        const book = shelfOf(app).createBook({ title: 'CSRF-protected removal' });
+        shelfOf(app).selectCover(book.id, asset.id);
         const clearPrimaryImage = vi.spyOn(app.locals.bookPrimaryImageService, 'clearPrimaryImage');
 
         try {
@@ -7671,13 +7673,13 @@ describe('asset browser HTTP workflow', () => {
         } finally {
           clearPrimaryImage.mockRestore();
         }
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id).id).toBe(asset.id);
+        expect(shelfOf(app).coverOf(book.id).id).toBe(asset.id);
       });
 
       it('handles invalid books, ineligible assets, wrong project URLs, and CSRF without writing', async () => {
         const owner = await setupProjectWithAsset('Book Primary Owner', 'owner.png');
         const other = await setupProjectWithAsset('Book Primary Other', 'other.png');
-        const book = app.locals.bookService.createBook({ title: 'Protected book' });
+        const book = shelfOf(app).createBook({ title: 'Protected book' });
 
         const setPrimaryImage = vi.spyOn(app.locals.bookPrimaryImageService, 'setPrimaryImage');
         let invalid;
@@ -7696,28 +7698,28 @@ describe('asset browser HTTP workflow', () => {
         const dialogHtml = invalid.text.slice(dialogStart, dialogEnd);
         expect(dialogHtml).toContain(' open');
         expect(dialogHtml).toContain('Choose a valid book.');
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id)).toBeUndefined();
+        expect(shelfOf(app).coverOf(book.id)).toBeNull();
 
         await agent
           .post(`/projects/${owner.id}/assets/${owner.asset.id}/book-primary-image`)
           .type('form')
           .send({ bookId: '999999', _csrf: csrfToken })
           .expect(404);
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id)).toBeUndefined();
+        expect(shelfOf(app).coverOf(book.id)).toBeNull();
 
         await agent
           .post(`/projects/${owner.id}/assets/${other.asset.id}/book-primary-image`)
           .type('form')
           .send({ bookId: String(book.id), _csrf: csrfToken })
           .expect(404);
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id)).toBeUndefined();
+        expect(shelfOf(app).coverOf(book.id)).toBeNull();
 
         await agent
           .post(`/projects/${owner.id}/assets/${owner.asset.id}/book-primary-image`)
           .type('form')
           .send({ bookId: String(book.id) })
           .expect(403);
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id)).toBeUndefined();
+        expect(shelfOf(app).coverOf(book.id)).toBeNull();
 
       });
     });
@@ -7733,21 +7735,21 @@ describe('asset browser HTTP workflow', () => {
         const video = writeIndexedAsset(id, getProjectDir(title), `clip.${extension}`, Buffer.from('video-bytes'), {
           extension, mimeType,
         });
-        const book = app.locals.bookService.createBook({ title: `Video Book ${extension}` });
+        const book = shelfOf(app).createBook({ title: `Video Book ${extension}` });
 
         await agent
           .post(`/projects/${id}/assets/${video.id}/primary-image`)
           .type('form')
           .send({ _csrf: csrfToken })
           .expect(422);
-        expect(app.locals.projectPrimaryImageService.getPrimaryImage(id)).toBeFalsy();
+        expect(await primaryImagesOf(db).getPrimaryImage(id)).toBeFalsy();
 
         await agent
           .post(`/projects/${id}/assets/${video.id}/book-primary-image`)
           .type('form')
           .send({ bookId: String(book.id), _csrf: csrfToken })
           .expect(422);
-        expect(app.locals.bookPrimaryImageService.getPrimaryImage(book.id)).toBeUndefined();
+        expect(shelfOf(app).coverOf(book.id)).toBeNull();
       });
     });
 

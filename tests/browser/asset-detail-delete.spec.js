@@ -5,12 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { build } from 'vite';
 import sharp from 'sharp';
-import { createApp } from '../helpers/app.js';
+import { createApp, shelfOf } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { archiveProjectRecord, catalogueRecords } from '../helpers/catalogue-records.js';
 
 // WP10A3-B: Edit Asset's Delete runs locally on the Asset detail page up to
 // the moment the asset is gone, in real Chromium against the compiled client,
@@ -111,7 +112,7 @@ async function createFixture() {
   fixtureCount += 1;
   const project = app.locals.projectService.create({ title: `Delete ${fixtureCount}`, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
-  const ensure = (displayName, directorySlug) => categories.list(project.id).find((c) => c.directory_slug === directorySlug)
+  const ensure = (displayName, directorySlug) => categories.listForReorder(project.id).find((c) => c.directory_slug === directorySlug)
     || categories.add(project.id, { displayName, directorySlug });
   const wip = ensure('WIP', 'wip');
   const renders = ensure('Renders', 'renders');
@@ -126,7 +127,7 @@ async function createFixture() {
   const assetId = (filename) => db.prepare('SELECT id FROM assets WHERE project_id = ? AND filename = ?')
     .get(project.id, filename).id;
   const id = assetId('02-subject.png');
-  const tag = app.locals.tagService.createTag({ name: `Delete Tag ${fixtureCount}` });
+  const tag = catalogueRecords(db).createTag({ name: `Delete Tag ${fixtureCount}` });
   const stagingDirs = () => fs.readdirSync(directory).filter((name) => name.startsWith(STAGING_PREFIX));
   return {
     projectId: project.id,
@@ -379,8 +380,7 @@ test('C: refusals (published release, archived elsewhere, busy, deleted elsewher
   await held;
 
   // Archived in another session after this page loaded.
-  app.locals.projectService.archive?.(fixture.projectId)
-    ?? db.prepare("UPDATE projects SET archived_at = datetime('now') WHERE id = ?").run(fixture.projectId);
+  archiveProjectRecord(db, fixture.projectId);
   await startDelete(page);
   await confirmButton(page).click();
   await expect(deleteStatus(page)).toHaveText('This project is archived and read-only. Nothing was deleted. Your unsaved changes were kept.');
@@ -1143,7 +1143,7 @@ test('K5: without JavaScript a stale native Delete is refused with the current a
 
 async function createBook() {
   fixtureCount += 1;
-  return app.locals.bookService.createBook({ title: `F3 Book ${fixtureCount}` });
+  return shelfOf(app).createBook({ title: `F3 Book ${fixtureCount}` });
 }
 
 async function chooseBook(page, title) {
@@ -1159,7 +1159,7 @@ async function enterAllDrafts(page, fixture, book) {
 }
 
 const bookChoice = (page) => page.locator('#book-primary-image-book-native').evaluate((select) => select.value);
-const bookPrimary = (book) => app.locals.bookPrimaryImageService.getPrimaryImage(book.id)?.id ?? null;
+const bookPrimary = (book) => shelfOf(app).coverOf(book.id)?.id ?? null;
 
 async function expectAllDraftsKept(page, fixture, book) {
   // Each disclosure closes on dismissal; its control keeps the draft.

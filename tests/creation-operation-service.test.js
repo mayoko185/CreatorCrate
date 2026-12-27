@@ -8,9 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase, openDatabase } from '../src/db.js';
-import {
-  createCreationOperationRepository,
-} from '../src/data/creation-operation-repository.js';
+import { createCreationOperationRepository } from './helpers/creation-ledger.js';
 import { rotateRestoredGeneration } from './helpers/native-restore-double.js';
 import {
   createNativeRequestCreationService,

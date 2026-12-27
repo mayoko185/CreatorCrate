@@ -16,7 +16,7 @@ import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { ProjectAssetCategoryError } from '../src/services/project-asset-category-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import request from 'supertest';
@@ -124,6 +124,7 @@ function makeFakeProjectAssetCategoryService(seed = []) {
   let nextId = 9000;
   return {
     list: vi.fn((projectId) => state.categories.filter((c) => c.project_id === projectId)),
+    listForReorder: vi.fn((projectId) => state.categories.filter((c) => c.project_id === projectId)),
     add: vi.fn((projectId, input) => {
       const row = {
         id: nextId++,
@@ -425,7 +426,7 @@ describe('project asset categories — HTTP', () => {
       const projectId = await createProject(agent, csrfToken, 'Category Release Failure');
       const [category] = listProjectCategories(ctx.db, projectId);
       const ticket = await issueCategoryReleaseTicket(agent, csrfToken, projectId, category.id);
-      ctx.db.exec("CREATE TEMP TRIGGER fail_release BEFORE INSERT ON releases BEGIN SELECT RAISE(ABORT, 'internal release creation detail'); END");
+      ctx.db.exec("CREATE TRIGGER fail_release BEFORE INSERT ON releases BEGIN SELECT RAISE(ABORT, 'internal release creation detail'); END");
 
       const res = await agent
         .post(categoryReleasePath(projectId, category.id))

@@ -669,7 +669,7 @@ fn an_authorized_keyed_creation_is_accepted_only_as_bound() {
         })
     };
     let parse = |authority: SpecificationAuthority| Specified::parse_admitted(value.to_string().as_bytes(), &grant(7), authority);
-    let authorized = |binding| SpecificationAuthority::Authorized { creation: Some(binding) };
+    let authorized = |binding| SpecificationAuthority::Authorized(Bound::Creation(binding));
     assert!(matches!(
         parse(authorized(bound(KEY, FP, "Drafts"))),
         Ok(Specified { request: Request::CreateDisabled { .. }, .. })
@@ -685,9 +685,9 @@ fn an_authorized_keyed_creation_is_accepted_only_as_bound() {
     }
     // Under authority, a keyed creation without its binding is refused; a
     // creation binding binds nothing else; unbound compositions are as before.
-    assert!(parse(SpecificationAuthority::Authorized { creation: None }).is_err());
+    assert!(parse(SpecificationAuthority::Authorized(Bound::Nothing)).is_err());
     let rename = json!({ "project": 7, "operation": "rename", "category": 1, "display_name": "a" });
     assert!(Specified::parse_admitted(rename.to_string().as_bytes(), &grant(7), authorized(bound(KEY, FP, "Drafts"))).is_err());
-    assert!(Specified::parse_admitted(rename.to_string().as_bytes(), &grant(7), SpecificationAuthority::Authorized { creation: None }).is_ok());
+    assert!(Specified::parse_admitted(rename.to_string().as_bytes(), &grant(7), SpecificationAuthority::Authorized(Bound::Nothing)).is_ok());
     assert!(parse(SpecificationAuthority::Unbound).is_ok());
 }

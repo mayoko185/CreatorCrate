@@ -136,6 +136,10 @@ export function createProjectOwnershipAdoptionRepository(db, {
     };
   }
 
+  // Each of these reads before it writes and is run as `immediate`: CreatorCrate
+  // Core writes this database from another process, and SQLite refuses a
+  // transaction that began with a read at once (SQLITE_BUSY) where one that
+  // takes the write lock first waits for the busy timeout.
   const initializeTx = db.transaction(() => {
     let record;
     try { record = read(); } catch (error) {
@@ -174,7 +178,7 @@ export function createProjectOwnershipAdoptionRepository(db, {
     get: read,
 
     /** Return the durable record, starting the one-time pass when none exists. */
-    initialize: () => initializeTx(),
+    initialize: () => initializeTx.immediate(),
 
     /** True once every project up to the pass's upper bound was classified. */
     isInitialPassComplete() {
@@ -192,10 +196,12 @@ export function createProjectOwnershipAdoptionRepository(db, {
      * it), and advance the cursor to it, in one transaction. Returns the new
      * record, or null when the pass no longer expects this project.
      */
-    commitStep: (projectId, outcome, classification = null) => commitStepTx(projectId, outcome, classification),
+    commitStep: (projectId, outcome, classification = null) => (
+      commitStepTx.immediate(projectId, outcome, classification)
+    ),
 
     /** Mark the pass complete (idempotent). */
-    complete: () => completeTx(),
+    complete: () => completeTx.immediate(),
 
     /** @returns {{ projectId, status, reason, updatedAt }|null} */
     getClassification(projectId) {

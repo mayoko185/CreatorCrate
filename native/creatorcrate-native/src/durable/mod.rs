@@ -87,6 +87,7 @@
 //! same scope, operation directory and reattached capabilities.
 
 mod admission;
+pub(crate) use admission::{Relation, relation};
 pub mod resumable;
 
 use std::fmt;

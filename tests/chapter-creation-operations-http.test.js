@@ -10,14 +10,14 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import { closeDatabase } from '../src/db.js';
-import { createApp } from './helpers/app.js';
+import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { CHAPTER_CREATE_OPERATION as TYPE } from '../src/services/chapter-creation-operations.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const PEPPER = '7'.repeat(64);
-const T0 = 1_800_000_000_000;
+const T0 = Date.now();
 
 // A test-only seam mounted by createApp after body parsing: it can drop the
 // response of one chosen request after the route has run (lost response).
@@ -69,8 +69,8 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     return req.send(fields ?? { _csrf: csrf, title, ...extra });
   };
   const status = (ticket) => agent.get('/creation-operations/status').set('Idempotency-Key', ticket);
-  const injectFailure = (name, on) => db.exec(`CREATE TEMP TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.1b injected failure'); END`);
-  const removeFailure = (name) => db.exec(`DROP TRIGGER temp.${name}`);
+  const injectFailure = (name, on) => db.exec(`CREATE TRIGGER ${name} ${on} BEGIN SELECT RAISE(ABORT, 'ID-07.1b injected failure'); END`);
+  const removeFailure = (name) => db.exec(`DROP TRIGGER ${name}`);
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-id071b-http-'));
@@ -90,11 +90,11 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
       creationOperationIntegrationRouter: responseDropper(control),
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));
-    bookId = app.locals.bookService.createBook({ title: 'Field Book' }).id;
-    otherBookId = app.locals.bookService.createBook({ title: 'Other Book' }).id;
+    bookId = shelfOf(app).createBook({ title: 'Field Book' }).id;
+    otherBookId = shelfOf(app).createBook({ title: 'Other Book' }).id;
     // An existing Chapter and a direct Page, so ordering is observable.
-    app.locals.chapterService.createChapter({ bookId, title: 'Existing' });
-    app.locals.noteService.createNote({ bookId, title: 'Direct Page', content: '' });
+    shelfOf(app).createChapter({ bookId, title: 'Existing' });
+    pagesOf(app).createNote({ bookId, title: 'Direct Page', content: '' });
   });
 
   afterEach(() => {
@@ -141,7 +141,7 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     const receipt = opRow(op.operationId);
     expect(receipt).toMatchObject({ state: 'committed', operation_type: TYPE, target_scope: scopeOf(bookId) });
     expect(JSON.parse(receipt.result_refs)).toEqual([{ kind: 'chapter', id, key: op.operationId }]);
-    expect(activityCount()).toBe(2);
+    expect(activityCount()).toBe(1);
 
     const replay = await post(op.ticket, 'Opening');
     expect(replay.status).toBe(200);
@@ -152,7 +152,7 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     });
     expect(graph()).toEqual(afterFirst);
     expect(opRow(op.operationId)).toEqual(receipt);
-    expect(activityCount()).toBe(2);
+    expect(activityCount()).toBe(1);
   });
 
   it('lost response: the same-ticket retry returns the one Chapter; status confirms it without writing', async () => {
@@ -168,7 +168,7 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     expect(retry.headers['idempotency-replayed']).toBe('true');
     expect(retry.body.chapter.id).toBe(created.chapters[1].id);
     expect(graph()).toEqual(created);
-    expect(activityCount()).toBe(2);
+    expect(activityCount()).toBe(1);
   });
 
   it('a changed payload or another Book under the original ticket is refused, creating nothing', async () => {
@@ -224,9 +224,9 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
   });
 
   it('a parent Book removed before execution is a definitive refusal that writes nothing', async () => {
-    const emptyBook = app.locals.bookService.createBook({ title: 'Doomed' }).id;
+    const emptyBook = shelfOf(app).createBook({ title: 'Doomed' }).id;
     const op = await issue({ scope: scopeOf(emptyBook) });
-    app.locals.bookService.deleteBook(emptyBook);
+    shelfOf(app).deleteBook(emptyBook);
     const before = graph();
     const res = await post(op.ticket, 'Orphan', { book: emptyBook });
     expect(res.status).toBe(422);
@@ -237,7 +237,7 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     const again = await post(op.ticket, 'Orphan', { book: emptyBook });
     expect(again.body.creation).toMatchObject({ disposition: 'rejected', outcomeCode: 'BOOK_NOT_FOUND' });
     expect(graph()).toEqual(before);
-    expect(activityCount()).toBe(1);
+    expect(activityCount()).toBe(0);
   });
 
   it('Chapter, contents entry, identity and receipt are atomic: any failing write rolls back everything', async () => {
@@ -258,10 +258,10 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
       removeFailure(name);
       const retried = await post(op.ticket, `Retry ${name}`).expect(201);
       expect(graph().identities).toEqual([{ chapter_id: retried.body.chapter.id, operation_id: op.operationId }]);
-      app.locals.chapterService.deleteChapter(retried.body.chapter.id);
+      shelfOf(app).deleteChapter(retried.body.chapter.id);
       expect(graph()).toEqual(initial);
     }
-    expect(activityCount()).toBe(5);
+    expect(activityCount()).toBe(4);
   });
 
   it('resolves results through stable identity: deleted and reused ids are never returned', async () => {
@@ -269,7 +269,7 @@ describe('ID-07.1b Chapter creation (keyed POST /notes/books/:bookId/chapters)',
     const first = await post(op.ticket).expect(201);
     const id = first.body.chapter.id;
     // Deleting the (empty) Chapter removes its identity with it.
-    app.locals.chapterService.deleteChapter(id);
+    shelfOf(app).deleteChapter(id);
     expect(count('chapter_creation_operations')).toBe(0);
     const deleted = await post(op.ticket);
     expect(deleted.status).toBe(200);
