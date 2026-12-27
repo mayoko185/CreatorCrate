@@ -20,6 +20,7 @@ use crate::open_locally::failure::Notice;
 use crate::open_locally::mappings::MappingText;
 use crate::open_locally::request::decode;
 use crate::login::PendingSaveOffer;
+use crate::media;
 use crate::origin::InstallOrigin;
 use crate::shell::SavedLoginView;
 use crate::social::trust::FolderText;
@@ -39,7 +40,7 @@ const PASSWORD_STORAGE: &str = if cfg!(windows) {
 /// Enough for three paths of the length that the page accepts, fully escaped.
 const MAX_LENGTH: usize = 32 * 1024;
 /// In bytes. The script sends 300 UTF-16 units at most.
-const MAX_TITLE_LENGTH: usize = 1200;
+pub const MAX_TITLE_LENGTH: usize = 1200;
 
 pub struct SettingsEntry {
     /// Two random functions, which make the keys, see [`Self::key_for`].
@@ -62,6 +63,8 @@ pub enum Request {
     Window(WindowAction),
     /// One of the page's dialogs wants a window of its own.
     Detached(detached::Request),
+    /// The page is about to show a video, pictures or a comic, which get a window as well.
+    Media(media::Request),
 }
 
 /// What the script asks for with a popup. Unlike a navigation, that ends neither one that the user
@@ -130,6 +133,15 @@ pub enum Message {
     DialogCloseRequested { dialog: &'static str },
     /// It was maximized or restored, by whomever.
     DialogMaximized { dialog: &'static str, maximized: bool },
+    /// The same for one that [`media`] shows.
+    MediaArmed { dialog: &'static str },
+    MediaOpened { dialog: &'static str, opened: bool },
+    /// The user can see it there, or never will.
+    MediaShown { dialog: &'static str, shown: bool },
+    /// The window itself hears these two.
+    MediaMaximized { maximized: bool },
+    /// It is about to be destroyed.
+    MediaEnding,
 }
 
 impl Message {
@@ -152,7 +164,12 @@ impl Message {
             | Self::DialogOpened { .. }
             | Self::DialogStyled { .. }
             | Self::DialogCloseRequested { .. }
-            | Self::DialogMaximized { .. } => return None,
+            | Self::DialogMaximized { .. }
+            | Self::MediaArmed { .. }
+            | Self::MediaOpened { .. }
+            | Self::MediaShown { .. }
+            | Self::MediaMaximized { .. }
+            | Self::MediaEnding => return None,
         })
     }
 }
@@ -192,7 +209,30 @@ impl SettingsEntry {
             "nativeDrag": cfg!(target_os = "linux"),
             "dialogMargins": [top, side, bottom],
         });
-        format!("(() => {{ 'use strict'; ({SCRIPT})({config}, ({DETACHED_SCRIPT})); }})();")
+        let media = media::OPENER_SCRIPT;
+        format!("(() => {{ 'use strict'; ({SCRIPT})({config}, ({DETACHED_SCRIPT}), ({media})); }})();")
+    }
+
+    /// The script for the window `label` of [`media`], which shows `dialog`.
+    pub fn media_script(
+        &self,
+        label: &str,
+        origin: &InstallOrigin,
+        nonce: &detached::Nonce,
+        dialog: detached::Dialog,
+    ) -> String {
+        let Margins { top, side, bottom } = chrome::Style::DIALOG.margins();
+        let config = serde_json::json!({
+            "origin": origin.to_string(),
+            "channel": self.channel,
+            "secret": self.key_for(label),
+            "nonce": nonce.to_string(),
+            "dialogId": dialog.id(),
+            "nativeDrag": cfg!(target_os = "linux"),
+            "margins": [top, side, bottom],
+        });
+        let script = media::SCRIPT;
+        format!("(() => {{ 'use strict'; ({script})({config}); }})();")
     }
 
     pub fn message_script(&self, origin: &InstallOrigin, message: &Message) -> String {
@@ -210,10 +250,17 @@ impl SettingsEntry {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn link_question(&self, origin: &InstallOrigin, address: &str) -> String {
         let origin = serde_json::Value::from(origin.to_string());
+        let question = self.media_link_question(address);
+        format!("window === window.top && location.origin === {origin} && {question}")
+    }
+
+    /// The same for a window of [`media`], which never shows a page. Its address has no origin.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn media_link_question(&self, address: &str) -> String {
         let channel = serde_json::Value::from(self.channel.as_str());
         let detail = serde_json::json!({ "type": "linkMenu", "address": address });
         format!(
-            "window === window.top && location.origin === {origin} && !window.dispatchEvent(new CustomEvent({channel}, {{ cancelable: true, detail: {detail} }}))"
+            "!window.dispatchEvent(new CustomEvent({channel}, {{ cancelable: true, detail: {detail} }}))"
         )
     }
 
@@ -280,6 +327,40 @@ impl SettingsEntry {
         self.read(parent, target, |action, parameters| {
             detached::WindowRequest::parse(action, &parameters)
         })
+    }
+
+    /// What the window `label` of [`media`] asks for with its own key.
+    pub fn media_request(
+        &self,
+        label: &str,
+        target: &Url,
+    ) -> Option<Result<(detached::Nonce, media::WindowRequest), Malformed>> {
+        if !media::is_label(label) {
+            return None;
+        }
+        self.read(label, target, |action, parameters| {
+            media::WindowRequest::parse(action, &parameters)
+        })
+    }
+
+    /// The same for a popup that it wants to open, which must not open either.
+    pub fn media_aside(
+        &self,
+        label: &str,
+        target: &Url,
+    ) -> Option<Result<(detached::Nonce, String), Malformed>> {
+        if !media::is_label(label) {
+            return None;
+        }
+        self.read(label, target, |action, parameters| media::parse_menu(action, &parameters))
+    }
+
+    /// The one thing that the script in the window `parent` can say in one that it has just opened.
+    pub fn media_hand_over(&self, parent: &str, target: &Url) -> Option<Result<detached::Nonce, Malformed>> {
+        if !guard::is_main_label(parent) {
+            return None;
+        }
+        self.read(parent, target, |action, parameters| media::parse_hand_over(action, &parameters))
     }
 
     /// `None` without the key of the window `label`.
@@ -360,7 +441,10 @@ fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
             windows_root: windows_root.clone(),
         })),
         ("mappings-clear", []) => Task::Mappings(Some(MappingChange::Clear)),
-        _ => return detached::Request::parse(action, &parameters).map(Request::Detached),
+        _ => {
+            let media = media::Request::parse(action, &parameters).map(Request::Media);
+            return media.or_else(|| detached::Request::parse(action, &parameters).map(Request::Detached));
+        }
     };
     Some(Request::Change(task))
 }
@@ -702,10 +786,12 @@ pub mod tests {
         }
 
         let nonce = "0123456789abcdef0123456789abcdef";
-        let arm = format!("&{nonce}&unified-viewer-dialog");
+        let arm = format!("&{nonce}&project-asset-category-management-dialog");
+        let media = format!("&{nonce}&unified-viewer-dialog");
         let actions = ["reset", "refresh", "login-forget", "mappings-clear"].map(|action| (action, ""));
         let windows = WINDOW_ACTIONS.map(|action| (action, ""));
-        for (action, rest) in actions.into_iter().chain(windows).chain([("dialog-arm", arm.as_str())]) {
+        let dialogs = [("dialog-arm", arm.as_str()), ("media-arm", media.as_str())];
+        for (action, rest) in actions.into_iter().chain(windows).chain(dialogs) {
             for sender in ["main", "main-2", "main-12"] {
                 let target = url(&format!("{SCHEME}{action}?{}{rest}", entry.key_for(sender)));
                 for label in &labels {
@@ -900,7 +986,7 @@ pub mod tests {
         assert_eq!(
             uses("secret"),
             [
-                "({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach) => {",
+                "({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach, openMedia) => {",
                 "let destination = `creatorcrate-companion:${action}?${secret}`;",
             ]
         );
@@ -938,6 +1024,7 @@ pub mod tests {
                 "function requestFrom(view, action, parameters) {",
                 "requestFrom(window, action, parameters);",
                 "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });",
+                "openMedia({ channel, requestFrom, hideRequestsIn, isComplete });",
             ]
         );
     }
@@ -1520,13 +1607,16 @@ pub mod tests {
     }
 
     #[test]
-    fn the_script_shows_three_dialogs_in_windows_of_their_own() {
+    fn the_script_shows_one_dialog_of_the_page_and_two_viewers_in_windows() {
         let script = SettingsEntry::new().script(MAIN, &origin("https://cc.example"), false);
-        assert!(script.contains(DETACHED_SCRIPT) && script.ends_with(")); })();"));
-        for id in detached::tests::ids() {
-            assert!(DETACHED_SCRIPT.contains(&format!("\n    '{id}',\n")), "{id}");
+        // In this order, because the second one takes over what the first has put in place.
+        let ending = format!(", ({DETACHED_SCRIPT}), ({})); }})();", media::OPENER_SCRIPT);
+        assert!(script.ends_with(&ending));
+        assert!(SCRIPT.find("  detach({ channel, ").unwrap() < SCRIPT.find("  openMedia({ channel, ").unwrap());
+        assert!(DETACHED_SCRIPT.contains("const CATEGORIES = 'project-asset-category-management-dialog';"));
+        for viewer in ["asset-video-preview-dialog", "unified-viewer-dialog"] {
+            assert!(!DETACHED_SCRIPT.contains(viewer), "{viewer}");
         }
-        assert_eq!(DETACHED_SCRIPT.matches("-dialog',\n").count(), 3);
         // The policy of the page holds in there, too.
         for forbidden in ["__TAURI", "ipc", "<style", "adoptedStyleSheets", "insertRule", "cssText", "'style'", "innerHTML", "eval(", "light-dark("] {
             assert!(!DETACHED_SCRIPT.contains(forbidden), "{forbidden}");
@@ -1553,7 +1643,7 @@ pub mod tests {
             ]
         );
         // It isn't asked for either while the page is about to go.
-        assert!(DETACHED_SCRIPT.contains("if (used && isComplete() && !isLeaving() && DIALOGS.includes(id)"));
+        assert!(DETACHED_SCRIPT.contains("if (used && isComplete() && !isLeaving() && id === CATEGORIES"));
         assert!(DETACHED_SCRIPT.contains("if (!gone) tell(session, 'dialog-close', [session.nonce]);"));
         assert_eq!(detached_uses("requestFrom(").len(), 2);
         // The user's own link.
@@ -1609,7 +1699,7 @@ pub mod tests {
         const DIALOG: &str = "dialog-0123456789abcdef0123456789abcdef";
         let entry = SettingsEntry::new();
         let nonce = "0123456789abcdef0123456789abcdef";
-        let rest = format!("&{nonce}&unified-viewer-dialog");
+        let rest = format!("&{nonce}&project-asset-category-management-dialog");
         assert!(matches!(
             request(&entry, "dialog-arm", &rest),
             Some(Ok(Request::Detached(detached::Request::Arm { .. })))
@@ -1663,7 +1753,7 @@ pub mod tests {
 
     #[test]
     fn the_page_learns_what_becomes_of_its_dialogs() {
-        let dialog = "unified-viewer-dialog";
+        let dialog = "project-asset-category-management-dialog";
         for (message, expected) in [
             (Message::DialogArmed { dialog }, serde_json::json!({ "type": "dialogArmed", "dialog": dialog })),
             (
@@ -1690,6 +1780,71 @@ pub mod tests {
         // `main` hears nothing while it navigates, but the user may close the window then.
         for part in ["listen(window, channel, heed);", "listen(view, channel, heed);"] {
             assert_eq!(detached_uses(part).len(), 1, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_viewer_of_its_own_can_only_ask_with_its_own_key() {
+        const VIEWER: &str = "media-0123456789abcdef0123456789abcdef";
+        const OTHER: &str = "media-fedcba9876543210fedcba9876543210";
+        let entry = SettingsEntry::new();
+        let nonce = "0123456789abcdef0123456789abcdef";
+        let target = |action: &str, key: &str, rest: &str| url(&format!("creatorcrate-companion:{action}?{key}&{nonce}{rest}"));
+        let own = entry.key_for(VIEWER);
+        let minimize = target("media-minimize", &own, "");
+        assert!(matches!(entry.media_request(VIEWER, &minimize), Some(Ok((_, media::WindowRequest::Minimize)))));
+        for label in [OTHER, MAIN, guard::SETUP, "dialog-0123456789abcdef0123456789abcdef"] {
+            assert_eq!(entry.media_request(label, &minimize), None, "{label}");
+            assert_eq!(entry.media_aside(label, &target("media-menu", &own, "&")), None, "{label}");
+        }
+        // What `main` may ask for is nothing that such a window could.
+        for action in ["reset", "window-close", "media-arm", "dialog-arm", "window-open"] {
+            assert_eq!(entry.media_request(VIEWER, &target(action, &own, "")), Some(Err(Malformed)), "{action}");
+        }
+        assert_eq!(entry.media_request(VIEWER, &target("media-minimize", &entry.key_for(MAIN), "")), None);
+        assert!(matches!(entry.media_aside(VIEWER, &target("media-menu", &own, "&")), Some(Ok((_, link))) if link.is_empty()));
+        assert_eq!(entry.media_aside(VIEWER, &minimize), Some(Err(Malformed)));
+        // `main` only has a say in one that it has just opened.
+        let hand_over = target("media-hand-over", &entry.key_for(MAIN), "");
+        assert!(matches!(entry.media_hand_over(MAIN, &hand_over), Some(Ok(_))));
+        assert_eq!(entry.media_hand_over("main-2", &hand_over), None);
+        assert_eq!(entry.media_hand_over(VIEWER, &target("media-hand-over", &own, "")), None);
+        // Its script gets nothing of `main`.
+        let given = detached::Nonce::parse(nonce).unwrap();
+        let script = entry.media_script(VIEWER, &origin("https://cc.example"), &given, detached::Dialog::Viewer);
+        assert!(script.starts_with("(() => { 'use strict'; (") && script.contains(&own));
+        assert!(!script.contains(&entry.key_for(MAIN)));
+        let question = entry.media_link_question("https://cc.example/\"x");
+        assert!(question.starts_with("!window.dispatchEvent(") && question.contains(r#"https://cc.example/\"x"#));
+        assert!(entry.link_question(&origin("https://cc.example"), "x").ends_with(&entry.media_link_question("x")));
+    }
+
+    #[test]
+    fn the_window_of_a_viewer_learns_what_becomes_of_it() {
+        let dialog = "unified-viewer-dialog";
+        for (message, script, expected) in [
+            (Message::MediaArmed { dialog }, media::OPENER_SCRIPT, serde_json::json!({ "type": "mediaArmed", "dialog": dialog })),
+            (
+                Message::MediaOpened { dialog, opened: true },
+                media::OPENER_SCRIPT,
+                serde_json::json!({ "type": "mediaOpened", "dialog": dialog, "opened": true }),
+            ),
+            (
+                Message::MediaShown { dialog, shown: false },
+                media::OPENER_SCRIPT,
+                serde_json::json!({ "type": "mediaShown", "dialog": dialog, "shown": false }),
+            ),
+            (
+                Message::MediaMaximized { maximized: true },
+                media::SCRIPT,
+                serde_json::json!({ "type": "mediaMaximized", "maximized": true }),
+            ),
+            (Message::MediaEnding, media::SCRIPT, serde_json::json!({ "type": "mediaEnding" })),
+        ] {
+            let name = expected["type"].as_str().unwrap();
+            assert!(script.contains(&format!("detail.type === '{name}'")), "{name}");
+            assert_eq!(serde_json::to_value(&message).unwrap(), expected);
+            assert!(message.for_others().is_none(), "{name}");
         }
     }
 

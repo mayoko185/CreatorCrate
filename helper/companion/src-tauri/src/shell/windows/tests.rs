@@ -21,6 +21,7 @@ const SECOND: &str = "main-2";
 const THIRD: &str = "main-3";
 const DIALOG: &str = "dialog-0123456789abcdef0123456789abcdef";
 const SOCIAL: &str = "social-0123456789abcdef0123456789abcdef";
+const MEDIA: &str = "media-0123456789abcdef0123456789abcdef";
 
 fn origin() -> InstallOrigin {
     InstallOrigin::parse("https://cc.example").unwrap()
@@ -288,6 +289,7 @@ fn a_logout_leaves_the_window_where_it_happened() {
     let (_, keep) = shell.split_once("\nfn keep_only(").unwrap();
     let keep = keep.split_once("\n}\n").unwrap().0;
     assert!(keep.contains("detached::close_all(app);"));
+    assert!(keep.contains("media::end_with_session(app);"));
     assert!(keep.contains("mains.others_than(&label);") && keep.contains("other.destroy();"));
 }
 
@@ -409,13 +411,14 @@ fn companion_runs_until_the_last_window_of_any_kind_has_closed() {
     for label in guard::main_labels() {
         assert!(counts_as_open(&label, || true) && !counts_as_open(&label, || false), "{label}");
     }
-    for label in [SETUP, SOCIAL, "main-13"] {
+    for label in [SETUP, SOCIAL, MEDIA, "main-13"] {
         assert!(counts_as_open(label, || panic!("not asked")), "{label}");
     }
 
     let lifecycle = Lifecycle::default();
     lifecycle.started();
-    let mut windows = vec![MAIN, SECOND, "main-12", SOCIAL, SETUP];
+    // A video or a viewer is the last one here, long after every window of CreatorCrate.
+    let mut windows = vec![MAIN, SECOND, "main-12", SOCIAL, SETUP, MEDIA];
     let ask = |windows: &[&str]| {
         lifecycle.ask_to_end(windows.iter().any(|label| counts_as_open(label, || true)), false)
     };
@@ -433,7 +436,7 @@ fn companion_runs_until_the_last_window_of_any_kind_has_closed() {
     assert_eq!(ask(&[]), Verdict::End);
 }
 
-const EVERY_WINDOW: [&str; 5] = [MAIN, SECOND, THIRD, DIALOG, "dialog-2"];
+const EVERY_WINDOW: [&str; 6] = [MAIN, SECOND, THIRD, DIALOG, "dialog-2", MEDIA];
 
 fn labels() -> HashSet<String> {
     EVERY_WINDOW.map(str::to_owned).into()
@@ -441,7 +444,7 @@ fn labels() -> HashSet<String> {
 
 #[test]
 fn a_reset_waits_for_every_window_that_uses_the_profile() {
-    for label in guard::main_labels().chain([DIALOG.to_owned()]) {
+    for label in guard::main_labels().chain([DIALOG.to_owned(), MEDIA.to_owned()]) {
         assert!(uses_main_profile(&label), "{label}");
     }
     // `setup` shows the progress, and Social Poster closes its own.
@@ -529,6 +532,41 @@ fn the_reset_closes_all_windows_before_it_deletes_anything() {
     assert!(at("windows::close(app, windows::uses_main_profile).await") < at("platform::forget_session("));
     assert!(at("platform::forget_session(") < at(".conclude_reset("));
     assert_eq!(shell.matches("windows::close(").count(), 2, "the other one is for another server");
+
+    // Those with a video or pictures come first, because their session ends.
+    let (_, reset) = shell.split_once("\npub async fn reset(").unwrap();
+    let reset = reset.split_once("\n}\n").unwrap().0;
+    let at = |part: &str| reset.find(part).unwrap_or_else(|| panic!("{part}"));
+    assert!(at(".begin_reset(") < at("media::close_and_wait(app, |_| true).await;"));
+    assert!(at("media::close_and_wait(app, |_| true).await;") < at("sign_out(app, &origin).await"));
+    assert!(at("sign_out(app, &origin).await") < at("finish_reset(app, reset::PATIENCE).await"));
+    let (_, outdated) = shell.split_once("\nasync fn close_outdated_mains(").unwrap();
+    let outdated = outdated.split_once("\n}\n").unwrap().0;
+    assert!(outdated.contains("media::close_and_wait(app, move |shown| *shown != current).await;"));
+    // Waiting ends when the system says that a window is destroyed.
+    let (_, gone) = include_str!("../windows.rs").split_once("async fn wait_until_gone(").unwrap();
+    assert!(gone.split_once("\n}\n").unwrap().0.contains("|| media::exists(app, label)"));
+    let (_, closed) = shell.split_once("\npub fn closed(").unwrap();
+    assert!(closed.split_once("\n}\n").unwrap().0.contains("crate::media::closed(app, label);"));
+    assert!(include_str!("../../lib.rs").contains("WindowEvent::Destroyed => {\n                shell::closed("));
+}
+
+/// Another launch finds no window of CreatorCrate then, and opens one. The others stay.
+#[test]
+fn a_launch_beside_a_video_alone_opens_creatorcrate() {
+    let dir = TempDir::new("windows-relaunch-media");
+    let shell = connected(&dir, &[MAIN]);
+    assert_eq!(in_use(shell.mains(), |label| label == MAIN).as_deref(), Some(MAIN));
+    shell.main_closed(MAIN);
+    assert_eq!(in_use(shell.mains(), |label| label == MEDIA), None);
+    assert!(matches!(shell.home(), Home::Main(_)));
+    // Neither does a link in there need one.
+    let dir = TempDir::new("windows-link-media");
+    let shell = connected(&dir, &[MAIN]);
+    shell.main_closed(MAIN);
+    let target = url("https://cc.example/projects/1/assets/2");
+    let opening = shell.admit_main_window(&target, None).unwrap();
+    assert_eq!(opening, Opening::New { label: MAIN.into(), origin: origin(), opener: None });
 }
 
 #[test]
@@ -629,7 +667,7 @@ fn only_what_the_user_does_opens_another_window() {
     let shell = include_str!("../../shell.rs").split("\n#[cfg(test)]\nmod tests {").next().unwrap();
     assert_eq!(shell.matches("open_main_window(").count(), 1);
     let (_, beside) = shell.split_once("\nfn open_beside(").unwrap();
-    assert!(beside.split_once("\n}\n").unwrap().0.contains("open_main_window(app, target, Some(label));"));
+    assert!(beside.split_once("\n}\n").unwrap().0.contains("open_main_window(app, target, Some("));
     // A keyed request of the script, a click that WebKitGTK reports, and Ctrl+N.
     assert_eq!(shell.matches("open_beside(").count(), 4);
     for caller in [
@@ -639,6 +677,35 @@ fn only_what_the_user_does_opens_another_window() {
     ] {
         assert_eq!(shell.matches(caller).count(), 1, "{caller}");
     }
+    // A link in a window that shows something on its own.
+    let media = include_str!("../media.rs");
+    assert_eq!(media.matches("open_beside(").count() + media.matches("open_main_window(").count(), 0);
+    assert_eq!(media.matches("open_at_once(").count(), 1);
+    assert_eq!(shell.matches("open_at_once(").count(), 0);
+    let (_, follow) = media.split_once("\npub fn follow_media_link(").unwrap();
+    let follow = follow.split_once("\n}\n").unwrap().0;
+    let (_, allowed) = follow.split_once("if guard::may_open_in_window(origin, target) {").unwrap();
+    assert!(allowed.contains("windows::open_at_once(app, target.clone(), latest.as_deref());"));
+    // The windows that are open already keep their pages.
+    assert!(!media.contains(".navigate("));
+}
+
+/// The window with the link closes if this returns `Ok(true)`, so the user must have another one then.
+#[test]
+fn another_window_only_counts_as_open_once_it_exists() {
+    let source = include_str!("../windows.rs");
+    let (_, open) = source.split_once("\npub(super) fn open_at_once(").unwrap();
+    let open = open.split_once("\n}\n").unwrap().0;
+    let (new, full) = open.split_once("Opening::Full(label) => {").unwrap();
+    let (before, created) = new.split_once("if let Err(error) = create(").unwrap();
+    assert!(before.contains(".admit_main_window(&target, opener);") && before.contains("))?"));
+    assert!(created.contains("return Ok(false);\n            }\n") && created.contains("Ok(true)"));
+    assert!(full.contains("bring_forward(&window);") && full.contains("Ok(false)"));
+    assert_eq!(open.matches("Ok(true)").count(), 1);
+    // Nor does a refusal, or a link that leads to the browser or another program.
+    let (_, follow) = include_str!("../media.rs").split_once("\npub fn follow_media_link(").unwrap();
+    let follow = follow.split_once("\n}\n").unwrap().0;
+    assert!(follow.contains("return opened.unwrap_or(false);") && follow.trim_end().ends_with("false"));
 }
 
 /// What a section of Companion Settings shows is the same everywhere, but only the window where the user

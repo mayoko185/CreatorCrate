@@ -31,14 +31,14 @@ use crate::credentials::Credentials;
 use crate::origin::InstallOrigin;
 
 /// The scroll bar of CreatorCrate's dialogs, for what `settings_entry.js` marks in `main`, and
-/// `detached.js` in the windows of dialogs. Another page could mark something as well, but only change
-/// its own look.
+/// `detached.js` and `media.js` in the windows of dialogs. Another page could mark something as well, but
+/// only change its own look.
 ///
 /// WebKitGTK 2.50 doesn't know `scrollbar-color`, and ignores all of this unless `scrollbar-width` is
 /// `auto`. The script or CreatorCrate has set that, so only `!important` helps. Versions that know neither
 /// ignore the rule, and those that know both don't need the others.
 ///
-/// It also keeps a scroll bar that is there before the mark. What `detached.js` marks as `new` loses
+/// It also keeps a scroll bar that is there before the mark. What those two mark as `new` loses
 /// that, and gets another one afterwards.
 ///
 /// WebKitGTK can't return to the scroll bar of the system once there are rules for one. With a
@@ -223,7 +223,8 @@ pub fn observe(webview: &PlatformWebview, observer: impl Observer) -> Result<(),
 }
 
 /// Lets popups that no click has led to reach Companion as well, like in WebView2. It refuses them, but
-/// the script in the page asks for something that way, see `Aside` in `settings_entry`. WebKitGTK would
+/// the script in the page asks for something that way, see `Aside` in `settings_entry` and `parse_menu`
+/// in `media`. WebKitGTK would
 /// ignore them otherwise.
 pub fn hear_of_every_popup(webview: &PlatformWebview) {
     if let Some(settings) = WebViewExt::settings(&webview.inner()) {
@@ -642,8 +643,14 @@ mod tests {
 
     #[test]
     fn the_style_sheet_only_reaches_what_the_script_marks() {
-        for script in [include_str!("../settings_entry.js"), include_str!("../detached.js")] {
+        let scripts =
+            [include_str!("../settings_entry.js"), include_str!("../detached.js"), include_str!("../media.js")];
+        for script in scripts {
             assert_eq!(script.matches("const SCROLLER = 'data-companion-scroller';").count(), 1);
+        }
+        for script in &scripts[1..] {
+            let what = "const SCROLLERS = '.app-dialog-body, .asset-filter-multiselect-panel';";
+            assert_eq!(script.matches(what).count(), 1);
         }
         // Every rule, but not the conditions around some of them.
         let mut selectors = 0;
@@ -743,7 +750,15 @@ mod tests {
         let follow = follow.split_once("WindowRequest::Show").unwrap().0;
         assert!(follow.find("style_scrollbars(app, &dialogs, &parent, &window);").unwrap() < follow.find("Message::DialogStyled").unwrap());
         // WebKitGTK 2.50 uses those of `main`, 2.40 those of the window.
-        assert!(include_str!("../detached.rs").contains("for window in app.get_webview_window(parent).iter().chain([window]) {"));
+        let both = "for window in app.get_webview_window(parent).iter().chain([window]) {";
+        assert!(include_str!("../detached.rs").contains(both));
+        // The same for a viewer, which has its address when `main` lets go of it, before its script runs.
+        let media = include_str!("../media.rs");
+        assert!(media.contains(both));
+        let (_, hand_over) = media.split_once("\npub fn hand_over(").unwrap();
+        let hand_over = hand_over.split_once("\n}\n").unwrap().0;
+        let styled = hand_over.find("style_scrollbars(app, &parent, &window, &origin);").unwrap();
+        assert!(styled < hand_over.find("window.eval(shell::media_script(").unwrap());
     }
 
     /// Deleting the files isn't enough while the network process runs.

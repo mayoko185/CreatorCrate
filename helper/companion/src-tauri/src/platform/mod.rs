@@ -20,7 +20,7 @@
 //! block. Only `external_links` may call it, which checks the address first.
 //!
 //! `style_scrollbars` exists on Linux only, where the page alone can't style those of `main` and of
-//! the windows of detached dialogs. So does `hear_of_every_popup`.
+//! the windows of `detached` and `media`. So does `hear_of_every_popup`.
 //!
 //! `replace_context_menus` replaces every menu of a right click by what a [`MenuOwner`] chooses.
 //! `select_all` exists on Linux only, for an item that WebKitGTK doesn't have there.

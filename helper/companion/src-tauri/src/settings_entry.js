@@ -9,8 +9,9 @@
 // reserved address with `secret` in it, which Companion cancels, or a popup with such an address,
 // which it refuses. Companion in turn sends the event `channel`.
 //
-// `detach` is `detached.js`, which shows some of the page's dialogs in windows of their own.
-({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach) => {
+// `detach` is `detached.js` and `openMedia` is `media_opener.js`. They show some of the page's dialogs in
+// windows of their own.
+({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach, openMedia) => {
   // The window of a dialog. In WebKitGTK, one that a page has opened something in with `_self` is its
   // own opener.
   if (window.opener && window.opener !== window) return;
@@ -2532,4 +2533,5 @@
   }
 
   detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });
+  openMedia({ channel, requestFrom, hideRequestsIn, isComplete });
 }

@@ -30,8 +30,7 @@ pub enum WindowRole {
     Main,
     /// A dialog of CreatorCrate in a window of its own, see `detached`.
     Dialog,
-    /// For the windows that will show a picture or a video on its own. There are none yet.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Shows a video, pictures or a comic of CreatorCrate on its own, see `media`.
     Media,
     Social,
     /// Setup, connection recovery and an unfinished reset.
@@ -208,6 +207,8 @@ pub struct Policy<'a> {
     pub role: WindowRole,
     /// The configured server. There is none before setup and during a reset.
     pub origin: Option<&'a InstallOrigin>,
+    /// The server that a window of [`WindowRole::Media`] shows something of.
+    pub media_origin: Option<&'a InstallOrigin>,
     /// CreatorCrate is shown, and not setup, connection recovery or a reset.
     pub connected: bool,
     /// [`DEVTOOLS`]
@@ -218,7 +219,7 @@ impl Policy<'_> {
     /// What the page has to be asked before [`Self::plan`]. `None` if the answer would change nothing.
     pub fn question(&self, target: &Target) -> Option<Question> {
         match self.role {
-            WindowRole::Main if target.leads_to_page.is_none() => {
+            WindowRole::Main | WindowRole::Media if target.leads_to_page.is_none() => {
                 let favourable = Target { leads_to_page: Some(true), ..target.clone() };
                 let link = target.link.as_ref()?;
                 let own = self.plan(&favourable).own;
@@ -269,11 +270,16 @@ impl Policy<'_> {
 
     fn link(&self, address: &str, target: &Target) -> Vec<Action> {
         let document = target.document.as_ref();
-        // Only pages of CreatorCrate itself, like for a click.
-        let is_trusted = self.role == WindowRole::Main
-            && self.connected
-            && !target.in_subframe
-            && guard::page_may_activate(self.origin, document, false);
+        // Only what CreatorCrate itself shows, like for a click.
+        let is_trusted = self.connected
+            && match self.role {
+                WindowRole::Main => {
+                    !target.in_subframe && guard::page_may_activate(self.origin, document, false)
+                }
+                // Has no address and no frames. Nothing but one of CreatorCrate's viewers is ever in there.
+                WindowRole::Media => self.origin.is_some() && self.media_origin == self.origin,
+                WindowRole::Dialog | WindowRole::Social | WindowRole::Setup => false,
+            };
         match Link::of(address, self.origin, document) {
             Link::Own(url) => {
                 let opens = is_trusted
@@ -351,6 +357,9 @@ mod tests {
     /// Every one but `main`.
     const OTHERS: [WindowRole; 4] =
         [WindowRole::Dialog, WindowRole::Media, WindowRole::Social, WindowRole::Setup];
+    /// Those whose links lead somewhere in Companion, and all others.
+    const TRUSTED: [WindowRole; 2] = [WindowRole::Main, WindowRole::Media];
+    const UNTRUSTED: [WindowRole; 3] = [WindowRole::Dialog, WindowRole::Social, WindowRole::Setup];
     const ORIGIN: &str = "https://cc.example";
     const PAGE: &str = "https://cc.example/projects/1?tab=files";
     const OPENS: &str = "creatorcrate-open://open?v=2&path=C%3A%5Cprivate";
@@ -453,6 +462,7 @@ mod tests {
         ask(&Policy {
             role,
             origin: (state != State::Resetting).then_some(&origin),
+            media_origin: (role == WindowRole::Media).then_some(&origin),
             connected: state == State::Connected,
             devtools,
         })
@@ -522,12 +532,14 @@ mod tests {
     fn links_to_creatorcrate_open_in_another_window() {
         for address in OWN {
             let expected = ["Open in new window", "Copy link address"];
-            assert_eq!(menu(WindowRole::Main, &link(address), LINK_MENU), expected, "{address}");
-            // A picture that is a link is a link.
-            let picture = Target { media: true, ..link(address) };
-            assert_eq!(menu(WindowRole::Main, &picture, LINK_MENU), expected, "{address}");
+            for role in TRUSTED {
+                assert_eq!(menu(role, &link(address), LINK_MENU), expected, "{role:?}: {address}");
+                // A picture that is a link is a link.
+                let picture = Target { media: true, ..link(address) };
+                assert_eq!(menu(role, &picture, LINK_MENU), expected, "{role:?}: {address}");
+            }
             // The others can't open windows.
-            for role in OTHERS {
+            for role in UNTRUSTED {
                 assert_eq!(menu(role, &link(address), LINK_MENU), ["Copy link address"], "{role:?}: {address}");
             }
         }
@@ -542,9 +554,9 @@ mod tests {
     fn only_pages_open_in_another_window() {
         let copies = ["Copy link address"];
         // The page knows downloads, buttons made of links, and links to nowhere. No answer means no.
-        for answer in [None, Some(false)] {
+        for (role, answer) in TRUSTED.iter().flat_map(|role| [(*role, None), (*role, Some(false))]) {
             let download = Target { leads_to_page: answer, ..link("https://cc.example/files/a.zip") };
-            assert_eq!(menu(WindowRole::Main, &download, LINK_MENU), copies);
+            assert_eq!(menu(role, &download, LINK_MENU), copies);
         }
         // Companion Settings belongs into this window, whatever the page says.
         for address in [
@@ -552,10 +564,14 @@ mod tests {
             "https://cc.example/#companion-settings/social-permissions",
             "https://cc.example/#companion-settings-later",
         ] {
-            assert_eq!(menu(WindowRole::Main, &link(address), LINK_MENU), copies, "{address}");
+            for role in TRUSTED {
+                assert_eq!(menu(role, &link(address), LINK_MENU), copies, "{role:?}: {address}");
+            }
         }
         // Would open with a login that the user doesn't see.
-        assert_eq!(menu(WindowRole::Main, &link("https://me:pw@cc.example/"), LINK_MENU), copies);
+        for role in TRUSTED {
+            assert_eq!(menu(role, &link("https://me:pw@cc.example/"), LINK_MENU), copies, "{role:?}");
+        }
     }
 
     #[test]
@@ -572,6 +588,31 @@ mod tests {
         }
     }
 
+    /// The WebView tells its address, which is an empty page, and may take it for a frame.
+    #[test]
+    fn a_window_with_media_is_trusted_for_the_server_that_it_shows() {
+        let (configured, other) = (origin(), InstallOrigin::parse("https://other.example").unwrap());
+        let targets = [on_page(), Target { document: "about:blank".parse().ok(), in_subframe: true, ..on_page() }];
+        for (origin, media_origin, expected) in [
+            (Some(&configured), Some(&configured), true),
+            // Another server was configured, there is none, or the window is about to close.
+            (Some(&other), Some(&configured), false),
+            (None, Some(&configured), false),
+            (Some(&configured), None, false),
+            (None, None, false),
+        ] {
+            let policy =
+                Policy { role: WindowRole::Media, origin, media_origin, connected: true, devtools: false };
+            for target in &targets {
+                let at = |address: &str| Target { link: Some(address.to_owned()), ..target.clone() };
+                assert_eq!(policy.plan(&at(OWN[1])).offers(Action::OpenInWindow), expected);
+                let follows = policy.plan(&at(OPENS));
+                assert_eq!(follows.offers(Action::Follow(Kind::OpenLocally)), expected);
+                assert!(!follows.offers(Action::CopyLink));
+            }
+        }
+    }
+
     #[test]
     fn links_to_other_sites_open_in_the_browser() {
         for (role, address) in ROLES.iter().flat_map(|role| EXTERNAL.map(|address| (*role, address))) {
@@ -584,7 +625,7 @@ mod tests {
     fn links_behind_a_switch_to_https_belong_to_creatorcrate() {
         let origin = InstallOrigin::parse("http://cc.example").unwrap();
         let policy =
-            Policy { role: WindowRole::Main, origin: Some(&origin), connected: true, devtools: false };
+            Policy { role: WindowRole::Main, origin: Some(&origin), media_origin: None, connected: true, devtools: false };
         let own = |target: &Target| policy.plan(target).own;
         // Only the exact origin has other windows.
         assert_eq!(own(&link("https://cc.example/projects/2")), [Action::CopyLink]);
@@ -595,8 +636,10 @@ mod tests {
     #[test]
     fn protocol_links_do_the_same_as_a_click_and_are_never_copied() {
         for (address, label) in [(OPENS, "Open locally"), (PREPARES, "Open in Social Poster")] {
-            assert_eq!(menu(WindowRole::Main, &link(address), LINK_MENU), [label]);
-            for role in OTHERS {
+            for role in TRUSTED {
+                assert_eq!(menu(role, &link(address), LINK_MENU), [label], "{role:?}");
+            }
+            for role in UNTRUSTED {
                 assert!(menu(role, &link(address), LINK_MENU).is_empty(), "{role:?}");
             }
         }
@@ -826,16 +869,18 @@ mod tests {
         let asks = |role, target: Target| {
             with_policy(role, State::Connected, true, |policy| policy.question(&unknown(target)))
         };
-        assert!(asks(WindowRole::Main, link(PAGE)) == Some(Question::LeadsToPage(PAGE.to_owned())));
-        for target in [text(), field(), on_page(), link(OPENS), link(EXTERNAL[0]), link("javascript:alert(1)")] {
-            assert!(asks(WindowRole::Main, target).is_none());
+        for role in TRUSTED {
+            assert!(asks(role, link(PAGE)) == Some(Question::LeadsToPage(PAGE.to_owned())));
+            for target in [text(), field(), on_page(), link(OPENS), link(EXTERNAL[0]), link("javascript:alert(1)")] {
+                assert!(asks(role, target).is_none());
+            }
         }
         for target in [text(), field()] {
             assert!(asks(WindowRole::Social, target) == Some(Question::IsBesideFiles));
         }
         // There is no menu anyway.
         assert!(asks(WindowRole::Social, on_page()).is_none());
-        for role in [WindowRole::Dialog, WindowRole::Media, WindowRole::Setup] {
+        for role in [WindowRole::Dialog, WindowRole::Setup] {
             for target in [text(), field(), on_page(), link(PAGE)] {
                 assert!(asks(role, target).is_none(), "{role:?}");
             }
@@ -862,7 +907,7 @@ mod tests {
             let capability: serde_json::Value = serde_json::from_str(capability).unwrap();
             for label in capability["windows"].as_array().unwrap() {
                 let label = label.as_str().unwrap();
-                assert!(!label.starts_with("main") && !label.starts_with("dialog") && !label.starts_with('*'));
+                assert!(["main", "dialog", "media", "*"].iter().all(|other| !label.starts_with(other)), "{label}");
             }
             assert!(!capability["permissions"].to_string().contains("menu"));
         }
@@ -874,6 +919,7 @@ mod tests {
         for (source, windows, role) in [
             (include_str!("shell/windows.rs"), 1, "Main"),
             (include_str!("detached.rs"), 1, "Dialog"),
+            (include_str!("media.rs"), 1, "Media"),
             (include_str!("social/window.rs"), 1, "Social"),
             (include_str!("shell.rs"), 1, "Setup"),
         ] {

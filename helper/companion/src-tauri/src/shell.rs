@@ -16,6 +16,7 @@
 //! shows the progress. Until it has succeeded only `setup` can be open, even after a restart.
 
 mod context_menu;
+mod media;
 mod saved_login;
 mod windows;
 
@@ -62,6 +63,10 @@ use crate::social::trust::TrustStore;
 use crate::vault::{Vault, VaultError};
 pub use saved_login::ActionResult;
 pub use context_menu::replace_context_menus;
+pub use media::{
+    follow_media_link, hears_from_media, media_ending_script, media_script, media_title,
+    takes_over_from_media,
+};
 use saved_login::Notifier;
 pub use saved_login::SavedLoginView;
 #[cfg(test)]
@@ -908,6 +913,8 @@ pub async fn reset(app: &AppHandle) -> Result<(), ResetError> {
     let connected = app
         .state::<Shell>()
         .begin_reset(&app.state::<Activations>())?;
+    // Their session ends with this.
+    media::close_and_wait(app, |_| true).await;
     let signed_out = match connected {
         Some(origin) => sign_out(app, &origin).await,
         None => SignOut::NotConnected,
@@ -1010,6 +1017,10 @@ fn follow_request(app: &AppHandle, label: &str, origin: InstallOrigin, request: 
         Request::Change(task) => vec![task],
         Request::Detached(request) => {
             on_main_thread(app, move |app| detached::follow(app, &own_label, request));
+            return;
+        }
+        Request::Media(request) => {
+            on_main_thread(app, move |app| crate::media::follow(app, &own_label, request));
             return;
         }
         Request::Window(action) => {
@@ -1132,6 +1143,7 @@ pub fn main_profile(app: &AppHandle) -> PathBuf {
 fn page_shown(app: &AppHandle, label: &str, document: Option<&Url>, status: Option<u16>) {
     let origin = app.state::<Shell>().state().origin.clone();
     detached::document_shown(app, label, origin.as_ref(), document);
+    crate::media::document_shown(app, label, origin.as_ref(), document);
     let page = page_with_header(origin.as_ref(), document, status);
     let ordinary = page == Some(Page::App) && status.is_none_or(|status| status < 400);
     app.state::<Shell>().state().mains.page_shown(label, document, ordinary);
@@ -1376,7 +1388,8 @@ pub fn relaunched(app: &AppHandle, arguments: &[String]) {
     }
 }
 
-/// Only links, windows of Social Poster or messages keep Companion running.
+/// Only links, windows of Social Poster, those of `media` or messages keep Companion running. They stay as
+/// they are.
 fn reopen(app: &AppHandle, arriving: Work) {
     on_main_thread(app, move |app| {
         if show_home(app, arriving).is_err() {
@@ -1402,7 +1415,8 @@ fn is_open(app: &AppHandle) -> bool {
     app.get_webview_window(SETUP).is_some() || visible_window(app).is_some()
 }
 
-/// Whether the user has any window, including those of Social Poster.
+/// Whether the user has any window, including those of Social Poster and those that show a video or
+/// pictures on their own.
 fn has_window(app: &AppHandle) -> bool {
     app.webview_windows()
         .iter()
@@ -1518,6 +1532,9 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
     if detached::is_label(label) {
         return detached::closing(app, label);
     }
+    if crate::media::is_label(label) {
+        return crate::media::closing(app, label);
+    }
     if guard::is_main_label(label) || label == SETUP {
         // During an attempt only one window is visible, so nobody waits for it any more. The next
         // launch begins another one.
@@ -1549,11 +1566,14 @@ pub fn focused(app: &AppHandle, label: &str) {
 pub fn closed(app: &AppHandle, label: &str) {
     if guard::is_main_label(label) {
         detached::parent_closed(app, label);
+        crate::media::parent_closed(app, label);
         if app.state::<Shell>().main_closed(label) {
             read_vault(app);
         }
     } else if detached::is_label(label) {
         detached::closed(app, label);
+    } else if crate::media::is_label(label) {
+        crate::media::closed(app, label);
     }
 }
 
@@ -1773,6 +1793,7 @@ fn keep_only(app: &AppHandle, label: &str) {
     let label = label.to_owned();
     on_main_thread(app, move |app| {
         detached::close_all(app);
+        media::end_with_session(app);
         let others = app.state::<Shell>().state().mains.others_than(&label);
         for other in others.iter().filter_map(|label| app.get_webview_window(label)) {
             let _ = other.destroy();
@@ -1894,8 +1915,11 @@ pub fn on_main_thread(app: &AppHandle, task: impl FnOnce(&AppHandle) + Send + 's
     });
 }
 
-/// Closes the windows that were created for another origin, and waits until their labels are free.
+/// Closes the windows that were created for another origin, also those with a video or pictures, and
+/// waits until they are gone and their labels are free.
 async fn close_outdated_mains(app: &AppHandle, origin: &InstallOrigin) {
+    let current = origin.clone();
+    media::close_and_wait(app, move |shown| *shown != current).await;
     let outdated = app.state::<Shell>().state().mains.outdated(origin);
     if !outdated.is_empty() {
         windows::close(app, move |label| outdated.iter().any(|it| it == label)).await;
@@ -1945,9 +1969,14 @@ fn follow_popup(app: &AppHandle, label: &str, target: &Url) {
 }
 
 /// Opens another window next to `label`, where the user has asked for it. Returns whether that is going
-/// to happen.
+/// to happen. If that isn't one of CreatorCrate's, the new one opens next to the latest of those.
 fn open_beside(app: &AppHandle, label: &str, target: &Url) -> bool {
-    let opened = open_main_window(app, target, Some(label));
+    let latest = if guard::is_main_label(label) {
+        None
+    } else {
+        app.state::<Shell>().state().mains.latest().map(str::to_owned)
+    };
+    let opened = open_main_window(app, target, Some(latest.as_deref().unwrap_or(label)));
     if let Err(refusal) = opened {
         note(format_args!("{label}: no other window: {refusal:?}"));
     }

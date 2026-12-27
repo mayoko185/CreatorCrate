@@ -1,5 +1,5 @@
 //! What becomes of a popup that a page of CreatorCrate wants to open. None ever does, except for the
-//! dialogs in `detached`, which are asked first.
+//! dialogs in `media` and `detached`, which are asked first.
 //!
 //! The WebViews don't tell whether the user has clicked a link or a script has called `window.open`.
 //! So a page of CreatorCrate opens in another window only if Companion's own script says that the user

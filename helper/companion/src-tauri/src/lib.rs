@@ -16,6 +16,7 @@ mod lifecycle;
 mod local_settings;
 mod login;
 mod maintenance;
+mod media;
 mod open_locally;
 mod origin;
 mod paths;
@@ -47,6 +48,7 @@ use tauri::{Manager, RunEvent, WindowEvent};
 use activation::Activations;
 use alert::Alerts;
 use detached::DetachedDialogs;
+use media::MediaWindows;
 use external_links::ExternalLinks;
 use lifecycle::Lifecycle;
 use local_settings::Task;
@@ -115,6 +117,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.manage(Shell::new(paths, Vault::from_environment()));
             app.manage(ExternalLinks::from_environment());
             app.manage(DetachedDialogs::default());
+            app.manage(MediaWindows::default());
             let handle = app.handle().clone();
             app.state::<OpenLocally>()
                 .on_failure(move |notice, external| {
@@ -221,8 +224,11 @@ mod tests {
     ];
     /// See `detached`.
     const DIALOG: &str = "dialog-0123456789abcdef0123456789abcdef";
+    /// See `media`.
+    const MEDIA: &str = "media-0123456789abcdef0123456789abcdef";
     /// The last one belonged to a window that no longer exists.
-    const LABELS: [&str; 7] = [MAIN, SETUP, SOCIAL, DIALOG, "settings", "social", "main-social-1"];
+    const LABELS: [&str; 8] =
+        [MAIN, SETUP, SOCIAL, DIALOG, MEDIA, "settings", "social", "main-social-1"];
 
     /// Resolves access exactly as Tauri does for an incoming call, from the capabilities
     /// compiled into the application.
@@ -312,6 +318,7 @@ mod tests {
                 assert!(!main.starts_with(label.trim_end_matches('*')), "{main}: {label}");
             }
             assert!(!capability.to_string().contains("dialog-"));
+            assert!(!capability.to_string().contains("media-"));
             assert_eq!(capability["local"], true);
             assert!(capability.get("webviews").is_none());
             assert!(capability.get("remote").is_none());

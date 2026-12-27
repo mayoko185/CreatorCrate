@@ -13,8 +13,9 @@ const SEPARATOR: &str = " — ";
 /// In characters. With the name of Companion, the title has 109 at most.
 const MAX_HEADING: usize = 81;
 
-/// The title of a window whose page has this heading, or an empty one.
-pub(super) fn native(heading: &str) -> String {
+/// The title of a window whose page has this heading, or an empty one. Also of one that shows something on
+/// its own, by the name of that.
+pub(in crate::shell) fn native(heading: &str) -> String {
     let heading = clean(heading);
     let own = heading.strip_suffix(TITLE).map(|rest| rest.trim_end_matches([' ', '—', '–', '-', '|', '·']));
     let heading = shorten(own.unwrap_or(&heading));

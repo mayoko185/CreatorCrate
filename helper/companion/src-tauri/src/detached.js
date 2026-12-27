@@ -1,4 +1,4 @@
-// Shows three of CreatorCrate's dialogs in windows of their own, see `detached.rs`.
+// Shows Manage Categories of CreatorCrate in a window of its own, see `detached.rs`.
 //
 // `settings_entry.js` calls this at the end of its own start, before any script of the page. It
 // gets the means to ask Companion for something, which the page never does.
@@ -13,12 +13,8 @@
 // space around the card, for its shadow: at the top, on both sides and at the bottom. On Linux, the
 // window is opaque, the card fills it, and `margins` is 0.
 ({ channel, nativeDrag, margins, requestFrom, hideRequestsIn, isComplete, openInWindow }) => {
-  const DIALOGS = [
-    'asset-video-preview-dialog',
-    'unified-viewer-dialog',
-    'project-asset-category-management-dialog',
-  ];
-  /** Asks about something in one of the others, so it has to appear where that is. */
+  const CATEGORIES = 'project-asset-category-management-dialog';
+  /** Asks about something in there, so it has to appear where that is. */
   const CONFIRMATION = 'app-confirmation-dialog';
   /** CreatorCrate tells its page with this event, sent to the document of the dialog. */
   const CATEGORIES_CHANGED = 'project-asset-categories-changed';
@@ -191,7 +187,7 @@
       showConfirmation(current, this);
       return;
     }
-    if (used && isComplete() && !isLeaving() && DIALOGS.includes(id) && this.isConnected && !this.open
+    if (used && isComplete() && !isLeaving() && id === CATEGORIES && this.isConnected && !this.open
       && this.ownerDocument === document && getComputedStyle(document.body).display !== 'none') {
       begin(this, used);
       return;
@@ -328,7 +324,6 @@
       stayInPage(session);
       return;
     }
-    const videos = [...dialog.querySelectorAll('video')].map((video) => ({ video, playing: !video.paused }));
     try {
       enterWindow(session);
     } catch {
@@ -336,12 +331,6 @@
       finish(session, false);
       dialog.removeAttribute('open');
       openModal(dialog);
-      return;
-    }
-    // Moving a video stops it. WebKitGTK gets stuck if one begins in a window that isn't there yet.
-    await isDrawn(view);
-    for (const { video, playing } of videos) {
-      if (playing && current === session && video.isConnected) video.play().catch(() => {});
     }
   }
 
@@ -379,11 +368,19 @@
     openModal(dialog);
     // Nothing in `main` is covered.
     document.body.classList.remove('app-dialog-open');
-    listen(dialog, 'close', () => {
-      if (current === session && !dialog.open) finish(session, false);
-    });
+    finishWhenClosed(session);
     addFrame(session, header);
     reveal(session);
+  }
+
+  /** The page has closed the dialog. That is heard once, so nothing is left to hear of a later one. */
+  function finishWhenClosed(session) {
+    listen(session.dialog, 'close', () => {
+      if (current !== session) return;
+      // The page has opened it again before this came.
+      if (session.dialog.open) finishWhenClosed(session);
+      else finish(session, false);
+    }, { once: true });
   }
 
   /** Marks what scrolls in `dialog`, until the function that this returns takes all of that back. */
@@ -418,12 +415,6 @@
       marked.clear();
     };
   }
-
-  /** Resolves once the window shows something, which nothing guarantees. */
-  const isDrawn = (view) => Promise.race([
-    new Promise((resolve) => { view.requestAnimationFrame(() => view.requestAnimationFrame(resolve)); }),
-    new Promise((resolve) => { apply(defer, window, [resolve, 1000]); }),
-  ]);
 
   /** Shows the window, or brings it to the front. */
   function reveal(session) {
@@ -644,6 +635,60 @@
 
   // ---- The document of `main` answers for both
 
+  /**
+   * What the page wants to do before the next frame is drawn, by the number that it got for that. While
+   * the dialog has a window, each waits in both, because a covered or minimized `main` draws nothing.
+   */
+  const frames = new Map();
+  let latestFrame = 0;
+
+  /** Neither window draws `frame` any more. */
+  function dropFrame({ view, own, other }) {
+    apply(cancelFrame, window, [own]);
+    if (view && !view.closed) view.cancelAnimationFrame(other);
+  }
+
+  /** Returns whether that was one of these. After the last one, the page has its own function again. */
+  function forgetFrame(id) {
+    const frame = frames.get(id);
+    if (!frame) return false;
+    frames.delete(id);
+    dropFrame(frame);
+    if (!frames.size && !current?.view) window.cancelAnimationFrame = cancelFrame;
+    return true;
+  }
+
+  function requestInBoth(callback) {
+    const view = current?.view;
+    // The page has kept this function for longer than the window.
+    if (!view) return apply(nextFrame, window, [callback]);
+    latestFrame -= 1;
+    const id = latestFrame;
+    const run = (time) => {
+      if (forgetFrame(id)) callback(time);
+    };
+    frames.set(id, { run, view, own: apply(nextFrame, window, [run]), other: view.requestAnimationFrame(run) });
+    return id;
+  }
+
+  function cancelInBoth(id) {
+    if (!forgetFrame(id)) apply(cancelFrame, window, [id]);
+  }
+
+  /**
+   * The window closes, so everything that waits there ends at once. What the page still waits for goes on
+   * in `main` alone, and the page can cancel it like before.
+   */
+  function leaveFrames() {
+    window.requestAnimationFrame = nextFrame;
+    for (const frame of frames.values()) {
+      dropFrame(frame);
+      frame.view = null;
+      frame.own = apply(nextFrame, window, [frame.run]);
+    }
+    if (!frames.size) window.cancelAnimationFrame = cancelFrame;
+  }
+
   /** Lets the scripts of the page find what has moved. */
   function connect(session) {
     const { view, dialog } = session;
@@ -680,34 +725,11 @@
     answer('fullscreenElement', { get: () => apply(readFullscreen, target, []) ?? apply(readFullscreen, document, []) });
     answer('exitFullscreen', { value: () => apply(exitFullscreen, apply(readFullscreen, target, []) ? target : document, []) });
 
-    // A covered or minimized `main` draws nothing, and then has no frames either.
-    const frames = new Map();
-    let latest = 0;
-    window.requestAnimationFrame = (callback) => {
-      latest -= 1;
-      const id = latest;
-      const run = (time) => {
-        if (!frames.has(id)) return;
-        window.cancelAnimationFrame(id);
-        callback(time);
-      };
-      frames.set(id, [apply(nextFrame, window, [run]), view.requestAnimationFrame(run)]);
-      return id;
-    };
-    window.cancelAnimationFrame = (id) => {
-      const both = frames.get(id);
-      if (!both) {
-        apply(cancelFrame, window, [id]);
-        return;
-      }
-      frames.delete(id);
-      apply(cancelFrame, window, [both[0]]);
-      if (!view.closed) view.cancelAnimationFrame(both[1]);
-    };
+    window.requestAnimationFrame = requestInBoth;
+    window.cancelAnimationFrame = cancelInBoth;
     session.disconnect = () => {
       for (const name of ['getElementById', 'querySelector', 'querySelectorAll', 'contains', 'activeElement', 'fullscreenElement', 'exitFullscreen']) delete document[name];
-      window.requestAnimationFrame = nextFrame;
-      window.cancelAnimationFrame = cancelFrame;
+      leaveFrames();
       for (const { type, listener, options } of listeners) apply(removeEventListener, target, [type, listener, options]);
     };
   }
@@ -763,7 +785,6 @@
     }
     session.takeBackConfirmation?.();
     current = null;
-    for (const video of dialog.querySelectorAll('video')) video.pause();
     session.unmark?.();
     if (marker.isConnected) marker.replaceWith(dialog);
     else dialog.remove();

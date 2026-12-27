@@ -68,7 +68,7 @@ pub fn main_may_navigate(url: &Url) -> bool {
         && !url.host_str().is_some_and(is_reserved_host)
 }
 
-/// The window of a detached dialog never shows a page. It only has the empty one that `main` has
+/// The window of a dialog, see `detached` and `media`, never shows a page. It only has the empty one that `main` has
 /// put the dialog in, and would lose that with any other.
 pub fn detached_dialog_may_navigate(url: &Url) -> bool {
     url.scheme() == "about" && url.path() == "blank" && url.query().is_none()

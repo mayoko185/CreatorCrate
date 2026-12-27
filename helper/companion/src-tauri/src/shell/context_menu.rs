@@ -6,6 +6,8 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use super::{Phase, Shell, follow_protocol, on_main_thread, open_beside, open_in_browser};
 use crate::context_menu::{Action, DEVTOOLS, Plan, Policy, Question, Target, WindowRole};
 use crate::diagnostics::note;
+use crate::media;
+use crate::origin::InstallOrigin;
 use crate::platform::{self, MenuOwner};
 use crate::social::clipboard;
 
@@ -39,14 +41,35 @@ impl Owner {
             let state = shell.state();
             (state.origin.clone(), matches!(state.phase, Phase::Connected))
         };
-        let origin = origin.as_ref();
-        decide(&Policy { role: self.role, origin, connected, devtools: DEVTOOLS })
+        let media_origin = self.media_origin();
+        decide(&Policy {
+            role: self.role,
+            origin: origin.as_ref(),
+            media_origin: media_origin.as_ref(),
+            connected,
+            devtools: DEVTOOLS,
+        })
+    }
+
+    /// Only for a window of `media`.
+    fn media_origin(&self) -> Option<InstallOrigin> {
+        (self.role == WindowRole::Media).then(|| media::origin_of(&self.app, &self.label)).flatten()
+    }
+
+    /// What the script in the page has told about the menu that is about to open.
+    #[cfg(target_os = "linux")]
+    fn takes_menu_link(&self) -> Option<String> {
+        if self.role == WindowRole::Media {
+            media::takes_menu_link(&self.app, &self.label)
+        } else {
+            self.app.state::<Shell>().state().mains.takes_menu_link(&self.label)
+        }
     }
 }
 
 /// Completes `target` for WebKitGTK. `told` is what the script in the page has said about this click, see
-/// `Aside::MenuOpens`. Only the script in `main` itself does, so no word means that the click was in a
-/// frame, or that nobody knows.
+/// `Aside::MenuOpens`. In `main`, only the script in the page itself does, so no word means that the click
+/// was in a frame, or that nobody knows.
 #[cfg_attr(windows, allow(dead_code))]
 fn complete(policy: &Policy, target: &mut Target, told: Option<&str>) {
     target.in_subframe = policy.role == WindowRole::Main && told.is_none();
@@ -69,7 +92,12 @@ impl MenuOwner for Owner {
             let question = policy.question(target)?;
             let script = match &question {
                 Question::LeadsToPage(link) => {
-                    self.app.state::<Shell>().settings_entry.link_question(policy.origin?, link)
+                    let entry = &self.app.state::<Shell>().inner().settings_entry;
+                    if policy.role == WindowRole::Media {
+                        entry.media_link_question(link)
+                    } else {
+                        entry.link_question(policy.origin?, link)
+                    }
                 }
                 Question::IsBesideFiles => IS_BESIDE_FILES.to_owned(),
             };
@@ -79,18 +107,14 @@ impl MenuOwner for Owner {
 
     #[cfg(target_os = "linux")]
     fn complete(&self, target: &mut Target) {
-        let told = {
-            let shell = self.app.state::<Shell>();
-            let mut state = shell.state();
-            target.document = state.mains.document(&self.label).cloned();
-            state.mains.takes_menu_link(&self.label)
-        };
+        target.document = self.app.state::<Shell>().state().mains.document(&self.label).cloned();
+        let told = self.takes_menu_link();
         self.with_policy(|policy| complete(policy, target, told.as_deref()));
     }
 
     #[cfg(target_os = "linux")]
     fn pressed(&self) {
-        self.app.state::<Shell>().state().mains.takes_menu_link(&self.label);
+        self.takes_menu_link();
     }
 
     fn plan(&self, target: &Target) -> Plan {
@@ -136,7 +160,10 @@ impl MenuOwner for Owner {
             }
             Action::Follow(_) => {
                 let origin = self.app.state::<Shell>().state().origin.clone();
-                follow_protocol(&self.app, origin.as_ref(), target.document.as_ref(), link, false);
+                // A window of `media` has no address of its own.
+                let shown = self.media_origin().map(|origin| origin.url().clone());
+                let document = shown.as_ref().or(target.document.as_ref());
+                follow_protocol(&self.app, origin.as_ref(), document, link, false);
             }
         }
     }
@@ -154,7 +181,8 @@ mod tests {
     /// What a release offers of its own in WebKitGTK, after the page has `told` about the click.
     fn offers(role: WindowRole, target: &Target, told: Option<&str>) -> Vec<Action> {
         let origin = crate::origin::InstallOrigin::parse("https://cc.example").unwrap();
-        let policy = Policy { role, origin: Some(&origin), connected: true, devtools: false };
+        let media_origin = (role == WindowRole::Media).then_some(&origin);
+        let policy = Policy { role, origin: Some(&origin), media_origin, connected: true, devtools: false };
         let mut target = Target { document: PAGE.parse().ok(), ..target.clone() };
         complete(&policy, &mut target, told);
         let plan = policy.plan(&target);
@@ -174,8 +202,14 @@ mod tests {
         for told in ["https://evil.example/", "javascript:alert(1)", ""] {
             assert!(!main(&link(told), Some(told)).contains(&Action::OpenInWindow), "{told}");
         }
-        for role in [WindowRole::Dialog, WindowRole::Media, WindowRole::Social, WindowRole::Setup] {
+        for role in [WindowRole::Dialog, WindowRole::Social, WindowRole::Setup] {
             assert_eq!(offers(role, &link(LINK), Some(LINK)), [Action::CopyLink], "{role:?}");
+        }
+        // The same for one that shows a video or pictures, which has a script as well, but no frames.
+        let media = |told: Option<&str>| offers(WindowRole::Media, &link(LINK), told);
+        assert_eq!(media(Some(LINK)), [Action::OpenInWindow, Action::CopyLink]);
+        for told in [Some(""), Some(PAGE), None] {
+            assert_eq!(media(told), [Action::CopyLink], "{told:?}");
         }
     }
 

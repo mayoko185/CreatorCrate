@@ -1,13 +1,16 @@
-//! Three dialogs of CreatorCrate in windows of their own.
+//! Manage Categories of CreatorCrate in a window of its own.
 //!
-//! `detached.js` runs next to `settings_entry.js` in `main`. It moves the elements of a dialog into a
+//! The dialog belongs to its page and works on what that shows. So its window does as well, and closes
+//! together with the page. Those that only show something are in [`media`](crate::media).
+//!
+//! `detached.js` runs next to `settings_entry.js` in `main`. It moves the elements of the dialog into a
 //! window that `main` opens with `window.open`, and back when it closes. The scripts of the page
 //! keep running in `main`, and none of them is loaded in the new window. If there is no window for
-//! whatever reason, the dialog opens in the page. All other dialogs always do.
+//! whatever reason, the dialog opens in the page. All others always do.
 //!
 //! `main` still can't open windows by itself. The script first asks for one with a request that
-//! only it can make, see `settings_entry`. That names one of three dialogs and a random `nonce`, and
-//! is good for one window, for a few seconds, and only for the document that made it, see
+//! only it can make, see `settings_entry`. That names the dialog and a random `nonce`, and is good for
+//! one window, for a few seconds, and only for the document that made it, see
 //! [`Admission`].
 //!
 //! The windows are called `dialog-*`. They are in no capability, so nothing that Tauri puts into them
@@ -21,6 +24,7 @@
 //! doesn't affect those of the others.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -44,7 +48,7 @@ const READY_WITHIN: Duration = Duration::from_secs(10);
 const LABEL_PREFIX: &str = "dialog-";
 const BLANK: &str = "about:blank";
 
-/// The only dialogs that ever get a window.
+/// The only dialogs that ever get a window, here or in [`media`](crate::media).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialog {
     VideoPreview,
@@ -64,11 +68,16 @@ impl Dialog {
         }
     }
 
-    fn of(id: &str) -> Option<Self> {
+    pub fn of(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|dialog| dialog.id() == id)
     }
 
-    fn title(self) -> &'static str {
+    /// Whether it only shows something, and so works without its page. See [`media`](crate::media).
+    pub fn is_independent(self) -> bool {
+        self != Self::ManageCategories
+    }
+
+    pub fn title(self) -> &'static str {
         match self {
             Self::VideoPreview => "Video preview",
             Self::Viewer => "Image Preview",
@@ -77,7 +86,7 @@ impl Dialog {
     }
 
     /// Of what can be seen of the window, at first and at least.
-    fn sizes(self) -> [(f64, f64); 2] {
+    pub fn sizes(self) -> [(f64, f64); 2] {
         match self {
             Self::VideoPreview => [(760.0, 580.0), (400.0, 320.0)],
             Self::Viewer => [(1100.0, 780.0), (480.0, 400.0)],
@@ -117,9 +126,15 @@ pub enum WindowRequest {
 pub struct Nonce(String);
 
 impl Nonce {
-    fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         let hexadecimal = |byte: u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
         (text.len() == 32 && text.bytes().all(hexadecimal)).then(|| Self(text.to_owned()))
+    }
+}
+
+impl fmt::Display for Nonce {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
     }
 }
 
@@ -128,7 +143,10 @@ impl Request {
         let (nonce, rest) = parameters.split_first()?;
         let nonce = Nonce::parse(nonce)?;
         Some(match (action, rest) {
-            ("dialog-arm", [id]) => Self::Arm { nonce, dialog: Dialog::of(id)? },
+            ("dialog-arm", [id]) => {
+                let dialog = Dialog::of(id).filter(|dialog| !dialog.is_independent())?;
+                Self::Arm { nonce, dialog }
+            }
             ("dialog-cancel", []) => Self::Cancel(nonce),
             _ => return None,
         })
@@ -193,14 +211,14 @@ pub struct Admission {
 impl Admission {
     /// `main` shows another document from now on, or none that works. `origin` is the configured
     /// one. What the previous document has asked for no longer counts.
-    fn document_shown(&mut self, origin: Option<&InstallOrigin>, document: Option<&Url>) {
+    pub fn document_shown(&mut self, origin: Option<&InstallOrigin>, document: Option<&Url>) {
         self.generation += 1;
         self.origin = origin
             .filter(|origin| document.is_some_and(|document| origin.is_origin_of(document)))
             .cloned();
     }
 
-    fn arm(&mut self, nonce: Nonce, dialog: Dialog, now: Instant) -> Result<(), Refusal> {
+    pub fn arm(&mut self, nonce: Nonce, dialog: Dialog, now: Instant) -> Result<(), Refusal> {
         // Whatever becomes of this one, it replaces the previous one.
         self.arm = None;
         let origin = self.origin.clone().ok_or(Refusal::ForeignDocument)?;
@@ -209,13 +227,13 @@ impl Admission {
         Ok(())
     }
 
-    fn cancel(&mut self, nonce: &Nonce) {
+    pub fn cancel(&mut self, nonce: &Nonce) {
         self.arm.take_if(|arm| arm.nonce == *nonce);
     }
 
     /// `origin` is the configured one, and `target` what `window.open` was called with. A request
     /// is used up by the first call that names it, whether or not that gets its window.
-    fn admit(
+    pub fn admit(
         &mut self,
         origin: Option<&InstallOrigin>,
         target: &Url,
@@ -629,11 +647,6 @@ pub mod tests {
     const FIRST: &str = "0123456789abcdef0123456789abcdef";
     const SECOND: &str = "fedcba9876543210fedcba9876543210";
 
-    /// `detached.js` repeats them.
-    pub fn ids() -> [&'static str; 3] {
-        Dialog::ALL.map(Dialog::id)
-    }
-
     fn url(value: &str) -> Url {
         value.parse().unwrap()
     }
@@ -674,7 +687,6 @@ pub mod tests {
             assert!(!source.contains(gate), "{gate}");
         }
         assert!(include_str!("lib.rs").contains("app.manage(DetachedDialogs::default());"));
-        assert_eq!(ids().len(), 3);
     }
 
     #[test]
@@ -751,8 +763,10 @@ pub mod tests {
 
     #[test]
     fn a_request_expires_can_be_cancelled_and_is_replaced_by_the_next() {
+        let mut admission = armed();
+        // After that, however long it took.
         let late = Instant::now() + ARMED_FOR + Duration::from_millis(1);
-        let refused = armed().admit(Some(&origin()), &target(FIRST), late);
+        let refused = admission.admit(Some(&origin()), &target(FIRST), late);
         assert_eq!(refused, Err(Refusal::Expired));
 
         let mut admission = armed();
@@ -776,13 +790,15 @@ pub mod tests {
     }
 
     #[test]
-    fn only_three_dialogs_can_be_asked_for() {
-        for dialog in Dialog::ALL {
-            let arm = Request::Arm { nonce: nonce(FIRST), dialog };
-            assert_eq!(parse("dialog-arm", &[FIRST, dialog.id()]), Some(arm));
-        }
+    fn only_manage_categories_can_be_asked_for() {
+        let dialog = Dialog::ManageCategories;
+        let arm = Request::Arm { nonce: nonce(FIRST), dialog };
+        assert_eq!(parse("dialog-arm", &[FIRST, dialog.id()]), Some(arm));
         for other in [
             "",
+            // These are independent.
+            "asset-video-preview-dialog",
+            "unified-viewer-dialog",
             "app-confirmation-dialog",
             "asset-edit-dialog",
             "processing-image-dialog",
@@ -790,8 +806,8 @@ pub mod tests {
             "calendar-month-dialog",
             "project-assets-filter-dialog",
             "note-edit-dialog",
-            "Unified-viewer-dialog",
-            "unified-viewer-dialog ",
+            "Project-asset-category-management-dialog",
+            "project-asset-category-management-dialog ",
         ] {
             assert_eq!(parse("dialog-arm", &[FIRST, other]), None, "{other}");
         }
@@ -825,6 +841,7 @@ pub mod tests {
             ("dialog-close", &["main"]),
             ("dialog-close", &[FIRST, "x"]),
             ("dialog-minimize", &[FIRST]),
+            ("media-minimize", &[FIRST]),
             ("dialog-drag", &[FIRST]),
             ("dialog-drag", &[FIRST, "120"]),
             ("dialog-drag", &[FIRST, "120", "NaN"]),
@@ -832,7 +849,7 @@ pub mod tests {
             ("dialog-drag", &[FIRST, "", ""]),
             ("dialog-", &[FIRST]),
             // Those of `main`.
-            ("dialog-arm", &[FIRST, "unified-viewer-dialog"]),
+            ("dialog-arm", &[FIRST, "project-asset-category-management-dialog"]),
             ("dialog-cancel", &[FIRST]),
             ("window-close", &[FIRST]),
             ("reset", &[FIRST]),
@@ -863,9 +880,9 @@ pub mod tests {
         for (action, parameters) in [
             ("dialog-arm", &[][..]),
             ("dialog-arm", &[FIRST]),
-            ("dialog-arm", &["", "unified-viewer-dialog"]),
-            ("dialog-arm", &["0123", "unified-viewer-dialog"]),
-            ("dialog-arm", &[FIRST, "unified-viewer-dialog", "x"]),
+            ("dialog-arm", &["", "project-asset-category-management-dialog"]),
+            ("dialog-arm", &["0123", "project-asset-category-management-dialog"]),
+            ("dialog-arm", &[FIRST, "project-asset-category-management-dialog", "x"]),
             ("dialog-cancel", &[]),
             ("dialog-cancel", &[FIRST, "x"]),
             // Those of the window itself.
@@ -992,6 +1009,32 @@ pub mod tests {
         labels.sort();
         assert_eq!(labels, ["dialog-1", "dialog-2"]);
         assert!(dialogs.forget_all().is_empty());
+    }
+
+    /// The listener may be there several times if the dialog was opened again.
+    #[test]
+    fn the_end_of_the_dialog_is_heard_once() {
+        let script = include_str!("detached.js");
+        let heard = function("  function finishWhenClosed(session) {\n");
+        assert!(heard.contains("listen(session.dialog, 'close', () => {\n      if (current !== session) return;\n"));
+        assert!(heard.trim_end().ends_with("}, { once: true });"));
+        assert!(heard.contains("if (session.dialog.open) finishWhenClosed(session);\n      else finish(session, false);"));
+        assert!(function("  function enterWindow(session) {\n").contains("finishWhenClosed(session);"));
+        assert_eq!(script.matches("'close', () => {").count(), 2, "the other one is for the question, also once");
+    }
+
+    #[test]
+    fn no_frame_waits_in_a_window_that_closes() {
+        let leave = function("  function leaveFrames() {\n");
+        let at = |part: &str| leave.find(part).unwrap_or_else(|| panic!("{part}"));
+        // The page must not wait forever for its own, and still can cancel them.
+        assert!(at("dropFrame(frame);") < at("frame.own = apply(nextFrame, window, [frame.run]);"));
+        assert!(at("frame.view = null;") < at("if (!frames.size) window.cancelAnimationFrame = cancelFrame;"));
+        assert!(function("  function dropFrame({ view, own, other }) {\n").contains("view.cancelAnimationFrame(other)"));
+        let finish = function("  function finish(session, close, gone = false) {\n");
+        assert!(finish.find("session.disconnect?.();").unwrap() < finish.find("tell(session, 'dialog-close'").unwrap());
+        assert!(function("  function connect(session) {\n").contains("session.disconnect = () => {"));
+        assert_eq!(include_str!("detached.js").matches("leaveFrames();").count(), 1);
     }
 
     const SECOND_WINDOW: &str = "main-2";

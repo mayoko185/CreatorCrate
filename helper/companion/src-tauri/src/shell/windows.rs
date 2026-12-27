@@ -28,6 +28,7 @@ use crate::detached;
 use crate::diagnostics::note;
 use crate::guard;
 use crate::lifecycle::Lifecycle;
+use crate::media;
 use crate::origin::InstallOrigin;
 #[cfg(target_os = "linux")]
 use crate::platform;
@@ -36,7 +37,7 @@ use crate::reset;
 
 mod placement;
 pub(super) mod popup;
-mod title;
+pub(super) mod title;
 
 /// From the click that the script in the page leaves alone until WebKitGTK follows the link, which
 /// happens at once.
@@ -318,26 +319,39 @@ pub fn open_main_window(
     let work = app.state::<Lifecycle>().begin();
     on_main_thread(app, move |app| {
         // Much may have changed since. From here on nothing can.
-        match app.state::<Shell>().admit_main_window(&target, opener.as_deref()) {
-            Ok(Opening::New { label, origin, opener }) => {
-                note(format_args!("{label} opens, asked for by {opener:?}"));
-                let opener = opener.and_then(|opener| app.get_webview_window(&opener));
-                match create(app, &label, &origin, target, true, opener.as_ref()) {
-                    Ok(()) => stop_waiting_later(app, label),
-                    Err(error) => note(format_args!("{label} couldn't be opened: {error}")),
-                }
-            }
-            Ok(Opening::Full(label)) => {
-                note(format_args!("no other window: there are {}", guard::MAX_MAIN_WINDOWS));
-                if let Some(window) = app.get_webview_window(&label) {
-                    bring_forward(&window);
-                }
-            }
-            Err(refusal) => note(format_args!("no other window: {refusal:?}")),
-        }
+        let _ = open_at_once(app, target, opener.as_deref());
         drop(work);
     });
     Ok(())
+}
+
+/// Like [`open_main_window`], but returns whether the new window exists now. If not, there are too many
+/// already, or it couldn't be created. Must run on the main thread, outside of WebView event handlers.
+pub(super) fn open_at_once(
+    app: &AppHandle,
+    target: Url,
+    opener: Option<&str>,
+) -> Result<bool, OpenRefusal> {
+    let opening = app.state::<Shell>().admit_main_window(&target, opener);
+    match opening.inspect_err(|refusal| note(format_args!("no other window: {refusal:?}")))? {
+        Opening::New { label, origin, opener } => {
+            note(format_args!("{label} opens, asked for by {opener:?}"));
+            let opener = opener.and_then(|opener| app.get_webview_window(&opener));
+            if let Err(error) = create(app, &label, &origin, target, true, opener.as_ref()) {
+                note(format_args!("{label} couldn't be opened: {error}"));
+                return Ok(false);
+            }
+            stop_waiting_later(app, label);
+            Ok(true)
+        }
+        Opening::Full(label) => {
+            note(format_args!("no other window: there are {}", guard::MAX_MAIN_WINDOWS));
+            if let Some(window) = app.get_webview_window(&label) {
+                bring_forward(&window);
+            }
+            Ok(false)
+        }
+    }
 }
 
 /// A window that still is empty after a while gets a title bar, so that it can be moved and closed.
@@ -406,10 +420,14 @@ pub(super) fn create(
         // Companion offers its own saved login, and two password managers would compete.
         .general_autofill_enabled(false)
         .on_navigation(guard::main_may_navigate)
-        // No popup ever opens, except for the dialogs in `detached`. The links that open in another
-        // window get one from `open_main_window`.
+        // No popup ever opens, except for the dialogs in `media` and `detached`. The links that open in
+        // another window get one from `open_main_window`.
         .on_new_window(move |target, features| {
             let origin = asked.state::<Shell>().state().origin.clone();
+            let features = match media::open(&asked, &own_label, origin.as_ref(), &target, features) {
+                Ok(response) => return response,
+                Err(features) => features,
+            };
             detached::open(&asked, &own_label, origin.as_ref(), &target, features).unwrap_or_else(|| {
                 follow_popup(&asked, &own_label, &target);
                 NewWindowResponse::Deny
@@ -469,15 +487,20 @@ pub(super) async fn close(
         }
     });
     match tokio::time::timeout(CLOSE_TIMEOUT, closing).await {
-        Ok(Ok(labels)) => {
-            let exists = |label: &str| {
-                app.get_webview_window(label).is_some()
-                    || app.state::<Shell>().state().mains.contains(label)
-            };
-            all_gone(labels, exists, CLOSE_TIMEOUT).await
-        }
+        Ok(Ok(labels)) => wait_until_gone(app, labels).await,
         _ => false,
     }
+}
+
+/// Waits until the system has destroyed all of those windows, and Companion has heard of it. Returns
+/// whether that has happened in time.
+pub(super) async fn wait_until_gone(app: &AppHandle, labels: HashSet<String>) -> bool {
+    let exists = |label: &str| {
+        app.get_webview_window(label).is_some()
+            || app.state::<Shell>().state().mains.contains(label)
+            || media::exists(app, label)
+    };
+    all_gone(labels, exists, CLOSE_TIMEOUT).await
 }
 
 /// Waits until none of `labels` exists any more, but not for longer than `limit`.
@@ -499,7 +522,7 @@ async fn all_gone(
 
 /// What a reset has to close before it may delete the profile of `main`.
 pub(super) fn uses_main_profile(label: &str) -> bool {
-    guard::is_main_label(label) || detached::is_label(label)
+    guard::is_main_label(label) || detached::is_label(label) || media::is_label(label)
 }
 
 #[cfg(test)]
