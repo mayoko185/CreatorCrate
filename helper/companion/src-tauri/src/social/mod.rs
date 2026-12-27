@@ -21,7 +21,7 @@ use trust::TrustStore;
 use views::Views;
 
 mod api;
-mod clipboard;
+pub mod clipboard;
 pub mod commands;
 mod drag;
 mod failure;

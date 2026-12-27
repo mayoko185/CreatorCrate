@@ -23,6 +23,7 @@ use super::{
     observe_loads, on_main_thread, show_window_state,
 };
 use crate::chrome;
+use crate::context_menu::WindowRole;
 use crate::detached;
 use crate::diagnostics::note;
 use crate::guard;
@@ -65,6 +66,9 @@ struct Main {
     titled: bool,
     /// Until then, a link that the user clicks like one for another window stays in this one.
     stays_until: Option<Instant>,
+    /// What the script in the page has told about the menu that is about to open, see
+    /// [`crate::settings_entry::Aside::MenuOpens`].
+    menu_link: Option<String>,
 }
 
 impl Mains {
@@ -88,6 +92,7 @@ impl Mains {
             title: TITLE.to_owned(),
             titled: false,
             stays_until: None,
+            menu_link: None,
         });
     }
 
@@ -151,6 +156,18 @@ impl Mains {
         self.get_mut(label)
             .and_then(|main| main.stays_until.take())
             .is_some_and(|until| now <= until)
+    }
+
+    pub(super) fn menu_opens(&mut self, label: &str, link: String) {
+        if let Some(main) = self.get_mut(label) {
+            main.menu_link = Some(link);
+        }
+    }
+
+    /// Only for the menu of the click that the script has told about.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn takes_menu_link(&mut self, label: &str) -> Option<String> {
+        self.get_mut(label)?.menu_link.take()
     }
 
     /// The user has turned to `label`.
@@ -428,6 +445,7 @@ fn prepare(window: &WebviewWindow, origin: &InstallOrigin) -> tauri::Result<()> 
     }
     let (app, label) = (window.app_handle().clone(), window.label().to_owned());
     chrome::server::attach(window, move || show_window_state(&app, &label))?;
+    super::replace_context_menus(window, WindowRole::Main)?;
     listen_for_shortcut(window, &[Shortcut::Settings, Shortcut::NewWindow]);
     observe_loads(window)
 }

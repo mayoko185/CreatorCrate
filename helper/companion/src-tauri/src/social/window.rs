@@ -17,6 +17,7 @@ use super::session::SessionId;
 use super::views::{Host, Views};
 use crate::alert::Alerts;
 use crate::chrome;
+use crate::context_menu::WindowRole;
 use crate::diagnostics::note;
 use crate::guard;
 use crate::paths::create_private;
@@ -137,6 +138,7 @@ fn prepare(
 ) -> tauri::Result<()> {
     // Before `attach_drags`, which must not hear of presses that move the window.
     chrome::attach(window, chrome::Style::DIALOG)?;
+    shell::replace_context_menus(window, WindowRole::Social)?;
 
     let (handle, id) = (app.clone(), session.clone());
     window.on_window_event(move |event| {

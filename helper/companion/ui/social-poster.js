@@ -848,6 +848,17 @@ window.addEventListener('social:drag', ({ detail: { outcome, message } }) => {
   if (outcome === 'ValidationFailed') refresh();
 });
 
+// Files never have a menu. On Windows, Companion also asks before it shows one anywhere, and until a
+// click is known to be somewhere else, it may have been on a file. WebKitGTK doesn't wait for that.
+let menuBesideFiles = false;
+document.addEventListener('contextmenu', (event) => {
+  menuBesideFiles = rowIndex(event.target) < 0;
+  if (!menuBesideFiles) event.preventDefault();
+}, true);
+window.addEventListener('social:menu', (event) => {
+  if (menuBesideFiles) event.preventDefault();
+});
+
 window.addEventListener('blur', cancelPress);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) cancelPress();

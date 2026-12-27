@@ -1,3 +1,5 @@
+mod context_menu;
+
 use std::rc::Rc;
 
 use tauri::Url;
@@ -24,6 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL,
 };
 use windows::core::{HSTRING, Interface, PCWSTR, PWSTR, Result, w};
+
+pub use context_menu::replace_context_menus;
 
 use super::{Event, Observer, Shortcut};
 use crate::connection::{LoadFailure, LoadOutcome};

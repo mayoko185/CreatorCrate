@@ -15,6 +15,7 @@
 //! A reset closes `main`, removes what it stored and starts over with `setup`, which also
 //! shows the progress. Until it has succeeded only `setup` can be open, even after a restart.
 
+mod context_menu;
 mod saved_login;
 mod windows;
 
@@ -37,6 +38,7 @@ use crate::config::{self, Config, Loaded};
 use crate::connection::{
     LoadFailure, LoadOutcome, Reaction, react_while_connected, react_while_connecting,
 };
+use crate::context_menu::WindowRole;
 use crate::credentials::Credentials;
 use crate::detached;
 use crate::diagnostics::note;
@@ -59,6 +61,7 @@ use crate::social::poster::SocialPoster;
 use crate::social::trust::TrustStore;
 use crate::vault::{Vault, VaultError};
 pub use saved_login::ActionResult;
+pub use context_menu::replace_context_menus;
 use saved_login::Notifier;
 pub use saved_login::SavedLoginView;
 #[cfg(test)]
@@ -1161,16 +1164,21 @@ fn follow_external(
     if !guard::leaves_creatorcrate(origin, document, target, redirected) {
         return false;
     }
+    open_in_browser(app, target);
+    true
+}
+
+/// Opens `target` in the user's browser if it is safe there.
+fn open_in_browser(app: &AppHandle, target: &Url) {
     let Some(link) = ExternalLink::new(target) else {
         note(format_args!("an external link was refused"));
-        return true;
+        return;
     };
     let (app, work) = (app.clone(), app.state::<Lifecycle>().begin());
     tauri::async_runtime::spawn_blocking(move || {
         app.state::<ExternalLinks>().open(&link);
         drop(work);
     });
-    true
 }
 
 /// An Open locally link didn't work. `external` says whether another app followed it.
@@ -1923,6 +1931,7 @@ fn follow_popup(app: &AppHandle, label: &str, target: &Url) {
             open_beside(app, label, &target);
         }
         Popup::Stay => shell.state().mains.stay(label, Instant::now()),
+        Popup::Menu(link) => shell.state().mains.menu_opens(label, link),
         Popup::Title(heading) => {
             shell.state().mains.set_heading(label, &heading);
             windows::show_title(app, label);
@@ -2018,6 +2027,7 @@ fn open_setup(app: &AppHandle) -> tauri::Result<()> {
         .on_new_window(|_, _| NewWindowResponse::Deny)
         .build()?;
     chrome::attach(&setup, chrome::Style::DIALOG)?;
+    replace_context_menus(&setup, WindowRole::Setup)?;
     listen_for_shortcut(&setup, &[Shortcut::Settings]);
     Ok(())
 }

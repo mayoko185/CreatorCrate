@@ -4,6 +4,7 @@ mod chrome;
 mod commands;
 mod config;
 mod connection;
+mod context_menu;
 mod credentials;
 mod detached;
 mod diagnostics;

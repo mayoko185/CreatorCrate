@@ -76,6 +76,11 @@ pub enum Aside {
     /// The heading of the page, or an empty text if it has none that belongs into the title of the
     /// window. Comes from the page, so it can contain anything.
     Title(String),
+    /// The user has asked for a menu somewhere in the page, not in a frame. Contains the address of the
+    /// link there if that leads to a page of CreatorCrate which a window can show, or nothing. Only sent
+    /// on Linux, where the menu can't wait for the answer to [`SettingsEntry::link_question`]. WebKitGTK
+    /// delivers this before it asks for the menu.
+    MenuOpens(String),
 }
 
 /// What the user can decide about their saved login. The page never sends a login: the one
@@ -199,6 +204,19 @@ impl SettingsEntry {
         )
     }
 
+    /// A script that is true if the user has just opened the menu of the link to `address`, and that
+    /// leads to a page of `origin` which a window can show. Without the script in the page, or if that is
+    /// about another link, it is false. The address is the page's own, so that may see it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn link_question(&self, origin: &InstallOrigin, address: &str) -> String {
+        let origin = serde_json::Value::from(origin.to_string());
+        let channel = serde_json::Value::from(self.channel.as_str());
+        let detail = serde_json::json!({ "type": "linkMenu", "address": address });
+        format!(
+            "window === window.top && location.origin === {origin} && !window.dispatchEvent(new CustomEvent({channel}, {{ cancelable: true, detail: {detail} }}))"
+        )
+    }
+
     /// The same for a window with one of the page's dialogs. It has no origin of its own.
     pub fn dialog_message_script(&self, message: &Message) -> String {
         let channel = serde_json::Value::from(self.channel.as_str());
@@ -242,6 +260,7 @@ impl SettingsEntry {
             ("window-title", [title]) if title.len() <= MAX_TITLE_LENGTH => {
                 Some(Aside::Title(title.clone()))
             }
+            ("menu-opens", [link]) => Some(Aside::MenuOpens(link.clone())),
             _ => None,
         })
     }
@@ -723,6 +742,9 @@ pub mod tests {
         for title in ["", "Größe & \n \u{202e}", &"漫".repeat(400)] {
             assert_eq!(ask("window-title", title), Some(Ok(Aside::Title(title.to_owned()))));
         }
+        for link in ["", "http://cc.example:3000/a?b=c&d#e"] {
+            assert_eq!(ask("menu-opens", link), Some(Ok(Aside::MenuOpens(link.to_owned()))));
+        }
         for (action, parameter) in [
             ("window-open", ""),
             ("window-open", "/projects"),
@@ -747,11 +769,13 @@ pub mod tests {
             format!("{SCHEME}window-title?{key}&%2"),
             format!("{SCHEME}window-title?{key}&a#b"),
             format!("{SCHEME}window-title?{key}&{}", "a".repeat(MAX_LENGTH)),
+            format!("{SCHEME}menu-opens?{key}"),
+            format!("{SCHEME}menu-opens?{key}&{}", "a".repeat(MAX_LENGTH)),
         ] {
             assert_eq!(aside(MAIN, &address), Some(Err(Malformed)));
         }
         // None of these is a navigation.
-        for action in ["window-open", "window-stay", "window-title"] {
+        for action in ["window-open", "window-stay", "window-title", "menu-opens"] {
             assert_eq!(request(&entry, action, "&"), Some(Err(Malformed)), "{action}");
         }
         // The channel that the page can learn is no key.
@@ -1028,6 +1052,7 @@ pub mod tests {
                     "function requestAside(action, parameter) {",
                     "requestAside('window-open', apply(readHref, link, []));",
                     "requestAside('window-stay', '');",
+                    "if (event.isTrusted) requestAside('menu-opens', pageOfMenu());",
                     "requestAside('window-title', title);",
                 ],
             ),
@@ -1108,6 +1133,58 @@ pub mod tests {
         // Before any listener of the page.
         assert!(SCRIPT.find("[type, openInWindow, true]").unwrap() < SCRIPT.find("// ---- Title bar").unwrap());
         assert_eq!(detached_uses("openInWindow").len(), 2);
+    }
+
+    /// The page only says yes or no, and only about the link that the user has clicked last.
+    #[test]
+    fn the_menu_of_a_link_asks_the_page_for_nothing_but_yes_or_no() {
+        let entry = SettingsEntry::new();
+        let script = entry.link_question(&origin("https://cc.example"), "https://cc.example/a?b=\"</script>\\");
+        assert!(script.starts_with(
+            "window === window.top && location.origin === \"https://cc.example\" && !window.dispatchEvent("
+        ));
+        assert!(script.contains("cancelable: true"));
+        assert!(script.contains(r#""address":"https://cc.example/a?b=\"</script>\\""#));
+        // Not the keys, which only the script knows.
+        for label in guard::main_labels() {
+            assert!(!script.contains(&entry.key_for(&label)));
+        }
+
+        let answer = SCRIPT.split_once("  function answerAboutLink(event, address) {\n").unwrap().1;
+        let answer = answer.split_once("\n  }\n").unwrap().0;
+        // The same rule as for a click with Ctrl.
+        assert_eq!(answer.trim(), "if (address !== '' && pageOfMenu() === address) apply(preventDefault, event, []);");
+        let find = SCRIPT.split_once("  function pageOfMenu() {\n").unwrap().1.split_once("\n  }\n").unwrap().0;
+        assert!(find.contains(
+            "const leads = menuLink && apply(readOrigin, menuLink, []) === origin && leadsToPage(menuLink);"
+        ));
+        assert!(find.contains("return leads ? apply(readHref, menuLink, []) : '';"));
+        let (_, remember) = SCRIPT.split_once("['contextmenu', (event) => {\n").unwrap();
+        let remember = remember.split_once("\n  }, true]);\n").unwrap().0;
+        assert!(remember.starts_with("    menuLink = null;\n    if (!event.isTrusted) return;\n"));
+        // Neither of them can ask Companion for anything, or keep the menu from the user.
+        for part in [answer, remember, find] {
+            assert!(!part.contains("request") && !part.contains(".value"));
+        }
+        assert!(!remember.contains("preventDefault") && !remember.contains("stop"));
+        assert_eq!(uses("menuLink").len(), 5);
+    }
+
+    /// WebKitGTK can't wait for that answer, so there, Companion's script tells it first. On Windows it
+    /// doesn't.
+    #[test]
+    fn webkitgtk_hears_about_a_click_before_its_menu() {
+        let (before, tell) = SCRIPT.split_once(
+            "  if (nativeDrag) {\n    apply(addEventListener, window, ['contextmenu', (event) => {\n",
+        ).unwrap();
+        assert_eq!(
+            tell.split_once("\n    }, true]);\n  }\n").unwrap().0.trim(),
+            "if (event.isTrusted) requestAside('menu-opens', pageOfMenu());"
+        );
+        // After the listener that finds the link, and before any of the page.
+        assert!(before.contains("menuLink = apply(closest, apply(readTarget, event, []), ['a[href]']);"));
+        assert!(!before.contains("// ---- Title bar"));
+        assert_eq!(uses("menu-opens").len(), 1);
     }
 
     /// The page tells its heading, and Companion makes a title of it.

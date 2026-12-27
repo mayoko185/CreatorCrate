@@ -1,3 +1,5 @@
+mod context_menu;
+
 use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::ffi::{CStr, c_uint};
@@ -19,6 +21,8 @@ use webkit2gtk::{
     UserContentManagerExt, UserStyleLevel, UserStyleSheet, WebResourceExt, WebView, WebViewExt,
     WebsiteDataManager, WebsiteDataManagerExtManual, WebsiteDataTypes,
 };
+
+pub use context_menu::replace_context_menus;
 
 use super::{Event, Observer, Shortcut};
 use crate::connection::{LoadFailure, LoadOutcome};
@@ -262,6 +266,11 @@ fn pages_of(origin: &InstallOrigin) -> String {
 
 pub fn open_in_browser(address: &Url) -> Result<(), webkit2gtk::Error> {
     AppInfo::launch_default_for_uri(address.as_str(), None::<&AppLaunchContext>)
+}
+
+/// Selects everything in the frame that has the focus.
+pub fn select_all(webview: &PlatformWebview) {
+    webview.inner().execute_editing_command("SelectAll");
 }
 
 pub fn stop_loading(webview: &PlatformWebview) {

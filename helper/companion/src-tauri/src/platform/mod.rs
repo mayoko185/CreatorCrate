@@ -22,6 +22,9 @@
 //! `style_scrollbars` exists on Linux only, where the page alone can't style those of `main` and of
 //! the windows of detached dialogs. So does `hear_of_every_popup`.
 //!
+//! `replace_context_menus` replaces every menu of a right click by what a [`MenuOwner`] chooses.
+//! `select_all` exists on Linux only, for an item that WebKitGTK doesn't have there.
+//!
 //! `receive_sent_messages` exists on Windows only. It lets the windows of the calling thread
 //! receive what other processes are waiting for them to receive. `is_down` and
 //! `primary_button_is_down` exist there only as well. They tell the state of the keyboard and
@@ -30,6 +33,9 @@
 use tauri::Url;
 
 use crate::connection::LoadOutcome;
+#[cfg(windows)]
+use crate::context_menu::Question;
+use crate::context_menu::{Action, Plan, Target};
 use crate::credentials::Credentials;
 
 #[cfg(target_os = "linux")]
@@ -40,13 +46,33 @@ mod windows;
 #[cfg(target_os = "linux")]
 pub use linux::{
     forget_session, hear_of_every_popup, observe, on_shortcut, open_in_browser, remember_session,
-    stop_loading, style_scrollbars,
+    replace_context_menus, select_all, stop_loading, style_scrollbars,
 };
 #[cfg(windows)]
 pub use windows::{
     Com, forget_session, is_down, observe, on_shortcut, open_in_browser,
-    primary_button_is_down, receive_sent_messages, remember_session, stop_loading,
+    primary_button_is_down, receive_sent_messages, remember_session, replace_context_menus,
+    stop_loading,
 };
+
+/// Whoever decides about the menus of a window, see `context_menu`. Called on the main thread, inside
+/// of WebView event handlers.
+pub trait MenuOwner: 'static {
+    /// What has to be known before [`Self::plan`], and the script that asks the page. It evaluates to
+    /// a boolean.
+    #[cfg(windows)]
+    fn question(&self, target: &Target) -> Option<(Question, String)>;
+    /// The same for WebKitGTK, which can't wait for the page. Adds what that has told already, and what
+    /// WebKitGTK doesn't tell: the page itself, and whether the click was in a frame.
+    #[cfg(target_os = "linux")]
+    fn complete(&self, target: &mut Target);
+    /// The user has pressed a button or a key. Whatever the page has told was about an earlier one.
+    #[cfg(target_os = "linux")]
+    fn pressed(&self);
+    fn plan(&self, target: &Target) -> Plan;
+    /// The user has chosen `action` in the menu of `target`.
+    fn perform(&self, action: Action, target: &Target);
+}
 
 /// Together with Ctrl and no other key like that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

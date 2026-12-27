@@ -30,6 +30,7 @@ use tauri::{AppHandle, Manager, Url, WebviewUrl, WebviewWindow, WebviewWindowBui
 
 use crate::chrome::actions::{self, Press, ResizeDirection};
 use crate::chrome::{self, geometry::Layout};
+use crate::context_menu::WindowRole;
 use crate::diagnostics::note;
 use crate::guard;
 use crate::origin::InstallOrigin;
@@ -517,7 +518,9 @@ fn create(
         let message = Message::DialogMaximized { dialog: dialog.id(), maximized };
         crate::shell::tell_dialog(&told, &label, message);
     };
-    if let Err(error) = chrome::attach_detached(&window, maximized) {
+    let attached = chrome::attach_detached(&window, maximized)
+        .and_then(|()| crate::shell::replace_context_menus(&window, WindowRole::Dialog));
+    if let Err(error) = attached {
         let _ = window.destroy();
         return Err(error);
     }

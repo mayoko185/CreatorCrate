@@ -19,6 +19,8 @@ pub(in crate::shell) enum Popup {
     Stay,
     /// The heading of the page.
     Title(String),
+    /// See [`Aside::MenuOpens`].
+    Menu(String),
     /// Leads out of CreatorCrate, to a page.
     External,
     /// May be one of Companion's own links, which have to be checked like all others.
@@ -42,6 +44,7 @@ impl Popup {
             }
             Some(Ok(Aside::StayInWindow)) => return Self::Stay,
             Some(Ok(Aside::Title(heading))) => return Self::Title(heading),
+            Some(Ok(Aside::MenuOpens(link))) => return Self::Menu(link),
             Some(Err(_)) => return Self::Refused,
             None => {}
         }
@@ -97,6 +100,7 @@ mod tests {
             "creatorcrate-companion:window-open?https%3A%2F%2Fcc.example%2F",
             "creatorcrate-companion:window-open?0123456789abcdef0123456789abcdef&https%3A%2F%2Fcc.example%2F",
             "creatorcrate-companion:window-title?0123456789abcdef0123456789abcdef&Hacked",
+            "creatorcrate-companion:menu-opens?0123456789abcdef0123456789abcdef&https%3A%2F%2Fcc.example%2F",
             "other-app://run",
         ] {
             for label in ["main", "main-2", "main-12"] {
@@ -142,15 +146,19 @@ mod tests {
         for sender in ["main", "main-2", "main-3"] {
             let open = aside_address(&entry, sender, "window-open", "https://cc.example/");
             let title = aside_address(&entry, sender, "window-title", "Mine");
+            let menu = aside_address(&entry, sender, "menu-opens", "https://cc.example/");
             for label in ["main", "main-2", "main-3"] {
                 let own = label == sender;
                 assert_eq!(from(&entry, label, PAGE, &open) != Popup::Refused, own, "{sender} in {label}");
                 let expected = if own { Popup::Title("Mine".into()) } else { Popup::Refused };
                 assert_eq!(from(&entry, label, PAGE, &title), expected, "{sender} in {label}");
+                let expected = if own { Popup::Menu("https://cc.example/".into()) } else { Popup::Refused };
+                assert_eq!(from(&entry, label, PAGE, &menu), expected, "{sender} in {label}");
             }
             // Neither can a page of another server, nor one before setup or during a reset.
             for foreign in ["https://evil.example/", "http://cc.example/", "about:blank"] {
                 assert_eq!(from(&entry, sender, foreign, &open), Popup::Refused, "{foreign}");
+                assert_eq!(from(&entry, sender, foreign, &menu), Popup::Refused, "{foreign}");
             }
             assert_eq!(Popup::of(&entry, sender, None, Some(&url(PAGE)), &url(&open)), Popup::Refused);
             assert_eq!(Popup::of(&entry, sender, Some(&origin()), None, &url(&open)), Popup::Refused);

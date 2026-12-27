@@ -189,6 +189,43 @@
       requestAside('window-stay', '');
     }
   }
+  // The link that the user has opened the menu of. Companion offers another window for it if this says
+  // that it leads to a page.
+  let menuLink = null;
+  apply(addEventListener, window, ['contextmenu', (event) => {
+    menuLink = null;
+    if (!event.isTrusted) return;
+    try {
+      menuLink = apply(closest, apply(readTarget, event, []), ['a[href]']);
+    } catch {
+      // The document itself.
+    }
+  }, true]);
+
+  /** The address of that link if it leads to a page of CreatorCrate, or an empty text. */
+  function pageOfMenu() {
+    try {
+      const leads = menuLink && apply(readOrigin, menuLink, []) === origin && leadsToPage(menuLink);
+      return leads ? apply(readHref, menuLink, []) : '';
+    } catch {
+      // A link in a drawing.
+      return '';
+    }
+  }
+
+  /** Answers a question of Companion about the link to `address` by cancelling `event`. */
+  function answerAboutLink(event, address) {
+    if (address !== '' && pageOfMenu() === address) apply(preventDefault, event, []);
+  }
+
+  // WebKitGTK doesn't wait for an answer, so Companion hears it before the menu. It takes a click that it
+  // hears nothing about for one in a frame.
+  if (nativeDrag) {
+    apply(addEventListener, window, ['contextmenu', (event) => {
+      if (event.isTrusted) requestAside('menu-opens', pageOfMenu());
+    }, true]);
+  }
+
   // The middle button has an event of its own.
   for (const type of ['click', 'auxclick']) apply(addEventListener, window, [type, openInWindow, true]);
 
@@ -2328,7 +2365,8 @@
 
   // ---- Messages from Companion
 
-  window.addEventListener(channel, ({ detail }) => {
+  window.addEventListener(channel, (event) => {
+    const { detail } = event;
     switch (detail.type) {
       case 'open': return open();
       case 'resetFailed': return resetFailed(asText(detail.message));
@@ -2339,6 +2377,7 @@
       case 'savedLogin': return savedLoginChanged(detail);
       case 'linkFailed': return linkFailed(asText(detail.message));
       case 'windowState': return showMaximized(detail.maximized === true);
+      case 'linkMenu': return answerAboutLink(event, asText(detail.address));
       default: return undefined;
     }
   });

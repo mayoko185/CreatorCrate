@@ -604,6 +604,25 @@ fn the_script_can_keep_one_link_in_its_window() {
     assert!(!mains.takes_stay(MAIN, now));
 }
 
+/// See `Aside::MenuOpens`.
+#[test]
+fn what_the_script_tells_about_a_menu_is_for_that_one_only() {
+    let mut mains = open(&[MAIN, SECOND]);
+    assert_eq!(mains.takes_menu_link(MAIN), None);
+    mains.menu_opens(MAIN, "https://cc.example/1".into());
+    assert_eq!(mains.takes_menu_link(SECOND), None, "only in that window");
+    mains.menu_opens(MAIN, "https://cc.example/2".into());
+    assert_eq!(mains.takes_menu_link(MAIN).as_deref(), Some("https://cc.example/2"), "the latest");
+    assert_eq!(mains.takes_menu_link(MAIN), None, "only once");
+    // Another window with the same label starts anew.
+    mains.menu_opens(MAIN, String::new());
+    mains.closed(MAIN);
+    mains.opened(MAIN, &origin());
+    assert_eq!(mains.takes_menu_link(MAIN), None);
+    mains.menu_opens("main-3", String::new());
+    assert_eq!(mains.takes_menu_link("main-3"), None);
+}
+
 /// Nothing but these may open a window, because `open_main_window` doesn't ask what the user wants.
 #[test]
 fn only_what_the_user_does_opens_another_window() {
