@@ -22,7 +22,7 @@ use crate::open_locally::request::decode;
 use crate::login::PendingSaveOffer;
 use crate::media;
 use crate::origin::InstallOrigin;
-use crate::shell::SavedLoginView;
+use crate::shell::{DialogsState, DialogsView, SavedLoginView};
 use crate::social::trust::FolderText;
 
 const SCRIPT: &str = include_str!("settings_entry.js");
@@ -65,6 +65,8 @@ pub enum Request {
     Detached(detached::Request),
     /// The page is about to show a video, pictures or a comic, which get a window as well.
     Media(media::Request),
+    /// Whether dialogs like those two get a window from now on.
+    DetachedDialogs(bool),
 }
 
 /// What the script asks for with a popup. Unlike a navigation, that ends neither one that the user
@@ -118,6 +120,8 @@ pub enum Message {
     SocialTrust(TrustView),
     /// Whether a login is or could be saved. Never the login itself, not even its username.
     SavedLogin(SavedLoginView),
+    /// Whether dialogs get windows of their own.
+    DetachedDialogs(DialogsView),
     /// An Open locally link didn't work.
     LinkFailed(Notice),
     /// Sent to every page once it is complete, and whenever this changes.
@@ -156,6 +160,7 @@ impl Message {
             Self::SavedLogin(view) => {
                 Self::SavedLogin(SavedLoginView { snapshot: view.snapshot.clone(), result: None })
             }
+            Self::DetachedDialogs(view) => Self::DetachedDialogs(view.without_result()),
             Self::Open
             | Self::ResetFailed { .. }
             | Self::LinkFailed(_)
@@ -192,11 +197,18 @@ impl SettingsEntry {
         format!("{:016x}{:016x}", first.hash_one(label), second.hash_one(label))
     }
 
-    /// The script that adds Companion Settings to pages of `origin` in the window `label`.
+    /// The script that adds Companion Settings to pages of `origin` in the window `label`. It stays the same
+    /// for as long as that exists, so every page has to hear about `dialogs` again.
     ///
     /// Strict mode keeps its functions from the page, which could otherwise find them in
     /// `Function.caller` or `Error.prepareStackTrace` and call them itself.
-    pub fn script(&self, label: &str, origin: &InstallOrigin, offers_mappings: bool) -> String {
+    pub fn script(
+        &self,
+        label: &str,
+        origin: &InstallOrigin,
+        offers_mappings: bool,
+        dialogs: DialogsState,
+    ) -> String {
         let Margins { top, side, bottom } = chrome::Style::DIALOG.margins();
         let config = serde_json::json!({
             "origin": origin.to_string(),
@@ -204,6 +216,7 @@ impl SettingsEntry {
             "channel": self.channel,
             "secret": self.key_for(label),
             "offersMappings": offers_mappings,
+            "detachedDialogs": dialogs,
             "passwordStorage": PASSWORD_STORAGE,
             // GTK moves the window, see `chrome::linux`.
             "nativeDrag": cfg!(target_os = "linux"),
@@ -402,6 +415,13 @@ fn parse(action: &str, parameters: Vec<String>) -> Option<Request> {
         ("login-dismiss", [seen]) => {
             return Some(Request::SavedLogin(SavedLoginAction::Dismiss(offer(seen)?)));
         }
+        ("detached-dialogs", [enabled]) => {
+            return Some(Request::DetachedDialogs(match enabled.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => return None,
+            }));
+        }
         ("login-forget", []) => return Some(Request::SavedLogin(SavedLoginAction::Forget)),
         ("window-minimize", []) => return Some(Request::Window(WindowAction::Minimize)),
         ("window-maximize-toggle", []) => {
@@ -466,6 +486,8 @@ pub mod tests {
     use crate::shell::{ActionResult, SavedLoginError, SavedLoginSnapshot};
     use crate::vault::{VaultError, VaultStatus};
 
+    const DIALOGS: DialogsState = DialogsState { enabled: true, revision: 0 };
+
     fn origin(value: &str) -> InstallOrigin {
         InstallOrigin::parse(value).unwrap()
     }
@@ -528,6 +550,8 @@ pub mod tests {
                 Request::SavedLogin(SavedLoginAction::Dismiss(PendingSaveOffer::Update)),
             ),
             ("login-forget", "", Request::SavedLogin(SavedLoginAction::Forget)),
+            ("detached-dialogs", "&true", Request::DetachedDialogs(true)),
+            ("detached-dialogs", "&false", Request::DetachedDialogs(false)),
             (
                 "handler-register",
                 "&legacyOpenLocally",
@@ -647,6 +671,23 @@ pub mod tests {
             ("login-dismiss", "&update&update"),
             ("login-forget", "&"),
             ("login-forget", "&https%3A%2F%2Fcc.example"),
+            // Nothing but these two words, each written in one way.
+            ("detached-dialogs", ""),
+            ("detached-dialogs", "&"),
+            ("detached-dialogs", "&True"),
+            ("detached-dialogs", "&TRUE"),
+            ("detached-dialogs", "&1"),
+            ("detached-dialogs", "&0"),
+            ("detached-dialogs", "&on"),
+            ("detached-dialogs", "&null"),
+            ("detached-dialogs", "&true%20"),
+            ("detached-dialogs", "&%22true%22"),
+            ("detached-dialogs", "&true&true"),
+            ("detached-dialogs", "&false&"),
+            ("detached-dialogs", "&true#x"),
+            ("detached-dialogs", "&{true}"),
+            ("detached-dialogs/", "&true"),
+            ("Detached-dialogs", "&true"),
             // The page can neither send a login nor ask for one.
             ("login-accept", "&someone&password"),
             ("login-save", "&someone&password"),
@@ -779,7 +820,7 @@ pub mod tests {
         for (label, own) in labels.iter().zip(labels.iter().map(|label| entry.key_for(label))) {
             assert_eq!(own, entry.key_for(label), "it stays the same for every page");
             assert_eq!(own.len(), 32);
-            let script = entry.script(label, &configured, false);
+            let script = entry.script(label, &configured, false, DIALOGS);
             for key in &keys {
                 assert_eq!(script.contains(key), *key == own, "{label}");
             }
@@ -788,7 +829,13 @@ pub mod tests {
         let nonce = "0123456789abcdef0123456789abcdef";
         let arm = format!("&{nonce}&project-asset-category-management-dialog");
         let media = format!("&{nonce}&unified-viewer-dialog");
-        let actions = ["reset", "refresh", "login-forget", "mappings-clear"].map(|action| (action, ""));
+        let actions = [
+            ("reset", ""),
+            ("refresh", ""),
+            ("login-forget", ""),
+            ("mappings-clear", ""),
+            ("detached-dialogs", "&false"),
+        ];
         let windows = WINDOW_ACTIONS.map(|action| (action, ""));
         let dialogs = [("dialog-arm", arm.as_str()), ("media-arm", media.as_str())];
         for (action, rest) in actions.into_iter().chain(windows).chain(dialogs) {
@@ -986,7 +1033,7 @@ pub mod tests {
         assert_eq!(
             uses("secret"),
             [
-                "({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach, openMedia) => {",
+                "({ origin, version, channel, secret, offersMappings, detachedDialogs, passwordStorage, nativeDrag, dialogMargins }, detach, openMedia) => {",
                 "let destination = `creatorcrate-companion:${action}?${secret}`;",
             ]
         );
@@ -1023,8 +1070,8 @@ pub mod tests {
             [
                 "function requestFrom(view, action, parameters) {",
                 "requestFrom(window, action, parameters);",
-                "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });",
-                "openMedia({ channel, requestFrom, hideRequestsIn, isComplete });",
+                "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow, isEnabled });",
+                "openMedia({ channel, requestFrom, hideRequestsIn, isComplete, isEnabled });",
             ]
         );
     }
@@ -1088,6 +1135,7 @@ pub mod tests {
                     "onUserClick(clear, () => {",
                     "onUserClick(remove, () => removeServer(server));",
                     "onUserClick(remove, () => removeFolder(server, folder));",
+                    "onUserClick(toggle, switchDialogs);",
                     "onUserClick(confirm, () => {",
                     "onUserClick(accept, () => startAccept(kind));",
                     "onUserClick(dismiss, () => startDismiss(kind));",
@@ -1111,6 +1159,7 @@ pub mod tests {
                     "request('social-server-remove', server);",
                     "request('social-folder-remove', server, folder);",
                     "request('social-trust-clear');",
+                    "request('detached-dialogs', dialogsEnabled ? 'false' : 'true');",
                     "if (document.readyState === 'complete') request('refresh');",
                     "if (view) request('refresh');",
                     "if (document.readyState === 'complete') request('refresh');",
@@ -1119,6 +1168,10 @@ pub mod tests {
                     "request('login-dismiss', seen);",
                     "request('login-forget');",
                 ],
+            ),
+            (
+                "switchDialogs",
+                &["function switchDialogs() {", "onUserClick(toggle, switchDialogs);"],
             ),
             (
                 "startAccept",
@@ -1148,7 +1201,7 @@ pub mod tests {
                 &[
                     "function openInWindow(event) {",
                     "for (const type of ['click', 'auxclick']) apply(addEventListener, window, [type, openInWindow, true]);",
-                    "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });",
+                    "detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow, isEnabled });",
                 ],
             ),
             ("onConfirm()", &["onConfirm();"]),
@@ -1545,8 +1598,76 @@ pub mod tests {
         let page = include_str!("../../ui/index.html").to_lowercase();
         assert_eq!(page.matches("any saved login in this computer’s password storage").count(), 2);
         let entry = SettingsEntry::new();
-        let script = entry.script(MAIN, &origin("https://cc.example"), false);
+        let script = entry.script(MAIN, &origin("https://cc.example"), false, DIALOGS);
         assert!(script.contains(&format!(r#""passwordStorage":"{PASSWORD_STORAGE}""#)));
+    }
+
+    /// Everything else in the page keeps working if this is wrong, because Companion decides.
+    #[test]
+    fn the_switch_for_dialogs_shows_what_companion_has_said_last() {
+        for part in [
+            "let dialogsEnabled = detachedDialogs.enabled;",
+            "let dialogsRevision = detachedDialogs.revision;",
+            "const { revision } = detail;",
+            "if (typeof revision === 'number' && revision >= dialogsRevision) {",
+            "dialogsRevision = revision;",
+            "dialogsEnabled = detail.enabled === true;",
+            "case 'detachedDialogs': return dialogsChanged(detail);",
+            "const isEnabled = () => dialogsEnabled;",
+            "toggle.setAttribute('aria-checked', String(shown));",
+            "state.textContent = shown ? 'On' : 'Off';",
+        ] {
+            assert_eq!(uses(part).len(), 1, "{part}");
+        }
+        // Only a message changes it, never the click.
+        assert_eq!(uses("dialogsEnabled = ").len(), 2);
+        // Nothing hands it to the page.
+        assert_eq!(uses("dialogsEnabled").len(), 6);
+        assert_eq!(uses("isEnabled").len(), 3);
+        let (_, click) = SCRIPT.split_once("    function switchDialogs() {\n").unwrap();
+        let click = click.split_once("\n    }\n").unwrap().0;
+        assert!(click.starts_with("      if (pending) return;\n") && !click.contains("dialogsEnabled ="));
+    }
+
+    /// It is a button, so both keys work and the page's style sheet shows where the focus is.
+    #[test]
+    fn the_switch_for_dialogs_is_a_real_one() {
+        let (_, section) = SCRIPT.split_once("  function createDialogsSection() {\n").unwrap();
+        let section = section.split_once("\n  }\n").unwrap().0;
+        for part in [
+            "'Open dialogs in separate windows'",
+            "const toggle = create('button', {\n      type: 'button',\n      role: 'switch',\n      class: 'button button-secondary',",
+            "'aria-describedby': 'companion-dialogs-hint',",
+            "hint.id = 'companion-dialogs-hint';",
+            "createSection('Dialogs', toggle, hint, answer.element);",
+            "open in separate windows. When it is off, they open in the page.",
+            "applies the next time a dialog opens, and doesn’t close windows that are already open.",
+        ] {
+            assert_eq!(section.matches(part).count(), 1, "{part}");
+        }
+        for name in ["Manage Categories", "Video Preview", "Unified Viewer"] {
+            assert!(section.contains(name), "{name}");
+        }
+        // A press on what is in it has to be one on the button, or it wouldn't count.
+        assert_eq!(section.matches("create('span', ").count(), 2);
+        assert_eq!(section.matches("pointer-events: none").count(), 2);
+        // Narrow windows and large texts.
+        assert!(section.contains("flex-wrap: wrap;") && section.contains("white-space: normal'"));
+        // Colours of its own would stay with a contrast theme.
+        assert!(!section.contains("background") && !section.contains('#'));
+        assert!(!section.contains("forced-color-adjust"));
+    }
+
+    #[test]
+    fn every_reset_text_mentions_the_window_preferences_if_there_can_be_any() {
+        assert_eq!(uses(", Companion’s window preferences").len(), 1);
+        let page = include_str!("../../ui/index.html");
+        assert_eq!(page.matches("Companion’s window preferences").count(), 2);
+        // Without an install URL there is no file that they could be in.
+        for (_, rest) in page.match_indices(r#"data-install-url="none""#).map(|(at, _)| page.split_at(at)) {
+            let end = rest.find("</div>").unwrap();
+            assert!(!rest[..end].contains("window preferences"));
+        }
     }
 
     /// Rows that stay the same keep their element, and with it the keyboard focus. The texts
@@ -1594,21 +1715,21 @@ pub mod tests {
             ("http://[::1]:3000", "http://[::1]:3000"),
             ("https://bücher.example", "https://xn--bcher-kva.example"),
         ] {
-            let script = entry.script(MAIN, &origin(configured), true);
+            let script = entry.script(MAIN, &origin(configured), true, DIALOGS);
             assert!(script.starts_with("(() => { 'use strict'; ("));
             assert!(script.contains(&format!(r#""origin":"{expected}""#)));
-            assert!(script.contains(r#""version":"0.11.0""#));
+            assert!(script.contains(r#""version":"0.11.1""#));
             assert!(script.contains(&format!(r#""secret":"{}""#, entry.key_for(MAIN))));
             assert!(script.contains(r#""offersMappings":true"#));
             assert!(script.contains(&format!(r#""nativeDrag":{}"#, cfg!(target_os = "linux"))));
         }
-        let without = entry.script(MAIN, &origin("https://cc.example"), false);
+        let without = entry.script(MAIN, &origin("https://cc.example"), false, DIALOGS);
         assert!(without.contains(r#""offersMappings":false"#));
     }
 
     #[test]
     fn the_script_shows_one_dialog_of_the_page_and_two_viewers_in_windows() {
-        let script = SettingsEntry::new().script(MAIN, &origin("https://cc.example"), false);
+        let script = SettingsEntry::new().script(MAIN, &origin("https://cc.example"), false, DIALOGS);
         // In this order, because the second one takes over what the first has put in place.
         let ending = format!(", ({DETACHED_SCRIPT}), ({})); }})();", media::OPENER_SCRIPT);
         assert!(script.ends_with(&ending));
@@ -1643,7 +1764,7 @@ pub mod tests {
             ]
         );
         // It isn't asked for either while the page is about to go.
-        assert!(DETACHED_SCRIPT.contains("if (used && isComplete() && !isLeaving() && id === CATEGORIES"));
+        assert!(DETACHED_SCRIPT.contains("if (isEnabled() && used && isComplete() && !isLeaving() && id === CATEGORIES"));
         assert!(DETACHED_SCRIPT.contains("if (!gone) tell(session, 'dialog-close', [session.nonce]);"));
         assert_eq!(detached_uses("requestFrom(").len(), 2);
         // The user's own link.

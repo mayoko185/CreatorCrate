@@ -43,8 +43,7 @@ fn open(labels: &[&str]) -> Mains {
 /// Companion shows CreatorCrate in `labels`.
 fn connected(dir: &TempDir, labels: &[&str]) -> Shell {
     dir.paths().create().unwrap();
-    let config =
-        Config { origin: origin(), auto_login_paused: false, saved_logins: vec![origin()] };
+    let config = Config { saved_logins: vec![origin()], ..Config::new(origin()) };
     config::save(&dir.paths().config_file(), &config).unwrap();
     let shell = Shell::new(dir.paths(), Vault::new(FakeStore::default()));
     let mut state = shell.state();

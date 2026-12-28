@@ -9,11 +9,19 @@
 // Used directly because `withGlobalTauri` would also add its API to CreatorCrate's pages.
 const { invoke } = window.__TAURI_INTERNALS__;
 
-/** What reacts to a press itself, so that it never moves the window. */
-const CONTROLS = 'button, a, input, select, textarea';
+/** What reacts to a press itself, so that it never moves the window. A group includes its gaps. */
+const CONTROLS = 'button, a, input, select, textarea, [role="group"]';
+/** The same as in `src-tauri/src/media.js`. */
+const ICONS = {
+  maximize: 'M6 6h12v12H6z',
+  restore: 'M9 9V5h10v10h-4M5 9h10v10H5z',
+};
 
 // Dialogs inside of the page have a header, too.
 const header = document.querySelector('.dialog-shell > .app-dialog-header');
+// Not every header has these two.
+const minimizeButton = header.querySelector('[data-chrome="minimize"]');
+const maximizeButton = header.querySelector('[data-chrome="maximize"]');
 const edge = document.querySelector('.resize-north');
 const dark = window.matchMedia('(prefers-color-scheme: dark)');
 const contrast = window.matchMedia('(forced-colors: active)');
@@ -26,6 +34,16 @@ function float(floating) {
   if (classList.contains('floating-card') === floating) return false;
   classList.toggle('floating-card', floating);
   return true;
+}
+
+/** The button says what it does next. */
+function showMaximized(maximized) {
+  if (!maximizeButton) return;
+  const label = maximized ? 'Restore' : 'Maximize';
+  if (maximizeButton.title === label) return;
+  maximizeButton.title = label;
+  maximizeButton.setAttribute('aria-label', label);
+  maximizeButton.querySelector('path').setAttribute('d', maximized ? ICONS.restore : ICONS.maximize);
 }
 
 function rect(node) {
@@ -53,6 +71,7 @@ async function sync() {
         appearance: { dark: dark.matches, contrast: contrast.matches },
       });
       nativeDrag = frame.nativeDrag;
+      showMaximized(frame.maximized);
       const { classList } = document.documentElement;
       classList.toggle('fixed-size', frame.maximized || !frame.resizable);
       // Two different things: the system may draw a border around square corners.
@@ -121,6 +140,12 @@ if (document.documentElement.classList.contains('transparent-window')) {
   }
 }
 
+minimizeButton?.addEventListener('click', () => {
+  invoke('minimize_window').catch(console.error);
+});
+maximizeButton?.addEventListener('click', () => {
+  invoke('toggle_window_maximize').then(sync, console.error);
+});
 header.querySelector('.app-dialog-close').addEventListener('click', () => {
   invoke('close_window').catch(console.error);
 });

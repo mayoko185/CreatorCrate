@@ -133,6 +133,8 @@ impl State {
             origin: self.origin.clone()?,
             auto_login_paused: self.login.is_paused(),
             saved_logins: self.saved_logins.clone(),
+            main_window: self.main_window,
+            detached_dialogs_enabled: self.detached_dialogs_enabled,
         })
     }
 

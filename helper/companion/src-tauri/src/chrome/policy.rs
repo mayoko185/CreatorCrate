@@ -17,6 +17,11 @@ pub fn may_use_chrome(label: &str, url: Option<&Url>) -> bool {
     url.is_some_and(|url| WINDOWS.iter().any(|is_page_of| is_page_of(label, url)))
 }
 
+/// Only the header of Social Poster has a button for it.
+pub fn may_minimize(label: &str, url: Option<&Url>) -> bool {
+    url.is_some_and(|url| social::is_session_page(label, url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +82,38 @@ mod tests {
         for page in ["index.html", "", "social-poster.html?a", "social-poster.html#a"] {
             assert!(!may_use_chrome(SOCIAL, Some(&local(page))), "{page}");
         }
+    }
+
+    #[test]
+    fn only_social_poster_may_minimize_its_window() {
+        assert!(may_minimize(SOCIAL, Some(&local("social-poster.html"))));
+        let others = [
+            SETUP,
+            "dialog-0123456789abcdef0123456789abcdef",
+            "media-0123456789abcdef0123456789abcdef",
+            "settings",
+            "social-",
+            "social-1",
+            "",
+        ];
+        for label in others.map(str::to_owned).into_iter().chain(guard::main_labels()) {
+            for page in ["", "index.html", "social-poster.html"] {
+                assert!(!may_minimize(&label, Some(&local(page))), "{label}: {page}");
+            }
+            assert!(!may_minimize(&label, None), "{label}");
+        }
+        for page in ["", "index.html", "social-poster.html?a", "social-poster.html#a"] {
+            assert!(!may_minimize(SOCIAL, Some(&local(page))), "{page}");
+        }
+        for url in [
+            "https://cc.example/social-poster.html",
+            "https://tauri.localhost/social-poster.html",
+            "http://tauri.localhost:8080/social-poster.html",
+            "http://localhost/social-poster.html",
+            "about:blank",
+        ] {
+            assert!(!may_minimize(SOCIAL, Some(&url.parse().unwrap())), "{url}");
+        }
+        assert!(!may_minimize(SOCIAL, None));
     }
 }

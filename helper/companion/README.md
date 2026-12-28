@@ -1,6 +1,6 @@
 # CreatorCrate Companion
 
-A desktop application for a CreatorCrate server, version 0.11.0. It shows CreatorCrate in windows
+A desktop application for a CreatorCrate server, version 0.11.1. It shows CreatorCrate in windows
 of its own and adds what a browser can't do: opening project folders on this computer, handing
 files and texts of a post to other applications, and signing in with a saved login.
 
@@ -54,6 +54,12 @@ settings, and the taskbar shows the page of each. Another one opens with:
 It opens next to the window that it comes from, a little further down and to the right. On
 Wayland the desktop decides where. A change in Companion Settings shows in all windows at once.
 
+Companion remembers the size of these windows, and whether the one that you used last was
+maximized. The first window of the next launch opens like that, and further ones in the size of the
+window that they come from, but never maximized. A size that doesn't fit on the screen is reduced.
+The position isn't remembered, and neither are the sizes of any other windows. A reset goes back to
+1280 by 860 pixels.
+
 Links to other sites and `mailto:` links open in the default applications of the system.
 
 ### Dialogs, videos and pictures
@@ -67,17 +73,24 @@ Links to other sites and `mailto:` links open in the default applications of the
 
 All other dialogs, and these if there can't be a window, open in the page as in a browser.
 
+If you prefer all of them in the page, turn off **Open dialogs in separate windows** in Companion
+Settings. It is on at first, and applies to Manage Categories, Video Preview and the Unified Viewer,
+which shows pictures and comics. A change counts for all windows of CreatorCrate from the next
+dialog on, without a restart. Dialogs that are already open in a window stay there. A reset turns it on
+again.
+
 On Windows, dialogs, Setup and Social Poster are cards with rounded corners that float in a
-transparent window. On Linux, their windows are opaque and are moved by their header. The scroll
-bars look like those of CreatorCrate's dialogs everywhere.
+transparent window. On Linux, their windows are opaque and are moved by their header. The header of
+Social Poster has the same buttons to minimize, maximize and close as that of a video or picture.
+Setup only has the one to close. The scroll bars look like those of CreatorCrate's dialogs everywhere.
 
 ### Menu of a right click
 
 Companion leaves only what is useful in an application: editing in text fields, copying selected
-text, opening links or copying their address, and Back, Forward and Reload. Passwords can't be
-copied. Links of Companion's own can be opened but not copied, because their address can contain a
-secret. Files in Social Poster have no menu, because they are there to be dragged. The developer
-tools of the WebView are only available in debug builds.
+text, opening links or copying their address, and Back, Forward and **Refresh** (Windows) or
+**Reload** (Linux). Passwords can't be copied. Links of Companion's own can be opened but not
+copied, because their address can contain a secret. Files in Social Poster have no menu, because
+they are there to be dragged. The developer tools of the WebView are only available in debug builds.
 
 ## Companion Settings
 
@@ -234,7 +247,7 @@ version, or WebView2 is missing. Close Companion before you uninstall it.
 ### Debian and Ubuntu
 
 ```sh
-sudo apt install ./creatorcrate-companion_0.11.0_amd64.deb
+sudo apt install ./creatorcrate-companion_0.11.1_amd64.deb
 ```
 
 The package registers Companion for `creatorcrate-open://` and `creatorcrate-social://` with
@@ -271,7 +284,7 @@ Everything except saved logins is kept in one directory:
 
 | Path | Content |
 | --- | --- |
-| `config/companion.json` | The install URL, for which servers a login is saved, and whether automatic sign-in is paused |
+| `config/companion.json` | The install URL, for which servers a login is saved, whether automatic sign-in is paused, the size of CreatorCrate's windows, and whether dialogs open in separate windows |
 | `config/auto-login-paused` | Exists if you signed out and `companion.json` couldn't be changed |
 | `config/open-locally-mappings.json` | Folder mappings on Linux |
 | `config/social-trust.json` | Servers and folders that Social Poster may use |
@@ -342,7 +355,12 @@ Companion runs per user session, even with different data directories. In a debu
 variable, three more replace the real registrations, password storage and browser for tests:
 `CREATORCRATE_COMPANION_TEST_HANDLER_STORE`, a directory, `CREATORCRATE_COMPANION_TEST_VAULT`, a
 file, and `CREATORCRATE_COMPANION_TEST_BROWSER`, a file that lists the links that would have been
-opened. All must be absolute paths. Release builds ignore these three.
+opened. All must be absolute paths.
+
+Release builds never use these replacements. With `CREATORCRATE_COMPANION_TEST_HANDLER_STORE`, they
+refuse to read or change any registration, and with `CREATORCRATE_COMPANION_TEST_VAULT`, they have
+no password storage. A test that starts a release build by mistake therefore can't reach the real
+ones. Only `CREATORCRATE_COMPANION_TEST_BROWSER` is ignored: links open in the real browser.
 
 ## Packages
 
@@ -360,7 +378,7 @@ later. The script refuses versions before 6.7. From the root of the repository, 
 .\helper\companion\installer\build-installer.ps1
 ```
 
-This creates `dist\installer\CreatorCrate.Companion-0.11.0-x64-Setup.exe`. The parameters
+This creates `dist\installer\CreatorCrate.Companion-0.11.1-x64-Setup.exe`. The parameters
 `-Offline`, `-OutputDirectory`, `-ToolchainBin`, `-IsccPath` and others are described at the top of
 the script.
 
@@ -372,7 +390,7 @@ Requires Debian or Ubuntu on x64 with the packages above. From the root of the r
 sh helper/companion/installer/linux/build-deb.sh
 ```
 
-This creates `dist/linux/creatorcrate-companion_0.11.0_amd64.deb`. `--offline`, `--binary` and
+This creates `dist/linux/creatorcrate-companion_0.11.1_amd64.deb`. `--offline`, `--binary` and
 `--output-dir` are described by `--help`.
 
 The program needs at least the glibc of the system that it was built on, and the package says

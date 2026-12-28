@@ -27,6 +27,7 @@ fn main() {
         "sync_window_chrome",
         "start_window_drag",
         "start_window_resize",
+        "minimize_window",
         "toggle_window_maximize",
         "close_window",
     ]);

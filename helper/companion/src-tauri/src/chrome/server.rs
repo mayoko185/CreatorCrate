@@ -83,12 +83,13 @@ impl Server {
     }
 }
 
-/// Takes the place of [`attach`](super::attach). The window has to be [`Style::Opaque`]. `changed`
-/// is called inside of window events when the window has been maximized or restored, and must not
-/// use it directly.
+/// Takes the place of [`attach`](super::attach). The window has to be [`Style::Opaque`]. Both functions
+/// are called inside of window events, where they must not change the window: `changed` when it has been
+/// maximized or restored, and `resized` whenever its size or its state may be another one.
 pub fn attach(
     window: &WebviewWindow,
     changed: impl Fn() + Clone + Send + 'static,
+    resized: impl Fn() + Clone + Send + 'static,
 ) -> tauri::Result<()> {
     let mut frame = Frame::new(Style::Opaque);
     frame.server = Some(Server::default());
@@ -102,6 +103,7 @@ pub fn attach(
             if frame.maximized_changed(&window) {
                 changed();
             }
+            resized();
         }
     };
     // On Linux, the size may change before the window knows that it is maximized.
@@ -118,11 +120,11 @@ pub fn attach(
     #[cfg(windows)]
     uncover_buttons(window);
     #[cfg(windows)]
-    let resized = window.clone();
+    let own = window.clone();
     window.on_window_event(move |event| {
         if matches!(event, WindowEvent::Resized(_)) {
             #[cfg(windows)]
-            uncover_buttons(&resized);
+            uncover_buttons(&own);
             check();
         }
     });
@@ -179,6 +181,14 @@ pub fn update_title_bar(window: &WebviewWindow) {
     if let Ok(content) = window.default_vbox() {
         super::linux::set_title_bar(&content, needed);
     }
+}
+
+/// Whether the window has a title bar of the system, or is about to get one. On Windows, its page then is
+/// lower than usual, although nobody has changed its size.
+pub fn has_title_bar(window: &WebviewWindow) -> bool {
+    window.state::<Frames>().of(window.label()).is_some_and(|frame| {
+        frame.server.as_ref().is_some_and(|server| server.title_bar.load(Ordering::Relaxed))
+    })
 }
 
 /// Whether the window is maximized, or will be when it no longer is minimized. Must run on the main

@@ -7,8 +7,9 @@
 // this page, because all of them would stop working with it.
 //
 // Until the window says that it shows something, the page goes on as if its dialog was open, hidden.
-// Whatever goes wrong before that, the dialog opens in the page, like in a browser.
-({ channel, requestFrom, hideRequestsIn, isComplete }) => {
+// Whatever goes wrong before that, the dialog opens in the page, like in a browser. While `isEnabled` says
+// that the user wants that anyway, none of this begins.
+({ channel, requestFrom, hideRequestsIn, isComplete, isEnabled }) => {
   const VIDEO = 'asset-video-preview-dialog';
   const VIEWER = 'unified-viewer-dialog';
   /** For Companion's answer, and for the window with everything in it, from the click on. */
@@ -132,7 +133,7 @@
 
   HTMLDialogElement.prototype.showModal = function showModalOnItsOwn() {
     if (pending && this === pending.dialog) abandon(pending);
-    const wanted = used && isComplete() && performance.now() >= leavingUntil && [VIDEO, VIEWER].includes(this.id)
+    const wanted = isEnabled() && used && isComplete() && performance.now() >= leavingUntil && [VIDEO, VIEWER].includes(this.id)
       && this.isConnected && !this.open && this.ownerDocument === document
       && getComputedStyle(document.body).display !== 'none';
     let snapshot = null;

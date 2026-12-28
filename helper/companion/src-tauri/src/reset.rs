@@ -422,6 +422,7 @@ pub async fn sign_out_result(answer: oneshot::Receiver<String>, limit: Duration)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::WindowSize;
     use crate::test_dir::TempDir;
     use tauri::async_runtime::block_on;
 
@@ -449,6 +450,8 @@ mod tests {
                 origin: InstallOrigin::parse("https://cc.example").unwrap(),
                 auto_login_paused: true,
                 saved_logins: Vec::new(),
+                main_window: Some(WindowSize { width: 1000, height: 700, maximized: true }),
+                detached_dialogs_enabled: false,
             },
         )
         .unwrap();
@@ -589,12 +592,11 @@ mod tests {
             recorded,
         };
         let config = |origin: &str, saved: &[&str]| Config {
-            origin: InstallOrigin::parse(origin).unwrap(),
-            auto_login_paused: false,
             saved_logins: saved
                 .iter()
                 .map(|origin| InstallOrigin::parse(origin).unwrap())
                 .collect(),
+            ..Config::new(InstallOrigin::parse(origin).unwrap())
         };
         let (a, b) = ("https://a.example", "https://b.example:8443");
         assert_eq!(vault_targets_of(&config(a, &[])), [target(a, false)]);

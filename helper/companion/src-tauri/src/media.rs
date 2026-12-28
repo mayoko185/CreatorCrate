@@ -5,7 +5,8 @@
 //! what the user has just clicked, as text. The new window gets an empty document, that text and the
 //! style sheets of CreatorCrate. Then Companion runs `media.js` there, which loads CreatorCrate's own
 //! modules once more. From then on, nothing ties the window to the page or to `main`. If there is no
-//! window for whatever reason, the dialog opens in the page, like in a browser.
+//! window for whatever reason, the dialog opens in the page, like in a browser. So it does if the user
+//! has chosen that in Companion Settings. Windows that are open then stay.
 //!
 //! The windows are called `media-*`, and are in no capability. They only open after a request that
 //! nobody but the script in `main` can make, see [`Admission`]. They open no other windows and never
@@ -200,19 +201,34 @@ pub struct MediaWindows {
 }
 
 impl MediaWindows {
+    /// `enabled` is what the user has chosen.
     fn admit(
         &self,
+        enabled: bool,
         parent: &str,
         origin: Option<&InstallOrigin>,
         target: &Url,
     ) -> Option<(Nonce, Dialog)> {
+        if !enabled {
+            return None;
+        }
         let mut registry = self.registry.lock().unwrap();
         let admitted = registry.admissions.get_mut(parent)?.admit(origin, target, Instant::now());
         admitted.ok().filter(|_| !registry.is_full())
     }
 
-    /// Also returns the windows to destroy, which the page has given up without a word.
-    fn arm(&self, parent: &str, nonce: Nonce, dialog: Dialog) -> (Vec<String>, bool) {
+    /// Also returns the windows to destroy, which the page has given up without a word. While this is
+    /// turned off, nothing happens to any window.
+    fn arm(
+        &self,
+        enabled: bool,
+        parent: &str,
+        nonce: Nonce,
+        dialog: Dialog,
+    ) -> (Vec<String>, bool) {
+        if !enabled {
+            return (Vec::new(), false);
+        }
         let mut registry = self.registry.lock().unwrap();
         let unused = registry.retire(|open| open.parent == parent && open.stage != Stage::Shown);
         if registry.is_full() {
@@ -221,10 +237,26 @@ impl MediaWindows {
         let admission = registry.admissions.entry(parent.to_owned()).or_default();
         (unused, admission.arm(nonce, dialog, Instant::now()).is_ok())
     }
+
+    fn disarm(&self) {
+        for admission in self.registry.lock().unwrap().admissions.values_mut() {
+            admission.disarm();
+        }
+    }
 }
 
 fn state(app: &AppHandle) -> tauri::State<'_, MediaWindows> {
     app.state()
+}
+
+/// The user's choice in Companion Settings.
+fn is_enabled(app: &AppHandle) -> bool {
+    app.state::<shell::Shell>().detached_dialogs_enabled()
+}
+
+/// The user wants these dialogs in the page from now on. Those that have a window keep it.
+pub fn disarm(app: &AppHandle) {
+    state(app).disarm();
 }
 
 fn with_registry<T>(app: &AppHandle, use_it: impl FnOnce(&mut Registry) -> T) -> T {
@@ -367,7 +399,8 @@ pub fn open(
     features: NewWindowFeatures,
 ) -> Result<NewWindowResponse<tauri::Wry>, NewWindowFeatures> {
     // Whatever isn't for this may be a dialog of `detached`, or a link.
-    let (Some(origin), Some((nonce, dialog))) = (origin, state(app).admit(parent, origin, target)) else {
+    let admitted = state(app).admit(is_enabled(app), parent, origin, target);
+    let (Some(origin), Some((nonce, dialog))) = (origin, admitted) else {
         return Err(features);
     };
     let window = create(app, dialog, features);
@@ -463,7 +496,7 @@ fn create(
 pub fn follow(app: &AppHandle, parent: &str, request: Request) {
     match request {
         Request::Arm { nonce, dialog } => {
-            let (unused, armed) = state(app).arm(parent, nonce, dialog);
+            let (unused, armed) = state(app).arm(is_enabled(app), parent, nonce, dialog);
             destroy(app, unused);
             let dialog = dialog.id();
             shell::answer_detached(app, parent, if armed {
@@ -623,9 +656,9 @@ mod tests {
         source().split_once(start).unwrap_or_else(|| panic!("{start}")).1.split_once("\n}\n").unwrap().0
     }
 
-    /// Every build shows them in windows, whatever its environment is.
+    /// Every build shows them in windows, whatever its environment is. Only the user can choose otherwise.
     #[test]
-    fn nothing_turns_this_on_or_off() {
+    fn nothing_but_the_user_turns_this_on_or_off() {
         let own = [source(), OPENER_SCRIPT, SCRIPT, include_str!("shell/media.rs")];
         let others = [
             include_str!("lib.rs"),
@@ -644,6 +677,72 @@ mod tests {
             }
         }
         assert!(others[0].contains("app.manage(MediaWindows::default());"));
+        // What is saved for them, asked again for every request and for every window.
+        let source = source();
+        assert_eq!(source.matches("app.state::<shell::Shell>().detached_dialogs_enabled()").count(), 1);
+        assert_eq!(source.matches("is_enabled(app)").count(), 2);
+        assert!(source.contains("state(app).arm(is_enabled(app), parent, nonce, dialog);"));
+        assert!(source.contains("state(app).admit(is_enabled(app), parent, origin, target);"));
+        for start in ["    fn arm(\n        &self,\n        enabled", "    fn admit(\n        &self,\n        enabled"] {
+            let body = source.split_once(start).unwrap().1.split_once("{\n").unwrap().1;
+            assert!(body.trim_start().starts_with("if !enabled {"), "{start}");
+        }
+    }
+
+    /// The page may not know it yet.
+    #[test]
+    fn while_the_user_wants_them_in_the_page_no_window_opens_and_none_closes() {
+        let page: Url = PAGE.parse().unwrap();
+        let target: Url = format!("about:blank#{FIRST}").parse().unwrap();
+        let windows = MediaWindows::default();
+        {
+            let mut registry = windows.registry.lock().unwrap();
+            registry.admissions.entry(MAIN.into()).or_default().document_shown(Some(&origin()), Some(&page));
+            registry.open.push(open("media-1", MAIN, SECOND, Stage::Shown));
+            registry.open.push(open("media-2", MAIN, SECOND, Stage::Loading));
+        }
+        let all_open = || {
+            let mut registry = windows.registry.lock().unwrap();
+            registry.find("media-1").is_some() && registry.find("media-2").is_some()
+        };
+        // Otherwise the one that is about to be shown would go.
+        assert_eq!(windows.arm(false, MAIN, nonce(FIRST), Dialog::Viewer), (vec![], false));
+        assert!(all_open());
+        // Asked for while it was on.
+        let arm = || {
+            let mut registry = windows.registry.lock().unwrap();
+            let admission = registry.admissions.get_mut(MAIN).unwrap();
+            admission.arm(nonce(FIRST), Dialog::Viewer, Instant::now()).unwrap();
+        };
+        arm();
+        assert_eq!(windows.admit(false, MAIN, Some(&origin()), &target), None);
+        windows.disarm();
+        assert_eq!(windows.admit(true, MAIN, Some(&origin()), &target), None, "even if it is on again by then");
+        arm();
+        assert_eq!(windows.admit(true, MAIN, Some(&origin()), &target), Some((nonce(FIRST), Dialog::Viewer)));
+        // They still do everything as before.
+        assert!(all_open());
+        assert_eq!(windows.registry.lock().unwrap().retire(|open| open.label == "media-1"), ["media-1"]);
+    }
+
+    /// Nothing happens there that a browser wouldn't do.
+    #[test]
+    fn the_script_stands_aside_while_the_user_wants_the_dialog_in_the_page() {
+        let (_, show) = OPENER_SCRIPT
+            .split_once("  HTMLDialogElement.prototype.showModal = function showModalOnItsOwn() {\n")
+            .unwrap();
+        let show = show.split_once("\n  };\n").unwrap().0;
+        let at = |part: &str| show.find(part).unwrap_or_else(|| panic!("{part}"));
+        // Before the page is even looked at.
+        assert!(at("const wanted = isEnabled() && used && ") < at("if (wanted) {"));
+        assert!(at("if (wanted) {") < at("snapshot = describe(this);"));
+        assert!(show.trim_end().ends_with("if (snapshot) begin(this, snapshot);\n    else apply(showModal, this, []);"));
+        assert_eq!(OPENER_SCRIPT.matches("begin(").count(), 2);
+        assert_eq!(OPENER_SCRIPT.matches("describe(").count(), 2);
+        assert_eq!(OPENER_SCRIPT.matches("isEnabled").count(), 3, "the comment, the parameter and the question");
+        // What the server has sent is kept in any case, so turning it on needs no new page.
+        let (_, keep) = OPENER_SCRIPT.split_once("  listen(document, 'readystatechange', () => {\n").unwrap();
+        assert!(keep.split_once("\n  });\n").unwrap().0.contains("shells.set(id, dialog.outerHTML);"));
     }
 
     #[test]
@@ -768,17 +867,17 @@ mod tests {
         }
         assert_eq!(MAX_WINDOWS, 8);
         // The eighth. One request is good for one window.
-        assert_eq!(windows.arm(MAIN, nonce(FIRST), Dialog::Viewer), (vec![], true));
-        assert_eq!(windows.admit(MAIN, Some(&origin()), &target), Some((nonce(FIRST), Dialog::Viewer)));
-        assert_eq!(windows.admit(MAIN, Some(&origin()), &target), None);
+        assert_eq!(windows.arm(true, MAIN, nonce(FIRST), Dialog::Viewer), (vec![], true));
+        assert_eq!(windows.admit(true, MAIN, Some(&origin()), &target), Some((nonce(FIRST), Dialog::Viewer)));
+        assert_eq!(windows.admit(true, MAIN, Some(&origin()), &target), None);
         // Another window was faster.
-        assert!(windows.arm(MAIN, nonce(FIRST), Dialog::VideoPreview).1);
+        assert!(windows.arm(true, MAIN, nonce(FIRST), Dialog::VideoPreview).1);
         windows.registry.lock().unwrap().open.push(open("media-8", "main-2", SECOND, Stage::Shown));
-        assert_eq!(windows.admit(MAIN, Some(&origin()), &target), None);
-        assert_eq!(windows.arm(MAIN, nonce(FIRST), Dialog::Viewer), (vec![], false));
+        assert_eq!(windows.admit(true, MAIN, Some(&origin()), &target), None);
+        assert_eq!(windows.arm(true, MAIN, nonce(FIRST), Dialog::Viewer), (vec![], false));
         // There is room as soon as one closes.
         windows.registry.lock().unwrap().retire(|open| open.label == "media-3");
-        assert!(windows.arm(MAIN, nonce(FIRST), Dialog::Viewer).1);
+        assert!(windows.arm(true, MAIN, nonce(FIRST), Dialog::Viewer).1);
         // The page is told, and that opens the dialog like in a browser.
         assert!(body("pub fn follow(").contains("Message::MediaShown { dialog, shown: false }"));
     }

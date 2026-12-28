@@ -173,6 +173,7 @@ fn commands() -> impl Fn(Invoke) -> bool + Send + Sync + 'static {
         chrome::commands::sync_window_chrome,
         chrome::commands::start_window_drag,
         chrome::commands::start_window_resize,
+        chrome::commands::minimize_window,
         chrome::commands::toggle_window_maximize,
         chrome::commands::close_window,
     ]
@@ -190,7 +191,7 @@ mod tests {
 
     /// Every session has one like it.
     const SOCIAL: &str = "social-0123456789abcdef0123456789abcdef";
-    const COMMANDS: [(&str, &str); 22] = [
+    const COMMANDS: [(&str, &str); 23] = [
         (SETUP, "get_setup_state"),
         (SETUP, "save_install_url"),
         (SETUP, "retry_connection"),
@@ -213,6 +214,8 @@ mod tests {
         (SOCIAL, "check_social_posting"),
         (SOCIAL, "confirm_social_posted"),
         (SOCIAL, "retry_social_confirmation"),
+        // `setup` only has a button that closes it.
+        (SOCIAL, "minimize_window"),
     ];
     /// Of every window with a header of its own.
     const CHROME: [&str; 5] = [
@@ -322,6 +325,11 @@ mod tests {
             assert_eq!(capability["local"], true);
             assert!(capability.get("webviews").is_none());
             assert!(capability.get("remote").is_none());
+            let minimizes = capability["permissions"]
+                .as_array()
+                .unwrap()
+                .contains(&"allow-minimize-window".into());
+            assert_eq!(minimizes, label == "social-*", "{label}");
         }
     }
 }

@@ -23,6 +23,7 @@ use super::{
     observe_loads, on_main_thread, show_window_state,
 };
 use crate::chrome;
+use crate::config::WindowSize;
 use crate::context_menu::WindowRole;
 use crate::detached;
 use crate::diagnostics::note;
@@ -34,9 +35,11 @@ use crate::origin::InstallOrigin;
 use crate::platform;
 use crate::platform::Shortcut;
 use crate::reset;
+use size::Track;
 
 mod placement;
 pub(super) mod popup;
+pub(super) mod size;
 pub(super) mod title;
 
 /// From the click that the script in the page leaves alone until WebKitGTK follows the link, which
@@ -70,6 +73,7 @@ struct Main {
     /// What the script in the page has told about the menu that is about to open, see
     /// [`crate::settings_entry::Aside::MenuOpens`].
     menu_link: Option<String>,
+    track: Track,
 }
 
 impl Mains {
@@ -94,7 +98,15 @@ impl Mains {
             titled: false,
             stays_until: None,
             menu_link: None,
+            track: Track::new(WindowSize::DEFAULT, (WindowSize::DEFAULT.width, WindowSize::DEFAULT.height)),
         });
+    }
+
+    /// See [`size`].
+    fn follow_size(&mut self, label: &str, track: Track) {
+        if let Some(main) = self.get_mut(label) {
+            main.track = track;
+        }
     }
 
     fn get(&self, label: &str) -> Option<&Main> {
@@ -386,8 +398,8 @@ pub(super) fn show_title(app: &AppHandle, label: &str) {
 }
 
 /// Creates the window `label` for pages of `origin`, which shows `target` first, next to `opener` or in
-/// the middle of the screen. Must run on the main thread, outside of WebView event handlers. If this
-/// fails, there is no window.
+/// the middle of the screen. If it is the first one, it opens as the last one was closed. Must run on the
+/// main thread, outside of WebView event handlers. If this fails, there is no window.
 pub(super) fn create(
     app: &AppHandle,
     label: &str,
@@ -396,13 +408,24 @@ pub(super) fn create(
     visible: bool,
     opener: Option<&WebviewWindow>,
 ) -> tauri::Result<()> {
-    let place = opener.and_then(placement::beside);
-    // Nobody has to see how it gets there.
-    let shown_later = visible && place.is_some() && cfg!(windows);
     let shell = app.state::<Shell>();
+    let size = shell.size_to_open(opener.map(WebviewWindow::label));
+    let place = match opener {
+        Some(opener) => placement::beside(opener, size),
+        None => placement::alone(app, size),
+    };
+    let (width, height) = place.opened();
+    // The first one keeps its size even if the screen is too small for that now. All others are what they
+    // are.
+    let own = if opener.is_some() { WindowSize { width, height, maximized: false } } else { size };
+    let shown_later = visible && place.is_shown_later();
     shell.paths.create()?;
     // Before anything can happen to it.
-    shell.state().mains.opened(label, origin);
+    {
+        let mains = &mut shell.state().mains;
+        mains.opened(label, origin);
+        mains.follow_size(label, Track::new(own, (width, height)));
+    }
     let (asked, own_label) = (app.clone(), label.to_owned());
     let main = WebviewWindowBuilder::new(app, label, WebviewUrl::External(target));
     let main = chrome::frameless(main, chrome::Style::Opaque)
@@ -414,6 +437,7 @@ pub(super) fn create(
             label,
             origin,
             shell.local_settings.offers_mappings(origin),
+            shell.dialogs(),
         ))
         // Tauri's handler would send local file paths to the page and break HTML file drops.
         .disable_drag_drop_handler()
@@ -433,19 +457,20 @@ pub(super) fn create(
                 NewWindowResponse::Deny
             })
         });
-    let built = placement::prepare(main, place.as_ref()).build();
+    let built = placement::prepare(main, &place).build();
     let window = built.inspect_err(|_| shell.state().mains.closed(label))?;
     prepare(&window, origin).inspect_err(|_| {
         let _ = window.destroy();
     })?;
     #[cfg(windows)]
-    if let Some(place) = &place
-        && let Err(error) = placement::apply(&window, place)
-    {
+    if let Err(error) = placement::apply(&window, &place) {
         note(format_args!("{label} isn't where it should be: {error}"));
     }
     if shown_later {
         bring_forward(&window);
+    }
+    if visible {
+        size::shown(app, label);
     }
     Ok(())
 }
@@ -462,7 +487,10 @@ fn prepare(window: &WebviewWindow, origin: &InstallOrigin) -> tauri::Result<()> 
         })?;
     }
     let (app, label) = (window.app_handle().clone(), window.label().to_owned());
-    chrome::server::attach(window, move || show_window_state(&app, &label))?;
+    let (sized, own_label) = (app.clone(), label.clone());
+    chrome::server::attach(window, move || show_window_state(&app, &label), move || {
+        size::changed(&sized, &own_label);
+    })?;
     super::replace_context_menus(window, WindowRole::Main)?;
     listen_for_shortcut(window, &[Shortcut::Settings, Shortcut::NewWindow]);
     observe_loads(window)

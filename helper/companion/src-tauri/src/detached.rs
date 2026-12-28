@@ -6,7 +6,8 @@
 //! `detached.js` runs next to `settings_entry.js` in `main`. It moves the elements of the dialog into a
 //! window that `main` opens with `window.open`, and back when it closes. The scripts of the page
 //! keep running in `main`, and none of them is loaded in the new window. If there is no window for
-//! whatever reason, the dialog opens in the page. All others always do.
+//! whatever reason, the dialog opens in the page. All others always do, and so does this one if the user
+//! has chosen that in Companion Settings. A window that is open then stays.
 //!
 //! `main` still can't open windows by itself. The script first asks for one with a request that
 //! only it can make, see `settings_entry`. That names the dialog and a random `nonce`, and is good for
@@ -187,6 +188,8 @@ pub enum Refusal {
     /// The request came from another document than the one that `main` shows now.
     StaleDocument,
     Expired,
+    /// The user wants these dialogs in the page.
+    TurnedOff,
 }
 
 struct Arm {
@@ -229,6 +232,11 @@ impl Admission {
 
     pub fn cancel(&mut self, nonce: &Nonce) {
         self.arm.take_if(|arm| arm.nonce == *nonce);
+    }
+
+    /// Whatever the page has asked for no longer counts.
+    pub fn disarm(&mut self) {
+        self.arm = None;
     }
 
     /// `origin` is the configured one, and `target` what `window.open` was called with. A request
@@ -289,6 +297,11 @@ fn state(app: &AppHandle) -> tauri::State<'_, DetachedDialogs> {
     app.state()
 }
 
+/// The user's choice in Companion Settings.
+fn is_enabled(app: &AppHandle) -> bool {
+    app.state::<crate::shell::Shell>().detached_dialogs_enabled()
+}
+
 pub fn is_label(label: &str) -> bool {
     label.starts_with(LABEL_PREFIX)
 }
@@ -326,6 +339,11 @@ pub fn close_all(app: &AppHandle) {
     destroy(app, labels);
 }
 
+/// The user wants dialogs in the page from now on. Those that have a window keep it.
+pub fn disarm(app: &AppHandle) {
+    state(app).disarm();
+}
+
 fn destroy(app: &AppHandle, labels: Vec<String>) {
     for label in labels {
         if let Some(window) = app.get_webview_window(&label) {
@@ -361,9 +379,25 @@ impl DetachedDialogs {
         parent.map(|mut parent| parent.forget_open()).unwrap_or_default()
     }
 
-    /// Returns the windows to destroy as well: the page only has one dialog at a time in a window. If
-    /// it couldn't say that it has taken back the previous one, that window is empty.
-    fn arm(&self, parent: &str, nonce: Nonce, dialog: Dialog) -> (Vec<String>, Result<(), Refusal>) {
+    fn disarm(&self) {
+        for parent in self.parents.lock().unwrap().values_mut() {
+            parent.admission.disarm();
+        }
+    }
+
+    /// `enabled` is what the user has chosen. Returns the windows to destroy as well: the page only has
+    /// one dialog at a time in a window. If it couldn't say that it has taken back the previous one, that
+    /// window is empty. While this is turned off, nothing happens to a window that is open.
+    fn arm(
+        &self,
+        enabled: bool,
+        parent: &str,
+        nonce: Nonce,
+        dialog: Dialog,
+    ) -> (Vec<String>, Result<(), Refusal>) {
+        if !enabled {
+            return (Vec::new(), Err(Refusal::TurnedOff));
+        }
         let mut parents = self.parents.lock().unwrap();
         let Some(parent) = parents.get_mut(parent) else {
             // It has closed since.
@@ -382,10 +416,14 @@ impl DetachedDialogs {
 
     fn admit(
         &self,
+        enabled: bool,
         parent: &str,
         origin: Option<&InstallOrigin>,
         target: &Url,
     ) -> Result<(Nonce, Dialog), Refusal> {
+        if !enabled {
+            return Err(Refusal::TurnedOff);
+        }
         let mut parents = self.parents.lock().unwrap();
         let parent = parents.get_mut(parent).ok_or(Refusal::NotArmed)?;
         parent.admission.admit(origin, target, Instant::now())
@@ -462,7 +500,8 @@ pub fn open(
     features: NewWindowFeatures,
 ) -> Option<NewWindowResponse<tauri::Wry>> {
     let dialogs = state(app);
-    let (nonce, dialog) = match dialogs.admit(parent, origin, target) {
+    let enabled = is_enabled(app);
+    let (nonce, dialog) = match dialogs.admit(enabled, parent, origin, target) {
         Ok(admitted) => admitted,
         Err(refusal) => {
             // Everything else is a link, which never gets a window.
@@ -551,7 +590,7 @@ pub fn follow(app: &AppHandle, parent: &str, request: Request) {
     let dialogs = state(app);
     match request {
         Request::Arm { nonce, dialog } => {
-            let (empty, armed) = dialogs.arm(parent, nonce, dialog);
+            let (empty, armed) = dialogs.arm(is_enabled(app), parent, nonce, dialog);
             destroy(app, empty);
             let answer = match armed {
                 Ok(()) => Message::DialogArmed { dialog: dialog.id() },
@@ -679,14 +718,80 @@ pub mod tests {
         admission.admit(Some(&origin()), target, Instant::now())
     }
 
-    /// Every build shows them in windows, whatever its environment is.
+    /// Every build shows them in windows, whatever its environment is. Only the user can choose otherwise.
     #[test]
-    fn nothing_turns_this_on_or_off() {
+    fn nothing_but_the_user_turns_this_on_or_off() {
         let source = include_str!("detached.rs").split("#[cfg(test)]").next().unwrap();
         for gate in ["debug_assertions", "std::env", "var_os", "PROOF", "cfg!("] {
             assert!(!source.contains(gate), "{gate}");
         }
         assert!(include_str!("lib.rs").contains("app.manage(DetachedDialogs::default());"));
+        // What is saved for them, asked again for every request and for every window.
+        assert_eq!(source.matches("app.state::<crate::shell::Shell>().detached_dialogs_enabled()").count(), 1);
+        assert_eq!(source.matches("is_enabled(app)").count(), 2);
+        assert!(source.contains("dialogs.arm(is_enabled(app), parent, nonce, dialog);"));
+        assert!(source.contains("dialogs.admit(enabled, parent, origin, target)"));
+        // It comes before anything else, so a refusal costs nothing.
+        for start in ["    fn arm(\n        &self,\n        enabled", "    fn admit(\n        &self,\n        enabled"] {
+            let body = source.split_once(start).unwrap().1.split_once("{\n").unwrap().1;
+            assert!(body.trim_start().starts_with("if !enabled {"), "{start}");
+        }
+    }
+
+    /// The page may not know it yet.
+    #[test]
+    fn while_the_user_wants_them_in_the_page_no_window_opens_and_none_closes() {
+        let dialogs = two_windows();
+        let refused = Err(Refusal::TurnedOff);
+        assert_eq!(dialogs.arm(false, MAIN, nonce(FIRST), Dialog::ManageCategories), (vec![], refused));
+        for own in [FIRST, SECOND] {
+            let admitted = dialogs.admit(false, MAIN, Some(&origin()), &target(own));
+            assert_eq!(admitted, Err(Refusal::TurnedOff));
+        }
+        // The windows that are open do everything as before.
+        assert!(dialogs.about(&nonce(SECOND), "dialog-of-main").is_some());
+        assert_eq!(dialogs.asks_page("dialog-of-main"), Some(Dialog::Viewer));
+        assert_eq!(dialogs.cancel(MAIN, &nonce(SECOND)).as_deref(), Some("dialog-of-main"));
+        assert!(dialogs.about(&nonce(FIRST), "dialog-of-main-2").is_some());
+        // The page isn't kept waiting, and gets the answer that opens the dialog in it.
+        let follow = include_str!("detached.rs").split_once("\npub fn follow(").unwrap().1;
+        let follow = follow.split_once("\n}\n").unwrap().0;
+        assert!(follow.contains("Message::DialogOpened { dialog: dialog.id(), opened: false }"));
+    }
+
+    #[test]
+    fn turning_it_off_takes_back_what_was_asked_for_but_no_window() {
+        let dialogs = two_windows();
+        dialogs.disarm();
+        // Not even if it is on again by then.
+        assert_eq!(admit_in(&dialogs, MAIN, FIRST), Err(Refusal::NotArmed));
+        assert_eq!(admit_in(&dialogs, SECOND_WINDOW, SECOND), Err(Refusal::NotArmed));
+        assert!(dialogs.about(&nonce(SECOND), "dialog-of-main").is_some());
+        assert!(dialogs.about(&nonce(FIRST), "dialog-of-main-2").is_some());
+        // The same page can ask again at once.
+        assert_eq!(generation(&dialogs, MAIN), 1);
+        assert!(dialogs.arm(true, MAIN, nonce(FIRST), Dialog::Viewer).1.is_ok());
+        assert!(admit_in(&dialogs, MAIN, FIRST).is_ok());
+    }
+
+    /// Nothing happens there that a browser wouldn't do. What is in a window already comes first.
+    #[test]
+    fn the_script_stands_aside_while_the_user_wants_the_dialog_in_the_page() {
+        let script = include_str!("detached.js");
+        let show = function("  HTMLDialogElement.prototype.showModal = function showModalInItsWindow() {\n");
+        assert!(!show.contains("await") && !show.contains("defer"));
+        let at = |part: &str| show.find(part).unwrap_or_else(|| panic!("{part}"));
+        let asked = at("if (isEnabled() && used && ");
+        assert!(at("if (this === current?.dialog) {") < asked);
+        assert!(at("if (view && id === CONFIRMATION && isAskedIn(view, this)) {") < asked);
+        assert!(asked < at("begin(this, used);"));
+        let (_, otherwise) = show.split_once("begin(this, used);\n").unwrap();
+        assert_eq!(otherwise.trim(), "return;\n    }\n    apply(showModal, this, []);");
+        // Asked once, and never by what keeps a window going or takes its dialog back.
+        assert_eq!(script.matches("isEnabled").count(), 3, "the comment, the parameter and the question");
+        // Everything that can be noticed is on the way that this doesn't take.
+        assert_eq!(script.matches("cursor: 'progress'").count(), 1);
+        assert!(function("  function begin(dialog, trigger) {\n").contains("cursor: 'progress'"));
     }
 
     #[test]
@@ -929,7 +1034,10 @@ pub mod tests {
     fn function(start: &str) -> &'static str {
         let script = include_str!("detached.js");
         assert_eq!(script.matches(start).count(), 1, "{start}");
-        script.split_once(start).unwrap().1.split_once("\n  }\n").unwrap().0
+        let rest = script.split_once(start).unwrap().1;
+        // An assignment ends with a semicolon.
+        let end = [rest.find("\n  }\n"), rest.find("\n  };\n").map(|it| it + 1)];
+        &rest[..end.into_iter().flatten().min().unwrap()]
     }
 
     /// On Linux, `platform/linux.rs` finds what scrolls by the mark.
@@ -1044,7 +1152,7 @@ pub mod tests {
         let dialogs = DetachedDialogs::default();
         for (parent, own, other) in [(MAIN, FIRST, SECOND), (SECOND_WINDOW, SECOND, FIRST)] {
             assert!(dialogs.document_shown(parent, Some(&origin()), Some(&url(PAGE))).is_empty());
-            let (empty, armed) = dialogs.arm(parent, nonce(own), Dialog::Viewer);
+            let (empty, armed) = dialogs.arm(true, parent, nonce(own), Dialog::Viewer);
             assert!(empty.is_empty() && armed.is_ok());
             dialogs.insert(parent, nonce(other), open(&format!("dialog-of-{parent}")));
         }
@@ -1052,7 +1160,7 @@ pub mod tests {
     }
 
     fn admit_in(dialogs: &DetachedDialogs, parent: &str, nonce: &str) -> Result<(Nonce, Dialog), Refusal> {
-        dialogs.admit(parent, Some(&origin()), &target(nonce))
+        dialogs.admit(true, parent, Some(&origin()), &target(nonce))
     }
 
     fn generation(dialogs: &DetachedDialogs, parent: &str) -> u64 {
@@ -1082,7 +1190,7 @@ pub mod tests {
         assert!(dialogs.forget_parent(SECOND_WINDOW).is_empty());
         assert_eq!(admit_in(&dialogs, SECOND_WINDOW, SECOND), Err(Refusal::NotArmed));
         // Asked for before it was gone.
-        let (_, late) = dialogs.arm(SECOND_WINDOW, nonce(SECOND), Dialog::Viewer);
+        let (_, late) = dialogs.arm(true, SECOND_WINDOW, nonce(SECOND), Dialog::Viewer);
         assert_eq!(late, Err(Refusal::ForeignDocument));
         assert_eq!(dialogs.cancel(SECOND_WINDOW, &nonce(FIRST)), None);
         // The next window with this label starts without anything.
@@ -1109,7 +1217,7 @@ pub mod tests {
 
         // Asking for another one only replaces the own one.
         let dialogs = two_windows();
-        let (empty, _) = dialogs.arm(SECOND_WINDOW, nonce(FIRST), Dialog::VideoPreview);
+        let (empty, _) = dialogs.arm(true, SECOND_WINDOW, nonce(FIRST), Dialog::VideoPreview);
         assert_eq!(empty, ["dialog-of-main-2"]);
         assert_eq!(admit_in(&dialogs, MAIN, FIRST), Ok((nonce(FIRST), Dialog::Viewer)));
         assert_eq!(admit_in(&dialogs, SECOND_WINDOW, FIRST), Ok((nonce(FIRST), Dialog::VideoPreview)));

@@ -7,12 +7,14 @@
 // stays in `main`: the scripts of the page keep their references and listeners. They also ask their
 // `document` for elements and for the focus, which `connect` answers for the new window as well.
 //
-// Whatever goes wrong before the window is there, the dialog opens in the page, like in a browser.
+// Whatever goes wrong before the window is there, the dialog opens in the page, like in a browser. While
+// `isEnabled` says that the user wants that anyway, none of this begins. A dialog that is in its window
+// stays there until it is closed.
 //
 // On Windows, that window is transparent and the card of the dialog floats in it. `margins` is the
 // space around the card, for its shadow: at the top, on both sides and at the bottom. On Linux, the
 // window is opaque, the card fills it, and `margins` is 0.
-({ channel, nativeDrag, margins, requestFrom, hideRequestsIn, isComplete, openInWindow }) => {
+({ channel, nativeDrag, margins, requestFrom, hideRequestsIn, isComplete, openInWindow, isEnabled }) => {
   const CATEGORIES = 'project-asset-category-management-dialog';
   /** Asks about something in there, so it has to appear where that is. */
   const CONFIRMATION = 'app-confirmation-dialog';
@@ -187,7 +189,7 @@
       showConfirmation(current, this);
       return;
     }
-    if (used && isComplete() && !isLeaving() && id === CATEGORIES && this.isConnected && !this.open
+    if (isEnabled() && used && isComplete() && !isLeaving() && id === CATEGORIES && this.isConnected && !this.open
       && this.ownerDocument === document && getComputedStyle(document.body).display !== 'none') {
       begin(this, used);
       return;

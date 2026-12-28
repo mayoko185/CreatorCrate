@@ -83,7 +83,11 @@ pub fn sync(
         return Err(ChromeError::Refused);
     }
     frame.show_as(window, appearance);
-    Ok(frame.view(window.is_maximized()?, window.is_resizable()?))
+    // Looked at twice, because the user may restore the window in between.
+    let minimized = window.is_minimized()?;
+    let maximized = window.is_maximized()?;
+    let maximized = frame.comes_back_maximized(maximized, minimized || window.is_minimized()?);
+    Ok(frame.view(maximized, window.is_resizable()?))
 }
 
 /// Windows: moves the window with the pointer, until the button is up. On Linux a press starts

@@ -120,9 +120,24 @@ pub fn dialog<'a, R: Runtime, M: Manager<R>>(
 
 /// Must run on the main thread. Lasts until the window is destroyed.
 pub fn attach(window: &WebviewWindow, style: Style) -> tauri::Result<()> {
-    attach_frame(window, Arc::new(Frame::new(style)), |window, _| {
-        let _ = window.eval("window.dispatchEvent(new Event('chrome:changed'))");
-    })
+    let frame = Arc::new(Frame::new(style));
+    attach_frame(window, frame.clone(), |window, _| tell_page(window))?;
+    // The size may change before the window knows that it is maximized.
+    #[cfg(target_os = "linux")]
+    {
+        let own = window.clone();
+        linux::on_state_change(&window.gtk_window()?, move || {
+            if frame.maximized_changed(&own) {
+                tell_page(&own);
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Makes `ui/chrome.js` ask again, because the window has been maximized or restored.
+fn tell_page(window: &WebviewWindow) {
+    let _ = window.eval("window.dispatchEvent(new Event('chrome:changed'))");
 }
 
 /// Takes the place of [`attach`] for a window with a dialog of CreatorCrate, which is dark whatever
@@ -186,7 +201,7 @@ fn attach_frame(
     let attached = frame.clone();
     window.on_window_event(move |event| match event {
         WindowEvent::Destroyed => app.state::<Frames>().remove(&label, &attached),
-        // The page of an opaque window only has to know this when its own size has changed.
+        // On Linux, where no window is a card, the state is watched instead.
         WindowEvent::Resized(_) if style.is_card() => {
             if let Some(window) = app.get_webview_window(&label)
                 && attached.maximized_changed(&window)
@@ -290,6 +305,12 @@ impl Frame {
             return false;
         };
         self.maximized.swap(maximized, Ordering::Relaxed) != maximized
+    }
+
+    /// Whether the window is maximized, or will be when it no longer is minimized. Windows says until
+    /// then that it isn't.
+    fn comes_back_maximized(&self, maximized: bool, minimized: bool) -> bool {
+        if minimized { self.maximized.load(Ordering::Relaxed) } else { maximized }
     }
 
     /// Gives everything around the page its colours. Around a card, there is nothing to colour.
@@ -518,6 +539,120 @@ mod tests {
                     "pageBorder": false, "pageCorners": false, "nativeDrag": false,
                 })
             );
+        }
+    }
+
+    /// Otherwise the page would draw a card into the maximized window, and offer to maximize it.
+    #[test]
+    fn a_minimized_window_is_still_as_it_will_come_back() {
+        let frame = Frame::new(Style::DIALOG);
+        assert!(!frame.comes_back_maximized(false, false));
+        assert!(!frame.comes_back_maximized(false, true), "it never was");
+        // The page may ask before the event has arrived.
+        assert!(frame.comes_back_maximized(true, false));
+        assert!(frame.note_maximized(Some(true), Some(false)));
+        // What Windows and what Linux say about a minimized window.
+        for maximized in [false, true] {
+            assert!(!frame.note_maximized(Some(maximized), Some(true)));
+            let known = frame.comes_back_maximized(maximized, true);
+            assert!(known);
+            let view = frame.view(known, true);
+            assert!(view.maximized && !view.page_border && !view.page_corners);
+        }
+        assert!(!frame.note_maximized(Some(true), Some(false)), "it came back as it was");
+        assert!(frame.comes_back_maximized(true, false));
+        assert!(frame.note_maximized(Some(false), Some(false)));
+        assert!(!frame.comes_back_maximized(false, true));
+        let sync = body(include_str!("actions.rs"), "pub fn sync(");
+        assert!(sync.contains("frame.comes_back_maximized(maximized, minimized || window.is_minimized()?)"));
+        assert!(sync.contains("Ok(frame.view(maximized, window.is_resizable()?))"));
+    }
+
+    /// GTK may tell the size before the state, so the page would keep the wrong button.
+    #[test]
+    fn pages_hear_of_every_change_on_linux_too() {
+        let attach = body(include_str!("mod.rs"), "pub fn attach(");
+        assert!(attach.contains("attach_frame(window, frame.clone(), |window, _| tell_page(window))?;"));
+        let (_, linux) = attach.split_once("#[cfg(target_os = \"linux\")]").unwrap();
+        assert!(linux.contains("linux::on_state_change(&window.gtk_window()?, move || {"));
+        assert!(linux.contains("if frame.maximized_changed(&own) {\n                tell_page(&own);"));
+        assert!(CHROME_JS.contains("window.addEventListener('chrome:changed', sync);"));
+    }
+
+    /// Like the three of the windows with videos and pictures, see `media.js`.
+    #[test]
+    fn social_poster_has_three_buttons_and_setup_only_one() {
+        let (_, rest) = SOCIAL_HTML.split_once("<header class=\"app-dialog-header\">").unwrap();
+        let (header, _) = rest.split_once("</header>").unwrap();
+        let (title, group) = header
+            .split_once("<div class=\"app-dialog-controls\" role=\"group\" aria-label=\"Window\">")
+            .unwrap();
+        assert!(title.contains("app-dialog-title") && !title.contains("<button"));
+        assert!(group.trim_end().ends_with("</div>"), "nothing follows the buttons");
+        let buttons: Vec<_> = group.split("<button ").skip(1).collect();
+        let media = include_str!("../media.js");
+        for (button, (class, action, label, shape)) in buttons.iter().zip([
+            ("app-dialog-control", Some("minimize"), "Minimize", "M6 12h12"),
+            ("app-dialog-control", Some("maximize"), "Maximize", "M6 6h12v12H6z"),
+            ("app-dialog-close", None, "Close", "M6 6l12 12M18 6L6 18"),
+        ]) {
+            let action = action.map_or(String::new(), |action| format!(" data-chrome=\"{action}\""));
+            let start = format!("class=\"{class}\"{action} type=\"button\" aria-label=\"{label}\" title=\"{label}\">");
+            assert!(button.starts_with(&start), "{button}");
+            assert!(button.contains(&format!("aria-hidden=\"true\"><path d=\"{shape}\"></path></svg>")), "{button}");
+            assert!(label == "Close" || media.contains(&format!("'{shape}'")), "{label}");
+        }
+        assert_eq!(buttons.len(), 3);
+        for part in ["app-dialog-control", "data-chrome", "Minimize", "Maximize"] {
+            assert!(!SETUP_HTML.contains(part), "{part}");
+        }
+
+        // The button that maximizes says what it does.
+        for part in [
+            "maximize: 'M6 6h12v12H6z',",
+            "restore: 'M9 9V5h10v10h-4M5 9h10v10H5z',",
+            "const label = maximized ? 'Restore' : 'Maximize';",
+            "maximizeButton.setAttribute('aria-label', label);",
+            "maximizeButton.title = label;",
+            "showMaximized(frame.maximized);",
+            "invoke('minimize_window')",
+        ] {
+            assert!(CHROME_JS.contains(part), "{part}");
+        }
+        assert!(media.contains("restore: 'M9 9V5h10v10h-4M5 9h10v10H5z',"));
+    }
+
+    /// Companion only leaves presses to the page where a control is. A press in a gap between the
+    /// buttons must not move the window either.
+    #[test]
+    fn the_gaps_between_the_buttons_belong_to_them() {
+        assert!(CHROME_JS.contains("const CONTROLS = 'button, a, input, select, textarea, [role=\"group\"]';"));
+        assert!(CHROME_JS.contains("controls: [...header.querySelectorAll(CONTROLS)].map(rect),"));
+        assert!(CHROME_JS.contains("if (event.target.closest(CONTROLS)) return;"));
+        let group = rule(CHROME_CSS, ".app-dialog-controls");
+        assert_eq!(
+            group.lines().map(str::trim).collect::<Vec<_>>(),
+            ["display: flex;", "flex: none;", "gap: 0.25rem;"]
+        );
+    }
+
+    #[test]
+    fn all_buttons_of_a_header_look_the_same() {
+        const BOTH: &str = ":is(.app-dialog-control, .app-dialog-close)";
+        let button = rule(CHROME_CSS, BOTH);
+        for part in ["width: 2rem;", "height: 2rem;", "border-radius: var(--radius-md);", "background: transparent;", "color: var(--muted);"] {
+            assert!(button.contains(part), "{part}");
+        }
+        assert!(rule(CHROME_CSS, &format!("{BOTH}:focus-visible")).contains("outline: 2px solid var(--focus-ring);"));
+        // Also without motion and with a contrast theme. No rule is for one of them alone.
+        for class in [".app-dialog-control", ".app-dialog-close"] {
+            let ends = |rest: &str| !rest.starts_with(|next: char| next.is_alphanumeric());
+            let alone = CHROME_CSS.replace(BOTH, "").split(class).skip(1).filter(|rest| ends(rest)).count();
+            assert_eq!(alone, 0, "{class}");
+        }
+        for query in ["(prefers-reduced-motion: reduce)", "(forced-colors: active)"] {
+            let (_, rest) = CHROME_CSS.rsplit_once(&format!("@media {query} {{")).unwrap();
+            assert!(rest.split_once("\n}\n").unwrap().0.contains(BOTH), "{query}");
         }
     }
 

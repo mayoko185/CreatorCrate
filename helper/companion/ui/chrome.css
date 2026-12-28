@@ -316,7 +316,14 @@ html:is(.fixed-size, .transparent-window) .resize-north {
   white-space: nowrap;
 }
 
-.app-dialog-close {
+/* The buttons of the window, right of its title. Like in `src-tauri/src/media.js`. */
+.app-dialog-controls {
+  display: flex;
+  flex: none;
+  gap: 0.25rem;
+}
+
+:is(.app-dialog-control, .app-dialog-close) {
   display: grid;
   flex: none;
   place-items: center;
@@ -331,21 +338,21 @@ html:is(.fixed-size, .transparent-window) .resize-north {
   transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
 }
 
-.app-dialog-close:hover {
+:is(.app-dialog-control, .app-dialog-close):hover {
   background: var(--surface-hover);
   color: var(--text);
 }
 
-.app-dialog-close:active {
+:is(.app-dialog-control, .app-dialog-close):active {
   transform: translateY(1px);
 }
 
-.app-dialog-close:focus-visible {
+:is(.app-dialog-control, .app-dialog-close):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
 }
 
-.app-dialog-close svg {
+:is(.app-dialog-control, .app-dialog-close) svg {
   width: 1rem;
   height: 1rem;
   fill: none;
@@ -521,7 +528,7 @@ label {
   line-height: 1.5;
 }
 
-/* ---- Buttons. A plain one is the primary action. That of the header isn't one of these.
+/* ---- Buttons. A plain one is the primary action. Those of the header aren't among these.
    They stay focusable while they can't be used, so `aria-disabled` counts like `disabled`. */
 
 :where(main, dialog) button {
@@ -651,12 +658,12 @@ main h1:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .app-dialog-close,
+  :is(.app-dialog-control, .app-dialog-close),
   :where(main, dialog) :is(button, input, textarea) {
     transition: none;
   }
 
-  .app-dialog-close:active,
+  :is(.app-dialog-control, .app-dialog-close):active,
   :where(main, dialog) button:active {
     transform: none;
   }
@@ -664,12 +671,12 @@ main h1:focus-visible {
 
 /* The system's own colours replace backgrounds and shadows, so these need another sign. */
 @media (forced-colors: active) {
-  .app-dialog-close {
+  :is(.app-dialog-control, .app-dialog-close) {
     border-color: ButtonBorder;
     color: ButtonText;
   }
 
-  .app-dialog-close:hover,
+  :is(.app-dialog-control, .app-dialog-close):hover,
   :where(main, dialog) button:hover {
     border-color: Highlight;
   }

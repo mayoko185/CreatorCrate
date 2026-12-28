@@ -14,9 +14,17 @@
     <div class="dialog-shell">
       <header class="app-dialog-header">
         <span class="app-dialog-title">Social Poster</span>
-        <button class="app-dialog-close" type="button" aria-label="Close" title="Close">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
-        </button>
+        <div class="app-dialog-controls" role="group" aria-label="Window">
+          <button class="app-dialog-control" data-chrome="minimize" type="button" aria-label="Minimize" title="Minimize">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 12h12"></path></svg>
+          </button>
+          <button class="app-dialog-control" data-chrome="maximize" type="button" aria-label="Maximize" title="Maximize">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"></path></svg>
+          </button>
+          <button class="app-dialog-close" type="button" aria-label="Close" title="Close">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+          </button>
+        </div>
       </header>
 
       <main class="app-dialog-body">

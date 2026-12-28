@@ -11,7 +11,7 @@
 //
 // `detach` is `detached.js` and `openMedia` is `media_opener.js`. They show some of the page's dialogs in
 // windows of their own.
-({ origin, version, channel, secret, offersMappings, passwordStorage, nativeDrag, dialogMargins }, detach, openMedia) => {
+({ origin, version, channel, secret, offersMappings, detachedDialogs, passwordStorage, nativeDrag, dialogMargins }, detach, openMedia) => {
   // The window of a dialog. In WebKitGTK, one that a page has opened something in with `_self` is its
   // own opener.
   if (window.opener && window.opener !== window) return;
@@ -148,6 +148,26 @@
     apply(addEventListener, button, ['click', (event) => {
       if (event.isTrusted && clicked === button) action();
     }]);
+  }
+
+  // ---- Dialogs in windows of their own
+
+  /**
+   * Whether `detach` and `openMedia` may open one. This is what Companion has said last, which nobody but
+   * the scripts here can read. Companion refuses such a window by itself if this is wrong.
+   */
+  let dialogsEnabled = detachedDialogs.enabled;
+  /** Every change has a greater number than the one before. */
+  let dialogsRevision = detachedDialogs.revision;
+
+  function dialogsChanged(detail) {
+    const { revision } = detail;
+    // Not if it was sent before the latest one.
+    if (typeof revision === 'number' && revision >= dialogsRevision) {
+      dialogsRevision = revision;
+      dialogsEnabled = detail.enabled === true;
+    }
+    view?.dialogs.update(copyResult(detail.result));
   }
 
   // ---- Links that open in another window
@@ -1643,6 +1663,65 @@
     return { summary: summary.element, element, heading, manage, confirmation, update };
   }
 
+  /** The switch for the dialogs that open in windows of their own, in all windows of CreatorCrate. */
+  function createDialogsSection() {
+    // A click on one of these is one on the button.
+    const part = (styles, ...children) => create('span', { 'aria-hidden': 'true', style: `pointer-events: none; ${styles}` }, ...children);
+    const label = create('span', { style: 'flex: 1 1 9rem; min-width: 0; overflow-wrap: anywhere; pointer-events: none' }, 'Open dialogs in separate windows');
+    const state = part('min-width: 1.75rem; font-weight: 600');
+    // With a contrast theme, only borders keep a colour of their own.
+    const thumb = part('box-sizing: border-box; width: 1rem; height: 1rem; border: 0.5rem solid; border-radius: 50%');
+    const track = part('box-sizing: border-box; display: flex; align-items: center; width: 2.75rem; height: 1.5rem; padding: 0.1875rem; border: 1px solid; border-radius: 999px', thumb);
+    const toggle = create('button', {
+      type: 'button',
+      role: 'switch',
+      class: 'button button-secondary',
+      'aria-describedby': 'companion-dialogs-hint',
+      style: 'display: flex; flex-wrap: wrap; justify-content: flex-start; gap: 0.5rem 0.75rem; box-sizing: border-box; width: 100%; min-height: 2.75rem; padding: 0.5rem 0.8rem; color: var(--text); text-align: start; white-space: normal',
+    }, label, part('display: flex; align-items: center; gap: 0.5rem', track, state));
+    const hint = createText('When this is on, Manage Categories, Video Preview and the Unified Viewer open in separate windows. When it is off, they open in the page. A change applies the next time a dialog opens, and doesn’t close windows that are already open.');
+    hint.id = 'companion-dialogs-hint';
+    const answer = createAnswer();
+    const { element } = createSection('Dialogs', toggle, hint, answer.element);
+    let pending = false;
+    let shown = null;
+
+    function setPending(value) {
+      pending = value;
+      setBusy(element, value, []);
+    }
+
+    // Nothing changes here before Companion has saved it.
+    function switchDialogs() {
+      if (pending) return;
+      setPending(true);
+      answer.say('');
+      request('detached-dialogs', dialogsEnabled ? 'false' : 'true');
+    }
+    onUserClick(toggle, switchDialogs);
+
+    /** `result` is from [`copyResult`]. */
+    function update(result) {
+      const changed = shown !== null && shown !== dialogsEnabled;
+      shown = dialogsEnabled;
+      toggle.setAttribute('aria-checked', String(shown));
+      state.textContent = shown ? 'On' : 'Off';
+      const color = shown ? 'var(--success, currentcolor)' : 'var(--muted, currentcolor)';
+      setStyles(track, { color, 'justify-content': shown ? 'flex-end' : 'flex-start' });
+      setStyles(state, { color });
+      if (pending && result) {
+        setPending(false);
+        if (result.ok) answer.say(shown ? 'Dialogs open in separate windows from now on.' : 'Dialogs open in the page from now on.');
+        else answer.say(result.text, false);
+      } else if (changed) {
+        // In another window. What this one has said is out of date.
+        answer.say('');
+      }
+    }
+    update(null);
+    return { element, update };
+  }
+
   function createContent(back) {
     const answer = createAnswer();
     const reset = create('button', {
@@ -1673,7 +1752,8 @@
     const socialTrust = createTrustPage({ onManage: openPermissions, onBack: close });
     const mappings = offersMappings ? createMappingsSection() : null;
     const savedLogin = createLoginSection();
-    const cleared = `the saved install URL, any login saved in ${passwordStorage}${mappings ? ', the folder mappings' : ''}, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate`;
+    const dialogs = createDialogsSection();
+    const cleared = `the saved install URL, any login saved in ${passwordStorage}, Companion’s window preferences${mappings ? ', the folder mappings' : ''}, Social Poster’s permissions and downloads, and Companion’s sign-in, cookies and cache for CreatorCrate`;
     const confirmation = createConfirmation({
       id: 'companion-reset',
       title: 'Reset Companion?',
@@ -1696,6 +1776,7 @@
         { class: 'settings-content settings-open-locally-content' },
         connection.element,
         savedLogin.element,
+        dialogs.element,
         handler.element,
         ...(mappings ? [mappings.element] : []),
         socialHandler.element,
@@ -1735,7 +1816,7 @@
     const sections = [savedLogin, handler, mappings, socialHandler, socialTrust];
     const confirmations = sections.flatMap((it) => (it ? [it.confirmation] : []));
     confirmations.push(confirmation);
-    return { element, pages, reset, say: answer.say, savedLogin, handler, mappings, socialHandler, socialTrust, confirmations };
+    return { element, pages, reset, say: answer.say, savedLogin, dialogs, handler, mappings, socialHandler, socialTrust, confirmations };
   }
 
   /** A dialog that only the user can confirm. `opener` gets the focus back. */
@@ -2376,6 +2457,7 @@
       case 'socialHandler': return view?.socialHandler.update(detail);
       case 'socialTrust': return view?.socialTrust.update(detail);
       case 'savedLogin': return savedLoginChanged(detail);
+      case 'detachedDialogs': return dialogsChanged(detail);
       case 'linkFailed': return linkFailed(asText(detail.message));
       case 'windowState': return showMaximized(detail.maximized === true);
       case 'linkMenu': return answerAboutLink(event, asText(detail.address));
@@ -2532,6 +2614,7 @@
     start();
   }
 
-  detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow });
-  openMedia({ channel, requestFrom, hideRequestsIn, isComplete });
+  const isEnabled = () => dialogsEnabled;
+  detach({ channel, nativeDrag, margins: dialogMargins, requestFrom, hideRequestsIn, isComplete, openInWindow, isEnabled });
+  openMedia({ channel, requestFrom, hideRequestsIn, isComplete, isEnabled });
 }

@@ -16,6 +16,7 @@
 //! shows the progress. Until it has succeeded only `setup` can be open, even after a restart.
 
 mod context_menu;
+mod dialogs;
 mod media;
 mod saved_login;
 mod windows;
@@ -35,7 +36,7 @@ use tokio::sync::oneshot;
 use crate::activation::{self, Activation, Activations, Kind, Rejection, Source};
 use crate::alert::Alerts;
 use crate::chrome::{self, geometry::Page};
-use crate::config::{self, Config, Loaded};
+use crate::config::{self, Config, Loaded, WindowSize};
 use crate::connection::{
     LoadFailure, LoadOutcome, Reaction, react_while_connected, react_while_connecting,
 };
@@ -63,6 +64,7 @@ use crate::social::trust::TrustStore;
 use crate::vault::{Vault, VaultError};
 pub use saved_login::ActionResult;
 pub use context_menu::replace_context_menus;
+pub use dialogs::{DialogsState, DialogsView};
 pub use media::{
     follow_media_link, hears_from_media, media_ending_script, media_script, media_title,
     takes_over_from_media,
@@ -119,6 +121,15 @@ struct State {
     /// See [`reset::Unfinished`]. As long as this is so, that reset can't finish.
     marker_unusable: bool,
     mains: Mains,
+    /// How the first window of the next launch opens, see [`windows::size`]. `None` until the user has
+    /// changed something.
+    main_window: Option<WindowSize>,
+    /// Counts the changes of the size, and every reset. What was put off for an older one is void.
+    size_revision: u64,
+    /// See [`dialogs`].
+    detached_dialogs_enabled: bool,
+    /// Counts its changes.
+    dialogs_revision: u64,
     /// How many connection attempts there have been.
     attempts: u64,
     link_failure: Option<LinkFailure>,
@@ -327,6 +338,12 @@ impl Shell {
                     .map(|config| config.saved_logins.clone())
                     .unwrap_or_default(),
                 epoch: 0,
+                main_window: config.as_ref().and_then(|config| config.main_window),
+                size_revision: 0,
+                detached_dialogs_enabled: config
+                    .as_ref()
+                    .is_none_or(|config| config.detached_dialogs_enabled),
+                dialogs_revision: 0,
                 on_disk: config,
                 config_unsaved: false,
                 pause_noted,
@@ -403,6 +420,8 @@ impl Shell {
             origin: origin.clone(),
             auto_login_paused: paused,
             saved_logins: state.saved_logins.clone(),
+            main_window: state.main_window,
+            detached_dialogs_enabled: state.detached_dialogs_enabled,
         };
         config::save(&self.paths.config_file(), &config)?;
         if changed {
@@ -684,6 +703,12 @@ impl Shell {
         state.config_unsaved = false;
         // The reset deletes the file.
         state.pause_noted = false;
+        // Neither may a save that was put off write it again, nor may the next server get what the user
+        // has preferred so far.
+        state.main_window = None;
+        state.size_revision += 1;
+        state.detached_dialogs_enabled = true;
+        state.dialogs_revision += 1;
         state.reset_targets = targets;
         state.marker_unusable = unfinished.marker_unusable;
         let origin = state.origin.take();
@@ -1006,6 +1031,7 @@ fn follow_request(app: &AppHandle, label: &str, origin: InstallOrigin, request: 
                 // The user may have unlocked it since, or deleted the login there.
                 update_login(app, |login, _| login.want_vault());
             }
+            dialogs::show_in(app, &own_label);
             show_saved_login_in(app, own_label, None);
             vec![
                 Task::Handler(None),
@@ -1015,6 +1041,10 @@ fn follow_request(app: &AppHandle, label: &str, origin: InstallOrigin, request: 
             ]
         }
         Request::Change(task) => vec![task],
+        Request::DetachedDialogs(enabled) => {
+            dialogs::switch(app, &own_label, enabled);
+            return;
+        }
         Request::Detached(request) => {
             on_main_thread(app, move |app| detached::follow(app, &own_label, request));
             return;
@@ -1480,6 +1510,9 @@ fn show_mains(app: &AppHandle) {
     if let Some(latest) = mains.first() {
         bring_forward(latest);
     }
+    for main in &mains {
+        windows::size::shown(app, main.label());
+    }
     let (origin, failed) = {
         let state = &mut *app.state::<Shell>().inner().state();
         let failed = state.mains.failed();
@@ -1535,6 +1568,9 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
     if crate::media::is_label(label) {
         return crate::media::closing(app, label);
     }
+    if guard::is_main_label(label) {
+        windows::size::closes(app, label);
+    }
     if guard::is_main_label(label) || label == SETUP {
         // During an attempt only one window is visible, so nobody waits for it any more. The next
         // launch begins another one.
@@ -1559,7 +1595,7 @@ pub fn closing(app: &AppHandle, label: &str) -> bool {
 
 /// The user has turned to the window `label` of CreatorCrate.
 pub fn focused(app: &AppHandle, label: &str) {
-    app.state::<Shell>().state().mains.focused(label);
+    windows::size::focused(app, label);
 }
 
 /// The window `label` is gone, for whatever reason, and its label is free.
@@ -1599,6 +1635,7 @@ pub fn exiting(app: &AppHandle, api: &ExitRequestApi) {
     match lifecycle.ask_to_end(has_window(app), social_poster.is_active()) {
         // The process ends without dropping anything.
         Verdict::End => {
+            shell.save_window_size();
             shell.update_login(|login, _| login.forget_transient());
             return;
         }
@@ -1733,6 +1770,7 @@ impl platform::Observer for MainObserver {
                 // Every page starts without knowing anything.
                 show_saved_login_in(&self.app, self.label.clone(), None);
                 show_window_state(&self.app, &self.label);
+                dialogs::show_in(&self.app, &self.label);
                 if self.app.state::<Shell>().state().link_failure.is_some() {
                     show_link_failure(&self.app);
                 }
@@ -2083,11 +2121,7 @@ mod tests {
         paths.create().unwrap();
         config::save(
             &paths.config_file(),
-            &Config {
-                origin: InstallOrigin::parse("https://cc.example").unwrap(),
-                auto_login_paused: false,
-                saved_logins: Vec::new(),
-            },
+            &Config::new(InstallOrigin::parse("https://cc.example").unwrap()),
         )
         .unwrap();
         let activations = Activations::default();

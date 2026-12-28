@@ -23,6 +23,7 @@
     "allow-sync-window-chrome",
     "allow-start-window-drag",
     "allow-start-window-resize",
+    "allow-minimize-window",
     "allow-toggle-window-maximize",
     "allow-close-window"
   ]
