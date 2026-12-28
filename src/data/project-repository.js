@@ -63,12 +63,6 @@ export function createProjectRepository(db) {
   `);
   const deleteByIdStmt = db.prepare('DELETE FROM projects WHERE id = ?');
   const deleteReleasesStmt = db.prepare('DELETE FROM releases WHERE project_id = ?');
-  const listActiveAssetFilterOptionsStmt = db.prepare(`
-    SELECT id, title
-    FROM projects
-    WHERE archived_at IS NULL AND status <> 'archived'
-    ORDER BY title COLLATE NOCASE ASC, id ASC
-  `);
   return {
     /**
      * @param {number} id
@@ -179,17 +173,6 @@ export function createProjectRepository(db) {
      */
     setProjectDir(id, projectDir) {
       return setProjectDirStmt.get(projectDir, id);
-    },
-
-    /**
-     * Every active project, unpaged. Pages take their project options from
-     * CreatorCrate Core; this read serves the scheduled scan of every project
-     * (`listScanEligibleProjects`), which has no web request whose authority a
-     * Core catalogue read could be asked under.
-     * @returns {Array<{ id: number, title: string }>}
-     */
-    listActiveAssetFilterOptions() {
-      return listActiveAssetFilterOptionsStmt.all();
     },
 
   };

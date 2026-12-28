@@ -975,6 +975,7 @@ fn run(shared: &Shared, store: &mut Option<Store>, work: Work, unavailable: &'st
                 Err(Halt::Stopped) => {
                     Err(("read_unavailable", "the session ended before the read was complete".to_owned()))
                 }
+                Err(Halt::Refused(code, message)) => Err((code, message.to_owned())),
                 Err(Halt::Database(error)) => {
                     close(shared, store);
                     Err((unavailable, format!("the database cannot be read: {error}")))

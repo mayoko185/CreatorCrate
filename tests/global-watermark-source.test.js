@@ -98,7 +98,7 @@ describe('global filesystem-backed Watermark source', () => {
     expect(app.locals.watermarkDiscoveryService).toBeUndefined();
     expect(app.locals.projectWatermarkProvisioner).toBeUndefined();
     expect(app.locals.projectWatermarkProvisioning).toBeUndefined();
-    expect(app.locals.projectService.listScanEligibleProjects()).toEqual([]);
+    expect(db.prepare('SELECT COUNT(*) FROM projects').pluck().get()).toBe(0);
   });
 
   it('records scanned sources once another process that writes the database is done', async () => {

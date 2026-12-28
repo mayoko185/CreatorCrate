@@ -1,8 +1,8 @@
 /**
  * The asset repository of a test's database with the writes only a test makes
  * directly: one asset as a scan would record it, and assets that went missing
- * or came back. The application does these in the transaction of a scan or of
- * a file action (`reconcileScannedAssets`, `upsertMany`).
+ * or came back. A scan does these in CreatorCrate Core's transaction, a file
+ * action in `upsertMany`.
  */
 import { createAssetRepository as createApplicationAssetRepository } from '../../src/data/asset-repository.js';
 

@@ -12,8 +12,6 @@ import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createProjectPrimaryImageRepository } from '../src/data/project-primary-image-repository.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectOwnershipAdoptionRepository } from '../src/data/project-ownership-adoption-repository.js';
 import {
   createLegacyManifestCleanupRepository,
@@ -21,8 +19,7 @@ import {
 } from '../src/data/legacy-manifest-cleanup-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
-import { createPreviewCategorySettingsService } from '../src/services/preview-category-settings-service.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createLegacyManifestCleanupService } from '../src/services/legacy-manifest-cleanup-service.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
@@ -174,20 +171,6 @@ describe('PM-2 legacy manifest cleanup', () => {
     await cleanup.waitForIdle();
   }
 
-  function createScanner() {
-    return createAssetScanner(db, projectsRoot, {
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator: coordinator,
-      previewCategorySettingsService: createPreviewCategorySettingsService({
-        settings: createAppMetaRepository(db),
-        assetCategoryService,
-      }),
-      projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
-      projectDirectoryOwnershipRepository: ownershipRepository,
-    });
-  }
-
   // ── proven duplicate ──────────────────────────────────────────────────
 
   describe('proven duplicate', () => {
@@ -197,7 +180,7 @@ describe('PM-2 legacy manifest cleanup', () => {
       fs.writeFileSync(path.join(root, 'custom.json'), '{"mine":true}\n');
       const enabledSlug = categoriesOf(project.id).find((c) => c.enabled)?.directory_slug;
       if (enabledSlug) fs.writeFileSync(path.join(root, enabledSlug, 'data.json'), formatManifestJson(legacyManifest(project)));
-      await createScanner().scanProjectAssets(project.id);
+      await coreScansOf(db, projectsRoot).scanScheduledProject(project.id);
       const assets = db.prepare('SELECT id, relative_path FROM assets WHERE project_id = ? ORDER BY id').all(project.id);
       expect(assets.length).toBeGreaterThan(0);
       // Relationships that must survive: a release with an asset and a primary image.
@@ -225,7 +208,7 @@ describe('PM-2 legacy manifest cleanup', () => {
       expect(logs.some((log) => log.event === 'projects.legacy_manifest.removed' && log.projectId === project.id)).toBe(true);
 
       // The project stays fully usable: user JSON is still indexed.
-      await createScanner().scanProjectAssets(project.id);
+      await coreScansOf(db, projectsRoot).scanScheduledProject(project.id);
       const after = db.prepare('SELECT id, relative_path FROM assets WHERE project_id = ? AND is_present = 1 ORDER BY id').all(project.id);
       expect(after).toEqual(expect.arrayContaining(assets));
     });

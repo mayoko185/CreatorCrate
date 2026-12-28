@@ -43,15 +43,6 @@ export class NativePathPendingError extends Error {
   }
 }
 
-/** A reconciliation request that is not the native records' current, eligible target. */
-export class NativeReconciliationRefusedError extends Error {
-  constructor(reason) {
-    super(`The native reconciliation request was refused: ${reason}`);
-    this.name = 'NativeReconciliationRefusedError';
-    this.code = 'NATIVE_RECONCILIATION_REFUSED';
-  }
-}
-
 function footprintKey(value) {
   if (typeof value !== 'string') throw new TypeError('A pending-path footprint entry must be a string.');
   const normalized = normalizeRelativePath(value).replace(/^\/+|\/+$/g, '');
@@ -95,16 +86,6 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
     WHERE origin = 'legacy' AND phase <> 'settled' AND project_id IS ? AND root_label = ? LIMIT 1
   `).pluck();
   const generationStmt = db.prepare("SELECT value FROM app_meta WHERE key = 'creation_operation_generation'");
-  const operationStmt = db.prepare(`
-    SELECT generation, project_id, root_label, phase, origin
-    FROM native_operations WHERE operation_id = ?
-  `);
-  const itemStmt = db.prepare(`
-    SELECT path, source_path, state, pending
-    FROM native_operation_items WHERE operation_id = ? AND ordinal = ?
-  `);
-  // Exemptions this reader validated; nothing else can lift a protection.
-  const issued = new WeakSet();
 
   function read(projectId) {
     return pendingStmt.all(projectId, rootLabel).map((row) => ({
@@ -116,105 +97,14 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
   }
 
   // Each pending item protects its destination and, for a copy or movement,
-  // its source. An exemption lifts only the protection of the items it
-  // names, never another item's on the same path.
-  function protectedKeys(projectId, exempt = null) {
+  // its source.
+  function protectedKeys(projectId) {
     const keys = [];
     for (const item of read(projectId)) {
-      if (exempt?.items.has(`${item.operationId}/${item.ordinal}`)) continue;
       keys.push({ key: footprintKey(item.path), item });
       if (item.sourcePath != null) keys.push({ key: footprintKey(item.sourcePath), item });
     }
     return keys;
-  }
-
-  /**
-   * Validates a native reconciliation request (Rust
-   * `legacy::reconciliation_request` or `legacy::accept_current_situation`)
-   * against the current records: an unsettled adopted legacy operation that
-   * needs attention, in this project and root, whose requested items are
-   * still pending in exactly the state and footprint requested. Which items
-   * are eligible is the native recovery's decision; this only refuses a
-   * request that is not current, so a stale or mistaken target lifts nothing.
-   *
-   * The request names the generation its record holds, never a restamped one.
-   * A record of an older database generation is reconciled only for an
-   * explicit acceptance ("Accept current files", or "Accept current
-   * situation" with its `accepted` obligations), as native settlement decides
-   * it; whether the database is still the one the native session writes is
-   * that session's own requirement.
-   *
-   * A native operation is reconciled only when it belongs to an older
-   * generation and its "Accept current situation" names every path of every
-   * requested footprint as an accepted `unreconciled` obligation of its item,
-   * and nothing else: its records alone never make a
-   * path a scan obligation. It keeps whatever unsettled phase its generation
-   * left it in.
-   * @returns {{ operationId: string, acceptance: boolean, paths: string[] }}
-   */
-  function reconciliationExemption(projectId, request) {
-    const refuse = (reason) => { throw new NativeReconciliationRefusedError(reason); };
-    if (!request || typeof request.operationId !== 'string' || !Array.isArray(request.items)
-      || typeof request.acceptance !== 'boolean'
-      || !(request.accepted === undefined || Array.isArray(request.accepted))) {
-      refuse('the request is malformed');
-    }
-    if (request.projectId !== projectId || request.rootLabel !== rootLabel) {
-      refuse('it names another project root');
-    }
-    const generation = generationStmt.pluck().get();
-    const operation = operationStmt.get(request.operationId);
-    const native = operation?.origin === 'native';
-    if (!operation || (!native && operation.origin !== 'legacy')) refuse('it names no recorded operation');
-    if (request.generation !== operation.generation) {
-      refuse('it names another generation than its record');
-    }
-    const accepted = request.accepted ?? [];
-    const explicit = request.acceptance || accepted.length > 0;
-    if (operation.generation !== generation && !explicit) {
-      refuse('a record of another database generation is reconciled only by an explicit acceptance');
-    }
-    if (native && (operation.generation === generation || request.acceptance || accepted.length === 0)) {
-      refuse('a native operation is reconciled only by accepting the situation of an older generation');
-    }
-    if (operation.project_id !== projectId || operation.root_label !== rootLabel) {
-      refuse('the operation belongs to another project root');
-    }
-    if (native ? operation.phase === 'settled' : operation.phase !== 'attention') {
-      refuse('the operation is not awaiting reconciliation');
-    }
-    if (!request.acceptance && request.items.length === 0) refuse('it names nothing to reconcile');
-
-    const items = new Set();
-    const paths = [];
-    for (const requested of request.items) {
-      const key = `${request.operationId}/${requested?.ordinal}`;
-      if (!Number.isSafeInteger(requested?.ordinal) || items.has(key)) refuse('an item is malformed or repeated');
-      const row = itemStmt.get(request.operationId, requested.ordinal);
-      const footprint = row ? [row.path, ...(row.source_path == null ? [] : [row.source_path])] : null;
-      const same = row && row.pending === 1 && row.state === requested.state
-        && Array.isArray(requested.paths) && requested.paths.length === footprint.length
-        && requested.paths.every((value, index) => value === footprint[index]);
-      if (!same) refuse(`item ${requested.ordinal} is not pending as requested`);
-      if (native && !footprint.every((protectedPath) => accepted.some((obligation) => Array.isArray(obligation)
-        && obligation.length === 3 && obligation[0] === 'unreconciled'
-        && obligation[1] === requested.ordinal && obligation[2] === protectedPath))) {
-        refuse(`item ${requested.ordinal} is not an accepted obligation`);
-      }
-      items.add(key);
-      paths.push(...footprint);
-    }
-    // Each path of each requested footprint is named, so equal counts leave
-    // no other obligation.
-    if (native && accepted.length !== paths.length) refuse('the accepted obligations are not the requested items');
-    const exemption = Object.freeze({
-      operationId: request.operationId,
-      acceptance: request.acceptance,
-      items,
-      paths: [...new Set(paths)],
-    });
-    issued.add(exemption);
-    return exemption;
   }
 
   /**
@@ -277,32 +167,21 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
     /**
      * Runs the synchronous SQLite `write` in one IMMEDIATE transaction, for a
      * caller that decides path by path: the protection it reads inside, with
-     * `heldBy` or `reconciliationExemption`, stays current until its write
-     * commits. Never hold it across filesystem, codec or IPC work.
+     * `heldBy`, stays current until its write commits. Never hold it across
+     * filesystem, codec or IPC work.
      */
     atomically(write) {
       return atomicallyTx.immediate(write);
     },
 
-    reconciliationExemption,
-
     /**
      * A predicate over one read of the project's pending paths, for a caller
      * that classifies many paths. It answers for the moment of that read.
-     *
-     * `exempt`, from {@link reconciliationExemption}, lifts for this read only
-     * the protection of the items the scanner was asked to reconcile; every
-     * other pending path stays held, including another item's on the same
-     * path.
      * @param {number} projectId
-     * @param {{ exempt?: object|null }} [options]
      * @returns {(relativePath: string) => boolean}
      */
-    heldBy(projectId, { exempt = null } = {}) {
-      if (exempt !== null && !issued.has(exempt)) {
-        throw new TypeError('A pending-path exemption must come from reconciliationExemption.');
-      }
-      const keys = protectedKeys(projectId, exempt).map((entry) => entry.key);
+    heldBy(projectId) {
+      const keys = protectedKeys(projectId).map((entry) => entry.key);
       if (keys.length === 0) return () => false;
       return (relativePath) => {
         const key = footprintKey(relativePath);

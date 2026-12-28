@@ -19,6 +19,11 @@ use rusqlite::{Statement, ToSql, params, params_from_iter};
 use super::Store;
 use super::initialize::functions::JS_LOWER;
 use crate::reads::snapshot::{Halt, Snapshot};
+use crate::scan::scheduled::GENERATION_CHANGED;
+
+/// The projects neither archived nor of the archived status, in the order
+/// they are offered and scanned in.
+const ACTIVE_PROJECTS: &str = "FROM projects WHERE archived_at IS NULL AND status <> 'archived' ORDER BY title COLLATE NOCASE ASC, id ASC";
 
 type Written = Result<(), Halt>;
 
@@ -68,6 +73,8 @@ pub mod tag {
     /// A project the library's assets belong to, told once for all of them:
     /// id, title, status, type, directory.
     pub const OWNER: u8 = 21;
+    /// A project the application's own scans scan: id.
+    pub const SCANNED: u8 = 175;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -730,12 +737,16 @@ impl Store {
     }
 
     fn active_projects(&self, out: &mut Snapshot<'_>) -> Written {
-        self.all(
-            out,
-            tag::OPTION,
-            "SELECT id, title FROM projects WHERE archived_at IS NULL AND status <> 'archived' ORDER BY title COLLATE NOCASE ASC, id ASC",
-            [],
-        )
+        self.all(out, tag::OPTION, &format!("SELECT id, title {ACTIVE_PROJECTS}"), [])
+    }
+
+    /// The projects the application's own scans scan: every active one, by id,
+    /// in their order, for whoever serves this database `generation`.
+    pub(crate) fn browse_scanned_projects(&self, out: &mut Snapshot<'_>, generation: &str) -> Written {
+        if generation != self.generation() {
+            return Err(Halt::Refused(GENERATION_CHANGED, "the application database is not the one the read is about"));
+        }
+        self.all(out, tag::SCANNED, &format!("SELECT id {ACTIVE_PROJECTS}"), [])
     }
 
     /// The project choices of a filter: every active project, then those of

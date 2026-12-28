@@ -1,9 +1,9 @@
 /**
  * Phase: asset actions chunk 3 — app.js construction wiring.
  *
- * Focused, non-HTTP checks that createApp wires the shared project
- * operation coordinator into both the asset scanner and the asset action
- * service, and exposes the constructed action service to the asset router.
+ * Focused, non-HTTP checks that createApp wires the project operation
+ * coordinator into the asset action service, and exposes the constructed
+ * service to the asset router.
  * Deliberately calls createApp directly (no supertest) — this is a
  * construction-time fact, not application behavior.
  */
@@ -345,14 +345,14 @@ import { createAssetsRouter } from '../src/routes/assets.js';
 import { createProjectAssetCategoryManagementRouter } from '../src/routes/project-asset-category-management.js';
 import { createProjectAssetCategoriesRouter } from '../src/routes/project-asset-categories.js';
 import { createSettingsRouter } from '../src/routes/settings.js';
-import { closeDatabase } from '../src/db.js';
+import { closeDatabase, databaseGeneration } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
-import { createProjectOperationCoordinator, ProjectOperationError } from '../src/services/project-operation-coordinator.js';
+import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { AssetActionError } from '../src/services/asset-action-service.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { requestSettings } from '../src/native/request-settings.js';
@@ -399,10 +399,19 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(typeof app.locals.assetActionService.moveAsset).toBe('function');
   });
 
-  it('exposes the constructed asset scanner on app.locals', () => {
+  it('scans through Core alone: at a request, and of its own for the database it serves', () => {
     const app = buildApp();
-    expect(app.locals.assetScanner).toBeTruthy();
-    expect(typeof app.locals.assetScanner.scanProjectAssets).toBe('function');
+    expect(typeof app.locals.scanClient.scan).toBe('function');
+    expect(typeof app.locals.scheduledScans.scanScheduledProject).toBe('function');
+    expect(app.locals.scheduledScans.generation).toBe(databaseGeneration(db));
+    // Only what the test helper adds; no module of the application makes one.
+    expect(Object.keys(app.locals)).not.toContain('assetScanner');
+  });
+
+  it('gives every graph a fence and a scan client of its own', () => {
+    const [one, other] = [buildApp(), buildApp()];
+    expect(one.locals.stage4ScanFence).not.toBe(other.locals.stage4ScanFence);
+    expect(one.locals.scanClient).not.toBe(other.locals.scanClient);
   });
 
   it('passes the exact injected asset-category service to projectService', () => {
@@ -688,7 +697,8 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       changes: dependencyInstrumentation.tagServices[0].args[0].changes,
       db,
       projectRepository: projectService.repository,
-      assetRepository: app.locals.assetScanner.repository,
+      // The graph's own, shared with its other services.
+      assetRepository: dependencyInstrumentation.autoRenameServices[0].args[0].assetRepository,
       projectPrimaryImageRepository: repository,
     }));
     expect(app.locals.projectPrimaryImageRepository).toBe(repository);
@@ -707,7 +717,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     const { args, service } = dependencyInstrumentation.autoRenameServices[0];
     expect(args[0]).toEqual(expect.objectContaining({
       projectRepository: dependencyInstrumentation.projectServices[0].service.repository,
-      assetRepository: app.locals.assetScanner.repository,
+      assetRepository: dependencyInstrumentation.primaryImageServices[0].args[0].assetRepository,
       assetCategoryRepository: expect.objectContaining({ findProjectCategoryById: expect.any(Function) }),
       projectsRoot,
       projectOperationCoordinator: coordinator,
@@ -814,7 +824,8 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     const dependencies = routerCall.args[0];
 
     expect(dependencies.projectService).toBeTruthy();
-    expect(dependencies.assetScanner).toBe(app.locals.assetScanner);
+    expect(dependencies.scanClient).toBe(app.locals.scanClient);
+    expect(dependencies).not.toHaveProperty('assetScanner');
     expect(dependencies.workflowQueryService).toBeTruthy();
     expect(dependencies.releaseService).toBeTruthy();
     expect(dependencies.projectAssetCategoryService).toBe(app.locals.projectAssetCategoryService);
@@ -944,7 +955,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(() => buildApp()).not.toThrow();
   });
 
-  it('shares one coordinator instance between the scanner and the asset action service', () => {
+  it('gives the asset action service the supplied coordinator instance', () => {
     const coordinator = createProjectOperationCoordinator();
     const app = buildApp({ projectOperationCoordinator: coordinator });
 
@@ -959,15 +970,8 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       plannedDate: null, publishedDate: null, patreonUrl: null,
     });
 
-    let scanErr;
     let actionErr;
     coordinator.run(project.id, () => {
-      try {
-        app.locals.assetScanner.scanProjectAssets(project.id);
-        expect.unreachable();
-      } catch (err) {
-        scanErr = err;
-      }
       try {
         app.locals.assetActionService.renameAsset(project.id, 1, 'x.png');
         expect.unreachable();
@@ -976,12 +980,10 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       }
     });
 
-    // Both throw only because THIS externally-held coordinator instance
+    // It throws only because THIS externally-held coordinator instance
     // (constructed here in the test, not by createApp) is locked for
-    // project.id — proving both services were built around the exact same
-    // injected instance rather than each defaulting to an independent one.
-    expect(scanErr).toBeInstanceOf(ProjectOperationError);
-    expect(scanErr.code).toBe('PROJECT_OPERATION_IN_PROGRESS');
+    // project.id — proving the service was built around the injected instance
+    // rather than defaulting to an independent one.
     expect(actionErr).toBeInstanceOf(AssetActionError);
     expect(actionErr.code).toBe('PROJECT_BUSY');
 
@@ -990,7 +992,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(coordinator.isActive(project.id)).toBe(false);
   });
 
-  it('defaults to its own coordinator (still shared between scanner and action service) when none is injected', () => {
+  it('defaults to its own coordinator when none is injected', () => {
     const app = buildApp();
 
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
@@ -1004,15 +1006,13 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       plannedDate: null, publishedDate: null, patreonUrl: null,
     });
 
-    // A rename/move under a project the scanner has no directory for will
-    // hit ASSET_NOT_FOUND quickly — enough to prove the default coordinator
-    // at least accepted and released the lock without requiring real
-    // concurrent contention.
-    expect(() => app.locals.assetActionService.renameAsset(project.id, 999999, 'x.png'))
-      .toThrow(AssetActionError);
-
-    // A same-project scan afterward must still succeed normally — proving
-    // the default coordinator's lock was released after the prior call.
-    expect(() => app.locals.assetScanner.scanProjectAssets(project.id)).not.toThrow();
+    // A rename of an unknown asset hits ASSET_NOT_FOUND quickly — enough to
+    // prove the default coordinator accepted and released the lock without
+    // requiring real concurrent contention: a second one is refused for the
+    // same reason, not because the project is busy.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(() => app.locals.assetActionService.renameAsset(project.id, 999999, 'x.png'))
+        .toThrow(expect.objectContaining({ name: 'AssetActionError', code: 'ASSET_NOT_FOUND' }));
+    }
   });
 });

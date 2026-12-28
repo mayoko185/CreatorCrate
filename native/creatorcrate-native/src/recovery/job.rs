@@ -171,6 +171,8 @@ pub const MAX_SETTLEMENT_PATHS: usize = 60_000;
 const MAX_DIRECTORY_BYTES: usize = 255;
 /// Request ids, job ids and project ids share JavaScript's exact range.
 const MAX_INTEGER: u64 = (1 << 53) - 1;
+/// The largest project id a request names.
+pub(crate) const MAX_PROJECT_ID: i64 = MAX_INTEGER as i64;
 /// Conditions a disposal result lists; the rest are counted.
 const MAX_CONDITIONS: usize = 16;
 const MAX_MESSAGE_BYTES: usize = 256;
@@ -510,6 +512,12 @@ impl Composition {
         self.generation.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
+    /// The projects root, for proving and reading a project's directory
+    /// beneath it without acting on it.
+    pub(crate) fn projects(&self) -> &ContainedRoot {
+        &self.projects
+    }
+
     /// The label of the projects root every project scope is granted under
     /// ([`Composition::project_scope`]).
     pub(crate) fn root_label(&self) -> &str {
@@ -524,7 +532,7 @@ impl Composition {
 
     /// A connection for the session's generation that can never write, nor
     /// upgrade the schema, so it waits for no writer.
-    pub(super) fn reader(&self) -> Result<Store, String> {
+    pub(crate) fn reader(&self) -> Result<Store, String> {
         Store::open_reader(&self.database, &self.generation())
             .map_err(|e| format!("the native database cannot be opened: {e}"))
     }
@@ -1202,7 +1210,7 @@ fn settlement(
 }
 
 /// The reconciliation request the job `job_id` retained, with its project.
-fn retained_request(
+pub(crate) fn retained_request(
     engine: &Engine,
     job_id: u64,
 ) -> Result<(i64, Arc<ReconciliationRequest>), (&'static str, String)> {

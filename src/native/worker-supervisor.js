@@ -161,8 +161,9 @@ const SENSITIVE = new Set(AUTHENTICATION_REQUESTS);
 // each page arrives as: never decoded here, held until its consumer is done.
 const RAW_PAGES = new Map([['result_read', 'result_page'], ['report_read', 'report_page']]);
 // Requests a correlated session keeps in order with the job or read they name.
-const JOB_KEYED = new Set(['job_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report', 'job_release',
-  'result_read', 'result_release', 'result_publish_report', 'report_read', 'report_release']);
+const JOB_KEYED = new Set(['job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon',
+  'job_registration', 'job_report', 'job_release', 'result_read', 'result_release', 'result_publish_report', 'report_read',
+  'report_release']);
 const READ_KEYED = new Set(['read_query', 'read_page', 'read_release']);
 const AUTH_KEYED = new Set(['auth_input', 'auth_query', 'auth_release', 'auth_resolve']);
 // A waiting lower class is served after this many consecutive higher ones,

@@ -133,7 +133,8 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
-  ADMISSIONS, HELPER_CHANGE, ISSUANCE_REQUESTS, NOTIFICATION_PROCEED, NOTIFICATION_SUBMIT, OBSERVATIONS, READ_REQUESTS, WorkerErrorResponse, readPagedResult, readReadResult,
+  ADMISSIONS, HELPER_CHANGE, ISSUANCE_REQUESTS, NOTIFICATION_PROCEED, NOTIFICATION_SUBMIT, OBSERVATIONS, READ_REQUESTS, SCAN_PROCEED, SCAN_SUBMIT,
+  WorkerErrorResponse, readPagedResult, readReadResult,
 } from './worker-protocol.js';
 import { authorityAction, authorityTarget, currentRequestAuthority } from './request-authority.js';
 import { NODE_COMMUNICATION, NativeWorkerError } from './worker-supervisor.js';
@@ -278,7 +279,7 @@ const PAGE_REFUSALS = new Set([
 ]);
 // Requests about one job that its delivery owner presents its token with.
 const OWNED_JOB_REQUESTS = new Set([
-  'job_query', 'job_status', 'job_proceed', NOTIFICATION_PROCEED, 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
+  'job_query', 'job_status', 'job_proceed', NOTIFICATION_PROCEED, SCAN_PROCEED, 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
   'job_release', 'recovery_result',
 ]);
 const OWNED_READ_REQUESTS = new Set(['read_query', 'read_page', 'read_release']);
@@ -639,7 +640,7 @@ function createChannel(worker) {
     }
     // It has no authorization to wait for, but earlier submissions may, and
     // the worker refuses one that a later one overtook.
-    if (type === NOTIFICATION_SUBMIT || OBSERVATIONS.has(type)) {
+    if (type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT || OBSERVATIONS.has(type)) {
       return submitInOrder((queued) => writeRequest(type, fields, { owner, consume, raw, onWrite, queued }));
     }
     return writeRequest(type, fields, { owner, consume, raw, onWrite });
@@ -994,10 +995,17 @@ function createChannel(worker) {
    * the admission wait, then answered as `native_busy`, as is a submission
    * that could not wait here; any other worker refusal rejects with its
    * WorkerErrorResponse. A lost reply retires the session and rejects as
-   * `interrupted` once its exit is confirmed. Without a `job` it is one
-   * operation of the application's own notification work.
+   * `interrupted` once its exit is confirmed. Without a `job` it is work of
+   * the application's own: `submit` names the `type` and `members` of its
+   * submission, by default those of a notification operation, and `admitted`
+   * what is taken of the answer.
    */
-  async function admit(projectId, job) {
+  async function admit(projectId, job, submit = {}) {
+    const {
+      type = job === null ? NOTIFICATION_SUBMIT : 'job_submit',
+      members = job === null ? {} : { job },
+      admitted = (reply) => reply.job_id,
+    } = submit;
     if (held.getStore()?.has(projectId)) {
       throw new NativeJobError(
         'coordination_held',
@@ -1011,9 +1019,7 @@ function createChannel(worker) {
         if (!available()) throw unavailable();
         submission += 1;
         number = submission;
-        return job === null
-          ? request(NOTIFICATION_SUBMIT, { submission: number }, (reply) => reply.job_id)
-          : request('job_submit', { submission: number, job }, (reply) => reply.job_id);
+        return request(type, { submission: number, ...members }, admitted);
       });
     } catch (err) {
       // Refused before it was sent, or by the worker: nothing was admitted.
@@ -1241,7 +1247,7 @@ function createChannel(worker) {
   // declares itself. A stop observed before a page withholds it; the worker
   // refuses a page once a stop was accepted. Returns the last reply held, or
   // the worker's refusal of a page or of the declaration.
-  async function deliver(delivery, jobId, token, { text, paths, creation }, proceed) {
+  async function deliver(delivery, jobId, token, { text, paths, creation }, proceed, proceedWith) {
     const bytes = Buffer.byteLength(text, 'utf8');
     let index = 0;
     let offset = 0;
@@ -1250,7 +1256,7 @@ function createChannel(worker) {
       const end = text.length === 0 ? 0 : pageEnd(text, index);
       const data = text.slice(index, end);
       const last = end >= text.length;
-      const fields = { job_id: jobId, token, offset };
+      const fields = { ...proceedWith, job_id: jobId, token, offset };
       if (index === 0 && (bytes > 0 || paths > 0)) fields.specification = { bytes, paths };
       if (data !== '') fields.data = data;
       if (last) fields.proceed = true;
@@ -1402,7 +1408,7 @@ function createChannel(worker) {
   // Inside the project's coordination: validates and delivers, or abandons
   // the job, runs its legacy body if it has one, then follows it to its
   // terminal state. Returns the terminal reply held.
-  async function serveJob(delivery, jobId, { prepare, proceed, execute, registration, pollMs }) {
+  async function serveJob(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs }) {
     let current = await hold('job_query', { job_id: jobId });
     try {
       const first = current.reply;
@@ -1417,7 +1423,7 @@ function createChannel(worker) {
           refusal = err;
         }
         if (refusal === undefined && !delivery.cancelRequested && !stopping) {
-          const delivered = await deliver(delivery, jobId, token, specification, proceed);
+          const delivered = await deliver(delivery, jobId, token, specification, proceed, proceedWith);
           if (delivered.refused) refusal = delivered.refused;
           if (delivered.held) {
             delivery.authorized = true;
@@ -1530,6 +1536,7 @@ function createChannel(worker) {
    *   `delivery.outcome` (`{ failed, value | error }`) and `delivery.onStarted`
    *   is called as it starts
    * @param {string} [options.proceed] - the request type of its pages
+   * @param {object} [options.proceedWith] - what each of them carries beside
    * @param {Function|null} options.registration
    * @param {number} options.pollMs
    * @param {(reply: object) => any} [options.consume] - takes what its caller
@@ -1546,7 +1553,7 @@ function createChannel(worker) {
   }
 
   async function followSelected(delivery, {
-    projectId, jobId, projectOperationCoordinator, prepare, proceed = 'job_proceed', execute = null, registration, pollMs,
+    projectId, jobId, projectOperationCoordinator, prepare, proceed = 'job_proceed', proceedWith = {}, execute = null, registration, pollMs,
   }) {
     let queued = null;
     try {
@@ -1583,7 +1590,7 @@ function createChannel(worker) {
     queued.release();
     const serveSelected = async () => {
       try {
-        return await serve(delivery, jobId, { prepare, proceed, execute, registration, pollMs });
+        return await serve(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs });
       } catch (err) {
         if (err instanceof NativeJobError) throw err;
         // Released only once the worker's exit is confirmed.

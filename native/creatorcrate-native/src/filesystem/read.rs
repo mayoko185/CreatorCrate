@@ -26,7 +26,7 @@ use std::thread;
 use std::time::Duration;
 
 use cap_std::fs::{Dir, File};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, RawDir, Stat};
 use rustix::io::Errno;
 
 use super::workspace::{
@@ -145,6 +145,12 @@ impl ContainedRoot {
         what: &str,
     ) -> Result<OwnedFd, FsError> {
         relative_path(path)?;
+        self.walk_nofollow(path, last, what)
+    }
+
+    /// [`ContainedRoot::open_nofollow`] of a path already known to be made of
+    /// plain names.
+    fn walk_nofollow(&self, path: &str, last: Component, what: &str) -> Result<OwnedFd, FsError> {
         let mut components = path.split('/').peekable();
         let mut held: Option<OwnedFd> = None;
         while let Some(name) = components.next() {
@@ -165,6 +171,64 @@ impl ContainedRoot {
             }
         }
         Ok(held.expect("a validated path has at least one component"))
+    }
+
+    /// This root through a handle of its own.
+    pub(crate) fn open_same(&self) -> Result<ContainedRoot, FsError> {
+        self.dir.try_clone().map(ContainedRoot::from_dir).map_err(|e| classify("open directory", e))
+    }
+
+    /// Opens the directory at `path`, each component of which an enumeration
+    /// beneath this root reported, refusing a symbolic link at any of them.
+    ///
+    /// A request's path is refused for what no request needs to name
+    /// (`relative_path`: its length, control characters, a backslash). Names
+    /// the storage itself reported are held to what keeps the walk contained
+    /// alone, or a tree holding one such name could never be observed whole.
+    pub(crate) fn open_listed_directory(&self, path: &str) -> Result<ContainedRoot, FsError> {
+        let fd = self.open_listed(path, Component::Directory)?;
+        Ok(ContainedRoot::from_dir(Dir::from_std_file(fd.into())))
+    }
+
+    /// Opens the regular file at `path` as
+    /// [`ContainedRoot::open_listed_directory`] opens a directory.
+    pub(crate) fn open_listed_file(&self, path: &str) -> Result<InputFile, FsError> {
+        let fd = self.open_listed(path, Component::File)?;
+        InputFile::regular(File::from_std(fd.into()), "open listed file")
+    }
+
+    fn open_listed(&self, path: &str, last: Component) -> Result<OwnedFd, FsError> {
+        if path.split('/').any(|name| matches!(name, "" | "." | "..") || name.contains('\0')) {
+            return Err(FsError::new(FsErrorKind::InvalidPath, "a listed path has a component that is no entry's name"));
+        }
+        self.walk_nofollow(path, last, "open listed entry")
+    }
+
+    /// What is at the listed path `path` now, without following a symbolic
+    /// link at any component. `None` only for confirmed absence: the
+    /// directory the entry is missing from still exists and answers.
+    pub(crate) fn observe_listed(&self, path: &str) -> Result<Option<Stat>, FsError> {
+        let (parent, name) = match path.rsplit_once('/') {
+            Some((parent, name)) => (Some(parent), name),
+            None => (None, path),
+        };
+        let held = match parent.map(|parent| self.open_listed(parent, Component::Traverse)).transpose() {
+            Ok(held) => held,
+            Err(error) if error.kind == FsErrorKind::Missing => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let parent = held.as_ref().map_or(self.dir.as_fd(), |fd| fd.as_fd());
+        match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(Errno::NOENT) => match rustix::fs::fstat(parent) {
+                Ok(stat) if stat.st_nlink > 0 => Ok(None),
+                // The parent went away after it was opened, so its own
+                // absence is what has to be confirmed.
+                Ok(_) => self.check_present().map(|()| None),
+                Err(e) => Err(directory_failure("observe directory", e.into())),
+            },
+            Err(e) => Err(classify("observe listed entry", e.into())),
+        }
     }
 
     /// Confirms that this root's directory still exists and its storage

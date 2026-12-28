@@ -1186,5 +1186,6 @@ mod issuance;
 mod notes;
 mod notifications;
 mod observations;
+mod scans;
 mod settings;
 mod transfer;

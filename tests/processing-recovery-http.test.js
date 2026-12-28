@@ -105,7 +105,7 @@ describe('Recovery Details HTTP API', () => {
       dispose: record('dispose', job({ status: 'disposal', conditions: [] })),
       reconcile: record('reconcile', {
         request: job({ status: 'reconciliation' }),
-        scan: { project: 'complete', coverage: [{ path: 'a.png', coverage: 'reconciled' }, { path: 'b.png', coverage: 'held' }] },
+        scan: { project: 'complete', coverage: 'rh' },
         settlement: job({ status: 'settled', released: 1, requested: 2, outcome: null }),
       }),
       acceptCurrentSituation: record('acceptCurrentSituation', { request: job({ status: 'refused' }), scan: null, settlement: null }),
@@ -117,7 +117,7 @@ describe('Recovery Details HTTP API', () => {
       projectOperationCoordinator: coordinator,
       ...options,
       nativeRecoveryComposition: {
-        pendingPaths: { heldBy: () => () => false, reconciliationExemption: () => null, generation: () => 'g', conflicts: () => [], atomically: (write) => write() },
+        pendingPaths: { heldBy: () => () => false, generation: () => 'g', conflicts: () => [], atomically: (write) => write() },
         createRecovery: (collaborators) => { built.push(collaborators); return recovery; },
         ...(processing ? { createProcessing: (collaborators) => { built.push(collaborators); return processing; } } : {}),
         ...composition,
@@ -172,7 +172,7 @@ describe('Recovery Details HTTP API', () => {
     it('builds one client per graph over the graph\'s own collaborators and leaves the project lifecycle uncoordinated', async () => {
       const { instance, built } = nativeApp();
       expect(built).toHaveLength(1);
-      expect(built[0].scanner).toBe(instance.locals.assetScanner);
+      expect(built[0].scanClient).toBe(instance.locals.scanClient);
       expect(built[0].db).toBe(db);
       let release;
       const holding = coordinator.runAsync(projectA.id, () => new Promise((resolve) => { release = resolve; }));
@@ -190,7 +190,7 @@ describe('Recovery Details HTTP API', () => {
       const { instance, built } = nativeApp({ processing });
       expect(built).toHaveLength(2);
       const [recovery, native] = built;
-      expect(recovery.scanner).toBe(instance.locals.assetScanner);
+      expect(recovery.scanClient).toBe(instance.locals.scanClient);
       expect(native).toMatchObject({ db, projectsRoot, projectOperationCoordinator: coordinator });
       // The worker registers native Archive, Watermark and category deletion
       // rounds itself (L2), so no domain registration remains in the
@@ -236,7 +236,7 @@ describe('Recovery Details HTTP API', () => {
         ['keep', projectA.id, OP, { obligations: DIGEST }],
         ['dispose', projectA.id, OP, { ordinal: 2, path: 'a.png', stage: 'x.0.output' }],
         ['acknowledge', projectA.id, OP],
-        ['reconcile', projectA.id, OP, { acceptCurrentFiles: false }],
+        ['reconcile', projectA.id, OP, { acceptCurrentFiles: false, signal: expect.any(AbortSignal) }],
       ]);
     });
 
@@ -337,8 +337,6 @@ describe('Recovery Details HTTP API', () => {
       const cases = [
         [native('interrupted'), 503, 'RECOVERY_INTERRUPTED'],
         [native('project_not_owned'), 409, 'RECOVERY_STORAGE_UNVERIFIED'],
-        [native('reconciliation_in_progress'), 409, 'RECONCILIATION_IN_PROGRESS'],
-        [native('project_busy'), 409, 'PROJECT_OPERATION_IN_PROGRESS'],
         [native('generation_changed'), 409, 'RECOVERY_DATABASE_CHANGED'],
         [native('scan_failed'), 502, 'RECOVERY_SCAN_FAILED'],
         [Object.assign(new Error('x'), { name: 'WorkerErrorResponse', code: 'recovery_refused' }), 409, 'RECOVERY_DECISION_UNAVAILABLE'],

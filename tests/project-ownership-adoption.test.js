@@ -14,7 +14,6 @@ import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createProjectPrimaryImageRepository } from '../src/data/project-primary-image-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import {
   createProjectOwnershipAdoptionRepository,
@@ -22,9 +21,8 @@ import {
 } from '../src/data/project-ownership-adoption-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
-import { createPreviewCategorySettingsService } from '../src/services/preview-category-settings-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProjectOwnershipAdoptionService } from '../src/services/project-ownership-adoption-service.js';
 import { createApplicationContext } from './helpers/app.js';
@@ -166,20 +164,6 @@ describe('PM-1C1 project ownership adoption', () => {
     await adoption.waitForIdle();
   }
 
-  function createScanner() {
-    return createAssetScanner(db, projectsRoot, {
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator: coordinator,
-      previewCategorySettingsService: createPreviewCategorySettingsService({
-        settings: createAppMetaRepository(db),
-        assetCategoryService,
-      }),
-      projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
-      projectDirectoryOwnershipRepository: ownershipRepository,
-    });
-  }
-
   /** Present assets of a project (a removed source stays as a missing row). */
   function assetRows(projectId) {
     return db.prepare(`SELECT relative_path FROM assets WHERE project_id = ? AND is_present = 1
@@ -251,15 +235,15 @@ describe('PM-1C1 project ownership adoption', () => {
 
     it('makes PM-1B-gated operations work immediately, without a restart', async () => {
       const project = legacyProject('Alpha');
-      const scanner = createScanner();
+      const scans = coreScansOf(db, projectsRoot);
       fs.writeFileSync(path.join(dirOf(project), 'final', 'art.png'), 'png');
-      expect(() => scanner.scanProjectAssets(project.id)).toThrowError(ownershipFailure('UNBOUND'));
+      await expect(scans.scanScheduledProject(project.id)).rejects.toMatchObject({ code: 'UNBOUND' });
       expect(() => projectService.update(project.id, projectInput('Alpha Renamed')))
         .toThrowError(ownershipFailure('UNBOUND'));
 
       await startup();
 
-      await scanner.scanProjectAssets(project.id);
+      await scans.scanScheduledProject(project.id);
       expect(assetRows(project.id)).toEqual(['final/art.png']);
       const renamed = projectService.update(project.id, projectInput('Alpha Renamed'));
       expect(renamed.project_dir).toMatch(/alpha-renamed$/);
@@ -353,7 +337,7 @@ describe('PM-1C1 project ownership adoption', () => {
       expectBoundToMarker(projectB);
       expect(adoption.getProjectStatus(projectA.id))
         .toMatchObject({ state: 'recovery-required', reason: 'manifest-project-mismatch' });
-      expect(() => createScanner().scanProjectAssets(projectA.id)).toThrowError(ownershipFailure('UNBOUND'));
+      await expect(coreScansOf(db, projectsRoot).scanScheduledProject(projectA.id)).rejects.toMatchObject({ code: 'UNBOUND' });
       expect(businessState()).toEqual(businessBefore);
       expect(adoption.listUnresolved()).toEqual([
         { projectId: projectA.id, state: 'recovery-required', reason: 'manifest-project-mismatch', binding: null },
@@ -442,11 +426,11 @@ describe('PM-1C1 project ownership adoption', () => {
     });
 
     it.each([
-      ['missing', (project) => fs.unlinkSync(markerPath(project)), 'bound-marker-missing'],
+      ['missing', (project) => fs.unlinkSync(markerPath(project)), 'bound-marker-missing', 'MARKER_MISSING'],
       ['different', (project) => writeMarker(project, serializeProjectOwnershipMarker(generateProjectOwnershipToken())),
-        'bound-marker-mismatch'],
-      ['malformed', (project) => writeMarker(project, 'garbage'), 'bound-marker-malformed'],
-    ])('classifies a %s marker on a bound row for recovery', async (_label, damage, reason) => {
+        'bound-marker-mismatch', 'MARKER_MISMATCH'],
+      ['malformed', (project) => writeMarker(project, 'garbage'), 'bound-marker-malformed', 'MARKER_MALFORMED'],
+    ])('classifies a %s marker on a bound row for recovery', async (_label, damage, reason, refusal) => {
       const project = projectService.create(projectInput('Alpha'));
       writeManifest(project, serializeManifest(project, categoriesOf(project.id)));
       const token = ownershipRepository.findByProjectId(project.id).token;
@@ -458,7 +442,7 @@ describe('PM-1C1 project ownership adoption', () => {
       expect(ownershipRepository.findByProjectId(project.id)).toEqual({ projectId: project.id, token, state: 'bound' });
       expect(snapshotTree(dirOf(project))).toEqual(before);
       expect(adoption.getProjectStatus(project.id)).toMatchObject({ state: 'recovery-required', reason, binding: 'bound' });
-      expect(() => createScanner().scanProjectAssets(project.id)).toThrow();
+      await expect(coreScansOf(db, projectsRoot).scanScheduledProject(project.id)).rejects.toMatchObject({ code: refusal });
     });
   });
 
@@ -799,41 +783,41 @@ describe('PM-1C1 project ownership adoption', () => {
     });
   });
 
-  // ── scanner and scheduler ─────────────────────────────────────────────
+  // ── scans and their scheduler ─────────────────────────────────────────
 
-  describe('scanner transition and scheduling', () => {
-    it('scanner fails closed before adoption and reconciles external changes after it', async () => {
+  describe('scan transition and scheduling', () => {
+    it('a scan fails closed before adoption and reconciles external changes after it', async () => {
       const project = legacyProject('Alpha');
       const finalDir = path.join(dirOf(project), 'final');
       fs.writeFileSync(path.join(finalDir, 'one.png'), 'one');
-      const scanner = createScanner();
+      const scans = coreScansOf(db, projectsRoot);
 
-      expect(() => scanner.scanProjectAssets(project.id)).toThrowError(ownershipFailure('UNBOUND'));
+      await expect(scans.scanScheduledProject(project.id)).rejects.toMatchObject({ code: 'UNBOUND' });
       expect(assetRows(project.id)).toEqual([]);
 
       await startup();
 
-      await scanner.scanProjectAssets(project.id);
+      await scans.scanScheduledProject(project.id);
       expect(assetRows(project.id)).toEqual(['final/one.png']);
       fs.writeFileSync(path.join(finalDir, 'two.png'), 'two');
       fs.unlinkSync(path.join(finalDir, 'one.png'));
-      await scanner.scanProjectAssets(project.id);
+      await scans.scanScheduledProject(project.id);
       expect(assetRows(project.id)).toEqual(['final/two.png']);
     });
 
-    function createScheduler(adoption, scanner) {
+    function createScheduler(adoption) {
       const scanned = [];
+      const scans = coreScansOf(db, projectsRoot);
       const scheduler = createAutomaticProjectScanScheduler({
         intervalMinutes: 5,
         logger: { log() {}, error() {} },
         getScanDependencies: () => ({
-          projectService,
-          appMetaRepository: createAppMetaRepository(db),
           projectOwnershipAdoption: adoption,
-          assetScanner: {
-            scanProjectAssets(projectId, options) {
+          scheduledScans: {
+            ...scans,
+            scanScheduledProject(projectId, options) {
               scanned.push(projectId);
-              return scanner.scanProjectAssets(projectId, options);
+              return scans.scanScheduledProject(projectId, options);
             },
           },
         }),
@@ -847,13 +831,13 @@ describe('PM-1C1 project ownership adoption', () => {
       fs.writeFileSync(path.join(dirOf(healthy), 'final', 'art.png'), 'png');
       const adoption = createAdoption();
       adoption.prepare();
-      const { scheduler, scanned } = createScheduler(adoption, createScanner());
+      const { scheduler, scanned } = createScheduler(adoption);
 
       adoption.signal(); // startup: adoption signalled before the first cycle
       const result = await scheduler.runCycle();
 
       expect(adoption.isInitialPassComplete()).toBe(true);
-      expect(result).toEqual({ scanned: 1, failed: 1 });
+      expect(result).toEqual({ scanned: 1, failed: 1, coalesced: 0 });
       expect(scanned).toEqual([healthy.id, unresolved.id]);
       expect(assetRows(healthy.id)).toEqual(['final/art.png']);
       expect(ownershipRepository.findByProjectId(unresolved.id)).toBeNull();
@@ -864,7 +848,7 @@ describe('PM-1C1 project ownership adoption', () => {
       const adoption = createAdoption();
       adoption.prepare();
       const pause = adoption.pauseForMaintenance();
-      const { scheduler, scanned } = createScheduler(adoption, createScanner());
+      const { scheduler, scanned } = createScheduler(adoption);
       const result = await scheduler.runCycle();
       expect(result).toMatchObject({ skipped: true, reason: 'ownership-adoption-pending' });
       expect(scanned).toEqual([]);

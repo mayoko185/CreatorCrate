@@ -1,14 +1,13 @@
 // The thin native recovery client against a scripted stand-in for the worker
 // connection: what it sends, and how it reports what the worker answers; and,
 // for a lost reply, against the real supervisor driving the stand-in worker
-// (tests/helpers/native-worker-fixture.js). The real worker, scanner and
-// database are exercised together by
+// (tests/helpers/native-worker-fixture.js). The real worker, its scans and
+// the database are exercised together by
 // tests/native-qualification/recovery-qualify.mjs.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
-import { ProjectOperationError } from '../src/services/project-operation-coordinator.js';
-import { nativeJobChannel } from '../src/native/job-delivery.js';
+import { NativeJobError, nativeJobChannel } from '../src/native/job-delivery.js';
 import { NativeRecoveryError, createNativeRecovery } from '../src/native/recovery.js';
 import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
 import { NativeWorkerError, startNativeWorker } from '../src/native/worker-supervisor.js';
@@ -81,10 +80,10 @@ function client(worker, {
     generation: GENERATION,
     projects: { findById: (id) => (id === 7 ? { id, project_dir: '7-p', status: 'active', archived_at: null, ...project } : undefined) },
     ownershipVerifier: { verifyProject: owned },
-    scanner: {
-      scanProjectAssets(projectId, options) {
-        scans.push({ projectId, options });
-        return scan(options.reconcileNativeOperation);
+    scanClient: {
+      async scan(projectId, options) {
+        scans.push({ projectId, ...options });
+        return { added: 0, updated: 0, removed: 0, total: 0, reconciliation: await scan(options) };
       },
     },
     pendingPaths: {
@@ -98,6 +97,14 @@ function client(worker, {
 }
 
 const job = (jobId, state, extra = {}) => ({ job_id: jobId, kind: 'recovery', project: '7', state, ...extra });
+// A job that retained a request of `paths` paths, and what a scan established of it.
+const retained = (jobId, { paths = 1, operationId = OP, state = 'succeeded' } = {}) => job(jobId, state, {
+  result: { status: 'reconciliation', operation_id: operationId, acceptance: false, items: 1, accepted: 0, paths },
+});
+const covered = (coverage, { operationId = OP, projectCoverage = 'complete' } = {}) => ({
+  operationId, acceptance: false, coverage, projectCoverage,
+});
+const settledJob = (jobId) => job(jobId, 'succeeded', { result: { status: 'settled', released: 1, requested: 1, outcome: null } });
 
 describe('native recovery client', () => {
   it('binds every request to the project record and reports settlement as the worker does', async () => {
@@ -411,39 +418,21 @@ describe('native recovery client', () => {
     }
   });
 
-  it('scans between the native request and settlement and settles exactly what the scan covered', async () => {
-    const header = {
-      operation_id: OP, project_id: 7, root_label: 'project', generation: 'f'.repeat(32), acceptance: false,
-      items: 2, accepted: 1, paths: 3,
-    };
+  it('has the retained request scanned by the worker and settles exactly what that scan established', async () => {
     const { worker, sent } = scriptedWorker({
       job_submit: [job(1, 'queued'), job(2, 'queued')],
       job_query: [
-        job(1, 'succeeded', { result: { status: 'reconciliation', operation_id: OP } }),
+        retained(1, { paths: 3 }),
         job(2, 'succeeded', { result: { status: 'settled', released: 1, requested: 2, outcome: null } }),
       ],
-      recovery_result: [
-        { job_id: 1, request: header, offset: 0, items: [{ ordinal: 0, state: 'uncertain', paths: ['a.png', 'src.png'] }], accepted: [], next: 1 },
-        { job_id: 1, request: header, offset: 1, items: [{ ordinal: 1, state: 'uncertain', paths: ['b.png'] }],
-          accepted: [['unreconciled', 1, 'b.png']], next: null },
-      ],
     });
-    const { recovery, scans } = client(worker, {
-      scan: (request) => ({
-        nativeReconciliation: {
-          operationId: request.operationId, acceptance: false, project: 'incomplete',
-          // `src.png` was not reported, so it settles nothing.
-          coverage: [{ path: 'a.png', coverage: 'reconciled' }, { path: 'b.png', coverage: 'held' }],
-        },
-      }),
-    });
-    const outcome = await recovery.acceptCurrentSituation(7, OP, { obligations: 'c'.repeat(32) });
-    // The exact request, accepted obligations and historical generation included, is what is scanned.
-    expect(scans[0].options.reconcileNativeOperation).toEqual({
-      operationId: OP, projectId: 7, rootLabel: 'project', generation: 'f'.repeat(32), acceptance: false,
-      items: [{ ordinal: 0, state: 'uncertain', paths: ['a.png', 'src.png'] }, { ordinal: 1, state: 'uncertain', paths: ['b.png'] }],
-      accepted: [['unreconciled', 1, 'b.png']],
-    });
+    const { signal } = new AbortController();
+    const { recovery, scans } = client(worker, { scan: () => covered('rih', { projectCoverage: 'incomplete' }) });
+    const outcome = await recovery.acceptCurrentSituation(7, OP, { obligations: 'c'.repeat(32), signal });
+    // The request stays the worker's: only the job that retained it is named, and nothing of it is read here.
+    expect(scans).toEqual([{ projectId: 7, requestJob: 1, signal }]);
+    expect(sent.some((request) => request.type === 'recovery_result')).toBe(false);
+    expect(outcome.scan).toEqual({ project: 'incomplete', coverage: 'rih' });
     expect(sent.at(-4).job).toMatchObject({
       action: 'settle', request_job: 1, coverage: 'rih', project_coverage: 'incomplete',
     });
@@ -457,13 +446,7 @@ describe('native recovery client', () => {
   });
 
   it('settles nothing after a failed scan, a changed database or a refused request', async () => {
-    const header = { operation_id: OP, project_id: 7, root_label: 'project', generation: GENERATION, acceptance: true,
-      items: 0, accepted: 0, paths: 0 };
-    const requested = () => scriptedWorker({
-      job_submit: [job(1, 'queued')],
-      job_query: [job(1, 'succeeded', { result: { status: 'reconciliation' } })],
-      recovery_result: [{ job_id: 1, request: header, offset: 0, items: [], accepted: [], next: null }],
-    });
+    const requested = () => scriptedWorker({ job_submit: [job(1, 'queued')], job_query: [retained(1)] });
     const failing = requested();
     const scanFailed = await client(failing.worker, { scan: () => { throw new Error('share unavailable'); } }).recovery
       .reconcile(7, OP, { acceptCurrentFiles: true }).catch((caught) => caught);
@@ -473,19 +456,32 @@ describe('native recovery client', () => {
     expect(failing.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
     expect(failing.sent[0].job.action).toBe('accept_current_files');
 
-    // Other work of the project holds its coordination: said so, and the same.
-    const occupied = requested();
-    const inProgress = new ProjectOperationError('An operation is already in progress.', { code: 'PROJECT_OPERATION_IN_PROGRESS' });
-    await expect(client(occupied.worker, { scan: () => { throw inProgress; } }).recovery.reconcile(7, OP))
-      .rejects.toMatchObject({ code: 'project_busy', cause: inProgress });
-    expect(occupied.sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
-    expect(occupied.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
+    // What the delivery of the scan itself says is kept, and the same.
+    const denied = new WorkerErrorResponse({ code: 'csrf_invalid', message: 'no', id: null });
+    for (const [failure, expected] of [
+      [new NativeJobError('native_busy', 'busy'), { name: 'NativeRecoveryError', code: 'native_busy' }],
+      [new NativeJobError('interrupted', 'gone'), { name: 'NativeRecoveryError', code: 'interrupted' }],
+      [denied, denied],
+    ]) {
+      const undelivered = requested();
+      await expect(client(undelivered.worker, { scan: () => { throw failure; } }).recovery.reconcile(7, OP)).rejects.toMatchObject(expected);
+      expect(undelivered.sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
+      expect(undelivered.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
+    }
+
+    // Coverage of another operation, or not of every requested path, is not settled from.
+    for (const report of [covered('r', { operationId: 'cd'.repeat(16) }), covered('rr'), covered('')]) {
+      const mistaken = requested();
+      await expect(client(mistaken.worker, { scan: () => report }).recovery.reconcile(7, OP)).rejects.toMatchObject({ code: 'protocol_error' });
+      expect(mistaken.sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
+      expect(mistaken.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
+    }
 
     // The database replaced between the request and its scan: another
     // generation, or the closed connection of the graph a Restore replaced.
     for (const replaced of [() => 'e'.repeat(32), () => { throw new TypeError('The database connection is not open'); }]) {
       const restored = requested();
-      const generation = () => (restored.sent.some((request) => request.type === 'recovery_result') ? replaced() : GENERATION);
+      const generation = () => (restored.sent.some((request) => request.type === 'job_query') ? replaced() : GENERATION);
       const { recovery, scans } = client(restored.worker, { generation, scan: () => ({}) });
       await expect(recovery.reconcile(7, OP)).rejects.toMatchObject({ code: 'generation_changed' });
       expect(scans).toHaveLength(0);
@@ -504,94 +500,73 @@ describe('native recovery client', () => {
     expect(refused.sent.map((request) => request.type)).toEqual(['job_submit', 'job_query', 'job_release']);
   });
 
-  it('runs one reconciliation of a project at a time, from its request until its release', async () => {
-    const header = { operation_id: OP, project_id: 7, root_label: 'project', generation: GENERATION, acceptance: false,
-      items: 1, accepted: 0, paths: 1 };
-    const page = (jobId) => ({ job_id: jobId, request: header, offset: 0,
-      items: [{ ordinal: 0, state: 'uncertain', paths: ['a.png'] }], accepted: [], next: null });
-    const settledJob = (jobId) => job(jobId, 'succeeded', { result: { status: 'settled', released: 1, requested: 1, outcome: null } });
-    let deliver;
+  it('refuses no reconciliation for another of its project: the worker decides about each, and settles each from its own scan', async () => {
+    const OTHER = 'cd'.repeat(16);
+    const refusedJob = job(3, 'failed', { failure: 'refused: in progress', result: { status: 'refused', reason: 'x', in_progress: true } });
     const { worker, sent } = scriptedWorker({
-      job_submit: [job(1, 'queued'), job(2, 'queued'), job(3, 'queued'), job(4, 'queued')],
-      job_query: [
-        job(1, 'succeeded', { result: { status: 'reconciliation' } }), settledJob(2),
-        job(3, 'succeeded', { result: { status: 'reconciliation' } }), settledJob(4),
-      ],
-      recovery_result: [() => new Promise((resolve) => { deliver = () => resolve(page(1)); }), page(3)],
+      job_submit: [1, 2, 3, 4, 5].map((id) => job(id, 'queued')),
+      job_query: [],
     });
-    const competing = [];
+    const replies = new Map([
+      [1, retained(1)], [2, retained(2, { operationId: OTHER })], [3, refusedJob], [4, settledJob(4)], [5, settledJob(5)],
+    ]);
+    const { answer } = worker;
+    worker.answer = (type, fields) => (type === 'job_query'
+      ? (sent.push({ type, ...fields }), Promise.resolve(replies.get(fields.job_id))) : answer(type, fields));
+    const waiting = new Map();
     const { recovery, scans } = client(worker, {
-      scan: (request) => {
-        if (scans.length === 1) competing.push(recovery.reconcile(7, OP).catch((caught) => caught));
-        return { nativeReconciliation: { operationId: request.operationId, acceptance: false, project: 'complete',
-          coverage: [{ path: 'a.png', coverage: 'reconciled' }] } };
-      },
+      scan: ({ requestJob }) => new Promise((resolve) => { waiting.set(requestJob, resolve); }),
     });
+    // While the first's scan waits its turn, one of another operation goes
+    // ahead, and one of the same is refused by the worker that owns it.
     const first = recovery.reconcile(7, OP);
-    // While the first retrieves its retained request, another of the same
-    // project is refused before it submits anything.
-    await vi.waitFor(() => expect(sent.at(-1)).toEqual({ type: 'recovery_result', job_id: 1, offset: 0 }));
-    const sentBefore = sent.length;
-    await expect(recovery.acceptCurrentSituation(7, OP, { obligations: 'c'.repeat(32) }))
-      .rejects.toMatchObject({ code: 'reconciliation_in_progress' });
-    expect(sent).toHaveLength(sentBefore);
-    // And while it scans.
-    deliver();
-    expect(await first).toMatchObject({ settlement: { state: 'succeeded', result: { status: 'settled' } } });
-    expect(await competing[0]).toMatchObject({ code: 'reconciliation_in_progress' });
-    expect(sent.find((request) => request.type === 'job_submit' && request.job.action === 'settle').job)
-      .toMatchObject({ request_job: 1, coverage: 'r' });
-
-    // Once released, the project's next reconciliation proceeds.
-    expect(await recovery.reconcile(7, OP)).toMatchObject({ settlement: { state: 'succeeded' } });
-    const releases = sent.flatMap((request, index) => (request.type === 'job_release' ? [[request.job_id, index]] : []));
-    const nextRequest = sent.findIndex((request) => request.type === 'job_submit' && request.submission === 3);
-    // Each settlement's record is released when it settles, before the
-    // request it settled; the first request before the next is submitted.
-    expect(releases.map(([jobId]) => jobId)).toEqual([2, 1, 4, 3]);
-    expect(releases[1][1]).toBeLessThan(nextRequest);
-    expect(scans).toHaveLength(2);
+    const second = recovery.reconcile(7, OTHER);
+    await vi.waitFor(() => expect(waiting.size).toBe(2));
+    const same = await recovery.reconcile(7, OP);
+    expect(same).toMatchObject({ request: { refused: true, result: { in_progress: true } }, scan: null, settlement: null });
+    waiting.get(2)(covered('m', { operationId: OTHER }));
+    expect(await second).toMatchObject({ settlement: { state: 'succeeded' } });
+    waiting.get(1)(covered('r'));
+    expect(await first).toMatchObject({ settlement: { state: 'succeeded' } });
+    expect(scans.map(({ requestJob }) => requestJob)).toEqual([1, 2]);
+    const settlements = sent.filter((request) => request.type === 'job_submit' && request.job.action === 'settle').map((request) => request.job);
+    expect(settlements).toMatchObject([{ request_job: 2, coverage: 'm' }, { request_job: 1, coverage: 'r' }]);
+    // Every record is released, each request's after its own settlement's.
+    expect(sent.filter((request) => request.type === 'job_release').map((request) => request.job_id)).toEqual([3, 4, 2, 5, 1]);
+    expect(nativeJobChannel(worker).busy()).toBe(false);
   });
 
-  it('stays busy through a reconciliation\'s result pages, scan, settlement and release, and a shutdown waits for all of it', async () => {
-    const header = { operation_id: OP, project_id: 7, root_label: 'project', generation: GENERATION, acceptance: false,
-      items: 1, accepted: 0, paths: 1 };
-    const page = { job_id: 1, request: header, offset: 0,
-      items: [{ ordinal: 0, state: 'uncertain', paths: ['a.png'] }], accepted: [], next: null };
-    const report = (request) => ({ nativeReconciliation: { operationId: request.operationId, acceptance: false,
-      project: 'complete', coverage: [{ path: 'a.png', coverage: 'reconciled' }] } });
+  it('stays busy through a reconciliation\'s scan, settlement and release, and a shutdown waits for all of it', async () => {
     const busy = [];
     let channel;
     const { worker, sent } = scriptedWorker({
       job_submit: [job(1, 'queued'), job(2, 'queued')],
       job_query: [
-        job(1, 'succeeded', { result: { status: 'reconciliation' } }),
-        job(2, 'succeeded', { result: { status: 'settled', released: 1, requested: 1, outcome: null } }),
+        retained(1),
+        settledJob(2),
       ],
-      recovery_result: [() => { busy.push(['result', channel.busy()]); return page; }],
       job_release: Array.from({ length: 2 }, () => (fields) => {
         busy.push([`release ${fields.job_id}`, channel.busy()]);
         return job(fields.job_id, 'succeeded');
       }),
     });
     channel = nativeJobChannel(worker);
-    const { recovery } = client(worker, { scan: (request) => { busy.push(['scan', channel.busy()]); return report(request); } });
+    const { recovery } = client(worker, { scan: () => { busy.push(['scan', channel.busy()]); return covered('r'); } });
     expect(await recovery.reconcile(7, OP)).toMatchObject({ settlement: { state: 'succeeded' } });
     expect(sent.map((request) => request.type))
-      .toEqual(['job_submit', 'job_query', 'recovery_result', 'job_submit', 'job_query', 'job_release', 'job_release']);
-    expect(busy).toEqual([['result', true], ['scan', true], ['release 2', true], ['release 1', true]]);
+      .toEqual(['job_submit', 'job_query', 'job_submit', 'job_query', 'job_release', 'job_release']);
+    expect(busy).toEqual([['scan', true], ['release 2', true], ['release 1', true]]);
     expect(channel.busy()).toBe(false);
 
     // A shutdown during the scan admits no settlement, and retires the
     // session only once the retained request is released.
     const stopping = scriptedWorker({
       job_submit: [job(1, 'queued')],
-      job_query: [job(1, 'succeeded', { result: { status: 'reconciliation' } })],
-      recovery_result: [page],
+      job_query: [retained(1)],
     });
     let shutdown;
     const { recovery: stoppingRecovery } = client(stopping.worker, {
-      scan: (request) => { shutdown = nativeJobChannel(stopping.worker).shutdown(); return report(request); },
+      scan: () => { shutdown = nativeJobChannel(stopping.worker).shutdown(); return covered('r'); },
     });
     await expect(stoppingRecovery.reconcile(7, OP)).rejects.toMatchObject({ code: 'native_unavailable' });
     stopping.exit();
@@ -607,7 +582,7 @@ describe('native recovery client', () => {
       diagnostics: null,
     });
     expect(stopping.sent.map((request) => request.type))
-      .toEqual(['job_submit', 'job_query', 'recovery_result', 'engine_shutdown', 'job_release', 'close']);
+      .toEqual(['job_submit', 'job_query', 'engine_shutdown', 'job_release', 'close']);
   });
 
   it('releases every request it abandons, a cancelled or failed one that may hold a retained request included', async () => {
@@ -704,30 +679,24 @@ describe('native recovery client', () => {
 
     // A terminal reconciliation request keeps its owner through the scan; its
     // settlement's owner ends when it settles, the request's at its release.
-    const header = { operation_id: OP, project_id: 7, root_label: 'project', generation: GENERATION, acceptance: false,
-      items: 1, accepted: 0, paths: 1 };
     const held = scriptedWorker({
       job_submit: [issued(1), issued(2)],
       job_query: [
-        job(1, 'succeeded', { result: { status: 'reconciliation' } }),
-        job(2, 'succeeded', { result: { status: 'settled', released: 1, requested: 1, outcome: null } }),
+        retained(1),
+        settledJob(2),
       ],
-      recovery_result: [{ job_id: 1, request: header, offset: 0,
-        items: [{ ordinal: 0, state: 'uncertain', paths: ['a.png'] }], accepted: [], next: null }],
     });
     const heldRequests = presented(held.worker);
     const heldChannel = nativeJobChannel(held.worker);
     const during = [];
     const { recovery: holding } = client(held.worker, {
-      scan: (request) => {
+      scan: () => {
         during.push(heldChannel.communication().owned);
-        return { nativeReconciliation: { operationId: request.operationId, acceptance: false, project: 'complete',
-          coverage: [{ path: 'a.png', coverage: 'reconciled' }] } };
+        return covered('r');
       },
     });
     expect(await holding.reconcile(7, OP)).toMatchObject({ settlement: { state: 'succeeded' } });
     expect(during).toEqual([1]);
-    expect(heldRequests.filter(([type]) => type === 'recovery_result')).toEqual([['recovery_result', 1, owner(1)]]);
     expect(heldRequests.filter(([type]) => type === 'job_release')).toEqual([
       ['job_release', 2, owner(2)], ['job_release', 1, owner(1)],
     ]);

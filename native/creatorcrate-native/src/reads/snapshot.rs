@@ -60,6 +60,8 @@ pub enum Halt {
     TooLarge,
     /// The service retired or was suspended while the result was written.
     Stopped,
+    /// The read is not one of this database: a stable code and what it says.
+    Refused(&'static str, &'static str),
     Database(rusqlite::Error),
 }
 

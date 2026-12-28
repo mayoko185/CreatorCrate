@@ -84,7 +84,7 @@ async function createFixture(page, records) {
       appDataRoot, assetManifest, useViteAssets: true, viteDistRoot, authentication,
       nativeRecoveryComposition: {
         pendingPaths: {
-          heldBy: () => () => false, conflicts: () => [], reconciliationExemption: () => null, generation: () => 'g', atomically: (write) => write(),
+          heldBy: () => () => false, conflicts: () => [], generation: () => 'g', atomically: (write) => write(),
         },
         createRecovery: () => recovery,
       },

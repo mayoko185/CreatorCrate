@@ -76,6 +76,8 @@ mod recovery;
 #[cfg(target_os = "linux")]
 mod restore;
 #[cfg(target_os = "linux")]
+mod scan;
+#[cfg(target_os = "linux")]
 mod reports;
 #[cfg(target_os = "linux")]
 #[cfg_attr(
@@ -2238,7 +2240,8 @@ fn serve_jobs(
         }
         _ => None,
     };
-    let engine = match jobs::Engine::new(jobs::Limits::QUALIFICATION) {
+    let limits = if composition.is_some() { jobs::Limits::qualification_of_projects() } else { jobs::Limits::QUALIFICATION };
+    let engine = match jobs::Engine::new(limits) {
         Ok(engine) => engine,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot start job engine: {e}");

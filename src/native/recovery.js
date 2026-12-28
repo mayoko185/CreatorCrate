@@ -8,8 +8,9 @@
  * what a pass or an action did, what a confirmation still covers and what a
  * scan's coverage settles. This client only delivers requests, awaits job
  * settlement, returns the worker's authoritative results and, for a
- * reconciliation, runs the existing scanner between the native request and
- * the native settlement. It keeps no recovery state of its own. Jobs are
+ * reconciliation, has the worker scan the project between the native request
+ * and the native settlement (src/native/scan-client.js). It keeps no recovery
+ * state of its own. Jobs are
  * delivered as src/native/job-delivery.js describes, over the channel it
  * shares with the processing client of the same worker.
  *
@@ -44,12 +45,14 @@
  * exchange (job-delivery's `read`); an acknowledgement is a recovery job whose
  * decision the worker's database write owner attempts, reported as the
  * worker settles it, including a write that did not commit (`unsettled`). A
- * reconciliation scan takes the project coordination itself, as every scan
- * does, and is refused at once while other work holds it; between the native
- * request, the scan and the native settlement the requested paths stay
- * protected, and each step validates the request against the current records
- * again. This client runs one reconciliation of a project at a time, from its
- * request until its release, and refuses another meanwhile.
+ * reconciliation is refused for no other work of its project: its scan waits
+ * its turn among the project's scans, and the request the worker retains owns
+ * its operation alone, so another request about that operation is refused by
+ * the worker while one about any other goes ahead. Between the native request,
+ * the scan and the native settlement the requested paths stay protected, and
+ * the worker validates the request against the current records in each step.
+ * What the scan established of the requested paths passes from the worker's
+ * scan to its settlement unread.
  *
  * Settlement is reported as the worker reports it. A job that the worker
  * refused, failed or stopped is reported so. An action ends only when its job
@@ -74,16 +77,10 @@
  */
 import { createHash } from 'node:crypto';
 import { isProjectArchived } from '../services/project-state.js';
-import { ProjectOperationError } from '../services/project-operation-coordinator.js';
 import {
   NativeJobError, absent, contradicted, nativeJobChannel,
 } from './job-delivery.js';
-
-// One code per requested path, as the worker reads a settlement's coverage.
-// Anything the scan did not report is indeterminate, which settles nothing.
-const COVERAGE_CODES = Object.freeze({
-  reconciled: 'r', missing: 'm', excluded: 'e', held: 'h', indeterminate: 'i',
-});
+import { WorkerErrorResponse } from './worker-protocol.js';
 
 export class NativeRecoveryError extends Error {
   constructor(code, message, { cause, jobId } = {}) {
@@ -111,8 +108,8 @@ function recoveryError(err) {
  *   application's project records
  * @param {object} deps.ownershipVerifier - `createProjectDirectoryOwnershipVerifier`
  *   over the projects root the composition granted the worker
- * @param {object} deps.scanner - the asset scanner, composed with
- *   `pendingPaths`
+ * @param {ReturnType<import('./scan-client.js').createScanClient>} deps.scanClient -
+ *   over the same session: a scan names the job that retained its request
  * @param {object} deps.pendingPaths - `createNativePendingPaths` for the
  *   worker's root label
  * @param {(gate: object) => 'committed'|'refused'|'failed'} [deps.registration] -
@@ -121,20 +118,18 @@ function recoveryError(err) {
  * @param {number} [deps.pollMs] - interval between job status requests
  */
 export function createNativeRecovery({
-  worker, generation, projects, ownershipVerifier, scanner, pendingPaths,
+  worker, generation, projects, ownershipVerifier, scanClient, pendingPaths,
   registration = null, pollMs = 20,
 }) {
   if (!worker?.recovery) throw new Error('createNativeRecovery requires a worker granted the recovery capability.');
   for (const [name, value] of Object.entries({
-    generation, projects, ownershipVerifier, scanner, pendingPaths,
+    generation, projects, ownershipVerifier, scanClient, pendingPaths,
   })) {
     if (!value) throw new Error(`createNativeRecovery requires ${name}.`);
   }
   const channel = nativeJobChannel(worker);
   const { request, read } = channel;
   const gated = worker.gated === true;
-  // Projects with a reconciliation between its request and its release.
-  const reconciling = new Set();
   const database = createHash('sha256').update(`native-recovery:${generation}`).digest('hex').slice(0, 32);
 
   // Refuses once the database is no longer the one this client serves. A
@@ -255,57 +250,19 @@ export function createNativeRecovery({
     }
   }
 
-  // The reconciliation request the job retained, assembled from its pages.
-  async function retainedRequest(jobId) {
-    const items = [];
-    const accepted = [];
-    let header = null;
-    let offset = 0;
-    do {
-      // Each page is taken into the assembled request while it is charged.
-      offset = await request('recovery_result', { job_id: jobId, offset }, (page) => {
-        header ??= page.request;
-        items.push(...page.items);
-        accepted.push(...page.accepted);
-        return page.next;
-      });
-    } while (offset !== null);
-    if (items.length !== header.items || accepted.length !== header.accepted) {
-      throw new NativeRecoveryError('protocol_error', `The request of job ${jobId} was not delivered whole.`);
-    }
-    return Object.freeze({
-      operationId: header.operation_id,
-      projectId: header.project_id,
-      rootLabel: header.root_label,
-      generation: header.generation,
-      acceptance: header.acceptance,
-      items: items.map((item) => ({ ordinal: item.ordinal, state: item.state, paths: [...item.paths] })),
-      accepted,
-    });
-  }
-
-  // Requests the scan, runs it and settles exactly what it covered. The
+  // Requests the scan, has it run and settles exactly what it covered. The
   // worker holds the request it retained until this releases it, settled or
   // abandoned; a hold left behind by a lost connection ends with the worker.
-  // A second reconciliation of the same project is refused until this one has
-  // released its own. One
-  // reservation spans it all, its result pages, scan, settlement and release
-  // included, so the session is never idle between its native jobs; a
-  // connected shutdown waits for it without admitting its settlement anew.
-  async function reconcile(projectId, fields) {
-    if (reconciling.has(projectId)) {
-      throw new NativeRecoveryError(
-        'reconciliation_in_progress',
-        `A reconciliation of project ${projectId} is still in progress; try again once it has finished.`,
-      );
-    }
+  // One reservation spans it all, its scan, settlement and release included,
+  // so the session is never idle between its native jobs; a connected
+  // shutdown waits for it without admitting its settlement anew.
+  async function reconcile(projectId, fields, signal) {
     let reservation;
     try {
       reservation = channel.reserve(projectId);
     } catch (err) {
       throw recoveryError(err);
     }
-    reconciling.add(projectId);
     try {
       const requested = await runJob(projectId, fields, { holds: true });
       // The worker retains a request only with the job's success, so a
@@ -316,12 +273,11 @@ export function createNativeRecovery({
         if (requested.refused || requested.state !== 'succeeded' || requested.result?.status !== 'reconciliation') {
           return Object.freeze({ request: requested, scan: null, settlement: null });
         }
-        return await scanAndSettle(projectId, requested);
+        return await scanAndSettle(projectId, requested, signal);
       } finally {
         await releaseJob(requested);
       }
     } finally {
-      reconciling.delete(projectId);
       reservation.release();
     }
   }
@@ -362,35 +318,31 @@ export function createNativeRecovery({
     }
   }
 
-  async function scanAndSettle(projectId, requested) {
-    const reconciliation = await retainedRequest(requested.jobId);
-    // The worker writes only the generation it was started for; a scan for
-    // another database would lift protection nothing could then settle.
+  // The worker carries out the request it retained and says, in the
+  // transaction that reconciled the catalogue, what that established of every
+  // requested path; the settlement takes exactly that. Whatever repeats the
+  // scan has ended before the settlement is asked for, which happens once.
+  async function scanAndSettle(projectId, requested, signal) {
     assertServed();
-    let scanned;
+    let reconciliation;
     try {
-      scanned = scanner.scanProjectAssets(projectId, { reconcileNativeOperation: reconciliation });
+      ({ reconciliation } = await scanClient.scan(projectId, { requestJob: requested.jobId, signal }));
     } catch (err) {
-      if (err instanceof ProjectOperationError && err.code === 'PROJECT_OPERATION_IN_PROGRESS') {
-        throw new NativeRecoveryError('project_busy', 'Another operation of the project is in progress, so it was not scanned and nothing was settled.', { cause: err });
-      }
+      // The delivery of the scan failed, or its request was refused.
+      if (err instanceof NativeJobError) throw recoveryError(err);
+      if (err instanceof WorkerErrorResponse) throw err;
       throw new NativeRecoveryError('scan_failed', `The reconciliation scan failed, so nothing was settled: ${err.message}`, { cause: err });
     }
-    const report = scanned.nativeReconciliation;
-    if (report?.operationId !== reconciliation.operationId) {
-      throw new NativeRecoveryError('scan_failed', 'The scan did not report the requested reconciliation.');
+    const { operationId, coverage, projectCoverage } = reconciliation;
+    if (operationId !== requested.result.operation_id || coverage.length !== requested.result.paths) {
+      throw new NativeRecoveryError('protocol_error', 'The scan did not report the requested reconciliation, so nothing was settled.');
     }
-    const byPath = new Map(report.coverage.map(({ path, coverage }) => [path, coverage]));
-    const coverage = reconciliation.items
-      .flatMap((item) => item.paths)
-      .map((path) => COVERAGE_CODES[byPath.get(path)] ?? COVERAGE_CODES.indeterminate)
-      .join('');
     const settlement = await runJob(projectId, {
-      action: 'settle', request_job: requested.jobId, coverage, project_coverage: report.project,
+      action: 'settle', request_job: requested.jobId, coverage, project_coverage: projectCoverage,
     });
     return Object.freeze({
       request: requested,
-      scan: Object.freeze({ project: report.project, coverage: report.coverage }),
+      scan: Object.freeze({ project: projectCoverage, coverage }),
       settlement,
     });
   }
@@ -486,18 +438,23 @@ export function createNativeRecovery({
       return runJob(projectId, { action: 'dispose', operation_id: operationId, ordinal, ...target });
     },
 
-    /** The scanner reconciliation of an adopted operation, or "Accept current files". */
-    reconcile(projectId, operationId, { acceptCurrentFiles = false } = {}) {
+    /**
+     * The reconciliation of an adopted operation by a scan, or "Accept
+     * current files". What it scanned is told as `scan`: the project's
+     * coverage and one code per requested path. `signal`, here and below,
+     * ends only the wait before the scan is asked for.
+     */
+    reconcile(projectId, operationId, { acceptCurrentFiles = false, signal = null } = {}) {
       return reconcile(projectId, {
         action: acceptCurrentFiles ? 'accept_current_files' : 'reconcile', operation_id: operationId,
-      });
+      }, signal);
     },
 
     /** "Accept current situation", confirming the digest of the presented obligations. */
-    acceptCurrentSituation(projectId, operationId, { obligations }) {
+    acceptCurrentSituation(projectId, operationId, { obligations, signal = null }) {
       return reconcile(projectId, {
         action: 'accept_current_situation', operation_id: operationId, obligations,
-      });
+      }, signal);
     },
   };
 }

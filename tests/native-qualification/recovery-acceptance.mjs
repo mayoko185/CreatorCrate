@@ -13,9 +13,9 @@
 // images to archive. It then serves the ordinary application, built by the
 // ordinary application context, with one addition: the acceptance
 // composition over one worker session of the production composition (every
-// job gated). Its native recovery client and native processing client share
-// the application's ownership verification, pending-path reader and scanner,
-// and the processing client takes its project coordination, so Recovery Details presents native recovery and the
+// job gated), which the graph's project scans go over as well. Its native
+// recovery client and native processing client share the application's
+// ownership verification and pending-path reader, and the processing client takes its project coordination, so Recovery Details presents native recovery and the
 // processing routes submit to the worker: Archive natively, Conversion and
 // Workflow Prompt as legacy-body jobs, and a project category's deletion
 // natively, registered by the worker itself (L2); Watermark and Rename are not
@@ -306,8 +306,8 @@ async function effects(dbPath, generation, commands) {
 
 /**
  * The acceptance composition `createApp` takes as
- * `nativeRecoveryComposition`: the pending-path reader its scanner and asset
- * processing use, the one native recovery client and the one native
+ * `nativeRecoveryComposition`: the session its project scans go over, the
+ * pending-path reader its asset processing uses, the one native recovery client and the one native
  * processing client of the graph. The worker registers every native round
  * itself (Archive, Watermark and, since L2, category deletion), so neither
  * client is given a domain registration. The worker session belongs to
@@ -328,6 +328,7 @@ function acceptanceComposition(db, worker, generation) {
   const composition = {
     recovery: null,
     processing: null,
+    connection: worker,
     pendingPaths: createNativePendingPaths(db, { rootLabel: ROOT_LABEL }),
     createRecovery(collaborators) {
       ownGraph(collaborators.db, composition.recovery);
@@ -336,7 +337,7 @@ function acceptanceComposition(db, worker, generation) {
         generation,
         projects: collaborators.projects,
         ownershipVerifier: verifierFor(collaborators),
-        scanner: collaborators.scanner,
+        scanClient: collaborators.scanClient,
         pendingPaths: composition.pendingPaths,
       });
       return composition.recovery;

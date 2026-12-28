@@ -92,6 +92,80 @@ describe('correlated native worker transport', () => {
     expect((await worker.jobRequest('engine_query')).max_outstanding).toBeLessThanOrEqual(25);
   });
 
+  it('counts the owner\'s opening of a scheduled scan\'s gate as control, and holds a ninth control exchange back', async () => {
+    const worker = await correlated();
+    const proceed = { job_id: 50, token: 'ab'.repeat(16), offset: 0, proceed: true, operation: 'project', generation: 'cd'.repeat(16) };
+    const authorized = '{"type":"job","id":$ID,"job_id":50,"kind":"scheduled_scan","project":"project-scan:7","state":"running",'
+      + '"stop_requested":false,"progress":{"completed":0,"total":1},"gate":{"state":"authorized"}}';
+    let decoded;
+    await worker.jobRequest('scan_proceed', { ...proceed, reply: authorized }, {
+      owner: '50', consume: () => { decoded = worker.communication().decoded; },
+    });
+    expect(decoded.protected).toBeGreaterThan(0);
+    expect(decoded.ordinary).toBe(0);
+    expect(worker.communication().peaks).toMatchObject({ control: 1, ordinary: 0 });
+
+    const control = Array.from({ length: 8 }, (_, i) => worker.jobRequest('job_cancel', { job_id: 40 + i, hold: true }, { owner: String(40 + i) }));
+    const ninth = worker.jobRequest('scan_proceed', { ...proceed, reply: authorized }, { owner: '50' });
+    await tick();
+    expect(worker.communication()).toMatchObject({ held: { ordinary: 0, control: 8 }, waiting: { control: 1, query: 0 } });
+    await worker.jobRequest('job_query', { job_id: 6, release: true }, { owner: '6' });
+    expect(await ninth).toMatchObject({ job_id: 50, gate: { state: 'authorized' } });
+    expect(await Promise.all(control)).toHaveLength(8);
+    expect(worker.communication().peaks).toMatchObject({ control: 8, ordinary: 0 });
+
+    // Without the owner it is ordinary, as the worker counts it.
+    await worker.jobRequest('scan_proceed', { ...proceed, reply: authorized });
+    expect(worker.communication().peaks).toMatchObject({ ordinary: 1 });
+  });
+
+  it('writes the requests of one job in the order they were made, whatever class each is of', async () => {
+    const written = [];
+    const worker = await correlated({
+      hooks: {
+        spawned(child) {
+          const write = child.stdin.write.bind(child.stdin);
+          child.stdin.write = (frame, ...rest) => {
+            const { type, job_id: jobId } = JSON.parse(frame.subarray(4).toString('utf8'));
+            written.push([type, jobId]);
+            return write(frame, ...rest);
+          };
+        },
+      },
+    });
+    const of = (jobId) => written.filter(([, id]) => id === jobId).map(([type]) => type);
+    const reply = (jobId, gate) => `{"type":"job","id":$ID,"job_id":${jobId},"kind":"k","project":"p","state":"running",`
+      + `"stop_requested":false,"progress":{"completed":0,"total":1},"gate":{"state":"${gate}"}}`;
+    // What each asks beside its job, and the gate its reply must then report.
+    const SHAPES = { job_registration: [{}, 'attempted'], job_report: [{ outcome: 'completed' }, 'reported'] };
+    const request = (type, jobId, { owned = true } = {}) => {
+      const [fields, gate] = SHAPES[type] ?? [type.endsWith('_proceed') ? { proceed: true } : {}, 'authorized'];
+      return worker.jobRequest(type, { job_id: jobId, ...fields, reply: reply(jobId, gate) }, { owner: owned ? String(jobId) : undefined });
+    };
+
+    // The writer is busy with the first request while the others are made.
+    let jobId = 100;
+    for (const proceed of ['job_proceed', 'notification_proceed', 'scan_proceed']) {
+      for (const owned of [true, false]) {
+        jobId += 1;
+        const busy = worker.jobRequest('engine_query');
+        expect(worker.communication().writing).toBe(true);
+        await Promise.all([busy, request(proceed, jobId, { owned }), request('job_abandon', jobId)]);
+        expect(of(jobId)).toEqual([proceed, 'job_abandon']);
+      }
+    }
+
+    // With no control exchange free, what follows a waiting request waits too.
+    const control = Array.from({ length: 8 }, (_, i) => worker.jobRequest('job_cancel', { job_id: 40 + i, hold: true }, { owner: String(40 + i) }));
+    const types = ['job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report'];
+    const waiting = types.flatMap((type, i) => [request(type, 200 + i), request('job_release', 200 + i)]);
+    await tick();
+    expect(types.map((_, i) => of(200 + i))).toEqual(types.map(() => []));
+    await worker.jobRequest('job_query', { job_id: 6, release: true }, { owner: '6' });
+    await Promise.all([...control, ...waiting]);
+    expect(types.map((_, i) => of(200 + i))).toEqual(types.map((type) => [type, 'job_release']));
+  });
+
   it('charges decoded replies until their consumer has finished, and leaves a reply that does not fit undecoded in its exchange alone', async () => {
     const worker = await correlated();
     const BIG = 60_000;

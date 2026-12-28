@@ -1311,6 +1311,45 @@ pub(super) fn reconciliation_due(
     Ok(request)
 }
 
+/// The records of `request`'s operation, where they still ask for exactly it.
+fn asked_records(
+    records: &impl Records,
+    granted: Granted<'_>,
+    request: &ReconciliationRequest,
+) -> Result<(OperationRecord, Vec<ItemRecord>), DurableError> {
+    let id = &request.operation_id;
+    let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
+    let record = reconcilable(records, granted, id, !request.accepted.is_empty())?;
+    if let Some(why) = generation_refusal(records.generation(), &record, request) {
+        return Err(refused(why));
+    }
+    let items = records.items(id)?;
+    if !request.accepted.is_empty()
+        && !still_relinquishes(records.generation(), &record, &items, &request.accepted)
+    {
+        return Err(refused(
+            "the obligations to relinquish are not the ones accepted",
+        ));
+    }
+    if !still_requested(&record, &items, request) {
+        return Err(refused(
+            "the reconciliation request is not the one its records ask for now",
+        ));
+    }
+    Ok((record, items))
+}
+
+/// Whether the records still ask for exactly `request`, as its settlement
+/// requires ([`settle_reconciled_in`]): the scan that carries it out lifts
+/// the protection of the items it names only then.
+pub(crate) fn still_asked(
+    records: &impl Records,
+    granted: Granted<'_>,
+    request: &ReconciliationRequest,
+) -> Result<(), DurableError> {
+    asked_records(records, granted, request).map(|_| ())
+}
+
 /// Settles what a successful scan for `request` actually covered:
 /// `coverage` holds one entry per requested path, in the request's own item
 /// and path order, so it names no path itself and nothing here copies the
@@ -1357,23 +1396,7 @@ pub fn settle_reconciled_in(
 ) -> Result<Settlement, DurableError> {
     let id = &request.operation_id;
     let refused = |why: &str| DurableError::Refused(format!("{}: {why}", id.as_str()));
-    let record = reconcilable(w, granted, id, !request.accepted.is_empty())?;
-    if let Some(why) = generation_refusal(w.generation(), &record, request) {
-        return Err(refused(why));
-    }
-    let items = w.items(id)?;
-    if !request.accepted.is_empty()
-        && !still_relinquishes(w.generation(), &record, &items, &request.accepted)
-    {
-        return Err(refused(
-            "the obligations to relinquish are not the ones accepted",
-        ));
-    }
-    if !still_requested(&record, &items, request) {
-        return Err(refused(
-            "the reconciliation request is not the one its records ask for now",
-        ));
-    }
+    let (record, items) = asked_records(w, granted, request)?;
     if coverage.len() != request.path_count() {
         return Err(refused(
             "the coverage does not hold exactly one entry per requested path",

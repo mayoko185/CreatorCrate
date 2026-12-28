@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import express from 'express';
-import { ProjectNotFoundError } from '../services/project-service.js';
 import { ProjectOwnershipError } from '../services/project-directory-ownership.js';
 import { ReleaseValidationError } from '../services/release-service.js';
 import { UNCATEGORIZED } from '../services/asset-action-service.js';
@@ -54,6 +53,8 @@ import {
   resolveProjectAssetsScopedDefaults,
 } from './project-assets-shared.js';
 import { asyncRoute } from './async-route.js';
+import { requestSignal } from './request-signal.js';
+import { refusesAuthority } from '../native/request-authority.js';
 
 
 
@@ -199,6 +200,56 @@ const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
   'case-conflict': 'The generated destination conflicts with an existing path.',
   'filesystem-conflict': 'The generated destination is occupied on disk.',
 });
+// Why Core did not scan a project whose folder is not proven its own. The
+// texts are the ones every ownership refusal has.
+const SCAN_OWNERSHIP_REFUSALS = new Set([
+  'UNBOUND', 'PROJECT_DIRECTORY_INVALID', 'PROJECT_DIRECTORY_MISSING', 'PROJECT_DIRECTORY_UNREADABLE', 'MARKER_MISSING',
+  'MARKER_UNSAFE', 'MARKER_UNREADABLE', 'MARKER_MALFORMED', 'MARKER_MISMATCH', 'IDENTITY_CHANGED',
+]);
+const SCAN_OUTCOME_UNKNOWN = Object.freeze({
+  status: 503, code: 'SCAN_OUTCOME_UNKNOWN', notice: 'unknown',
+  message: 'The scan ended without reporting its result, so what it changed is unknown. Scan the project again.',
+});
+const SCAN_UNAVAILABLE = Object.freeze({
+  status: 503, code: 'SCAN_UNAVAILABLE', notice: 'unavailable', message: 'The scan could not be completed right now. Try again in a moment.',
+});
+const SCAN_FAILURES = new Map([
+  ['PROJECT_NOT_FOUND', { status: 404, code: 'PROJECT_NOT_FOUND', message: 'Project not found.' }],
+  ['ARCHIVED_SCAN', { status: 409, code: 'PROJECT_ARCHIVED', notice: 'archived', message: 'This project is archived and read-only.' }],
+  ['SCAN_UNREADABLE', {
+    status: 500, code: 'SCAN_UNREADABLE', notice: 'filesystem', message: 'Some project files could not be read, so the asset index was not changed.',
+  }],
+  ['SCAN_CAPACITY_EXCEEDED', {
+    status: 503, code: 'SCAN_CAPACITY_EXCEEDED', notice: 'capacity',
+    message: 'This scan needs more memory than is available, so the asset index was not changed. Try again when other work has finished.',
+  }],
+  // Refused before anything was admitted.
+  ['native_busy', {
+    status: 503, code: 'SCAN_BUSY', notice: 'busy', message: 'CreatorCrate is busy, so the project was not scanned. Try again shortly.', retryAfter: 1,
+  }],
+  ['SCAN_OUTCOME_UNKNOWN', SCAN_OUTCOME_UNKNOWN],
+  ['interrupted', SCAN_OUTCOME_UNKNOWN],
+  ['outcome_unavailable', SCAN_OUTCOME_UNKNOWN],
+  ['SCAN_DATABASE_FAILED', SCAN_UNAVAILABLE],
+  ['SCAN_STOPPED', SCAN_UNAVAILABLE],
+  ['SCAN_INTERRUPTED', SCAN_UNAVAILABLE],
+  ['not_executed', SCAN_UNAVAILABLE],
+  ['native_unavailable', SCAN_UNAVAILABLE],
+]);
+
+/** How a scan that threw `err` is told: never by an internal message. */
+function describeScanFailure(err) {
+  if (refusesAuthority(err)) {
+    return { status: 403, code: 'SCAN_NOT_AUTHORIZED', message: 'This page is no longer allowed to scan the project. Reload it and try again.' };
+  }
+  if (SCAN_OWNERSHIP_REFUSALS.has(err?.code)) {
+    // A state conflict, never an empty successful scan.
+    return { status: 409, code: 'PROJECT_OWNERSHIP_UNAVAILABLE', notice: 'filesystem', message: new ProjectOwnershipError(err.code).message };
+  }
+  return SCAN_FAILURES.get(err?.code)
+    ?? { status: 500, code: 'SCAN_FAILED', notice: 'filesystem', message: 'Project scan failed.' };
+}
+
 /**
  * Create an assets router mounted at /projects.
  *
@@ -220,7 +271,8 @@ const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
  * @param {object} deps
  * @param {string} deps.appName
  * @param {import('../services/project-service.js').ProjectService} deps.projectService
- * @param {import('../services/asset-scanner.js').AssetScanner} deps.assetScanner
+ * @param {ReturnType<import('../native/scan-client.js').createScanClient>} deps.scanClient
+ *   The project scans of CreatorCrate Core.
  * @param {import('../services/workflow-query-service.js').WorkflowQueryService} deps.workflowQueryService
  * @param {import('../services/release-service.js').ReleaseService} deps.releaseService
  * @param {ReturnType<import('../services/project-asset-category-service.js').createProjectAssetCategoryService>} deps.projectAssetCategoryService
@@ -244,7 +296,7 @@ const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
 export function createAssetsRouter({
   appName,
   projectService,
-  assetScanner,
+  scanClient,
   workflowQueryService,
   assetWorkflowMetadataService,
   releaseService,
@@ -1358,9 +1410,10 @@ export function createAssetsRouter({
 
   // POST /projects/:id/scan — The Processing dialog's post-Apply refresh.
   // POST /projects/:id/scan/manual — The asset browser's manual scan form.
-  // Both only synchronize the asset index and leave every protected path as
-  // recorded. Neither settles recovery: a scan does that only for the
-  // reconciliation native recovery requested.
+  // Both have Core synchronize the asset index, beside whatever else the
+  // project is doing, and leave every protected path as recorded. Neither
+  // settles recovery: a scan does that only for the reconciliation native
+  // recovery requested. Core logs the scan with what it reconciled.
   router.post(['/:id/scan', '/:id/scan/manual'], asyncRoute(handleProjectScan));
 
   async function handleProjectScan(req, res, next) {
@@ -1400,27 +1453,16 @@ export function createAssetsRouter({
     let result;
     try {
       if (!archived) {
-        result = assetScanner.scanProjectAssets(id);
+        result = await scanClient.scan(id, { signal: requestSignal(res) });
       } else if (wantsJson) {
         return sendAssetJsonError(res, 409, 'PROJECT_ARCHIVED', 'This project is archived and read-only.');
       }
     } catch (err) {
-      if (err instanceof ProjectNotFoundError) {
-        if (wantsJson) {
-          return sendAssetJsonError(res, 404, 'PROJECT_NOT_FOUND', 'Project not found.');
-        }
-        return next(createNotFound());
-      }
-      if (wantsJson) {
-        // An unverifiable project root is a state conflict, never an empty
-        // successful scan; the scanner left the previous index untouched.
-        if (err instanceof ProjectOwnershipError) {
-          return sendAssetJsonError(res, 409, 'PROJECT_OWNERSHIP_UNAVAILABLE', err.message);
-        }
-        return sendAssetJsonError(res, 500, 'SCAN_FAILED', 'Project scan failed.');
-      }
-      // Use scan_error=filesystem so it can be distinguished from spoofed values.
-      return redirectWith({ scan_error: 'filesystem' });
+      const failure = describeScanFailure(err);
+      if (failure.retryAfter !== undefined) res.set('Retry-After', String(failure.retryAfter));
+      if (wantsJson) return sendAssetJsonError(res, failure.status, failure.code, failure.message);
+      if (failure.notice === undefined) return next(Object.assign(new Error(failure.message), { status: failure.status }));
+      return redirectWith({ scan_error: failure.notice });
     }
 
     if (archived) return redirectWith({ scan_error: 'archived' });
@@ -1437,7 +1479,7 @@ export function createAssetsRouter({
       });
     }
 
-    // Scanner field is `removed`; the user-facing label is `Missing` —
+    // The scan's field is `removed`; the user-facing label is `Missing` —
     // CreatorCrate never deletes files merely because a scan no longer
     // finds them, so the redirect/template vocabulary avoids "removed".
     return redirectWith({

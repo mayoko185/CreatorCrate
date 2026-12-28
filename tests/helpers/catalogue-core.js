@@ -18,7 +18,7 @@ import path from 'node:path';
 import { bundledWorkerPath, startNativeWorker } from '../../src/native/worker-supervisor.js';
 import { nativeJobChannel } from '../../src/native/job-delivery.js';
 import { createCatalogueReads } from '../../src/native/catalogue-client.js';
-import { CATALOGUE_REQUESTS, NOTIFICATION_READ, WorkerErrorResponse } from '../../src/native/worker-protocol.js';
+import { CATALOGUE_REQUESTS, NOTIFICATION_READ, SCAN_READ, WorkerErrorResponse } from '../../src/native/worker-protocol.js';
 
 // Taken once, so a test that watches or replaces what `fs` offers sees only the
 // application's use of it.
@@ -85,7 +85,7 @@ export async function observeCatalogueReads(fn, onRead = null) {
 
 /** The type of request a catalogue read is asked for or retrieved with. */
 export function isCatalogueRequest(type) {
-  return CATALOGUE_REQUESTS.has(type) || type === NOTIFICATION_READ || RETRIEVALS.has(type);
+  return CATALOGUE_REQUESTS.has(type) || type === NOTIFICATION_READ || type === SCAN_READ || RETRIEVALS.has(type);
 }
 
 // What changes whenever the database's content or schema does, by any connection.
@@ -102,7 +102,8 @@ const SETTINGS_SQL = `SELECT json_array(
   (SELECT json_group_array(key || '=' || value) FROM app_meta WHERE key LIKE 'page_defaults%' OR key LIKE 'images.%' AND key <> 'images.project_rebuild.v1'
     OR key IN ('creation_operation_generation', 'display.clock_format', 'notes.revision_retention_count', 'nsfw_filter.enabled',
       'open_locally.windows_projects_path', 'asset_browser.default_category', 'preview.default_category',
-      'releases.description_signatures', 'social_prep.enabled', 'social_prep.platforms')),
+      'releases.description_signatures', 'social_prep.enabled', 'social_prep.platforms', 'auto_scan.last_completed_at',
+      'auto_scan.next_scheduled_at')),
   (SELECT json_group_array(json_array(project_id, page_key, option_key, value)) FROM project_page_defaults),
   (SELECT json_group_array(json_array(project_id, page_key, active_scope)) FROM project_page_default_scopes),
   (SELECT json_group_array(json_array(project_id, default_category_mode, default_category_id)) FROM project_asset_browser_preferences),
@@ -116,8 +117,9 @@ const laneOf = (db, type, { read }) => (
   type === 'catalogue_settings' && read === 'application' && !readInPlace.has(db) ? 'settings' : 'every'
 );
 
-// `changing` starts the production composition, whose jobs change the copy.
-async function startOver(db, { changing = false } = {}) {
+// `changing` starts the production composition, whose jobs change the copy;
+// `projectsRoot` is the application's own, for a job that reads its files.
+async function startOver(db, { changing = false, projectsRoot = null } = {}) {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-test-catalogue-'));
   const entry = { directory, child: null, worker: null, file: null };
   live.add(entry);
@@ -140,6 +142,11 @@ async function startOver(db, { changing = false } = {}) {
   if (inPlace && changing) {
     roots.projects = path.join(path.dirname(file), 'core-projects');
     mkdirSync(roots.projects, { recursive: true });
+  }
+  if (changing && projectsRoot !== null) {
+    roots.projects = projectsRoot;
+    // The workspace there belongs to this copy, which is used once.
+    if (!inPlace) entry.workspace = path.join(projectsRoot, '.creatorcrate-native');
   }
   const source = { path: file, generation: db.prepare(GENERATION_SQL).pluck().get() };
   entry.worker = await startNativeWorker({
@@ -170,6 +177,7 @@ async function end(entry) {
   } finally {
     live.delete(entry);
     rmSync(entry.directory, { recursive: true, force: true });
+    if (entry.workspace) rmSync(entry.workspace, { recursive: true, force: true });
   }
 }
 

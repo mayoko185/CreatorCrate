@@ -34,7 +34,7 @@ import {
   replaceWithForeignFile,
 } from './helpers/processing-fs-races.js';
 import { stagingWorkspaces, stageArtifact } from './helpers/processing-staging.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -624,12 +624,7 @@ describe('standalone archive processing', () => {
     }
 
     function scanProject() {
-      return createAssetScanner(db, projectsRoot, {
-        projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-        projectService, assetCategoryService, projectOperationCoordinator: createProjectOperationCoordinator(),
-        previewCategorySettingsService: { getPreviewCategory: () => '__disabled__' },
-        projectPrimaryImageRepository: { findByProjectId: () => undefined, setPrimaryImage: () => undefined },
-      }).scanProjectAssets(project.id);
+      return coreScansOf(db, projectsRoot).scanScheduledProject(project.id);
     }
 
     it('publishes without inserting catalogue rows and sends no comic updates when none exist', async () => {
@@ -707,8 +702,8 @@ describe('standalone archive processing', () => {
       const updated = assetRepository.findById(comic.id);
       expect(updated).toMatchObject({ size_bytes: comic.size_bytes, modified_at: comic.modified_at,
         source_generation: comic.source_generation + 1 });
-      scanProject();
-      scanProject();
+      await scanProject();
+      await scanProject();
       expect(assetRepository.findById(comic.id).source_generation).toBe(updated.source_generation);
     });
 
@@ -727,8 +722,8 @@ describe('standalone archive processing', () => {
         const updated = assetRepository.findById(comic.id);
         expect(updated.modified_at).toBe(fs.statSync(target).mtime.toISOString());
         expect(updated.source_generation).toBe(comic.source_generation + 1);
-        scanProject();
-        scanProject();
+        await scanProject();
+        await scanProject();
         expect(assetRepository.findById(comic.id).source_generation).toBe(updated.source_generation);
       } finally { hook.restore(); }
     });

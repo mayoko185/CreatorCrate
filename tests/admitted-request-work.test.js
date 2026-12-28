@@ -139,7 +139,7 @@ describe('admitted request work', () => {
 });
 
 describe('automatic scan scheduler retirement', () => {
-  it('waits for the cycle it issued, which stopping the timer does not end', async () => {
+  it('waits for the cycle it cancelled, which writes nothing any more', async () => {
     const reading = deferred();
     const writes = [];
     let tick = null;
@@ -149,13 +149,15 @@ describe('automatic scan scheduler retirement', () => {
       clearIntervalFn: () => {},
       logger: { log() {}, error() {} },
       getScanDependencies: () => ({
-        appMetaRepository: { setValue: (key) => writes.push(key) },
         watermarkService: { scanWatermarks: () => reading.promise },
-        projectService: { listScanEligibleProjects: () => [] },
-        assetScanner: { scanProjectAssets() {} },
+        scheduledScans: {
+          listEligibleProjects: async () => { writes.push('projects'); return []; },
+          recordScheduleTiming: async () => { writes.push('timing'); },
+        },
       }),
     });
     scheduler.start();
+    await scheduler.waitForIdle();
     writes.length = 0;
     tick();
     scheduler.stop();
@@ -168,8 +170,8 @@ describe('automatic scan scheduler retirement', () => {
 
     reading.resolve({ failed: 0 });
     await waiting;
-    // It finished, writing the database, before waitForIdle settled.
-    expect(writes).toEqual([m.scheduler.AUTO_SCAN_LAST_COMPLETED_AT_KEY, m.scheduler.AUTO_SCAN_NEXT_SCHEDULED_AT_KEY]);
+    // It ended where it was, asking Core for nothing, before waitForIdle settled.
+    expect(writes).toEqual([]);
     await expect(scheduler.waitForIdle()).resolves.toBeUndefined();
   });
 });

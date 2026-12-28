@@ -2836,15 +2836,15 @@ describe('asset browser HTTP workflow', () => {
       const id = Number(res.headers.location.replace('/projects/', ''));
       const projectDir = getProjectDir('Scan Ctrl Behavior Unchanged');
       fs.writeFileSync(path.join(projectDir, 'a.png'), 'png');
-      const scanProjectAssets = vi.spyOn(app.locals.assetScanner, 'scanProjectAssets');
+      const scan = vi.spyOn(app.locals.scanClient, 'scan');
 
       const res2 = await agent.post(`/projects/${id}/scan`).type('form').send({
         _csrf: csrfToken,
         search: 'a',
         view: 'list',
       }).expect(302);
-      expect(scanProjectAssets).toHaveBeenCalledOnce();
-      expect(scanProjectAssets).toHaveBeenCalledWith(id);
+      expect(scan).toHaveBeenCalledOnce();
+      expect(scan).toHaveBeenCalledWith(id, { signal: expect.any(AbortSignal) });
       const redirectUrl = new URL(res2.headers.location, 'http://localhost');
       expect(redirectUrl.pathname).toBe(`/projects/${id}/assets`);
       expect(redirectUrl.searchParams.get('search')).toBe('a');
@@ -2864,13 +2864,13 @@ describe('asset browser HTTP workflow', () => {
     it('rejects missing CSRF and invalid project targets before scanning', async () => {
       const res = await createProject('Scan Route Safety');
       const id = Number(res.headers.location.replace('/projects/', ''));
-      const scanProjectAssets = vi.spyOn(app.locals.assetScanner, 'scanProjectAssets');
+      const scan = vi.spyOn(app.locals.scanClient, 'scan');
 
       await agent.post(`/projects/${id}/scan`).expect(403);
       await agent.post('/projects/not-an-id/scan').send('_csrf=' + encodeURIComponent(csrfToken)).expect(404);
       await agent.post('/projects/999999/scan').send('_csrf=' + encodeURIComponent(csrfToken)).expect(404);
 
-      expect(scanProjectAssets).not.toHaveBeenCalled();
+      expect(scan).not.toHaveBeenCalled();
     });
 
     it('reports an unverifiable project root as a controlled conflict, never an empty successful scan', async () => {
@@ -2921,9 +2921,7 @@ describe('asset browser HTTP workflow', () => {
       const res = await createProject('Scan Failure Notice');
       const id = Number(res.headers.location.replace('/projects/', ''));
       const privateFailure = `cannot read ${projectsRoot}\\private-source.png`;
-      vi.spyOn(app.locals.assetScanner, 'scanProjectAssets').mockImplementation(() => {
-        throw new Error(privateFailure);
-      });
+      vi.spyOn(app.locals.scanClient, 'scan').mockRejectedValue(new Error(privateFailure));
 
       const failed = await agent.post(`/projects/${id}/scan`).type('form').send({
         _csrf: csrfToken,

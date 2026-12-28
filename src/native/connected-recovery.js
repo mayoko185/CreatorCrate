@@ -29,11 +29,12 @@ const PROJECT_ROOT_LABEL = 'projects';
 export function createConnectedRecovery({ connection, db }) {
   const pendingPaths = createNativePendingPaths(db, { rootLabel: PROJECT_ROOT_LABEL });
   return Object.freeze({
+    connection,
     pendingPaths,
     // The host's composition takes over what this graph's outgoing
     // processing writers leave (`LegacyAdoption::Active`).
     adoptsLegacyRecords: true,
-    createRecovery({ projects, projectsRoot, projectDirectoryOwnershipRepository, scanner }) {
+    createRecovery({ projects, projectsRoot, projectDirectoryOwnershipRepository, scanClient }) {
       return createNativeRecovery({
         worker: connection,
         generation: pendingPaths.generation(),
@@ -41,7 +42,7 @@ export function createConnectedRecovery({ connection, db }) {
         ownershipVerifier: createProjectDirectoryOwnershipVerifier({
           ownershipRepository: projectDirectoryOwnershipRepository, projectsRoot,
         }),
-        scanner,
+        scanClient,
         pendingPaths,
       });
     },

@@ -581,7 +581,7 @@ describe('project repository', () => {
     expect(counts).not.toHaveProperty('archived');
   });
 
-  it('offers archived parent projects to the Calendar without changing active asset options', async () => {
+  it('offers archived parent projects to the Calendar', async () => {
     const active = repository.create(sampleProject({ title: 'Active' }));
     const archived = repository.create(sampleProject({ title: 'Archived' }));
     archiveProjectRecord(db, archived.id);
@@ -589,7 +589,6 @@ describe('project repository', () => {
     expect((await repository.listCalendarFilterOptions()).map(({ id }) => id)).toEqual([
       active.id, archived.id,
     ]);
-    expect(repository.listActiveAssetFilterOptions().map(({ id }) => id)).toEqual([active.id]);
   });
 
   it('does not include archived projects in default list', async () => {
@@ -615,24 +614,6 @@ describe('project repository', () => {
     expect(list.rows.map((p) => p.id)).toContain(statusOnlyArchived.id);
     expect(list.rows.map((p) => p.id)).not.toContain(active.id);
     expect((await repository.list()).rows.map((p) => p.id)).not.toContain(statusOnlyArchived.id);
-  });
-
-  it('lists complete active asset-filter options with only ID and title', () => {
-    const beta = repository.create(sampleProject({ title: 'Beta Option' }));
-    const alpha = repository.create(sampleProject({ title: 'Alpha Option' }));
-    const archived = repository.create(sampleProject({ title: 'Archived Option' }));
-    const statusOnlyArchived = repository.create(sampleProject({
-      title: 'Status Only Archived Option',
-      status: 'archived',
-    }));
-    archiveProjectRecord(db, archived.id);
-
-    const options = repository.listActiveAssetFilterOptions();
-    expect(options).toEqual([
-      { id: alpha.id, title: 'Alpha Option' },
-      { id: beta.id, title: 'Beta Option' },
-    ]);
-    expect(options.map((option) => option.id)).not.toContain(statusOnlyArchived.id);
   });
 
   describe('searchAssetPickerProjects', () => {

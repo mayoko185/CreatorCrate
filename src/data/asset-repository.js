@@ -1,5 +1,4 @@
 import { pathKey } from '../services/asset-processing-contracts.js';
-import { classifyComicAsset } from '../services/asset-metadata.js';
 
 /**
  * Asset repository — SQL operations for the assets table.
@@ -510,187 +509,10 @@ export function createAssetRepository(db) {
     return deleted;
   });
 
-  const selectExistingForReconcileStmt = db.prepare(`
-    SELECT id, category_id, nested_path, relative_path, filename, extension, mime_type, size_bytes, modified_at, source_animated, is_present
-    FROM assets
-    WHERE project_id = ?
-  `);
-
-  const insertReconcileStmt = db.prepare(`
-    INSERT INTO assets (project_id, relative_path, category_id, nested_path, filename, extension, mime_type, size_bytes, modified_at, source_animated, is_present, last_seen_at, missing_since)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'), NULL)
-  `);
-
-  const updateReconcileStmt = db.prepare(`
-    UPDATE assets
-    SET category_id = ?,
-        nested_path = ?,
-        filename = ?,
-        extension = ?,
-        mime_type = ?,
-        size_bytes = ?,
-        modified_at = ?,
-        source_animated = ?,
-        source_generation = source_generation + ?,
-        is_present = 1,
-        last_seen_at = datetime('now'),
-        missing_since = NULL,
-        updated_at = datetime('now')
-    WHERE id = ?
-  `);
-
-  const markMissingNotInReconcileStmt = (presentPaths) => {
-    const placeholders = presentPaths.map(() => '?').join(',');
-    return db.prepare(`
-      UPDATE assets
-      SET is_present = 0,
-          missing_since = COALESCE(missing_since, datetime('now')),
-          updated_at = datetime('now')
-      WHERE project_id = ? AND relative_path NOT IN (${placeholders}) AND is_present = 1
-    `);
-  };
-
-  const markAllMissingReconcileStmt = db.prepare(`
-    UPDATE assets
-    SET is_present = 0,
-        missing_since = COALESCE(missing_since, datetime('now')),
-        updated_at = datetime('now')
-    WHERE project_id = ? AND is_present = 1
-  `);
-
-  const selectGeneratedArtifactPathsForReconcileStmt = db.prepare(`
-    SELECT relative_path FROM generated_artifacts WHERE project_id = ?
-  `);
-
-  /**
-   * Atomic scan reconciliation. Takes the complete discovered snapshot for a
-   * project (already classified with categoryId/nestedPath) and applies it
-   * in one transaction: inserts new paths, restores/updates existing ones
-   * (including a path-derived-field-only repair when size/mtime match), and
-   * marks undiscovered paths missing. Rolls back entirely on any failure.
-   *
-   * Supported comics may have both a catalogue row and generated-artifact
-   * provenance; catalogue visibility does not grant replacement authority.
-   * Other new artifact-owned paths remain excluded, matching the processing
-   * planner's platform path key. Existing asset rows reconcile normally.
-   *
-   * `isHeld`, when given, names paths whose files an unsettled native
-   * operation still protects. What a scan observes there is not a settled
-   * fact: such a path is neither inserted, updated, restored nor marked
-   * missing, and its row keeps its existing state until the operation
-   * settles and a later scan observes it.
-   *
-   * @param {number} projectId
-   * @param {Array<{relativePath: string, filename: string, extension: string, mimeType: string, sizeBytes: number, modifiedAt: string|null, categoryId: number|null, nestedPath: string}>} discovered
-   * @param {((relativePath: string) => boolean)|null} [isHeld]
-   * @returns {{ added: number, updated: number, removed: number, total: number, held?: number }}
-   */
-  const reconcileScannedAssetsTx = db.transaction((projectId, discovered, isHeld) => {
-    const existingByPath = new Map(
-      selectExistingForReconcileStmt.all(projectId).map((row) => [row.relative_path, row])
-    );
-    const generatedArtifactPathKeys = new Set(
-      selectGeneratedArtifactPathsForReconcileStmt.all(projectId).map((row) => pathKey(row.relative_path))
-    );
-
-    let added = 0;
-    let updated = 0;
-    const discoveredPaths = [];
-    const heldPaths = new Set();
-    if (isHeld) {
-      for (const relativePath of existingByPath.keys()) {
-        if (isHeld(relativePath)) heldPaths.add(relativePath);
-      }
-    }
-    let heldDiscovered = 0;
-
-    for (const file of discovered) {
-      const existing = existingByPath.get(file.relativePath);
-      if (isHeld?.(file.relativePath)) {
-        heldDiscovered++;
-        continue;
-      }
-      if (!existing && generatedArtifactPathKeys.has(pathKey(file.relativePath))
-        && !classifyComicAsset(file).comic) continue;
-      discoveredPaths.push(file.relativePath);
-      const categoryId = file.categoryId ?? null;
-      const nestedPath = file.nestedPath ?? '';
-      const modifiedAt = file.modifiedAt || null;
-
-      if (!existing) {
-        insertReconcileStmt.run(
-          projectId,
-          file.relativePath,
-          categoryId,
-          nestedPath,
-          file.filename,
-          file.extension,
-          file.mimeType,
-          file.sizeBytes,
-          modifiedAt,
-          file.sourceAnimated == null ? null : Number(file.sourceAnimated),
-        );
-        added++;
-        continue;
-      }
-
-      const sourceAnimated = file.sourceAnimated == null ? null : Number(file.sourceAnimated);
-      // A restored row or a changed observed source is a new source instance;
-      // path-derived repairs and first-time animation classification are not.
-      const newSourceInstance =
-        existing.is_present === 0 ||
-        existing.size_bytes !== file.sizeBytes ||
-        existing.modified_at !== modifiedAt ||
-        (existing.source_animated != null && sourceAnimated != null
-          && existing.source_animated !== sourceAnimated);
-      const changed =
-        newSourceInstance ||
-        existing.category_id !== categoryId ||
-        existing.nested_path !== nestedPath ||
-        existing.filename !== file.filename ||
-        existing.extension !== file.extension ||
-        existing.mime_type !== file.mimeType ||
-        existing.source_animated !== sourceAnimated;
-
-      if (changed) {
-        updateReconcileStmt.run(
-          categoryId,
-          nestedPath,
-          file.filename,
-          file.extension,
-          file.mimeType,
-          file.sizeBytes,
-          modifiedAt,
-          sourceAnimated,
-          newSourceInstance ? 1 : 0,
-          existing.id,
-        );
-        updated++;
-      }
-    }
-
-    const retainedPaths = heldPaths.size === 0
-      ? discoveredPaths
-      : [...new Set([...discoveredPaths, ...heldPaths])];
-    const removed =
-      retainedPaths.length === 0
-        ? markAllMissingReconcileStmt.run(projectId).changes
-        : markMissingNotInReconcileStmt(retainedPaths).run(projectId, ...retainedPaths).changes;
-
-    const total = countByProjectStmt.get(projectId).c;
-
-    if (!isHeld) return { added, updated, removed, total };
-    return { added, updated, removed, total, held: heldDiscovered };
-  });
-
   // ─── Phase 2 chunk 2: project-category mutation support ────────────────
 
   const countAssetsByCategoryStmt = db.prepare(`
     SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND category_id = ?
-  `);
-
-  const countByProjectStmt = db.prepare(`
-    SELECT COUNT(*) AS c FROM assets WHERE project_id = ?
   `);
 
   function executeAssetLocationUpdate(projectId, assetId, expectedOldRelativePath, data) {
@@ -1586,17 +1408,6 @@ export function createAssetRepository(db) {
      */
     deleteMissingMany(projectId, expectedAssets) {
       return deleteMissingManyTx(projectId, expectedAssets);
-    },
-
-    /**
-     * Atomic scan reconciliation — see {@link reconcileScannedAssetsTx}.
-     * @param {number} projectId
-     * @param {Array<{relativePath: string, filename: string, extension: string, mimeType: string, sizeBytes: number, modifiedAt: string|null, categoryId: number|null, nestedPath: string}>} discovered
-     * @param {((relativePath: string) => boolean)|null} [isHeld]
-     * @returns {{ added: number, updated: number, removed: number, total: number, held?: number }}
-     */
-    reconcileScannedAssets(projectId, discovered, isHeld = null) {
-      return reconcileScannedAssetsTx(projectId, discovered, isHeld);
     },
 
   /**

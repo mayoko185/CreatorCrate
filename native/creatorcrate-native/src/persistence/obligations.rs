@@ -5,7 +5,7 @@
 //! authority: whoever acts takes the operation's ownership and reads its
 //! records again.
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::records::OperationId;
 use super::{PersistenceError, Store};
@@ -123,25 +123,26 @@ impl Store {
 
     /// The standing of project `id` now; the default for one that is gone.
     pub fn project_standing(&self, id: i64) -> Result<ProjectStanding, PersistenceError> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {STANDING} FROM projects AS p
-                     LEFT JOIN project_directory_ownership AS w ON w.project_id = p.id WHERE p.id = ?1"
-                ),
-                [id],
-                |row| standing(row, 0),
-            )
-            .optional()?
-            .unwrap_or_default())
+        Ok(read_standing(&self.conn, id)?.unwrap_or_default())
     }
+}
+
+/// The standing of project `id` now, `None` for one that is gone.
+pub(super) fn read_standing(conn: &Connection, id: i64) -> Result<Option<ProjectStanding>, PersistenceError> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {STANDING} FROM projects AS p
+                 LEFT JOIN project_directory_ownership AS w ON w.project_id = p.id WHERE p.id = ?1"
+            ),
+            [id],
+            |row| standing(row, 0),
+        )
+        .optional()?)
 }
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::Connection;
-
     use super::*;
     use crate::filesystem::workspace::tests::Scratch;
     use crate::persistence::tests::GENERATION;

@@ -45,7 +45,7 @@ describe('asset category repository', () => {
 
   describe('global defaults', () => {
     it('lists seeded defaults ordered by display_order then id', () => {
-      const defaults = repository.listDefaults();
+      const defaults = categoryDefaultsOf(db).listDefaults();
       expect(defaults.map((d) => d.directory_slug)).toEqual([
         'final', 'wip', 'krz', 'wm', 'wm-lq',
       ]);
@@ -71,7 +71,7 @@ describe('asset category repository', () => {
 
     it('copies only enabled defaults, preserving relative order with contiguous local positions', () => {
       const project = createProject();
-      const defaults = repository.listDefaults();
+      const defaults = categoryDefaultsOf(db).listDefaults();
       // Disable the middle default ('krz').
       const krz = defaults.find((d) => d.directory_slug === 'krz');
       categoryDefaultsOf(db).setDefaultEnabled(krz.id, false);
@@ -88,7 +88,7 @@ describe('asset category repository', () => {
 
     it('copying with no enabled defaults inserts nothing and returns empty', () => {
       const project = createProject();
-      for (const def of repository.listDefaults()) {
+      for (const def of categoryDefaultsOf(db).listDefaults()) {
         categoryDefaultsOf(db).setDefaultEnabled(def.id, false);
       }
 
@@ -103,7 +103,7 @@ describe('asset category repository', () => {
       const copied = repository.copyEnabledDefaultsForProject(project.id);
       const beforeSnapshot = repository.listProjectCategories(project.id);
 
-      const defaults = repository.listDefaults();
+      const defaults = categoryDefaultsOf(db).listDefaults();
       // Edit
       categoryDefaultsOf(db).editDefault(defaults[0].id, {
         displayName: 'Changed Name',
@@ -140,7 +140,7 @@ describe('asset category repository', () => {
     it('does not require project and default category IDs to differ (independence is not ID-based)', () => {
       const project = createProject();
       const copied = repository.copyEnabledDefaultsForProject(project.id);
-      const defaults = repository.listDefaults();
+      const defaults = categoryDefaultsOf(db).listDefaults();
 
       // No assertion that IDs differ or match — independence is structural
       // (separate tables/rows), not a numeric-ID invariant. This test only
@@ -316,11 +316,11 @@ describe('asset category repository', () => {
     it('reorder never mutates global defaults', () => {
       const project = createProject();
       const categories = repository.copyEnabledDefaultsForProject(project.id);
-      const defaultsBefore = repository.listDefaults();
+      const defaultsBefore = categoryDefaultsOf(db).listDefaults();
 
       repository.reorderProjectCategories(project.id, categories.map((c) => c.id).reverse());
 
-      expect(repository.listDefaults()).toEqual(defaultsBefore);
+      expect(categoryDefaultsOf(db).listDefaults()).toEqual(defaultsBefore);
     });
 
     it('deletes a project category and compacts remaining positions', () => {
@@ -350,7 +350,7 @@ describe('asset category repository', () => {
     it('project-category mutations never mutate global defaults', () => {
       const project = createProject();
       const [category] = repository.copyEnabledDefaultsForProject(project.id);
-      const defaultsBefore = repository.listDefaults();
+      const defaultsBefore = categoryDefaultsOf(db).listDefaults();
 
       repository.updateProjectCategoryDisplayName(project.id, category.id, 'Changed');
       repository.setProjectCategoryEnabled(project.id, category.id, false);
@@ -358,7 +358,7 @@ describe('asset category repository', () => {
         projectId: project.id, displayName: 'New', directorySlug: 'new', displayOrder: 99, enabled: true,
       });
 
-      expect(repository.listDefaults()).toEqual(defaultsBefore);
+      expect(categoryDefaultsOf(db).listDefaults()).toEqual(defaultsBefore);
     });
   });
 });

@@ -139,8 +139,6 @@ const ATTENTION_STANDINGS = new Set(['active', 'unavailable', 'conflict']);
 export const NATIVE_RECOVERY_MESSAGES = Object.freeze({
   loading: 'Loading Recovery Details…',
   loadFailed: 'Recovery details could not be loaded.',
-  busy: 'Another operation is running on this project. Try again when it finishes.',
-  reconciling: 'A rescan of this project is already running. Try again when it finishes.',
   storageUnverified: 'CreatorCrate could not confirm this project\'s folder; it may be unavailable or moved. Nothing was checked or changed. Records-only actions such as Acknowledge remain available.',
   stale: 'The affected items changed since you reviewed them, so nothing was changed. The updated list is shown below; review it and confirm again.',
   interrupted: 'Recovery stopped before it reported a result, so what it did is unknown. Nothing is reported as finished or undone; the list shows the records as they are now.',
@@ -155,8 +153,6 @@ export const NATIVE_RECOVERY_MESSAGES = Object.freeze({
 });
 
 const NATIVE_ERROR_MESSAGES = Object.freeze({
-  PROJECT_OPERATION_IN_PROGRESS: NATIVE_RECOVERY_MESSAGES.busy,
-  RECONCILIATION_IN_PROGRESS: NATIVE_RECOVERY_MESSAGES.reconciling,
   RECOVERY_STORAGE_UNVERIFIED: NATIVE_RECOVERY_MESSAGES.storageUnverified,
   RECOVERY_CONFIRMATION_STALE: NATIVE_RECOVERY_MESSAGES.stale,
   RECOVERY_INTERRUPTED: NATIVE_RECOVERY_MESSAGES.interrupted,

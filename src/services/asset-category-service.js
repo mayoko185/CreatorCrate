@@ -19,10 +19,6 @@ export class AssetCategoryNotFoundError extends Error {
 
 export function createAssetCategoryService(repository) {
   return {
-    listDefaults() {
-      return repository.listDefaults();
-    },
-
     listProjectCategories(projectId) {
       assertPositiveIntegerId(projectId, 'projectId');
       return repository.listProjectCategories(projectId);

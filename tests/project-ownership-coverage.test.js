@@ -21,7 +21,6 @@ import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browse
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { createProjectPrimaryImageRepository, PRIMARY_IMAGE_PROVENANCE } from '../src/data/project-primary-image-repository.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
 import { createAssetActionService, UNCATEGORIZED } from '../src/services/asset-action-service.js';
@@ -29,13 +28,12 @@ import { createAssetProcessingService } from '../src/services/asset-processing-s
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
 import { createAutoRenameService, AUTO_RENAME_ERROR_CODES } from '../src/services/auto-rename-service.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { createPreviewService } from '../src/services/preview-service.js';
 import { createMediaService } from '../src/services/media-service.js';
 import { createProjectPrimaryImageService } from '../src/services/project-primary-image-service.js';
-import { createPreviewCategorySettingsService } from '../src/services/preview-category-settings-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import {
@@ -174,21 +172,6 @@ describe('PM-1B ownership coverage', () => {
       projectOperationCoordinator: coordinator,
       alreadyCoordinatedCapability: capability,
       projectDirectoryOwnershipRepository: ownershipRepository,
-    });
-  }
-
-  function createScanner(overrides = {}) {
-    return createAssetScanner(db, projectsRoot, {
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator: coordinator,
-      previewCategorySettingsService: createPreviewCategorySettingsService({
-        settings: createAppMetaRepository(db),
-        assetCategoryService,
-      }),
-      projectPrimaryImageRepository: primaryImageRepository,
-      projectDirectoryOwnershipRepository: ownershipRepository,
-      ...overrides,
     });
   }
 
@@ -463,14 +446,16 @@ describe('PM-1B ownership coverage', () => {
     });
   });
 
-  // ── 6/17. Scanner ─────────────────────────────────────────────────────
+  // ── 6/17. Project scans, CreatorCrate Core's ──────────────────────────
 
-  describe('scanner', () => {
-    it('aborts a scan of a substituted root before reconciliation', () => {
-      const scanner = createScanner();
+  describe('project scans', () => {
+    const refusal = (code) => expect.objectContaining({ name: 'ProjectScanError', code });
+
+    it('reconcile nothing of a substituted root', async () => {
+      const scans = coreScansOf(db, projectsRoot);
       writeFile(aDir, 'art.png', pngBytes);
       writeFile(aDir, 'final/keep.png', pngBytes);
-      scanner.scanProjectAssets(projectA.id);
+      await scans.scanScheduledProject(projectA.id);
       const kept = assetRepository.findByProjectIdAndPath(projectA.id, 'final/keep.png');
       primaryImageRepository.setPrimaryImage(projectA.id, kept.id, PRIMARY_IMAGE_PROVENANCE.AUTOMATIC);
       // B has different bytes at A's paths plus files A never had.
@@ -479,45 +464,13 @@ describe('PM-1B ownership coverage', () => {
       const rowsBefore = assetRows(projectA.id);
       const primaryBefore = primaryImageRepository.findByProjectId(projectA.id);
       substituteBUnderA();
-      const reconcile = vi.spyOn(scanner.repository, 'reconcileScannedAssets');
-      const setPrimary = vi.spyOn(primaryImageRepository, 'setPrimaryImage');
 
-      expect(() => scanner.scanProjectAssets(projectA.id)).toThrowError(ownershipFailure('MARKER_MISMATCH'));
+      await expect(scans.scanScheduledProject(projectA.id)).rejects.toEqual(refusal('MARKER_MISMATCH'));
 
-      expect(reconcile).not.toHaveBeenCalled();
-      expect(setPrimary).not.toHaveBeenCalled();
       expect(assetRows(projectA.id)).toEqual(rowsBefore); // nothing missing, no generation advance
       expect(assetRepository.findByProjectIdAndPath(projectA.id, 'b-only.png')).toBeFalsy();
       expect(primaryImageRepository.findByProjectId(projectA.id)).toEqual(primaryBefore);
     });
-
-    it('aborts when the root is replaced during traversal (operation-local continuity)', () => {
-      const scanner = createScanner();
-      writeFile(aDir, 'art.png', pngBytes);
-      scanner.scanProjectAssets(projectA.id);
-      const rowsBefore = assetRows(projectA.id);
-      const realReaddir = fs.readdirSync;
-      let swapped = false;
-      vi.spyOn(fs, 'readdirSync').mockImplementation((target, ...rest) => {
-        if (!swapped && target === aDir) {
-          swapped = true;
-          substitution = substituteProjectRoot(aDir, bDir);
-        }
-        return realReaddir(target, ...rest);
-      });
-      const reconcile = vi.spyOn(scanner.repository, 'reconcileScannedAssets');
-      // A trustworthy file ID catches the swap by identity; where the
-      // platform's IDs are unusable (e.g. NTFS IDs beyond 2^53) the marker
-      // re-verification catches it instead.
-      const expected = rootIdsKnown() ? 'IDENTITY_CHANGED' : 'MARKER_MISMATCH';
-
-      expect(() => scanner.scanProjectAssets(projectA.id)).toThrowError(ownershipFailure(expected));
-      expect(swapped).toBe(true);
-      expect(reconcile).not.toHaveBeenCalled();
-      expect(assetRows(projectA.id)).toEqual(rowsBefore);
-    });
-
-    const rootIdsKnown = () => isKnownDirectoryIdentity(fs.lstatSync(aDir));
 
     it('treats only a usable file ID as continuity proof', () => {
       expect(isKnownDirectoryIdentity({ dev: 1, ino: 42 })).toBe(true);
@@ -548,110 +501,41 @@ describe('PM-1B ownership coverage', () => {
       expect(() => verifier.assertContinuity(projectA, unknown)).toThrowError(ownershipFailure('MARKER_MISMATCH'));
     });
 
-    // SMB shares may report no usable file IDs. Force every operation-local
-    // identity the scan sees to the "unavailable" sentinel (ino 0).
-    function forceUnavailableFileIds() {
-      for (const method of ['lstatSync', 'statSync', 'fstatSync']) {
-        const real = fs[method];
-        vi.spyOn(fs, method).mockImplementation((...args) => {
-          const stats = real(...args);
-          if (stats) stats.ino = typeof stats.ino === 'bigint' ? 0n : 0;
-          return stats;
-        });
-      }
-    }
-
-    it('without usable file IDs, re-verifies the marker after traversal and refuses a substituted root', () => {
-      const scanner = createScanner();
-      writeFile(aDir, 'a-only.png', pngBytes);
-      writeFile(aDir, 'final/keep.png', pngBytes);
-      scanner.scanProjectAssets(projectA.id);
-      const kept = assetRepository.findByProjectIdAndPath(projectA.id, 'final/keep.png');
-      primaryImageRepository.setPrimaryImage(projectA.id, kept.id, PRIMARY_IMAGE_PROVENANCE.AUTOMATIC);
-      writeFile(bDir, 'b-only.png', pngBytes);
-      const rowsBefore = assetRows(projectA.id);
-      const primaryBefore = primaryImageRepository.findByProjectId(projectA.id);
-
-      forceUnavailableFileIds();
-      const realReaddir = fs.readdirSync;
-      let swapped = false;
-      // A is verified first; B's root appears at A's pathname mid-traversal.
-      vi.spyOn(fs, 'readdirSync').mockImplementation((target, ...rest) => {
-        if (!swapped && target === aDir) {
-          swapped = true;
-          substitution = substituteProjectRoot(aDir, bDir);
-        }
-        return realReaddir(target, ...rest);
-      });
-      const reconcile = vi.spyOn(scanner.repository, 'reconcileScannedAssets');
-      const setPrimary = vi.spyOn(primaryImageRepository, 'setPrimaryImage');
-      const transaction = vi.spyOn(db, 'transaction');
-
-      expect(() => scanner.scanProjectAssets(projectA.id)).toThrowError(ownershipFailure('MARKER_MISMATCH'));
-      expect(swapped).toBe(true);
-      expect(reconcile).not.toHaveBeenCalled();
-      expect(transaction).not.toHaveBeenCalled();
-      expect(setPrimary).not.toHaveBeenCalled();
-      // A's rows (presence, source generations) are exactly as before, and
-      // nothing from B was imported under A.
-      expect(assetRows(projectA.id)).toEqual(rowsBefore);
-      expect(assetRepository.findByProjectIdAndPath(projectA.id, 'b-only.png')).toBeFalsy();
-      expect(primaryImageRepository.findByProjectId(projectA.id)).toEqual(primaryBefore);
-    });
-
-    it('without usable file IDs, scans a correctly owned root normally (one extra marker read)', async () => {
-      const scanner = createScanner();
-      writeFile(aDir, 'a-only.png', pngBytes);
-      forceUnavailableFileIds();
-
-      let result;
-      const opens = await countMarkerOpens(vi, () => { result = scanner.scanProjectAssets(projectA.id); });
-      expect(result).toMatchObject({ added: 1, removed: 0, total: 1 });
-      expect(assetRepository.findByProjectIdAndPath(projectA.id, 'a-only.png')).toMatchObject({ is_present: 1 });
-      // Constant per scan: before traversal and once after, never per file.
-      expect(opens).toBe(2);
-
-      writeFile(aDir, 'final/more.png', pngBytes);
-      writeFile(aDir, 'final/again.png', pngBytes);
-      expect(await countMarkerOpens(vi, () => { result = scanner.scanProjectAssets(projectA.id); })).toBe(2);
-      expect(result).toMatchObject({ added: 2, removed: 0, total: 3 });
-    });
-
-    it('treats an unavailable root or unreadable marker as a failed scan, keeps the snapshot, and recovers on retry', () => {
-      const scanner = createScanner();
+    it('fail while the root is away or its marker unreadable, keep the snapshot and recover on retry', async () => {
+      const scans = coreScansOf(db, projectsRoot);
       writeFile(aDir, 'art.png', pngBytes);
       writeFile(aDir, 'final/more.png', pngBytes);
-      scanner.scanProjectAssets(projectA.id);
+      await scans.scanScheduledProject(projectA.id);
       const rowsBefore = assetRows(projectA.id);
 
       // Share disconnected: the whole root is momentarily gone.
       const offline = `${aDir}.offline`;
       fs.renameSync(aDir, offline);
-      expect(() => scanner.scanProjectAssets(projectA.id)).toThrowError(ownershipFailure('PROJECT_DIRECTORY_MISSING'));
+      await expect(scans.scanScheduledProject(projectA.id)).rejects.toEqual(refusal('PROJECT_DIRECTORY_MISSING'));
       expect(assetRows(projectA.id)).toEqual(rowsBefore);
       fs.renameSync(offline, aDir);
 
-      // Share reachable but the marker read hits an I/O error.
-      const realOpen = fs.openSync;
-      const spy = vi.spyOn(fs, 'openSync').mockImplementation((target, ...rest) => {
-        if (typeof target === 'string' && path.basename(target) === PROJECT_OWNERSHIP_MARKER_FILENAME) {
-          throw Object.assign(new Error('EIO'), { code: 'EIO' });
-        }
-        return realOpen(target, ...rest);
-      });
-      expect(() => scanner.scanProjectAssets(projectA.id)).toThrowError(ownershipFailure('MARKER_UNREADABLE'));
-      expect(assetRows(projectA.id)).toEqual(rowsBefore);
-      spy.mockRestore();
+      // Share reachable, but the marker cannot be read. Only an ordinary
+      // POSIX user can be refused its own file.
+      if (process.platform !== 'win32' && process.getuid() !== 0) {
+        const marker = path.join(aDir, PROJECT_OWNERSHIP_MARKER_FILENAME);
+        const { mode } = fs.statSync(marker);
+        fs.chmodSync(marker, 0);
+        await expect(scans.scanScheduledProject(projectA.id)).rejects.toEqual(refusal('MARKER_UNREADABLE'));
+        expect(assetRows(projectA.id)).toEqual(rowsBefore);
+        fs.chmodSync(marker, mode);
+      }
 
       // Availability returns: the retry succeeds and nothing was lost.
-      expect(scanner.scanProjectAssets(projectA.id)).toMatchObject({ added: 0, removed: 0, total: 2 });
+      await expect(scans.scanScheduledProject(projectA.id)).resolves.toMatchObject({ added: 0, removed: 0, total: 2 });
       expect(assetRows(projectA.id).every((row) => row.is_present === 1)).toBe(true);
     });
 
-    it('keeps SMB-style external edits inside an owned root working, once per scan', async () => {
-      const scanner = createScanner();
+    it('reconcile external edits inside an owned root', async () => {
+      const scans = coreScansOf(db, projectsRoot);
       writeFile(aDir, 'art.png', pngBytes);
-      scanner.scanProjectAssets(projectA.id);
+      writeFile(aDir, 'gone.png', pngBytes);
+      await scans.scanScheduledProject(projectA.id);
       const before = assetRepository.findByProjectIdAndPath(projectA.id, 'art.png');
 
       // External edits: artwork rewritten, a new subfolder, a removed file.
@@ -659,33 +543,26 @@ describe('PM-1B ownership coverage', () => {
       writeFile(aDir, 'art.png', edited);
       fs.utimesSync(path.join(aDir, 'art.png'), new Date(), new Date(Date.now() + 5000));
       writeFile(aDir, 'new-folder/sketch.png', pngBytes);
-      writeFile(aDir, 'gone.png', pngBytes);
-      scanner.scanProjectAssets(projectA.id);
       fs.rmSync(path.join(aDir, 'gone.png'));
 
-      let result;
-      // One marker read per scan; one more only when file IDs are unusable.
-      expect(await countMarkerOpens(vi, () => { result = scanner.scanProjectAssets(projectA.id); }))
-        .toBe(rootIdsKnown() ? 1 : 2);
-      expect(result.removed).toBe(1); // ordinary child-file disappearance still reconciles
+      await expect(scans.scanScheduledProject(projectA.id)).resolves.toMatchObject({ added: 1, updated: 1, removed: 1 });
       const after = assetRepository.findByProjectIdAndPath(projectA.id, 'art.png');
       expect(after.size_bytes).toBe(edited.length);
-      expect(after.source_generation).toBeGreaterThan(before.source_generation ?? 0);
+      expect(after.source_generation).toBe(before.source_generation + 1);
       expect(assetRepository.findByProjectIdAndPath(projectA.id, 'new-folder/sketch.png')?.is_present).toBe(1);
     });
 
-    it('keeps ownership through a project-directory rename (marker travels, no stored inode)', () => {
-      const scanner = createScanner();
+    it('go on after a project-directory rename (marker travels, no stored inode)', async () => {
+      const scans = coreScansOf(db, projectsRoot);
       writeFile(aDir, 'art.png', pngBytes);
-      scanner.scanProjectAssets(projectA.id);
+      await scans.scanScheduledProject(projectA.id);
       const renamed = projectService.update(projectA.id, { ...projectInput('Alpha Renamed') });
       expect(renamed.project_dir).not.toBe(projectA.project_dir);
 
-      expect(scanner.scanProjectAssets(projectA.id)).toMatchObject({ removed: 0, total: 1 });
+      await expect(scans.scanScheduledProject(projectA.id)).resolves.toMatchObject({ removed: 0, total: 1 });
     });
 
-    it('lets the scheduler fail an unbound project independently and keep scanning healthy ones', async () => {
-      const scanner = createScanner();
+    it('of the scheduler fail an unbound project alone and keep scanning healthy ones', async () => {
       const legacy = projectRepository.create({ ...projectInput('Legacy'), slug: 'legacy', projectType: 'images' });
       const relPath = formatProjectDirName(legacy.id, legacy.slug);
       fs.mkdirSync(path.join(projectsRoot, relPath));
@@ -693,11 +570,8 @@ describe('PM-1B ownership coverage', () => {
       projectRepository.setProjectDir(legacy.id, relPath);
       writeFile(bDir, 'healthy.png', pngBytes);
       const logger = { log: vi.fn(), error: vi.fn() };
-      const scheduler = createAutomaticProjectScanScheduler({
-        intervalMinutes: 60,
-        getScanDependencies: () => ({ projectService, assetScanner: scanner, appMetaRepository: createAppMetaRepository(db) }),
-        logger,
-      });
+      const scheduledScans = coreScansOf(db, projectsRoot);
+      const scheduler = createAutomaticProjectScanScheduler({ intervalMinutes: 60, getScanDependencies: () => ({ scheduledScans }), logger });
 
       const summary = await scheduler.runCycle();
 

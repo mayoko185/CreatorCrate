@@ -426,10 +426,10 @@ describe('Recovery Details', () => {
     expect(page.error()).toContain('what it did is unknown');
     expect(page.error()).not.toMatch(/finished\.|restored\./);
     page.handlers.list = null;
-    page.handlers.post.check = () => json({ ok: false, error: { code: 'PROJECT_OPERATION_IN_PROGRESS' } }, 409);
+    page.handlers.post.check = () => json({ ok: false, error: { code: 'RECOVERY_BUSY' } }, 503);
     page.list('check').click();
     await settled();
-    expect(page.error()).toBe('Another operation is running on this project. Try again when it finishes.');
+    expect(page.error()).toBe('Recovery is busy right now. Try again shortly.');
   });
 
   it('Delete recovery copy is confirmed per copy and its result read from the records afterwards', async () => {

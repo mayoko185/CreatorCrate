@@ -498,6 +498,7 @@ export async function renderProjectAssetsPage(req, res, {
       : null,
     error: query.scan_error === 'filesystem',
     archivedError: query.scan_error === 'archived',
+    scanNotice: typeof query.scan_error === 'string' && Object.hasOwn(SCAN_NOTICES, query.scan_error) ? SCAN_NOTICES[query.scan_error] : null,
     projectAssetsNsfwError,
     autoRenameConfirmationDialogOpen: Boolean(autoRenameConfirmationDialogOpen),
     autoRenameConfirmationPlan,
@@ -505,6 +506,15 @@ export async function renderProjectAssetsPage(req, res, {
     autoRenameConfirmationReturnUrl: autoRenameConfirmationReturnUrl || pageUrl,
   });
 }
+
+// By the `scan_error` a scan that did not complete redirects with, beside
+// `filesystem` and `archived`.
+const SCAN_NOTICES = Object.freeze({
+  capacity: 'The scan needs more memory than is available, so nothing was changed. Try again when other work has finished.',
+  busy: 'CreatorCrate is busy, so the project was not scanned. Try again shortly.',
+  unknown: 'The scan ended without reporting its result, so what it changed is unknown. Scan the project again.',
+  unavailable: 'The scan could not be completed right now. Try again in a moment.',
+});
 
 function buildProjectAssetsQueryNotice(query) {
   const safeQuery = query && typeof query === 'object' ? query : {};

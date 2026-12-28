@@ -144,12 +144,16 @@ export function createShutdownHandler({
     appContext.generatedImagePublicationLifecycle?.stop();
     appContext.projectOwnershipAdoption?.stop();
     appContext.legacyManifestCleanup?.stop();
+    // A project scan not yet asked of Core is not begun any more.
+    appContext.stage4ScanFence?.stop();
     applicationLogger.info({
       kind: 'diagnostic',
       subsystem: 'runtime',
       event: 'runtime.shutdown.requested',
       message: 'CreatorCrate shutdown requested.',
     });
+    // The cycle under way ends here too, with the scan Core carries out for
+    // it; what is left of it is awaited below.
     automaticProjectScanScheduler.stop();
     // Release notifications: no new cycles, claims, test sends or lane work.
     // Sends already in flight, their settlement and the return of claims
@@ -477,14 +481,13 @@ export async function main() {
   const automaticProjectScanScheduler = createAutomaticProjectScanScheduler({
     intervalMinutes: config.autoScanIntervalMinutes,
     applicationLogger: appContext.app.locals.applicationLogger,
-    getScanDependencies: () => ({
-      projectService: appContext.app.locals.projectService,
-      assetScanner: appContext.app.locals.assetScanner,
-      appMetaRepository: appContext.app.locals.appMetaRepository,
-      watermarkService: appContext.app.locals.watermarkService,
-      projectOwnershipAdoption: appContext.app.locals.projectOwnershipAdoption,
-    }),
+    // Of one graph: a cycle keeps what it is given here to its end.
+    getScanDependencies: () => {
+      const { scheduledScans, watermarkService, projectOwnershipAdoption } = appContext.app.locals;
+      return { scheduledScans, watermarkService, projectOwnershipAdoption };
+    },
   });
+  appContext.attachAutomaticProjectScans(automaticProjectScanScheduler);
 
   // Independent of project scanning: one timer for all release notifications,
   // always resolving the runtime (and through it the current graph) per cycle.

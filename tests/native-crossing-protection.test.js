@@ -8,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createApp } from './helpers/app.js';
+import { readLive } from './helpers/catalogue-core.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -77,6 +79,12 @@ describe('native protection in the application graph', () => {
   const categories = () => app.locals.projectAssetCategoryService.listForReorder(project.id);
   const category = (slug) => categories().find((row) => row.directory_slug === slug);
   const scan = () => app.locals.assetScanner.scanProjectAssets(project.id);
+  // Core scans the application's own database file: the workspace it binds there
+  // before anything is held is the one the held operations then belong to.
+  const coreScan = () => {
+    readLive(db);
+    return coreScansOf(db, path.join(tmpDir, 'projects')).scanScheduledProject(project.id);
+  };
   const pendingError = expect.objectContaining({ code: 'NATIVE_PATH_PENDING' });
   const post = (url, body = {}) => agent.post(url).set('X-CSRF-Token', csrf).type('form').send({ _csrf: csrf, ...body });
   const noticeOf = (res) => new URL(res.headers.location, 'http://x').searchParams.get('notice');
@@ -155,10 +163,10 @@ describe('native protection in the application graph', () => {
     });
   });
 
-  it('refuses asset actions only at an exact, ancestor or descendant path of a hold', () => {
+  it('refuses asset actions only at an exact, ancestor or descendant path of a hold', async () => {
     const [first, second] = categories();
     for (const name of ['held.png', 'deep.png', 'free.png', 'gone.png']) write(`${first.directory_slug}/${name}`);
-    scan();
+    await coreScan();
     const at = (name) => asset(`${first.directory_slug}/${name}`);
     const actions = app.locals.assetActionService;
     const settle = hold([
@@ -177,7 +185,7 @@ describe('native protection in the application graph', () => {
     actions.renameAsset(project.id, at('free.png').id, 'renamed.png');
     actions.deleteAssets(project.id, [at('gone.png').id]);
     write('new.png');
-    expect(scan()).toMatchObject({ added: 1, removed: 0 });
+    await expect(coreScan()).resolves.toMatchObject({ added: 1, removed: 0 });
     expect(at('renamed.png')).toBeTruthy();
 
     settle();
@@ -236,13 +244,14 @@ describe('native protection in the application graph', () => {
 
   it('protects held paths in the application\'s own composition', async () => {
     write('held.png');
-    scan();
+    await coreScan();
     hold([{ path: 'held.png' }, { path: 'planned' }]);
     await start({ permanent: true });
     expect(() => app.locals.projectAssetCategoryService.add(project.id, { displayName: 'Planned', directorySlug: 'planned' })).toThrow();
     expect(() => app.locals.assetActionService.renameAsset(project.id, asset('held.png').id, 'renamed.png')).toThrow(pendingError);
     fs.rmSync(path.join(root, 'held.png'));
-    expect(scan()).toMatchObject({ removed: 0 });
+    await expect(coreScan()).resolves.toMatchObject({ removed: 0 });
+    expect(asset('held.png')).toMatchObject({ is_present: 1 });
   });
 
   describe('a refused request', () => {

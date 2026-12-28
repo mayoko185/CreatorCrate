@@ -368,7 +368,7 @@ describe('asset-browser preference service', () => {
 
     it.each(['disabled', 'deleted', 'renamed'])('falls back when the global category is %s', async (change) => {
       const { project } = createProject();
-      const global = assetCategoryRepository.listDefaults().find((category) => category.directory_slug === 'final');
+      const global = categoryDefaultsOf(db).listDefaults().find((category) => category.directory_slug === 'final');
       preferenceRepository.setGlobalDefault('final');
 
       if (change === 'disabled') {

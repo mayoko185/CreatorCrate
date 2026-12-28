@@ -10,10 +10,10 @@
 // paths: an admitted effect whose outcome is uncertain. A project of its own
 // holds a plan that was never admitted, which protects nothing and which the
 // pass settles. The real worker's recovery composition, the thin Node.js recovery
-// client, the existing pending-path validation and the real asset scanner then
+// client and the worker's own project scan then
 // carry "Accept current situation" through the private protocol: records-only
 // projection and obligations, confirmation binding and stale refusal, the
-// historical request validated in Node.js and settled natively, the
+// historical request scanned and settled natively, the
 // independent hold preserved, archived restrictions enforced at dispatch, and
 // the worker's database connection closed. It also shows the project
 // authority of a job (a foreign ownership marker refused; no project
@@ -36,22 +36,15 @@ import { readCreationGeneration } from '/app/src/data/creation-operation-reposit
 import { rotateCreationGenerationForRestore } from '/app/reference/src/data/creation-operation-repository.js';
 import { createProjectRepository } from '/app/src/data/project-repository.js';
 import { createAssetRepository } from '/app/src/data/asset-repository.js';
-import { createAssetCategoryRepository } from '/app/src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '/app/src/data/asset-browser-preference-repository.js';
-import { createAppMetaRepository } from '/app/src/data/app-meta-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
-import { createProjectPrimaryImageRepository } from '/app/src/data/project-primary-image-repository.js';
-import { createAssetCategoryService } from '/app/src/services/asset-category-service.js';
-import { createProjectService } from '/app/src/services/project-service.js';
-import { createProjectOptionCatalogueReader } from '/app/src/services/project-option-catalogue-reader.js';
-import { createPreviewCategorySettingsService } from '/app/src/services/preview-category-settings-service.js';
-import { createAssetScanner } from '/app/src/services/asset-scanner.js';
 import { createProjectOperationCoordinator } from '/app/src/services/project-operation-coordinator.js';
 import { createProjectDirectoryOwnershipVerifier } from '/app/src/services/project-directory-ownership.js';
 import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '/app/src/storage/project-ownership-marker.js';
 import { formatProjectDirName } from '/app/src/storage/project-storage.js';
 import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
+import { createScanClient } from '/app/src/native/scan-client.js';
+import { createStage4ScanFence } from '/app/src/native/stage4-scan-fence.js';
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
 import { bundledWorkerPath, startNativeWorker } from '/app/src/native/worker-supervisor.js';
 import { initializeApplicationDatabase } from './core-database.mjs';
@@ -207,25 +200,10 @@ async function main() {
   check('the worker grants jobs and recovery over correlated transport', granted(worker), json(worker.identity.capabilities));
   const coordinator = createProjectOperationCoordinator();
   const pendingPaths = createNativePendingPaths(db, { rootLabel: ROOT_LABEL });
-  const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
-  const appMetaRepository = createAppMetaRepository(db);
-  const projectService = createProjectService(db, PROJECTS, {
-    assetCategoryService,
-    assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-    projectOptionCatalogueService: createProjectOptionCatalogueReader({ appMetaRepository }),
-  });
-  const scanner = createAssetScanner(db, PROJECTS, {
-    projectService,
-    assetCategoryService,
-    projectOperationCoordinator: coordinator,
-    previewCategorySettingsService: createPreviewCategorySettingsService({ settings: appMetaRepository }),
-    projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
-    projectDirectoryOwnershipRepository: ownership,
-    nativePendingPaths: pendingPaths,
-  });
+  const fence = createStage4ScanFence();
   const ownershipVerifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository: ownership, projectsRoot: PROJECTS });
   const recoveryOf = (connection) => createNativeRecovery({
-    worker: connection, generation, projects, ownershipVerifier, scanner, pendingPaths,
+    worker: connection, generation, projects, ownershipVerifier, scanClient: createScanClient({ connection, fence }), pendingPaths,
   });
   let recovery = recoveryOf(worker);
   const entry = (page, op) => page.entries.find((e) => e.operation_id === op);
@@ -381,8 +359,9 @@ async function main() {
 
   const partial = await recovery.acceptCurrentSituation(project.id, legacyOp, { obligations: obligations.digest });
   check('the acceptance is scanned with the independent hold kept: shared.png held, out/a-wm.png reconciled',
-    json(sorted(partial.scan?.coverage ?? [], (c) => c.path))
-      === json([{ path: 'out/a-wm.png', coverage: 'reconciled' }, { path: 'shared.png', coverage: 'held' }]),
+    // One code per requested path, in the order of the items.
+    partial.scan?.project === 'incomplete'
+      && partial.scan.coverage === (ordinal['out/a-wm.png'] < ordinal['shared.png'] ? 'rh' : 'hr'),
     json(partial.scan));
   check('native settlement releases only what the scan covered and accepts nothing',
     partial.settlement?.state === 'succeeded' && partial.settlement.result.released === 1

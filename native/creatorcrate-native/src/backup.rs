@@ -382,7 +382,12 @@ fn js_round(x: f64) -> f64 {
 /// it (`fs.statSync(path).mtime`): `Math.round(seconds * 1000 + nanoseconds /
 /// 1e6)` in double precision (see `persistence::generated::modified_at`).
 fn modified_ms(metadata: &fs::Metadata) -> i64 {
-    js_round(metadata.mtime() as f64 * 1000.0 + metadata.mtime_nsec() as f64 / 1e6) as i64
+    modified_millis(metadata.mtime(), metadata.mtime_nsec())
+}
+
+/// [`modified_ms`] of a time as the storage reports it.
+pub(crate) fn modified_millis(seconds: i64, nanoseconds: i64) -> i64 {
+    js_round(seconds as f64 * 1000.0 + nanoseconds as f64 / 1e6) as i64
 }
 
 fn now_ms() -> i64 {

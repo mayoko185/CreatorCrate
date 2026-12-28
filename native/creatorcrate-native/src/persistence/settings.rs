@@ -37,6 +37,10 @@ pub const NSFW_FILTER_KEY: &str = "nsfw_filter.enabled";
 pub const OPEN_LOCALLY_KEY: &str = "open_locally.windows_projects_path";
 pub const BROWSER_DEFAULT_KEY: &str = "asset_browser.default_category";
 pub const PREVIEW_CATEGORY_KEY: &str = "preview.default_category";
+/// When the application's own project scans were last completed.
+pub const SCANS_COMPLETED_KEY: &str = "auto_scan.last_completed_at";
+/// When they are next due.
+pub const SCANS_NEXT_KEY: &str = "auto_scan.next_scheduled_at";
 /// The record of the generated-image rebuild.
 pub const REBUILD_KEY: &str = "images.project_rebuild.v1";
 
@@ -249,6 +253,14 @@ pub struct Settings {
     /// Whether this installation makes generated images: without them no
     /// rebuild is recorded.
     pub rebuilds: bool,
+}
+
+/// The timing of the application's own project scans, as it is recorded:
+/// what is `None` stays as it is, and `Some(None)` is recorded as none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanTiming {
+    pub last_completed: Option<Option<String>>,
+    pub next_scheduled: Option<Option<String>>,
 }
 
 /// What a complete save changed.
@@ -540,6 +552,20 @@ impl Write<'_> {
         Ok(Ok(self.change_meta(PREVIEW_CATEGORY_KEY, value, Some(PREVIEW_DISABLED))?))
     }
 
+    /// Records the timing of the application's own project scans.
+    pub fn record_scan_timing(&self, timing: &ScanTiming) -> Result<(), PersistenceError> {
+        for (key, value) in [(SCANS_COMPLETED_KEY, &timing.last_completed), (SCANS_NEXT_KEY, &timing.next_scheduled)] {
+            match value {
+                None => {}
+                Some(Some(instant)) => self.set_meta(key, instant)?,
+                Some(None) => {
+                    self.conn.execute("DELETE FROM app_meta WHERE key = ?1", [key])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the default category `slug` is enabled; `None` without one.
     fn enabled_default(&self, slug: &str) -> Result<Option<bool>, PersistenceError> {
         if validate_directory_slug(slug).is_some() {
@@ -591,13 +617,23 @@ impl Store {
     }
 
     /// Every stored setting and page default, the generations of the pages,
-    /// the release signatures, the settings of Social Preparation, the
+    /// the release signatures, the settings of Social Preparation, the timing
+    /// of the application's own project scans, the
     /// default categories and, for `project`, the page defaults it has of
     /// its own, whose it uses and its asset browser preference.
     pub fn browse_settings(&self, out: &mut Snapshot<'_>, project: Option<i64>) -> Result<(), Halt> {
         let pages = Page::EVERY.into_iter().flat_map(|page| page.definitions().iter().map(|definition| definition.key));
         let generations = Page::EVERY.into_iter().filter_map(Page::generation_key);
-        let single = [CLOCK_FORMAT_KEY, NOTE_REVISIONS_KEY, NSFW_FILTER_KEY, OPEN_LOCALLY_KEY, BROWSER_DEFAULT_KEY, PREVIEW_CATEGORY_KEY];
+        let single = [
+            CLOCK_FORMAT_KEY,
+            NOTE_REVISIONS_KEY,
+            NSFW_FILTER_KEY,
+            OPEN_LOCALLY_KEY,
+            BROWSER_DEFAULT_KEY,
+            PREVIEW_CATEGORY_KEY,
+            SCANS_COMPLETED_KEY,
+            SCANS_NEXT_KEY,
+        ];
         let images = IMAGE_SETTINGS.iter().map(|setting| setting.key);
         let releases = [super::signatures::SIGNATURES_KEY, super::social_prep::ENABLED_KEY, super::social_prep::PLATFORMS_KEY];
         self.browse_values(out, pages.chain(generations).chain(single).chain(images).chain(releases))?;

@@ -511,6 +511,12 @@
     {% include "partials/notice.njk" %}
   {% endif %}
 
+  {% if scanNotice %}
+    {% set noticeVariant = "warning" %}
+    {% set noticeText = scanNotice %}
+    {% include "partials/notice.njk" %}
+  {% endif %}
+
   {% if projectAssetsDefaultsNotice %}
     {% set noticeVariant = "success" %}
     {% set noticeText = projectAssetsDefaultsNotice.message %}

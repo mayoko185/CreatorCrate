@@ -477,6 +477,14 @@ impl Limits {
         result_slots: 0,
     };
 
+    /// [`Limits::QUALIFICATION`] for a session granted a database and project
+    /// storage: its project scans hold what they observe in the structure
+    /// capacity, which these two limits size and nothing else there uses.
+    pub fn qualification_of_projects() -> Limits {
+        let Limits { specification_bytes, affected_paths, .. } = Limits::production();
+        Limits { specification_bytes, affected_paths, ..Limits::QUALIFICATION }
+    }
+
     /// The approved production configuration. The specification bound is
     /// provisional; the result slots are approved (D3-DEC07), their
     /// metadata allowance provisional (RS-01).
@@ -507,6 +515,20 @@ pub fn staged_validations(execution_threads: usize) -> usize {
         1 => 1,
         slots => slots - 1,
     }
+}
+
+/// What the grant key of a project's scans begins with (`crate::scan`): a
+/// key no other work takes, so a scan and a project's other work never wait
+/// for each other, and its scans run one after the other.
+pub const SCAN_LANE: &str = "project-scan:";
+
+/// Project scans that may run at once on an engine of `execution_threads`
+/// slots: every slot but one, as for staged validations. A step held in a
+/// call to storage that does not answer keeps its worker until the call
+/// returns, whatever is asked of the job, so without this bound scans of
+/// unanswering storage could hold every worker.
+pub fn concurrent_scans(execution_threads: usize) -> usize {
+    staged_validations(execution_threads)
 }
 
 /// The approved production result slots (D3-DEC07).
@@ -2048,6 +2070,21 @@ pub enum AdmissionError {
     Closed,
     /// A managed Restore excludes new work ([`Exclusion`]).
     Excluded,
+    /// Another job under the same grant is queued or running
+    /// ([`Engine::submit_gated_alone`]).
+    Occupied,
+}
+
+/// How a job is admitted.
+#[derive(Clone, Copy, Debug, Default)]
+struct Entry {
+    gated: bool,
+    /// Bearing an owned result.
+    owned: bool,
+    /// A phased continuation without a gate ([`Engine::submit_issuance`]).
+    ungated_phased: bool,
+    /// Only while no other job is queued or running under its grant.
+    alone: bool,
 }
 
 /// A managed Restore's exclusion of new work (`crate::restore`). It is held
@@ -2515,6 +2552,11 @@ enum Dispatch {
 }
 
 impl Job {
+    /// Whether it is a project scan, by its grant.
+    fn scans(&self) -> bool {
+        self.project.starts_with(SCAN_LANE)
+    }
+
     fn snapshot(&self, id: u64) -> Snapshot {
         Snapshot {
             id,
@@ -3321,10 +3363,12 @@ impl Table {
             return Claimed::Dispatch(None);
         }
         let (blocked, _) = self.grant_reservations(ledger);
+        let scans = self.jobs.values().filter(|job| job.state == JobState::Running && job.scans()).count();
+        let scans_full = scans >= concurrent_scans(limits.execution_threads);
         let position = self.queue.iter().position(|id| {
             self.jobs.get(id).is_some_and(|job| {
                 let selectable = !job.continuation || !blocked.holds(ledger, Class::Ordinary, &selection_need(job, limits));
-                self.project_free(job) && selectable
+                self.project_free(job) && selectable && !(scans_full && job.scans())
             })
         });
         let fresh_at = position
@@ -6143,7 +6187,7 @@ impl Engine {
         project: &str,
         work: Work,
     ) -> Result<Snapshot, AdmissionError> {
-        self.admit(submission, project, work, false, false)
+        self.admit_as(submission, project, work, Entry::default())
     }
 
     /// Admits a job as `submit` does, which once selected waits at its gate
@@ -6155,7 +6199,16 @@ impl Engine {
         project: &str,
         work: Work,
     ) -> Result<Snapshot, AdmissionError> {
-        self.admit(submission, project, work, true, false)
+        self.admit_as(submission, project, work, Entry { gated: true, ..Entry::default() })
+    }
+
+    /// Admits a job as `submit_gated` does, unless another job is queued or
+    /// running under its grant key: then none is made ([`AdmissionError::Occupied`])
+    /// and the submission number is not consumed. Decided under the lock every
+    /// other admission takes, so of two such submissions one is refused.
+    #[cfg(target_os = "linux")]
+    pub fn submit_gated_alone(&self, submission: u64, project: &str, work: Work) -> Result<Snapshot, AdmissionError> {
+        self.admit_as(submission, project, work, Entry { gated: true, alone: true, ..Entry::default() })
     }
 
     /// Admits a gated continuation job as `submit_gated` does, bearing an
@@ -6177,7 +6230,7 @@ impl Engine {
         if !matches!(work, Work::Continuation(_)) {
             return Err(AdmissionError::Invalid("only a continuation job bears an owned result"));
         }
-        self.admit(submission, project, work, true, true)
+        self.admit_as(submission, project, work, Entry { gated: true, owned: true, ..Entry::default() })
     }
 
     /// Admits a creation-ticket issuance continuation (NAA-WP5-C-C2). Its
@@ -6189,29 +6242,11 @@ impl Engine {
         if !matches!(&work, Work::Continuation(continuation) if continuation.phased()) {
             return Err(AdmissionError::Invalid("only a phased continuation is admitted without a gate or grant"));
         }
-        self.admit_as(submission, project, work, false, false, true)
+        self.admit_as(submission, project, work, Entry { ungated_phased: true, ..Entry::default() })
     }
 
-    fn admit(
-        &self,
-        submission: u64,
-        project: &str,
-        work: Work,
-        gated: bool,
-        owned: bool,
-    ) -> Result<Snapshot, AdmissionError> {
-        self.admit_as(submission, project, work, gated, owned, false)
-    }
-
-    fn admit_as(
-        &self,
-        submission: u64,
-        project: &str,
-        work: Work,
-        gated: bool,
-        owned: bool,
-        ungated_phased: bool,
-    ) -> Result<Snapshot, AdmissionError> {
+    fn admit_as(&self, submission: u64, project: &str, work: Work, entry: Entry) -> Result<Snapshot, AdmissionError> {
+        let Entry { gated, owned, ungated_phased, alone } = entry;
         if project.is_empty() || project.len() > MAX_PROJECT_BYTES {
             return Err(AdmissionError::Invalid(
                 "the project must be 1 to 128 bytes",
@@ -6240,6 +6275,9 @@ impl Engine {
         }
         if table.last_submission.is_some_and(|last| submission <= last) {
             return Err(AdmissionError::Duplicate);
+        }
+        if alone && table.jobs.values().any(|job| job.project == project && matches!(job.state, JobState::Queued | JobState::Running)) {
+            return Err(AdmissionError::Occupied);
         }
         if table.queue.len() >= self.shared.limits.waiting_jobs {
             return Err(AdmissionError::CapacityReached);

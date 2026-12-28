@@ -25,7 +25,7 @@ import { createProjectOperationCoordinator } from '../src/services/project-opera
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { createAssetProcessingPlanner as createAssetProcessingPlannerRaw } from '../src/services/asset-processing-planner.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { read7zArchiveEntries } from '../src/services/watermark-7z.js';
 import { WATERMARK_WINDOW_SCALE_MAP as WATERMARK_SCALE_MAP } from '../src/services/watermark-engine.js';
@@ -614,7 +614,7 @@ describe('watermark asset processing', () => {
   let watermarkService;
   let processingService;
   let coordinator;
-  let assetScanner;
+  let scanProject;
 
   function createConfiguredService(
     configuredWatermarkPath,
@@ -664,17 +664,7 @@ describe('watermark asset processing', () => {
       storageRoot: path.join(tmpDir, 'managed-watermarks'),
     });
     coordinator = createProjectOperationCoordinator();
-    assetScanner = createAssetScanner(db, projectsRoot, {
-      projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator: coordinator,
-      previewCategorySettingsService: { getPreviewCategory: () => '__disabled__' },
-      projectPrimaryImageRepository: {
-        findByProjectId: () => undefined,
-        setPrimaryImage: () => undefined,
-      },
-    });
+    scanProject = () => coreScansOf(db, projectsRoot).scanScheduledProject(project.id);
     processingService = createConfiguredService(watermarkPath, tmpDir, coordinator);
   });
 
@@ -767,8 +757,8 @@ describe('watermark asset processing', () => {
         expect(result.generatedAssetIds).toEqual(first.generatedAssetIds);
         expect(result.artifacts.map((artifact) => artifact.id)).toEqual(first.artifacts.map((artifact) => artifact.id));
         expect(db.prepare('SELECT COUNT(*) AS n FROM assets').get().n).toBe(3);
-        assetScanner.scanProjectAssets(project.id);
-        assetScanner.scanProjectAssets(project.id);
+        await scanProject();
+        await scanProject();
         expect(assetRepository.findById(comic.id).source_generation).toBe(updated.source_generation);
       } finally { apply.mockRestore(); hook.restore(); }
     });
@@ -1752,7 +1742,7 @@ describe('watermark asset processing', () => {
 
     // Catalogue discovery does not transfer generated artifact ownership to the asset row.
     const artifactsBefore = generatedArtifactRepository.listByProjectId(project.id);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const comic = assetRepository.findByProjectIdAndPath(project.id, 'Patreon August_jpg_q85.cbz');
     expect(comic).toMatchObject({ extension: 'cbz', mime_type: 'application/vnd.comicbook+zip',
       is_present: 1, generated_by: null });
@@ -1769,7 +1759,7 @@ describe('watermark asset processing', () => {
         } },
       },
     });
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     expect(assetRepository.findByProjectIdAndPath(project.id, 'Patreon August_jpg_q85.cbz')).toEqual(comic);
     expect(db.prepare("SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND extension IN ('zip', 'cbz')")
       .get(project.id).c).toBe(1);
@@ -1886,7 +1876,7 @@ describe('watermark asset processing', () => {
     const priorOutput = assetRepository.findById(first.generatedAssetIds[0]);
 
     fs.unlinkSync(outputPath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const missingOutput = assetRepository.findByProjectIdAndPath(
       project.id,
       'wm/image_wm.png',
@@ -1945,7 +1935,7 @@ describe('watermark asset processing', () => {
     const outputPath = path.join(projectDir, 'wm', `${name}_wm.${outputFormat}`);
     await prepare(outputPath);
     fs.unlinkSync(outputPath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const before = assetRepository.findById(outputId);
     expect(before).toMatchObject({ is_present: 0 });
 
@@ -1962,7 +1952,7 @@ describe('watermark asset processing', () => {
 
     const revision = buildAssetRevisionToken(recreated);
     expect(revision).not.toBe(buildAssetRevisionToken(before));
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     expect(assetRepository.findById(outputId)).toEqual(recreated);
     const sourceAnimation = createSourceAnimationService({ assetRepository, projectRepository, projectsRoot, projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db) });
     expect(sourceAnimation.reconcileSource(recreated)).toBeNull();
@@ -1973,9 +1963,9 @@ describe('watermark asset processing', () => {
 
   it('records a recreated still WebP over an animated replacement in its one generation advance', async () => {
     const animated = await makeAnimatedWebp();
-    const { before, recreated, outputPath } = await recreateMissingOutput('animated-replaced', 'webp', (outputPath) => {
+    const { before, recreated, outputPath } = await recreateMissingOutput('animated-replaced', 'webp', async (outputPath) => {
       fs.writeFileSync(outputPath, animated);
-      assetScanner.scanProjectAssets(project.id);
+      await scanProject();
     });
     expect(before).toMatchObject({ source_animated: 1 });
     expect((await metadataFor(outputPath)).pages ?? 1).toBe(1);
@@ -1984,8 +1974,8 @@ describe('watermark asset processing', () => {
   });
 
   it('records a recreated still WebP over a still classification in one generation advance', async () => {
-    const { before, recreated } = await recreateMissingOutput('still-recreated', 'webp', () => {
-      assetScanner.scanProjectAssets(project.id);
+    const { before, recreated } = await recreateMissingOutput('still-recreated', 'webp', async () => {
+      await scanProject();
     });
     expect(before).toMatchObject({ source_animated: 0 });
     expect(recreated).toMatchObject({ source_animated: 0 });
@@ -1997,9 +1987,9 @@ describe('watermark asset processing', () => {
     expect(recreated).toMatchObject({ source_animated: 0 });
   });
 
-  it.each(['png', 'jpg'])('keeps a recreated %s output unclassified like the scanner', async (outputFormat) => {
-    const { recreated } = await recreateMissingOutput(`format-${outputFormat}`, outputFormat, () => {
-      assetScanner.scanProjectAssets(project.id);
+  it.each(['png', 'jpg'])('keeps a recreated %s output unclassified like a scan', async (outputFormat) => {
+    const { recreated } = await recreateMissingOutput(`format-${outputFormat}`, outputFormat, async () => {
+      await scanProject();
     });
     expect(recreated).toMatchObject({ source_animated: null });
   });
@@ -2064,7 +2054,7 @@ describe('watermark asset processing', () => {
     db.prepare('UPDATE assets SET generated_output_sha256 = ? WHERE id = ?')
       .run(uppercaseHash, priorOutput.id);
     fs.unlinkSync(outputPath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
 
     await expect(processingService.watermarkAssets(project.id, [source.id], {
       mode: 'patreon',
@@ -2125,7 +2115,7 @@ describe('watermark asset processing', () => {
     db.prepare('UPDATE assets SET generated_output_sha256 = ? WHERE id = ?')
       .run(storedHash, priorOutput.id);
     fs.unlinkSync(outputPath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const before = assetRepository.findById(priorOutput.id);
 
     expect(before).toMatchObject({
@@ -2152,15 +2142,15 @@ describe('watermark asset processing', () => {
       mode: 'patreon',
       deleteSource: false,
     });
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
 
     const categories = assetCategoryService.listProjectCategories(project.id);
     const wmCategory = categories.find((category) => category.directory_slug === 'wm');
-    expect(assetScanner.repository.findByProjectIdAndPath(project.id, 'wm/classified_wm.png'))
+    expect(assetRepository.findByProjectIdAndPath(project.id, 'wm/classified_wm.png'))
       .toMatchObject({ category_id: wmCategory.id, nested_path: '' });
-    expect(assetScanner.repository.findByProjectIdAndPath(project.id, 'wm/root-classified_wm.png'))
+    expect(assetRepository.findByProjectIdAndPath(project.id, 'wm/root-classified_wm.png'))
       .toMatchObject({ category_id: wmCategory.id, nested_path: '' });
-    expect(assetScanner.repository.findByProjectIdAndPath(project.id, 'wm/nested-classified_wm.png'))
+    expect(assetRepository.findByProjectIdAndPath(project.id, 'wm/nested-classified_wm.png'))
       .toMatchObject({ category_id: wmCategory.id, nested_path: '' });
   });
 
@@ -2190,12 +2180,12 @@ describe('watermark asset processing', () => {
     );
 
     fs.writeFileSync(path.join(projectDir, 'final', 'restored-social.png'), await makeImage({ width: 1800, height: 900 }));
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const restored = assetRepository.findByProjectIdAndPath(project.id, 'final/restored-social.png');
     expect(restored.id).not.toBe(source.id);
 
     fs.unlinkSync(outputPath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const missingOutput = assetRepository.findByProjectIdAndPath(
       project.id,
       'wm-lq/restored-social_lq_wm.png',
@@ -2238,7 +2228,7 @@ describe('watermark asset processing', () => {
     const otherPath = path.join(projectDir, 'other', 'path-bound.png');
     fs.mkdirSync(path.dirname(otherPath), { recursive: true });
     fs.writeFileSync(otherPath, await makeImage());
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const otherSource = assetRepository.findByProjectIdAndPath(project.id, 'other/path-bound.png');
 
     await expect(processingService.watermarkAssets(project.id, [otherSource.id], {
@@ -2295,7 +2285,7 @@ describe('watermark asset processing', () => {
     const firstAsset = assetRepository.findById(first.generatedAssetIds[0]);
     expect(firstAsset.generated_source_relative_path).toBe('final/repeat.png');
     expect(firstAsset.generated_output_sha256).toBe(sha256For(destination));
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     expect(assetRepository.findById(first.generatedAssetIds[0]).generated_output_sha256)
       .toBe(firstAsset.generated_output_sha256);
     const skipped = await processingService.watermarkAssets(project.id, [source.id], {
@@ -2337,7 +2327,7 @@ describe('watermark asset processing', () => {
     replacement[0] ^= 0xff;
     fs.writeFileSync(destinationPath, replacement);
 
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const reconciled = assetRepository.findByProjectIdAndPath(
       project.id,
       'wm/external-replacement_wm.png',
@@ -2386,7 +2376,7 @@ describe('watermark asset processing', () => {
     const destinationPath = path.join(projectDir, 'wm', 'missing-race_wm.png');
     const destinationAsset = assetRepository.findById(first.generatedAssetIds[0]);
     fs.unlinkSync(destinationPath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const externalBytes = Buffer.from('external race bytes');
     // The foreign file appears at the instant of the exclusive public create: EEXIST, never adopted.
     const hook = hookOwnedCreate((filePath) => filePath === path.resolve(destinationPath), {

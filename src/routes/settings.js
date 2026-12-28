@@ -55,6 +55,7 @@ import {
 import { extractCreationTicket, separateCreationTransport } from '../middleware/creation-operation-transport.js';
 import { asyncRoute } from './async-route.js';
 import { refusesAuthority } from '../native/request-authority.js';
+import { requestSettings } from '../native/request-settings.js';
 import { runNativeCreationDelivery, sendCreationDisposition } from './creation-operations.js';
 import {
   PreviewCategoryValidationError,
@@ -535,12 +536,13 @@ function formatScanTimestamp(value, clockFormat) {
   return `${formatLocalDate(date)} ${formatLocalTime(date, clockFormat)}`;
 }
 
-function buildAutomaticScanTiming(appMetaRepository, intervalMinutes, clockFormat) {
+// As the settings of the request being answered have it.
+function buildAutomaticScanTiming(intervalMinutes, clockFormat) {
   if (!Number.isSafeInteger(intervalMinutes) || intervalMinutes <= 0) return null;
 
   return {
-    lastScan: formatScanTimestamp(appMetaRepository.getValue(AUTO_SCAN_LAST_COMPLETED_AT_KEY), clockFormat),
-    nextScan: formatScanTimestamp(appMetaRepository.getValue(AUTO_SCAN_NEXT_SCHEDULED_AT_KEY), clockFormat),
+    lastScan: formatScanTimestamp(requestSettings.getValue(AUTO_SCAN_LAST_COMPLETED_AT_KEY), clockFormat),
+    nextScan: formatScanTimestamp(requestSettings.getValue(AUTO_SCAN_NEXT_SCHEDULED_AT_KEY), clockFormat),
   };
 }
 
@@ -1626,7 +1628,6 @@ export function createSettingsRouter({
   appDataRoot,
   backupRetentionCount,
   autoScanIntervalMinutes,
-  appMetaRepository,
   releaseSignatureSettingsService,
   authSettings,
   assetBrowserPreferenceService,
@@ -1650,9 +1651,6 @@ export function createSettingsRouter({
   }
   if (!previewCategorySettingsService) {
     throw new Error('createSettingsRouter requires a previewCategorySettingsService dependency.');
-  }
-  if (!appMetaRepository || typeof appMetaRepository.getValue !== 'function') {
-    throw new Error('createSettingsRouter requires an appMetaRepository dependency.');
   }
   if (!releaseSignatureSettingsService || typeof releaseSignatureSettingsService.getConfiguration !== 'function') {
     throw new Error('createSettingsRouter requires a releaseSignatureSettingsService dependency.');
@@ -1749,7 +1747,8 @@ export function createSettingsRouter({
 
   // GET never mutates — the overview only reads backup listings and
   // deployment-controlled configuration values, never edits them.
-  router.get('/', (req, res, next) => backupOverview(backupService).then((overview) => {
+  router.get('/', asyncRoute(async (_req, res) => {
+    const overview = await backupOverview(backupService);
     res.render('settings/index.njk', {
       appName,
       authEnabled: nativeSecurity.enabled,
@@ -1761,7 +1760,7 @@ export function createSettingsRouter({
       verificationCounts: overview?.verificationCounts ?? null,
       retentionCount: backupRetentionCount,
       autoScanIntervalMinutes,
-      automaticScanTiming: buildAutomaticScanTiming(appMetaRepository, autoScanIntervalMinutes, res.locals.clockFormat),
+      automaticScanTiming: buildAutomaticScanTiming(autoScanIntervalMinutes, res.locals.clockFormat),
       paths: { projectsRoot, databasePath, appDataRoot },
       versions: describeReleaseVersions(releaseVersions, runningCoreVersion()),
       session: authSettings
@@ -1773,7 +1772,7 @@ export function createSettingsRouter({
           }
         : null,
     });
-  }).catch(next));
+  }));
 
   // GET never mutates — listing only reads the managed backup directory.
   router.get('/backups', (req, res, next) => backupTable(backupService, req.query).then((table) => {

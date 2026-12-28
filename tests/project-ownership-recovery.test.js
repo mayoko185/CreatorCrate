@@ -15,14 +15,11 @@ import { createAssetCategoryRepository } from '../src/data/asset-category-reposi
 import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createProjectPrimaryImageRepository } from '../src/data/project-primary-image-repository.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectOwnershipAdoptionRepository } from '../src/data/project-ownership-adoption-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from '../src/services/project-service.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { createAssetActionService } from '../src/services/asset-action-service.js';
-import { createPreviewCategorySettingsService } from '../src/services/preview-category-settings-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProjectOwnershipRecoveryService } from '../src/services/project-ownership-recovery-service.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
@@ -166,20 +163,6 @@ describe('PM-1C2A explicit project ownership recovery', () => {
   function recoverNow(service, project) {
     const status = service.getRecoveryStatus(project.id);
     return service.recover(project.id, { statusVersion: status.statusVersion });
-  }
-
-  function createScanner() {
-    return createAssetScanner(db, projectsRoot, {
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator: coordinator,
-      previewCategorySettingsService: createPreviewCategorySettingsService({
-        settings: createAppMetaRepository(db),
-        assetCategoryService,
-      }),
-      projectPrimaryImageRepository: createProjectPrimaryImageRepository(db),
-      projectDirectoryOwnershipRepository: ownershipRepository,
-    });
   }
 
   // ── status ────────────────────────────────────────────────────────────
@@ -1191,16 +1174,16 @@ describe('PM-1C2A explicit project ownership recovery', () => {
   // ── usability ─────────────────────────────────────────────────────────
 
   describe('after recovery', () => {
-    it('scanner and asset mutations work immediately, verified by the normal PM-1B gate', () => {
+    it('scans and asset mutations work immediately, verified by the normal PM-1B gate', async () => {
       finishAdoptionPass();
       const project = unboundProject('Usable');
       fs.writeFileSync(path.join(dirOf(project), 'final', 'piece.png'), 'png-bytes');
-      const scanner = createScanner();
-      expect(() => scanner.scanProjectAssets(project.id)).toThrow(expect.objectContaining({ code: 'UNBOUND' }));
+      const scans = coreScansOf(db, projectsRoot);
+      await expect(scans.scanScheduledProject(project.id)).rejects.toMatchObject({ code: 'UNBOUND' });
 
       recoverNow(createService(), project);
 
-      scanner.scanProjectAssets(project.id);
+      await scans.scanScheduledProject(project.id);
       const asset = db.prepare('SELECT * FROM assets WHERE project_id = ? AND is_present = 1').get(project.id);
       expect(asset).toMatchObject({ relative_path: 'final/piece.png' });
 

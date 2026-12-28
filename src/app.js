@@ -112,7 +112,8 @@ import { createNsfwFilterSettingsService } from './services/nsfw-filter-settings
 import {
   createProjectAssetCategoryService,
 } from './services/project-asset-category-service.js';
-import { createAssetScanner } from './services/asset-scanner.js';
+import { createScanClient, createScheduledScanClient } from './native/scan-client.js';
+import { createStage4ScanFence } from './native/stage4-scan-fence.js';
 import { createAssetActionService } from './services/asset-action-service.js';
 import { createAssetProcessingService } from './services/asset-processing-service.js';
 import { createProcessingRecoveryEvidenceRecorder } from './services/processing-recovery-evidence-recorder.js';
@@ -448,8 +449,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // The callers that could invalidate a path native recovery still has to
   // settle take its protection. Null only where no projects root exists.
   const nativePendingPaths = nativeRecoveryComposition?.pendingPaths ?? null;
+  const assetRepository = createAssetRepository(db);
   const sourceAnimationService = createSourceAnimationService({
-    assetRepository: createAssetRepository(db), projectRepository, projectsRoot,
+    assetRepository, projectRepository, projectsRoot,
     projectDirectoryOwnershipRepository, nativePendingPaths,
   });
   app.locals.projectImageSettingsService = opts.projectImageSettingsService
@@ -458,15 +460,32 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const generationImageSettings = opts.projectImageSettingsService
     || createProjectImageSettingsService({ settings: appMetaRepository, sourceAnimationService });
 
-  // One process-local coordinator shared by the scanner and the asset action
-  // service so a scan and a rename/move can never interleave for the same
+  // A project scan is Core's. The file actions this process still carries out
+  // record no operation Core could protect their files by, so each is counted
+  // by the fence of this graph, which the scan client heeds; neither ever
+  // refuses the other. The scans go over the session recovery uses: a scan
+  // carries out a request a recovery job of that session retained.
+  const stage4ScanFence = createStage4ScanFence();
+  app.locals.stage4ScanFence = stage4ScanFence;
+  const scanClient = opts.scanClient || createScanClient({
+    connection: nativeRecoveryComposition?.connection ?? nativeConnection, fence: stage4ScanFence,
+  });
+  app.locals.scanClient = scanClient;
+  // The application's own scans, of this graph's database alone: for the scan
+  // scheduler (server.js), and given to no router.
+  app.locals.scheduledScans = opts.scheduledScans || createScheduledScanClient({
+    connection: nativeRecoveryComposition?.connection ?? nativeConnection, generation: databaseGeneration(db), fence: stage4ScanFence,
+  });
+
+  // One process-local coordinator shared by the asset action service, Auto
+  // Rename and processing, so two of them never interleave for the same
   // project. app-context.js supplies this via opts on every rebuild
   // (including live-restore) so the SAME instance survives reconstruction;
   // this fallback only matters for callers (tests, ad-hoc scripts) that
   // construct createApp directly without app-context.
   const projectOperationCoordinator = opts.projectOperationCoordinator || createProjectOperationCoordinator();
 
-  const projectService = createProjectService(db, projectsRoot, {
+  const projectService = stage4ScanFence.counting(createProjectService(db, projectsRoot, {
     catalogueReads,
     catalogueChanges,
     assetCategoryService,
@@ -484,7 +503,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     // them the project lifecycle takes it too. Recovery takes none: a project
     // changed meanwhile is refused when its job is authorized.
     ...(nativeProcessing ? { projectOperationCoordinator } : {}),
-  });
+  }), ['update', 'deleteProject']);
   app.locals.projectService = projectService;
 
   const assetBrowserPreferenceService =
@@ -503,8 +522,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
   // PM-1C2A: explicit operator ownership recovery. Only the HTTP route below
   // invokes it; no scan, mutation, lifecycle, or startup path does. It shares
-  // the operation coordinator so it never interleaves with a scan or an
-  // asset/processing mutation of the same project.
+  // the operation coordinator so it never interleaves with an asset/processing
+  // mutation of the same project.
   app.locals.projectOwnershipRecoveryService = projectsRoot
     ? createProjectOwnershipRecoveryService({
       ownershipRepository: projectDirectoryOwnershipRepository,
@@ -525,20 +544,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     }) : null);
 
   const projectPrimaryImageRepository = createProjectPrimaryImageRepository(db);
-  const assetScanner = createAssetScanner(db, projectsRoot, {
-    projectService,
-    assetCategoryService,
-    projectOperationCoordinator,
-    // A scan chooses a project's preview in the transaction that reconciles
-    // it, also when no request asked for it.
-    previewCategorySettingsService: opts.previewCategorySettingsService
-      || createPreviewCategorySettingsService({ settings: appMetaRepository }),
-    projectPrimaryImageRepository,
-    projectDirectoryOwnershipRepository,
-    applicationLogger,
-    nativePendingPaths,
-  });
-  app.locals.assetScanner = assetScanner;
 
   const bookRepository = opts.bookRepository || createBookRepository(db);
   const bookPrimaryImageRepository = opts.bookPrimaryImageRepository
@@ -625,17 +630,15 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   });
   app.locals.nsfwFilterSettingsService = nsfwFilterSettingsService;
 
-  // Phase 2 chunk 2: project-specific category mutations. Reuses the
-  // project repository (via projectService.repository) and the asset
-  // repository (via assetScanner.repository) rather than constructing
-  // duplicates. The router mounted below (Phase 2 chunk 3) receives this
-  // service explicitly.
+  // Project-specific category mutations, over the graph's own project and
+  // asset repositories. The router mounted below receives this service
+  // explicitly.
   const projectAssetCategoryService = opts.projectAssetCategoryService || (projectsRoot
-    ? createProjectAssetCategoryService({
+    ? stage4ScanFence.counting(createProjectAssetCategoryService({
       db,
       projectRepository: projectService.repository,
       assetCategoryRepository,
-      assetRepository: assetScanner.repository,
+      assetRepository,
       assetBrowserPreferenceRepository,
       projectDirectoryOwnershipRepository,
       projectsRoot,
@@ -647,7 +650,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       ...(nativeProcessing ? {
         nativeCategoryDeletion: { deleteCategory: (deletion) => nativeProcessingClient.deleteCategory(deletion) },
       } : {}),
-    })
+    }), nativeProcessing ? [] : ['add', 'setEnabled', 'delete'])
     : null);
   app.locals.projectAssetCategoryService = projectAssetCategoryService;
   // In the native composition every other existing-project category
@@ -669,15 +672,12 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
   const processingJobExecutionCapability = Object.freeze({});
 
-  // Phase: asset actions chunk 3 — rename/move filesystem action service.
-  // Shares projectService.repository / assetScanner.repository (no
-  // duplicate repository construction) and the same coordinator instance
-  // as assetScanner, so a scan and a rename/move for one project can never
-  // interleave. Wired into the asset browser/viewer routes below.
+  // The rename, move, copy and delete of a project's files. Wired into the
+  // asset browser/viewer routes below.
   const assetActionService = opts.assetActionService || (projectsRoot
-    ? createAssetActionService({
+    ? stage4ScanFence.counting(createAssetActionService({
       projectRepository: projectService.repository,
-      assetRepository: assetScanner.repository,
+      assetRepository,
       assetCategoryRepository,
       projectsRoot,
       projectOperationCoordinator,
@@ -685,21 +685,22 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       projectDirectoryOwnershipRepository,
       applicationLogger,
       nativePendingPaths,
-    })
+    }), ['renameAsset', 'renameAssetBasename', 'moveAsset', 'moveAssets', 'copyAssets', 'deleteAssets'])
     : null);
   app.locals.assetActionService = assetActionService;
   const assetActionProcessingPlanner = assetActionService
     ?.createProcessingPlanner?.(processingJobExecutionCapability);
-  const alreadyCoordinatedAssetActionExecutor = assetActionService
-    ?.createAlreadyCoordinatedExecutor?.(processingJobExecutionCapability);
+  const alreadyCoordinatedAssetActionExecutor = stage4ScanFence.counting(
+    assetActionService?.createAlreadyCoordinatedExecutor?.(processingJobExecutionCapability), ['renameAssets'],
+  );
 
   // Shared read-only scope resolution is available before operation planning
   // consumes it. It uses indexed assets only and does not require a filesystem
-  // root or invoke the scanner.
+  // root.
   const assetProcessingScopeService = opts.assetProcessingScopeService
     || createAssetProcessingScopeService({
       projectRepository: projectService.repository,
-      assetRepository: assetScanner.repository,
+      assetRepository,
     });
   app.locals.assetProcessingScopeService = assetProcessingScopeService;
   const generatedArtifactRepository = opts.generatedArtifactRepository || createGeneratedArtifactRepository(db);
@@ -736,7 +737,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     ? createAssetProcessingPlanner({
       scopeService: assetProcessingScopeService,
       projectRepository: projectService.repository,
-      assetRepository: assetScanner.repository,
+      assetRepository,
       generatedArtifactRepository,
       assetCategoryService,
       projectsRoot,
@@ -755,8 +756,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
 
   // Native asset processing is constructed alongside the existing filesystem
   // action service and exposed through the processing router below. The shared
-  // coordinator keeps conversion, scanning, archive generation, and other asset
-  // actions mutually exclusive for one project across application rebuilds.
+  // coordinator keeps conversion, archive generation, and other asset actions
+  // mutually exclusive for one project across application rebuilds.
   // The application context supplies this process-wide instance across app
   // rebuilds; direct createApp callers still receive one app-owned pool.
   const processingConcurrencyService = opts.processingConcurrencyService
@@ -772,7 +773,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const assetProcessingService = opts.assetProcessingService || (projectsRoot
     ? createAssetProcessingService({
       projectRepository: projectService.repository,
-      assetRepository: assetScanner.repository,
+      assetRepository,
       generatedArtifactRepository,
       assetCategoryService,
       projectsRoot,
@@ -789,7 +790,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     })
     : null);
   // The graph's one native recovery client and, where the composition offers
-  // it, its one native processing client, over this graph's scanner,
+  // it, its one native processing client, over this graph's scan client,
   // coordination and ownership. The worker registers native Archive,
   // Watermark and category deletion rounds itself and presents none, so no
   // domain registration is given to either client.
@@ -802,7 +803,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     applicationLogger,
   } : null;
   const nativeRecovery = nativeRecoveryComposition
-    ? nativeRecoveryComposition.createRecovery({ ...nativeCollaborators, scanner: assetScanner })
+    ? nativeRecoveryComposition.createRecovery({ ...nativeCollaborators, scanClient })
     : null;
   // Hands the evidence a finished outgoing processing writer left to native
   // recovery, under the authority of the request that started the writer. It
@@ -845,9 +846,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // application context. Direct createApp callers may inject either the
   // service or a deterministic signing key for tests.
   const autoRenameService = projectsRoot
-    ? (opts.autoRenameService || createAutoRenameService({
+    ? (opts.autoRenameService || stage4ScanFence.counting(createAutoRenameService({
       projectRepository: projectService.repository,
-      assetRepository: assetScanner.repository,
+      assetRepository,
       assetCategoryRepository,
       projectsRoot,
       projectOperationCoordinator,
@@ -857,7 +858,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
       sourceAnimationService,
       projectDirectoryOwnershipRepository,
       nativePendingPaths,
-    }))
+    }), ['applyPlan', 'applyCategoryPlan']))
     : null;
   app.locals.autoRenameService = autoRenameService;
 
@@ -922,7 +923,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     changes: catalogueChanges,
     db,
     projectRepository: projectService.repository,
-    assetRepository: assetScanner.repository,
+    assetRepository,
     projectPrimaryImageRepository,
     previewProbe: previewService?.inspectKritaPreviewSource,
     applicationLogger,
@@ -935,7 +936,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     reads: catalogueReads.books,
     changes: catalogueChanges,
     bookRepository,
-    assetRepository: assetScanner.repository,
+    assetRepository,
     bookPrimaryImageRepository,
     managedAssetRepository,
     previewProbe: previewService?.inspectKritaPreviewSource,
@@ -1209,7 +1210,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // added by the same router only when rooted processing dependencies exist.
   app.use(createProcessingRouter({
     projectService,
-    assetRepository: assetScanner.repository,
+    assetRepository,
     assetProcessingScopeService,
     assetProcessingPlanner,
     assetProcessingService,
@@ -1249,7 +1250,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     app.use('/projects', createAssetsRouter({
       appName,
       projectService,
-      assetScanner,
+      scanClient,
       workflowQueryService,
       assetWorkflowMetadataService,
       releaseService,
@@ -1410,7 +1411,6 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     appDataRoot,
     backupRetentionCount: opts.backupRetentionCount,
     autoScanIntervalMinutes: opts.autoScanIntervalMinutes,
-    appMetaRepository,
     releaseSignatureSettingsService,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
     authSettings: opts.authSettings,

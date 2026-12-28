@@ -16,7 +16,7 @@
 # registration-qualify.mjs instead: the real native Store issues and settles
 # registration rounds that the real Node.js receipt transaction registers. With
 # `recovery` it runs recovery-qualify.mjs: the worker's recovery composition,
-# the Node.js recovery client and the real scanner reconcile an adopted legacy
+# the Node.js recovery client and the worker's project scan reconcile an adopted legacy
 # record across processes.
 # The outgoing Node.js Backup, Restore and generation rotation these probes
 # mix with the worker are no longer in the application: they run from the

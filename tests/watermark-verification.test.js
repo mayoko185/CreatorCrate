@@ -21,7 +21,7 @@ import { createAssetProcessingPlanner as createAssetProcessingPlannerRaw } from 
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
@@ -207,7 +207,7 @@ describe('watermark verification', () => {
   let processingService;
   let coordinator;
   let planner;
-  let assetScanner;
+  let scanProject;
   let categoryRepository;
 
   function createConfiguredService(
@@ -249,17 +249,7 @@ describe('watermark verification', () => {
     watermarkPath = path.join(tmpDir, 'trusted-watermark.png');
     fs.writeFileSync(watermarkPath, await makeWatermark());
     coordinator = createProjectOperationCoordinator();
-    assetScanner = createAssetScanner(db, projectsRoot, {
-      projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator: coordinator,
-      previewCategorySettingsService: { getPreviewCategory: () => '__disabled__' },
-      projectPrimaryImageRepository: {
-        findByProjectId: () => undefined,
-        setPrimaryImage: () => undefined,
-      },
-    });
+    scanProject = () => coreScansOf(db, projectsRoot).scanScheduledProject(project.id);
     processingService = createConfiguredService(watermarkPath, tmpDir, coordinator);
     const scopeService = createAssetProcessingScopeService({ projectRepository, assetRepository });
     planner = createAssetProcessingPlanner({
@@ -803,7 +793,7 @@ describe('watermark verification', () => {
     // Externally delete exactly one generated file (the resized webp)
     const missingPath = path.join(projectDir, 'wm', 'missing-output_lq_wm.webp');
     fs.unlinkSync(missingPath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
 
     const missingAsset = assetRepository.findByProjectIdAndPath(project.id, 'wm/missing-output_lq_wm.webp');
     expect(missingAsset.is_present).toBe(0);
@@ -861,7 +851,7 @@ describe('watermark verification', () => {
     replacement[0] ^= 0xff;
     fs.writeFileSync(replacedPath, replacement);
 
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
     const replacedAsset = assetRepository.findByProjectIdAndPath(project.id, 'wm/replaced-one_wm.jpg');
     expect(replacedAsset.generated_output_sha256).not.toBe(sha256For(replacedPath));
 
@@ -1115,7 +1105,7 @@ describe('watermark verification', () => {
     // Delete one output to force recreation path
     const racePath = path.join(projectDir, 'wm', 'race-multi_lq_wm.webp');
     fs.unlinkSync(racePath);
-    assetScanner.scanProjectAssets(project.id);
+    await scanProject();
 
     const externalBytes = Buffer.from('external race content for multi-output');
     const realOpen = fs.openSync.bind(fs);
@@ -1631,7 +1621,7 @@ describe('watermark verification', () => {
       expect(unresizedAsset.generated_variant).toBe('unresized');
 
       // Re-scan
-      assetScanner.scanProjectAssets(project.id);
+      await scanProject();
 
       const rescanned = assetRepository.findByProjectIdAndPath(project.id, 'wm/scanner-variant_wm.png');
       expect(rescanned.generated_variant).toBe('unresized');

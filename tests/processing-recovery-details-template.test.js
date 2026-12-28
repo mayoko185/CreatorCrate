@@ -40,7 +40,7 @@ describe('Recovery Details markup', () => {
       appDataRoot,
       authentication,
       nativeRecoveryComposition: {
-        pendingPaths: { heldBy: () => () => false, reconciliationExemption: () => null, generation: () => 'g' },
+        pendingPaths: { heldBy: () => () => false, generation: () => 'g' },
         createRecovery: () => ({ view }),
       },
     });

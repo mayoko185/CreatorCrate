@@ -84,8 +84,8 @@ export const EXCHANGES = Object.freeze({ ordinary: 8, bulk: 8, control: 8, retir
 // Protected classes of a request presenting the owner of what it names
 // (protocol.rs CONTROL_REQUESTS and BULK_REQUESTS).
 export const CONTROL_REQUESTS = Object.freeze(new Set([
-  'job_proceed', 'notification_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report', 'result_release',
-  'result_publish_report',
+  'job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
+  'result_release', 'result_publish_report',
 ]));
 export const BULK_REQUESTS = Object.freeze(new Set([
   'job_query', 'job_status', 'job_release', 'result_read', 'recovery_result', 'read_query', 'read_page',
@@ -127,8 +127,17 @@ export const OBSERVATION_APPEND = 'observation_append';
 export const OBSERVATION_PRUNE = 'observation_prune';
 export const OBSERVATIONS = Object.freeze(new Set([OBSERVATION_APPEND, OBSERVATION_PRUNE]));
 export const HEALTH_READ = 'health_read';
+// The application's own project scans (crate::scan::scheduled): the read of
+// the projects scanned, the admission of a scan or of the scans' timing, and
+// the opening of its gate. They act for no web request, and none carries an
+// authority.
+export const SCAN_READ = 'scan_read';
+export const SCAN_SUBMIT = 'scan_submit';
+export const SCAN_PROCEED = 'scan_proceed';
 // The requests whose acceptance admits a job and issues its delivery owner.
-export const ADMISSIONS = Object.freeze(new Set(['job_submit', ...ISSUANCE_REQUESTS, HELPER_CHANGE, NOTIFICATION_SUBMIT, ...OBSERVATIONS]));
+export const ADMISSIONS = Object.freeze(new Set([
+  'job_submit', ...ISSUANCE_REQUESTS, HELPER_CHANGE, NOTIFICATION_SUBMIT, ...OBSERVATIONS, SCAN_SUBMIT,
+]));
 // Request type -> reply type.
 const JOB_REQUESTS = new Map([
   ...[...ADMISSIONS].map((type) => [type, 'job']),
@@ -138,6 +147,7 @@ const JOB_REQUESTS = new Map([
   ['job_release', 'job'],
   ['job_proceed', 'job'],
   [NOTIFICATION_PROCEED, 'job'],
+  [SCAN_PROCEED, 'job'],
   ['job_registration', 'job'],
   ['job_report', 'job'],
   ['engine_query', 'engine'],
@@ -148,7 +158,7 @@ const JOB_REQUESTS = new Map([
   ['backup_list', 'read'],
   ['backup_inspect', 'read'],
   ['recovery_result', 'recovery_result'],
-  ...[...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ].map((type) => [type, 'read']),
+  ...[...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ, SCAN_READ].map((type) => [type, 'read']),
   ['read_query', 'read'],
   ['read_page', 'read_page'],
   ['read_release', 'read'],
@@ -164,6 +174,7 @@ const JOB_REQUESTS = new Map([
 export const RECOVERY_REQUESTS = Object.freeze([
   'recovery_view', 'recovery_obligations', 'recovery_result', 'read_query', 'read_page', 'read_release',
   'backup_list', 'backup_inspect', ...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ,
+  SCAN_READ,
 ]);
 // The records-only requests answered by a read, and the reply type its result has.
 export const READ_REQUESTS = Object.freeze(new Map([
@@ -178,6 +189,7 @@ export const READ_REQUESTS = Object.freeze(new Map([
   ...[...CATALOGUE_REQUESTS].map((type) => [type, 'asset_presence']),
   [NOTIFICATION_READ, 'notification_read'],
   [HEALTH_READ, 'health'],
+  [SCAN_READ, 'scan_read'],
 ]));
 // The most bytes of one retained result (reads/snapshot.rs CEILING_BYTES),
 // and the version of its records' format.
@@ -232,7 +244,7 @@ const INTEGER_SOURCE = /^(?:0|[1-9][0-9]*)$/;
 const IDENTIFIER_FIELDS = new Map([
   ['id', new Set([
     'ping', 'pong', 'error', 'job', 'engine', 'read', 'read_page', 'recovery_result', 'job_status', 'result_released',
-    'report_published', 'report_page', 'report_released', 'auth',
+    'report_published', 'report_page', 'report_released', 'auth', 'scan_skipped',
   ])],
   ['job_id', new Set([
     'job', 'recovery_result', 'job_status', 'result_released', 'report_published', 'report_page', 'report_released',
@@ -267,6 +279,31 @@ export class WorkerErrorResponse extends Error {
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
+
+/** The job kind of a project scan (crate::scan::KIND), and the key of every scan's result. */
+export const PROJECT_SCAN = 'project_scan';
+/** The job kind of a scan of the application's own (crate::scan::scheduled::KIND). */
+export const SCHEDULED_SCAN = 'scheduled_scan';
+/** The job kind that records the timing of those, and the key of its result. */
+export const SCAN_SCHEDULE = 'scan_schedule';
+/** The database is not the one a request of those was about. */
+export const GENERATION_CHANGED = 'generation_changed';
+// The reply that makes no scan because the project has one, and what it says.
+const SCAN_SKIPPED = 'scan_skipped';
+const SKIPPED_ACTIVE = 'skipped_active';
+// What the grant of a project's scans begins with (crate::jobs::SCAN_LANE).
+const SCAN_LANE = 'project-scan:';
+// Why a project scan reconciled nothing (crate::scan, crate::scan::root and
+// crate::persistence::scan).
+const SCAN_FAILURES = new Set([
+  'PROJECT_NOT_FOUND', 'ARCHIVED_SCAN', 'UNBOUND', 'PROJECT_DIRECTORY_INVALID', 'PROJECT_DIRECTORY_MISSING',
+  'PROJECT_DIRECTORY_UNREADABLE', 'MARKER_MISSING', 'MARKER_UNSAFE', 'MARKER_UNREADABLE', 'MARKER_MALFORMED',
+  'MARKER_MISMATCH', 'IDENTITY_CHANGED', 'RECONCILIATION_REFUSED', 'SCAN_UNREADABLE', 'SCAN_CAPACITY_EXCEEDED',
+  'SCAN_DATABASE_FAILED', 'SCAN_OUTCOME_UNKNOWN', GENERATION_CHANGED,
+]);
+const SCAN_COUNTS = ['added', 'updated', 'removed', 'held', 'unconfirmed', 'total'];
+// One code per requested path (`Coverage::from_code`).
+const SCAN_COVERAGE = /^[rmehi]*$/;
 
 function isRequestId(value) {
   return Number.isSafeInteger(value) && value >= 0 && value <= MAX_REQUEST_ID;
@@ -362,7 +399,7 @@ export function requestExpectation(type, id, fields = {}) {
   // An authentication request's inputs and pages are never kept.
   const { data, job, inputs, ...rest } = fields;
   const expectation = { ...rest, type, id };
-  if (type === 'job_proceed' || type === NOTIFICATION_PROCEED) expectation.dataBytes = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : 0;
+  if (type === 'job_proceed' || type === NOTIFICATION_PROCEED || type === SCAN_PROCEED) expectation.dataBytes = typeof data === 'string' ? Buffer.byteLength(data, 'utf8') : 0;
   return expectation;
 }
 
@@ -863,7 +900,7 @@ function jobReplyProblem(message, request) {
   if (!ADMISSIONS.has(request.type) && jobId !== request.job_id) {
     return ['correlation_mismatch', `job_id ${jobId} does not match the requested job ${JSON.stringify(request.job_id)}`];
   }
-  if (request.type === 'job_proceed' || request.type === NOTIFICATION_PROCEED) {
+  if (request.type === 'job_proceed' || request.type === NOTIFICATION_PROCEED || request.type === SCAN_PROCEED) {
     const proceedProblem = proceededGateProblem(message.gate, request);
     if (proceedProblem) return ['malformed_message', proceedProblem];
   }
@@ -1259,6 +1296,80 @@ function presenceProblem(result) {
   return typeof result.present === 'boolean' ? null : ['malformed_message', 'present is not a boolean'];
 }
 
+// What a scan carrying out the request `requestJob` retained established of
+// it, or null where that is not what the worker answers.
+function scannedReconciliation(told, requestJob) {
+  if (!isPlainObject(told) || told.request_job !== requestJob || typeof told.operation_id !== 'string' || !DIGEST.test(told.operation_id)
+    || typeof told.acceptance !== 'boolean' || typeof told.coverage !== 'string' || !SCAN_COVERAGE.test(told.coverage)
+    || !['complete', 'incomplete'].includes(told.project_coverage)) return null;
+  return Object.freeze({
+    operationId: told.operation_id,
+    acceptance: told.acceptance,
+    coverage: told.coverage,
+    projectCoverage: told.project_coverage,
+  });
+}
+
+/**
+ * What the terminal reply `reply` of a job of kind `kind` reports of the scan
+ * of `projectId`, asked for with `requestJob` or null: with `code` null, the
+ * counts of what it reconciled and, exactly for a requested reconciliation,
+ * `reconciliation`; otherwise why it reconciled nothing. A job that was
+ * stopped, or ended without a result, tells so by `SCAN_STOPPED` and
+ * `SCAN_OUTCOME_UNKNOWN`. Its result decides, not its state: a stop accepted
+ * once the reconciliation had committed undoes nothing.
+ */
+export function readProjectScan(reply, { projectId, requestJob = null, kind = PROJECT_SCAN }) {
+  const invalid = (reason) => new WorkerProtocolError('malformed_message', `worker sent an invalid project scan: ${reason}`);
+  if (reply.kind !== kind || reply.project !== `${SCAN_LANE}${projectId}`) {
+    throw new WorkerProtocolError('correlation_mismatch', 'the job is not the scan of the project asked for');
+  }
+  if (!['succeeded', 'failed', 'cancelled'].includes(reply.state)) throw invalid('it has not ended');
+  if (reply.result === undefined) {
+    if (reply.state === 'succeeded') throw invalid('it succeeded without a result');
+    return Object.freeze(reply.state === 'cancelled'
+      ? { code: 'SCAN_STOPPED', detail: null } : { code: 'SCAN_OUTCOME_UNKNOWN', detail: reply.failure });
+  }
+  const told = reply.result[PROJECT_SCAN];
+  if (!isPlainObject(told) || told.project !== projectId) throw invalid('its result is not of the project asked for');
+  if (told.outcome === 'failed') {
+    if (reply.state !== 'failed' || !SCAN_FAILURES.has(told.code) || !['string', 'undefined'].includes(typeof told.detail)) {
+      throw invalid('its failure is not one of a scan');
+    }
+    return Object.freeze({ code: told.code, detail: told.detail ?? null });
+  }
+  if (told.outcome !== 'completed' || reply.state === 'failed') throw invalid('it names no outcome of its state');
+  if (!SCAN_COUNTS.every((name) => isCount(told[name]))) throw invalid('its counts are not complete');
+  const reconciliation = requestJob === null ? null : scannedReconciliation(told.reconciliation, requestJob);
+  if ((requestJob === null) !== (told.reconciliation === undefined) || (requestJob !== null && reconciliation === null)) {
+    throw invalid('its coverage is not of the reconciliation asked for');
+  }
+  return Object.freeze({ code: null, ...Object.fromEntries(SCAN_COUNTS.map((name) => [name, told[name]])), reconciliation });
+}
+
+/**
+ * How the job of the terminal reply `reply` ended recording the timing of the
+ * application's own scans: `{ outcome, refusal, failure }`.
+ */
+export function readScanSchedule(reply) {
+  const told = reply.result?.[SCAN_SCHEDULE];
+  const nullable = (value) => value === null || typeof value === 'string';
+  if (reply.kind !== SCAN_SCHEDULE || (reply.result !== undefined && !isPlainObject(told))) {
+    throw new WorkerProtocolError('malformed_message', 'the job does not record the timing of the project scans');
+  }
+  if (told === undefined) return Object.freeze({ outcome: 'failed', refusal: null, failure: reply.failure ?? reply.state });
+  if (!['committed', 'refused', 'failed', 'uncertain'].includes(told.outcome) || !nullable(told.refusal) || !nullable(told.failure)) {
+    throw new WorkerProtocolError('malformed_message', 'the timing of the project scans was recorded with no outcome');
+  }
+  return Object.freeze({ outcome: told.outcome, refusal: told.refusal, failure: told.failure });
+}
+
+// Why the answer to the submission `request` that no scan was made is not one, or null.
+function skippedReplyProblem(message, request) {
+  return message.project === request.project && message.outcome === SKIPPED_ACTIVE && message.job_id === undefined && message.owner === undefined
+    ? null : ['malformed_message', 'it does not say that the project asked for has a scan'];
+}
+
 /**
  * Validates the `result` of a completed read against the records-only
  * request `request` (as built by jobRequestMessage) that the read was
@@ -1330,10 +1441,13 @@ export function readJobReply(message, request) {
   }
   const { id: expectedId, type: requestType } = request;
   assertRequestId(expectedId, 'the expected request id');
-  const replyType = JOB_REQUESTS.get(requestType);
-  if (replyType === undefined) {
+  const admitted = JOB_REQUESTS.get(requestType);
+  if (admitted === undefined) {
     throw new WorkerProtocolError('malformed_message', `"${requestType}" is not a job request type`);
   }
+  // Only the submission of the application's own scan may make no job.
+  const skipped = requestType === SCAN_SUBMIT && request.operation === 'project' && message.type === SCAN_SKIPPED;
+  const replyType = skipped ? SCAN_SKIPPED : admitted;
   throwIfWorkerError(message, expectedId, { correlated: true });
   if (message.type !== replyType) {
     throw new WorkerProtocolError('unsupported_message', `expected "${replyType}", received "${message.type}"`);
@@ -1345,7 +1459,8 @@ export function readJobReply(message, request) {
     throw new WorkerProtocolError('correlation_mismatch', `reply id ${message.id} does not match request id ${expectedId}`);
   }
   let problem;
-  if (replyType === 'job') problem = jobReplyProblem(message, request);
+  if (skipped) problem = skippedReplyProblem(message, request);
+  else if (replyType === 'job') problem = jobReplyProblem(message, request);
   else if (replyType === 'engine') problem = engineReplyProblem(message, requestType);
   else if (replyType === 'read') problem = readReplyProblem(message, request);
   else if (replyType === 'read_page') problem = readPageReplyProblem(message, request);

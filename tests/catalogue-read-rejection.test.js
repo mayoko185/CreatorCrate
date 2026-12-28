@@ -18,6 +18,7 @@ import { noteRecords } from './helpers/note-records.js';
 import { openTestDatabase } from './helpers/database.js';
 import { installationAuthentication, issuingConnection } from './helpers/native-authentication-double.js';
 import { closeDatabase } from '../src/db.js';
+import { ProjectScanError } from '../src/native/scan-client.js';
 import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
 
 const UNREADABLE = 'The catalogue cannot be read right now. Try again in a moment.';
@@ -50,7 +51,7 @@ describe('a catalogue read that fails while a redirect is built', () => {
     spared = 0;
     failed = 0;
     const authentication = installationAuthentication(appDataRoot);
-    const connection = issuingConnection(authentication, { database: () => db });
+    const connection = issuingConnection(authentication, { database: () => db, projectsRoot });
     const { jobRequest } = connection;
     connection.jobRequest = async function failingJobRequest(type, ...rest) {
       if (type.startsWith('catalogue_') && type !== 'catalogue_settings' && isCatalogueRequest(type) && failures > 0) {
@@ -149,16 +150,16 @@ describe('a catalogue read that fails while a redirect is built', () => {
 
   describe('after a scan', () => {
     it.each(['scan', 'scan/manual'])('answers a finished %s with the failed read, not with scan_error=filesystem', async (route) => {
-      const scan = vi.spyOn(app.locals.assetScanner, 'scanProjectAssets');
+      const scan = vi.spyOn(app.locals.scanClient, 'scan');
       spared = 1;
       failures = 1;
       await expectReadFailure(await post(`/projects/${projectId}/${route}`));
       expect(scan).toHaveBeenCalledTimes(1);
-      expect(scan.mock.results[0]).toMatchObject({ type: 'return', value: { total: 0 } });
+      expect(await scan.mock.results[0].value).toMatchObject({ total: 0 });
     });
 
     it('answers a scan that failed too, and a refused one of an archived project, with the failed read', async () => {
-      const scan = vi.spyOn(app.locals.assetScanner, 'scanProjectAssets').mockImplementation(() => { throw new Error('EIO'); });
+      const scan = vi.spyOn(app.locals.scanClient, 'scan').mockRejectedValue(new ProjectScanError('SCAN_UNREADABLE', { detail: 'EIO' }));
       spared = 1;
       failures = Infinity;
       await expectReadFailure(await post(`/projects/${projectId}/scan`));
@@ -173,14 +174,14 @@ describe('a catalogue read that fails while a redirect is built', () => {
     });
 
     it('scans nothing when the project cannot be looked up, and says so', async () => {
-      const scan = vi.spyOn(app.locals.assetScanner, 'scanProjectAssets');
+      const scan = vi.spyOn(app.locals.scanClient, 'scan');
       failures = 1;
       await expectReadFailure(await post(`/projects/${projectId}/scan`));
       expect(scan).not.toHaveBeenCalled();
     });
 
     it('still tells a scan that failed on the filesystem as one', async () => {
-      vi.spyOn(app.locals.assetScanner, 'scanProjectAssets').mockImplementation(() => { throw new Error('EIO'); });
+      vi.spyOn(app.locals.scanClient, 'scan').mockRejectedValue(new ProjectScanError('SCAN_UNREADABLE', { detail: 'EIO' }));
       const response = await post(`/projects/${projectId}/scan`).expect(302);
       expect(new URL(response.headers.location, 'http://localhost').searchParams.get('scan_error')).toBe('filesystem');
     });

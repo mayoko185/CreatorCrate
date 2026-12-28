@@ -1,10 +1,11 @@
 // Node side of the private native worker protocol, without a worker process.
 // Communication with the real compiled worker is covered by
 // native-worker-protocol-process.test.js.
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  FrameDecoder, WORKER_PROTOCOL, WorkerErrorResponse, WorkerProtocolError,
-  JOB_CAPABILITY, encodeFrame, helloMessage, jobRequestMessage, pingMessage, readHelloReply, readJobReply, readPingReply,
+  BULK_REQUESTS, CONTROL_REQUESTS, FrameDecoder, WORKER_PROTOCOL, WorkerErrorResponse, WorkerProtocolError,
+  JOB_CAPABILITY, decodeMessage, encodeFrame, helloMessage, jobRequestMessage, pingMessage, readHelloReply, readJobReply, readPingReply,
   readReadResult,
 } from '../src/native/worker-protocol.js';
 
@@ -247,6 +248,19 @@ describe('frame decoding', () => {
     expect(message).toMatchObject({ type: 'read_page', id: 4, read_id: 9007199254740991 });
   });
 
+  it('requires the identifier of a skipped scan to be written as a non-negative integer', () => {
+    const skipped = (id) => `{"type":"scan_skipped","id":${id},"project":"7","outcome":"skipped_active"}`;
+    for (const spelling of ['1.0', '1e0', '9007199254740990.5', '1E2', '-0', '-1', '0.5']) {
+      expectProtocolError(() => decodeMessage(Buffer.from(skipped(spelling))), 'malformed_message');
+      expectProtocolError(() => new FrameDecoder().push(rawFrame(skipped(spelling))), 'malformed_message');
+    }
+    for (const id of ['1', '9007199254740991']) {
+      const message = { type: 'scan_skipped', id: Number(id), project: '7', outcome: 'skipped_active' };
+      expect(decodeMessage(Buffer.from(skipped(id)))).toEqual(message);
+      expect(new FrameDecoder().push(rawFrame(skipped(id)))).toEqual([message]);
+    }
+  });
+
   it('ignores an unknown id field on a successful hello, as with any unknown field', () => {
     const worker = JSON.stringify(identity);
     const hellos = [
@@ -350,6 +364,22 @@ describe('reply validation', () => {
     for (const id of [undefined, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       expectProtocolError(() => readPingReply(error(id), 1), 'malformed_message');
     }
+  });
+});
+
+describe('protected exchange classes', () => {
+  // The worker ends a session whose peer exceeds the exchanges of a protected
+  // class, so a request it counts there and this side does not is fatal.
+  it('are those of the worker', () => {
+    const source = readFileSync(new URL('../native/creatorcrate-native/src/protocol.rs', import.meta.url), 'utf8');
+    const native = (name) => {
+      const [, count, body] = new RegExp(`^const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`, 'm').exec(source);
+      const types = [...body.matchAll(/"([a-z_]+)"/g)].map(([, type]) => type);
+      expect(types).toHaveLength(Number(count));
+      return types.sort();
+    };
+    expect([...CONTROL_REQUESTS].sort()).toEqual(native('CONTROL_REQUESTS'));
+    expect([...BULK_REQUESTS].sort()).toEqual(native('BULK_REQUESTS'));
   });
 });
 

@@ -17,11 +17,15 @@
  * options are passed on unchanged. With `notifications` the application's own
  * notification work is served by a real Core as well, and with `observations`
  * what it logs and its health page.
+ *
+ * `app.locals.assetScanner` is a test's own way to index files
+ * (asset-scanner.js); production's graph has none.
  */
 import crypto from 'node:crypto';
 import { createApp as createProductionApp } from '../../src/app.js';
 import { createApplicationContext as createProductionContext } from '../../src/app-context.js';
 import { applicationLogsOf } from './application-logs.js';
+import { assetScannerOf } from './asset-scanner.js';
 import { bookRecords } from './book-records.js';
 import { noteRecords } from './note-records.js';
 import { installationAuthentication, TEST_PASSWORD, TEST_USERNAME } from './native-authentication-double.js';
@@ -47,14 +51,14 @@ export const pagesOf = (app) => noteRecords(databases.get(app));
 
 function compose({
   authentication, notifications, observations, ...opts
-}, database) {
+}, database, projectsRoot) {
   if (opts.nativeAuthority) return opts;
   const installation = authentication ?? installationAuthentication(crypto.randomUUID());
   installation.establish({ enabled: Boolean(opts.authConfig) });
   const composed = {
     authSettings: opts.authConfig ?? AUTH_SETTINGS,
     ...installation.composition({
-      database, now: opts.creationOperationNow, connection: opts.nativeConnection, notifications, observations,
+      database, projectsRoot, now: opts.creationOperationNow, connection: opts.nativeConnection, notifications, observations,
     }),
     ...opts,
   };
@@ -85,16 +89,20 @@ function asBrowser(app, installation) {
 }
 
 export function createApp(base, options = {}) {
-  const opts = compose(options, () => base.db);
+  const opts = compose(options, () => base.db, base.projectsRoot);
   const app = asBrowser(createProductionApp(base, opts), browsing.get(opts.nativeAuthority));
   databases.set(app, base.db);
+  let scanner = null;
+  Object.defineProperty(app.locals, 'assetScanner', {
+    configurable: true, enumerable: false, get: () => { scanner ??= assetScannerOf(app, base, opts); return scanner; },
+  });
   return app;
 }
 
 export function createApplicationContext({ appOpts = {}, ...base }, initialDb, appFactory = createApp) {
   let context = null;
   let transitions = null;
-  const opts = compose(appOpts, () => context?.db ?? initialDb);
+  const opts = compose(appOpts, () => context?.db ?? initialDb, base.projectsRoot);
   context = createProductionContext({ ...base, appOpts: opts }, initialDb, (graph, graphOpts) => {
     transitions = graphOpts.nativeSecurityTransitions;
     return appFactory(graph, graphOpts);

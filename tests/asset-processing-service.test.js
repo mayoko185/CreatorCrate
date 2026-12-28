@@ -26,7 +26,7 @@ import { createProjectOperationCoordinator } from '../src/services/project-opera
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { loggerOver, loggerTo } from './helpers/application-logs.js';
-import { createAssetScanner } from '../src/services/asset-scanner.js';
+import { coreScansOf } from './helpers/core-scans.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { inspectSourceAnimation } from '../src/services/source-animation.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
@@ -1030,42 +1030,30 @@ describe('asset processing service', () => {
     }).webp({ loop: 0, delay: [100, 100] }).toBuffer();
   }
 
-  function createTestScanner() {
-    return createAssetScanner(db, projectsRoot, {
-      projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator,
-      previewCategorySettingsService: { getPreviewCategory: () => '__disabled__' },
-      projectPrimaryImageRepository: {
-        findByProjectId: () => undefined,
-        setPrimaryImage: () => undefined,
-      },
-    });
-  }
+  const scanProject = () => coreScansOf(db, projectsRoot).scanScheduledProject(project.id);
 
-  // Index sources exactly as the scanner does (on-disk category directory,
-  // scanner animation classification) so a later scan has nothing to repair.
-  function writeScannedSources(files) {
+  // Sources indexed by a real scan (on-disk category directory, animation
+  // classification), so that a later one has nothing to repair.
+  async function writeScannedSources(files) {
     for (const [relativePath, buffer] of files) {
       const target = path.join(projectDir, ...relativePath.split('/'));
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, buffer);
     }
-    createTestScanner().scanProjectAssets(project.id);
+    await scanProject();
     return files.map(([relativePath]) => assetRepository.findByProjectIdAndPath(project.id, relativePath));
   }
 
-  // Scanner and Preview source reconciliation over the unchanged converted
+  // A scan and Preview source reconciliation over the unchanged converted
   // bytes: neither may write the row again.
-  function expectConvertedSourceSettled(assetId, expected) {
+  async function expectConvertedSourceSettled(assetId, expected) {
     const converted = assetRepository.findById(assetId);
     expect(converted).toMatchObject({ ...expected, is_present: 1 });
     const target = path.join(projectDir, ...converted.relative_path.split('/'));
     const bytesBefore = fs.readFileSync(target);
     const revision = buildAssetRevisionToken(converted);
 
-    createTestScanner().scanProjectAssets(project.id);
+    await scanProject();
     expect(assetRepository.findById(assetId)).toEqual(converted);
 
     const sourceAnimation = createSourceAnimationService({ assetRepository, projectRepository, projectsRoot, projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db) });
@@ -1079,7 +1067,7 @@ describe('asset processing service', () => {
   it('records a flattened animated WebP re-encode as still in its one generation advance', async () => {
     const animated = await makeAnimatedWebp();
     expect((await sharp(animated).metadata()).pages).toBe(2);
-    const [source] = writeScannedSources([['final/animated-in-place.webp', animated]]);
+    const [source] = await writeScannedSources([['final/animated-in-place.webp', animated]]);
     const target = path.join(projectDir, 'final', 'animated-in-place.webp');
     expect(source).toMatchObject({ source_animated: 1, source_generation: 0 });
     const revisionBefore = buildAssetRevisionToken(source);
@@ -1100,12 +1088,12 @@ describe('asset processing service', () => {
     });
     expect(buildAssetRevisionToken(converted)).not.toBe(revisionBefore);
 
-    expectConvertedSourceSettled(source.id, { source_animated: 0, source_generation: 1 });
+    await expectConvertedSourceSettled(source.id, { source_animated: 0, source_generation: 1 });
   });
 
   it('keeps a still WebP re-encode classified still with a single generation advance', async () => {
     const still = await sharp(imageBuffer).webp({ quality: 95 }).toBuffer();
-    const [known, legacy] = writeScannedSources([
+    const [known, legacy] = await writeScannedSources([
       ['final/still-in-place.webp', still],
       ['final/legacy-in-place.webp', still],
     ]);
@@ -1118,8 +1106,8 @@ describe('asset processing service', () => {
       format: 'webp', quality: 40, originalHandling: 'keep',
     });
 
-    expectConvertedSourceSettled(known.id, { source_animated: 0, source_generation: 1 });
-    expectConvertedSourceSettled(legacy.id, { source_animated: 0, source_generation: 1 });
+    await expectConvertedSourceSettled(known.id, { source_animated: 0, source_generation: 1 });
+    await expectConvertedSourceSettled(legacy.id, { source_animated: 0, source_generation: 1 });
   });
 
   it('records the scanner classification for every same-extension re-encode format', async () => {
@@ -1134,19 +1122,19 @@ describe('asset processing service', () => {
       ['final/classify.jpeg', jpegBytes, 'jpeg', null],
       ['final/classify.bmp', bmpBytes, 'bmp', null],
     ];
-    const assets = writeScannedSources(files.map(([relativePath, buffer]) => [relativePath, buffer]));
+    const assets = await writeScannedSources(files.map(([relativePath, buffer]) => [relativePath, buffer]));
     expect(assets[1]).toMatchObject({ source_animated: 1, source_generation: 0 });
 
     for (const [index, [, , format, sourceAnimated]] of files.entries()) {
       await processingService.convertAssets(project.id, [assets[index].id], {
         format, quality: 85, originalHandling: 'keep',
       });
-      expectConvertedSourceSettled(assets[index].id, { source_animated: sourceAnimated, source_generation: 1 });
+      await expectConvertedSourceSettled(assets[index].id, { source_animated: sourceAnimated, source_generation: 1 });
     }
   });
 
   it('keeps generation and animation authority when an animated WebP re-encode fails to index', async () => {
-    const [source] = writeScannedSources([['final/animated-failure.webp', await makeAnimatedWebp()]]);
+    const [source] = await writeScannedSources([['final/animated-failure.webp', await makeAnimatedWebp()]]);
     const target = path.join(projectDir, 'final', 'animated-failure.webp');
     const before = fs.readFileSync(target);
     const applySpy = vi.spyOn(assetRepository, 'applyAssetConversions')
@@ -1297,24 +1285,12 @@ describe('asset processing service', () => {
       RETURNING id
     `).get(project.id);
     const source = writeIndexedImage('root-original.png');
-    const scanner = createAssetScanner(db, projectsRoot, {
-      projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-      projectService,
-      assetCategoryService,
-      projectOperationCoordinator,
-      previewCategorySettingsService: { getPreviewCategory: () => '__disabled__' },
-      projectPrimaryImageRepository: {
-        findByProjectId: () => undefined,
-        setPrimaryImage: () => undefined,
-      },
-    });
-
     await processingService.convertAssets(project.id, [source.id], {
       format: 'webp',
       quality: 85,
       originalHandling: 'move',
     });
-    scanner.scanProjectAssets(project.id);
+    await scanProject();
 
     const moved = assetRepository.findByProjectIdAndPath(project.id, 'originals/root-original.png');
     expect(moved).toMatchObject({

@@ -1,6 +1,6 @@
 /**
- * Catalogue changes of a test's database, decided and written by CreatorCrate
- * Core itself.
+ * Catalogue changes of a test's database, and the scans of its projects,
+ * decided and written by CreatorCrate Core itself.
  *
  * Core writes a database file, and a test's database may be private to its
  * process (`:memory:`), so each change is one job of a real worker over an
@@ -14,11 +14,12 @@
  */
 import Database from 'better-sqlite3';
 import { createCatalogueChanges } from '../../src/native/catalogue-changes.js';
-import { NOTIFICATION_SUBMIT, OBSERVATIONS } from '../../src/native/worker-protocol.js';
+import { NOTIFICATION_SUBMIT, OBSERVATIONS, PROJECT_SCAN, SCAN_SUBMIT } from '../../src/native/worker-protocol.js';
 import { asCore, channelOver, startCoreOver } from './catalogue-core.js';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
-// Every table a catalogue change writes, parents first.
+const KINDS = new Set(['catalogue_change', PROJECT_SCAN]);
+// Every table a catalogue change writes, parents first; a scan writes assets too.
 const TABLES = [
   'projects', 'tags', 'project_tags', 'asset_tags', 'project_primary_images', 'app_meta', 'creation_operations', 'tag_creation_operations',
   'project_option_creation_operations', 'project_page_defaults', 'project_page_default_scopes', 'project_asset_browser_preferences',
@@ -40,7 +41,8 @@ const ONLY = {
   app_meta: `WHERE key LIKE 'project_options.%' OR key LIKE 'page_defaults%' OR key LIKE 'images.%' OR key IN ('display.clock_format',
     'notes.revision_retention_count', 'nsfw_filter.enabled', 'open_locally.windows_projects_path', 'asset_browser.default_category',
     'preview.default_category', 'processing.watermark.default_id', 'releases.description_signatures', 'social_prep.enabled',
-    'social_prep.platforms', 'release_notifications.settings', 'release_notifications.recent_results')`,
+    'social_prep.platforms', 'release_notifications.settings', 'release_notifications.recent_results',
+    'auto_scan.last_completed_at', 'auto_scan.next_scheduled_at')`,
 };
 
 function rowsOf(db, table, columns, key) {
@@ -50,14 +52,14 @@ function rowsOf(db, table, columns, key) {
 }
 
 /** Writes to `db` what `changed`, a copy of it since changed, holds otherwise. */
-function adopt(db, changed) {
+function adopt(db, changed, tables) {
   const triggers = db.prepare(`SELECT name, sql FROM sqlite_master WHERE type = 'trigger'
-    AND tbl_name IN (${TABLES.map(() => '?').join(', ')})`).all(...TABLES);
+    AND tbl_name IN (${tables.map(() => '?').join(', ')})`).all(...tables);
   db.transaction(() => {
     // Their effects are in the copy already, and a ledger row reaches its
     // final state here in one step.
     for (const { name } of triggers) db.exec(`DROP TRIGGER "${name}"`);
-    for (const table of TABLES) {
+    for (const table of tables) {
       const info = db.pragma(`table_info(${table})`);
       const columns = info.map(({ name }) => name);
       const key = info.filter(({ pk }) => pk > 0).sort((a, b) => a.pk - b.pk).map(({ name }) => name);
@@ -79,12 +81,13 @@ function adopt(db, changed) {
 
 /**
  * Serves the catalogue change jobs of a stand-in connection against
- * `database()`, and the application's own notification operations and
- * observations, one after another, as the application's write owner does.
- * `owns(type, fields)` tells whether a request is about a change or a
- * notification.
+ * `database()`, and the application's own notification operations,
+ * observations and scans, one after another, as the application's write owner
+ * does.
+ * With `projectsRoot` it scans the projects there as well. `owns(type,
+ * fields)` tells whether a request is about any of these.
  */
-export function createCatalogueChangeCore(database) {
+export function createCatalogueChangeCore(database, { projectsRoot = null } = {}) {
   const jobs = new Map();
   let next = 1_000_000;
   let turn = Promise.resolve();
@@ -97,10 +100,11 @@ export function createCatalogueChangeCore(database) {
     const db = database();
     let core;
     try {
-      core = await startCoreOver(db, { changing: true });
+      const scans = fields.job?.kind === PROJECT_SCAN || (type === SCAN_SUBMIT && fields.operation === 'project');
+      core = await startCoreOver(db, { changing: true, projectsRoot: scans ? projectsRoot : null });
       const reply = await core.worker.jobRequest(type, fields);
       next += 1;
-      jobs.set(next, { db, core, done, jobId: reply.job_id, owner: reply.owner, adopted: false });
+      jobs.set(next, { db, core, done, jobId: reply.job_id, owner: reply.owner, adopted: false, tables: scans ? ['assets', ...TABLES] : TABLES });
       return { ...reply, job_id: next };
     } catch (err) {
       await core?.end();
@@ -115,7 +119,7 @@ export function createCatalogueChangeCore(database) {
       if (!job.core.inPlace) {
         const copy = new Database(job.core.file, { readonly: true });
         try {
-          asCore(() => adopt(job.db, copy));
+          asCore(() => adopt(job.db, copy, job.tables));
         } finally {
           copy.close();
         }
@@ -124,11 +128,11 @@ export function createCatalogueChangeCore(database) {
   }
 
   return {
-    owns: (type, fields) => type === NOTIFICATION_SUBMIT
-      || (type === 'job_submit' ? fields.job?.kind === 'catalogue_change' : jobs.has(fields.job_id)),
+    owns: (type, fields) => type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT
+      || (type === 'job_submit' ? KINDS.has(fields.job?.kind) : jobs.has(fields.job_id)),
 
     async jobRequest(type, { authority: _authority, authority_owner: _owner, ...fields }, { consume = (reply) => reply } = {}) {
-      if (type === 'job_submit' || type === NOTIFICATION_SUBMIT || OBSERVATIONS.has(type)) return consume(await submit(type, fields));
+      if (type === 'job_submit' || type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT || OBSERVATIONS.has(type)) return consume(await submit(type, fields));
       const id = fields.job_id;
       const job = jobs.get(id);
       const reply = await job.core.worker.jobRequest(type, { ...fields, job_id: job.jobId }, { owner: job.owner });

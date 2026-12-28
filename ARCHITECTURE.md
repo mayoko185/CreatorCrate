@@ -137,6 +137,34 @@ development checkpoint is prepared and uncommitted; it awaits the read-only pre-
 verification MR-2-CLOSE-01-R1 and then separately authorized commit and push operations.
 Stage 3 has not started and needs its own assignment.
 
+*Published standing (recorded by MR-3-WP1; supersedes "uncommitted", "awaits" and "Stage 3 has
+not started" in the preceding paragraph):* the Stage 2 checkpoint is committed as
+`0cd644ed659818c1fda981d13019d75d7dbf5c2c` (tree
+`6529be84f968dc572e814764c4a1524bf0480ba1`, sole parent
+`47f6fd0e2bcf8dfa70649165d4f251d57fd3abe4`) and published to `origin/main` by the
+fast-forward push `47f6fd0e..0cd644ed`, verified `0 0` at 2026-12-27T02:30:10.826Z, with no
+tag ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-2-push--stage-2-publication)). Its acceptance stays
+development acceptance only, and every receiver stays open. Stage 3 has begun with
+MR-3-WP1, which is uncommitted and not accepted (§10).
+
+*Current standing (recorded by MR-3-WP2):* MR-3-WP1 is formally accepted by the user WITH
+ASSIGNED RECEIVERS, uncommitted ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-wp1-acceptance--formal-acceptance-and-dispositions)). MR-3-WP2,
+which connects it to every scan a request asks for (§10), is implemented, uncommitted, awaiting independent review (MR-3-WP2-R1) and Step 5 rendered and manual verification, not accepted.
+
+*Current standing (recorded by MR-3-CLOSE-01; supersedes every statement of this document that a
+package of Stage 3 awaits review or verification, or is not accepted):* after the independent
+reviews MR-3-WP4-R1 and MR-3-CUM-R1 (each PASS WITH ASSIGNED RECEIVERS, 0 blocking defects), the
+user formally accepted MR-3-WP4 and the complete cumulative Stage 3 (MR-D04, MR-D13), each
+ACCEPTED WITH ASSIGNED RECEIVERS
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout)).
+Core carries out every scan and the Node scanner is gone (§10). The 37 files that still hold SQL in
+Node (172 statements, 56 transactions, no route) belong to Stages 4 to 6. This is development
+acceptance only: nothing is activated in production, and neither cumulative L1 nor full NAA-A01 is
+accepted. Every receiver not named closed in that record stays open. The candidate is uncommitted
+over `0cd644ed`; it awaits the read-only pre-commit verification MR-3-CLOSE-01-R1 and then
+separately approved commit and push operations. Stage 4 has not started and needs its own
+assignment.
+
 **Composition (MR-0A-Q1).** Every operational start runs through Core. Docker runs
 `creatorcrate-native-worker --serve` directly. On Linux, `pnpm start` and
 `pnpm dev` run [`scripts/start.js`](scripts/start.js), which resolves the
@@ -2388,6 +2416,9 @@ may have issued, which `stop()` does not end. None of these waits is bounded in
 Node: under the native host the retirement deadline (RET-01) governs them, and
 a frontend still waiting at the drain is killed by the host, never reported as
 settled.
+*Since MR-3-WP3 (not accepted):* `stop()` cancels that cycle, with the scan Core carries out for it.
+*Subsequent standing (MR-3-WP4):* MR-3-WP3 with MR-3-WP3-C1 is formally accepted WITH ASSIGNED RECEIVERS, uncommitted.
+*Subsequent standing (MR-3-CLOSE-01):* so are MR-3-WP4 and cumulative Stage 3, uncommitted.
 
 `main()` runs only when the module is the process entry point. Everything
 above it in the file is exported and independently testable — that is why
@@ -2484,6 +2515,11 @@ The wiring style is deliberate and consistent:
   rather than calling `createProjectRepository(db)` a second time. Two
   instances of a repository would be harmless for reads but would defeat the
   "one lock, one identity" invariants above.
+  *Since MR-3-WP2 (not accepted):* the asset repository is the graph's own and passed on directly,
+  no longer taken from `assetScanner`.
+  *Since MR-3-WP4 (not accepted):* there is no `assetScanner`.
+  *Since (MR-3-CLOSE-01):* MR-3-WP2, MR-3-WP3 and MR-3-WP4 are formally accepted WITH ASSIGNED RECEIVERS,
+  uncommitted.
 - `createApp()` constructs and composes dependencies explicitly. Many support
   an `opts.thing || createThing(...)` whole-instance override, which is an
   important **test seam**: unit and HTTP tests build a real app and inject a
@@ -7654,6 +7690,30 @@ backups are.
 
 ## 10. Asset scanning
 
+*Current standing (MR-3-WP2; implemented, uncommitted, awaiting independent review (MR-3-WP2-R1) and Step 5 rendered and manual verification, not accepted):* every scan a request asks for
+is carried out by CreatorCrate Core (["Native scan"](#native-scan) at the end of this section). That is the
+manual scan, the refresh after Apply and the rescan of Recovery Details. What follows describes
+`asset-scanner.js`, which only the automatic scan scheduler still uses, until MR-3-WP3. The rules of what
+is indexed, how it is classified and how generated comics are treated hold for both.
+
+*Current standing (MR-3-WP3; implemented, uncommitted, awaiting independent review (MR-3-WP3-R1) and Step 5 verification, NOT accepted):* the automatic scans are Core's too
+(["Native scan"](#native-scan)). Nothing in `src/` calls `asset-scanner.js` any more; it stays until MR-3-WP4 retires it.
+MR-3-WP2 with MR-3-WP2-C1 is formally accepted WITH ASSIGNED RECEIVERS, uncommitted.
+
+*Current standing (MR-3-WP4; implemented and qualified, uncommitted, awaiting independent review (MR-3-WP4-R1), NOT accepted):* the Node scanner is
+retired. `asset-scanner.js`, `reconcileScannedAssets` and what only they used no longer exist, and the link to
+the file below is historical. Every scan is a `project_scan` job of CreatorCrate Core (["Native scan"](#native-scan)). The text up to
+there tells how the retired scanner worked. Of it, these rules hold for Core's scan as well: what is indexed and
+skipped, the proof of the directory before the traversal and the one constant check after it, the abort on
+permission and I/O errors, classification, generated comics, missing files and `source_generation`. The project's
+coordinator lock does not: a scan and other work of a project never refuse each other. MR-3-WP3 with MR-3-WP3-C1 is
+formally accepted WITH ASSIGNED RECEIVERS, uncommitted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-wp3-acceptance--formal-acceptance-of-mr-3-wp3-with-mr-3-wp3-c1)); so are MR-3-WP1 and MR-3-WP2
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-wp4--retirement-of-the-node-scanner-and-stage-3-qualification)).
+*Subsequent standing (MR-3-CLOSE-01; supersedes "awaiting independent review (MR-3-WP4-R1)" and "NOT accepted" of
+this section):* MR-3-WP4 and cumulative Stage 3 are formally accepted WITH ASSIGNED RECEIVERS, uncommitted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout)).
+
 [`asset-scanner.js`](src/services/asset-scanner.js) turns "what is on disk"
 into "what the database says exists". It is the mechanism that makes the
 filesystem authoritative.
@@ -7769,6 +7829,72 @@ never persisted.
 
 ---
 
+<a id="native-scan"></a>
+**Native scan (MR-3-WP1; implemented, uncommitted, not accepted, and not connected: everything above
+still describes the scanner in use).** Core has a `project_scan` job that indexes the same files by
+the same rules (`native/creatorcrate-native/src/scan/`, `persistence/scan.rs`). It differs in how it
+stays correct beside other work:
+
+- It takes no project coordination. A project's scans take turns in a lane of their own, and at least
+  one worker always stays free of scans.
+- Paths protected by an unsettled native operation or by processing recovery evidence, when the scan
+  begins, when it reconciles or in between, are left as recorded.
+- A recorded file is marked missing, restored or taken for another source only if a second look, at a
+  moment when no other connection changed the database, found it so. Otherwise its row is left to the
+  next scan. This is what covers processing evidence, which is deleted once its mutation is resolved.
+- The traversal holds no database connection. One transaction of the write owner reconciles the
+  catalogue, chooses the automatic primary image and records the scan.
+- What it holds is reserved before it is allocated, at most 32 MiB, or the scan ends with nothing
+  changed ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-wp1--native-core-project-scan-engine)).
+
+**Connection (MR-3-WP2; implemented, uncommitted, awaiting independent review (MR-3-WP2-R1) and Step 5 rendered and manual verification, not accepted; supersedes "not
+connected" above for every scan but the scheduled one).**
+
+- [`scan-client.js`](src/native/scan-client.js) is the one client of these scans, built with every graph.
+  It reads no file and no database. Each scan is one job under the request's own authority and CSRF
+  evidence, and its record is released however it ended.
+- `POST /projects/:id/scan` and `/scan/manual` keep their answers. They take no project coordination,
+  so no scan is refused or held up for other work of its project, and none refuses it. Core alone logs
+  `project.scan.completed`. What a scan can fail with is told in the application's own words; a scan
+  that needs more memory than there is says so and changes nothing.
+- A rescan native recovery asks for names the job that retained its request. Core exempts, scans and says
+  what it established of every requested path, and exactly that is settled
+  ([`recovery.js`](src/native/recovery.js)). Rescans of a project take turns with its other scans, and no
+  other work is a reason to refuse one, except a decision under way about the same operation.
+- [`stage4-scan-fence.js`](src/native/stage4-scan-fence.js) stands between a scan and the file actions Node
+  still carries out itself (rename, move, copy, delete, Auto Rename, project and category directories),
+  which record nothing Core could protect their files by. An action never waits. A scan is asked for
+  only once none of its project is under way, a wait in Node that holds nothing of Core's and that a
+  maintenance, the shutdown or the end of the request ends at once. A scan an action took place in is
+  repeated once, before anything is settled from it. The fence is transitional and goes with Stage 4.
+- *Known limit (MR-3-WP2-N1).* A file renamed while a scan traverses keeps its asset, but its old name can
+  be left behind as a missing asset row.
+- *Corrected by MR-3-WP2-C1 (implemented, uncommitted, awaiting the consolidated independent review MR-3-WP2-C1-R1, NOT accepted;
+  supersedes the known limit above, pending that review).* Core records a file without a row from its one
+  observation only while neither the project's rows nor the records of protection changed since the scan
+  began. Otherwise a second look has to find the file still there. Rows that change after the files were
+  compared with them send the scan back to compare them again, at most twice and without another
+  traversal; what is unconfirmed then is left to the next scan
+  ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-wp2-c1--second-look-at-new-files)).
+  *Subsequent standing (MR-3-WP3):* formally accepted by the user together with MR-3-WP2; the known limit is closed.
+- *The application's own scans (MR-3-WP3; implemented, uncommitted, awaiting independent review (MR-3-WP3-R1) and Step 5 verification, NOT accepted).* No request stands behind the automatic scans, so
+  Core offers them a closed class of requests apart from every authorized one
+  ([`scheduled.rs`](native/creatorcrate-native/src/scan/scheduled.rs)): the active projects in their order, the scan
+  of one of them, and the recording of the two times Settings shows. It takes no authority, path, setting or
+  reconciliation, and no request reaches it. Every request names the database generation of its graph and is
+  refused in another. A project that is being scanned is passed over instead of queued again
+  ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-wp3--scheduled-scans-through-core)).
+  *Subsequent standing (MR-3-WP4):* MR-3-WP3 with its correction MR-3-WP3-C1 is formally accepted WITH ASSIGNED
+  RECEIVERS, uncommitted ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-wp3-acceptance--formal-acceptance-of-mr-3-wp3-with-mr-3-wp3-c1)).
+- *The only scan (MR-3-WP4; implemented and qualified, uncommitted, awaiting independent review (MR-3-WP4-R1), NOT accepted).* With the Node scanner retired,
+  "the scanner in use" above no longer exists, and neither does a second reader of the protection a scan
+  respects: `src/native/pending-paths.js` serves the file actions, processing and previews that Node still
+  carries out.
+  *Subsequent standing (MR-3-CLOSE-01):* MR-3-WP4 and cumulative Stage 3 are formally accepted WITH ASSIGNED
+  RECEIVERS, uncommitted. That closes the last limit MR-1-WP4 had left to the scan, a hold that begins and ends
+  within one traversal. The fence above stays until Stage 4, the class of scheduled scans until Stage 6
+  ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout)).
+
 ## 11. Processing invariants
 
 Asset processing (format conversion, watermarking, archive generation,
@@ -7782,6 +7908,11 @@ is a **process-local, per-project mutual exclusion primitive**. One instance
 is created per application context and shared by the scanner, the asset
 action service, the processing service, and Auto Rename — which is precisely
 what makes a scan and a mutation mutually exclusive for one project.
+*Since MR-3-WP2 (not accepted):* of the scans, only the scheduled one still takes it; those of Core do
+not (§10).
+*Since MR-3-WP3 (accepted, uncommitted) and MR-3-WP4 (not accepted):* no scan takes it, and the scanner is gone.
+*Since (MR-3-CLOSE-01):* MR-3-WP4 is formally accepted too, with cumulative Stage 3; uncommitted.
+The fence of [`stage4-scan-fence.js`](src/native/stage4-scan-fence.js) stands between a scan and these actions until Stage 4.
 
 Its deliberate limitations are part of the contract: it is not distributed
 and does not persist across process restarts. The synchronous `run()` path
@@ -8762,6 +8893,23 @@ first cycle fires after one interval, not at startup; per-project failures
 are counted and logged without aborting the cycle; and cycle timestamps are
 persisted to `app_meta` through the same fresh-resolution path, with
 persistence failures logged rather than thrown.
+
+**Current standing (MR-3-WP3; implemented, uncommitted, awaiting independent review (MR-3-WP3-R1) and Step 5 verification, NOT accepted; supersedes the resolution of dependencies per project above).**
+*Subsequent standing (MR-3-WP4):* MR-3-WP3 with MR-3-WP3-C1 is formally accepted WITH ASSIGNED RECEIVERS, uncommitted; what follows stands.
+*Subsequent standing (MR-3-CLOSE-01):* so is cumulative Stage 3, uncommitted; what follows still stands.
+The timer stays in Node until Stage 6; everything it causes is carried out by CreatorCrate Core.
+
+- *One cycle, one graph.* `getScanDependencies()` is asked once, as a cycle begins. The cycle keeps that
+  graph's Watermark service, ownership adoption and scheduled scans
+  ([`createScheduledScanClient`](src/native/scan-client.js), bound to the graph's database generation) to its
+  end. It never goes on in another graph, and Core refuses it in another database.
+- *Maintenance.* The application context pauses the scheduler with its other background work before a Restore
+  or an authentication change replaces the graph: no cycle begins, the one under way is cancelled, the scan
+  Core carries out for it included, and the replacement waits until nothing of it is left. An interrupted cycle
+  records no time and no failure. Once the maintenance ends, whether or not it replaced anything, the next due
+  time is recorded in the database then served. The path that cannot wait refuses while a cycle is under way.
+- *Shutdown.* `stop()` cancels the cycle under way as well; `waitForIdle()` awaits its end within RET-01.
+- *Settings* reads both times with the request's own settings (`requestSettings`), not from `app_meta` itself.
 
 Request-created processing jobs (§11) are separate from this scheduler: they
 are in-memory, process-local work submitted by Apply rather than recurring

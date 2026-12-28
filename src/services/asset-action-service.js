@@ -7,7 +7,7 @@
  * stages validated files before removing rows and their schema-defined
  * references.
  * Uses synchronous filesystem operations throughout to match the rest of
- * the application (scanner, manifest, project-storage are all sync).
+ * the application (manifest and project-storage are sync).
  *
  * Every public mutation holds the injected `projectOperationCoordinator`'s
  * per-project lock for its entire duration — validation through database
@@ -73,9 +73,8 @@ function isCategoryEnabled(category) {
  * @param {ReturnType<import('../data/asset-category-repository.js').createAssetCategoryRepository>} deps.assetCategoryRepository
  * @param {string} deps.projectsRoot
  * @param {ReturnType<import('./project-operation-coordinator.js').createProjectOperationCoordinator>} deps.projectOperationCoordinator
- *   Shared per-project lock (Phase: asset actions chunk 3) — the same
- *   instance the caller also injects into the asset scanner, so a scan and
- *   a rename/move/copy/delete/cleanup for one project can never interleave.
+ *   Shared per-project lock, so that a rename, move, copy, delete and cleanup
+ *   of one project can never interleave.
  * @param {object} [deps.alreadyCoordinatedCapability]
  *   Private application-composition token for queued Rename execution.
  * @param {ReturnType<import('../data/project-directory-ownership-repository.js').createProjectDirectoryOwnershipRepository>} deps.projectDirectoryOwnershipRepository
@@ -578,7 +577,7 @@ export function createAssetActionService({
   function stageDeleteFiles(projectDir, preflightItems) {
     let stagingDir;
     try {
-      // Dot-directories are ignored by the scanner and keep a failed recovery
+      // Dot-directories are ignored by project scans and keep a failed recovery
       // staging area out of the indexed asset surface.
       stagingDir = fs.mkdtempSync(path.join(projectDir, '.creatorcrate-delete-'));
     } catch {

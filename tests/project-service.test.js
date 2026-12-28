@@ -29,7 +29,7 @@ import {
 } from '../src/storage/project-storage.js';
 import { openTestDatabase } from './helpers/database.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
-import { archiveProjectRecord, catalogueRecords } from './helpers/catalogue-records.js';
+import { catalogueRecords } from './helpers/catalogue-records.js';
 
 const BUILT_IN_PROJECT_TYPES = ['images', 'comic', 'animation', 'wallpaper'];
 
@@ -424,16 +424,6 @@ describe('project service', () => {
       }))).toThrow(ProjectValidationError);
       expect(service.findById(project.id).project_type).toBe('comic');
     });
-  });
-
-  it('lists scan-eligible projects through the canonical active-project query', () => {
-    const active = service.create(validInput({ title: 'Scan Active' }));
-    const archived = service.create(validInput({ title: 'Scan Archived' }));
-    archiveProjectRecord(db, archived.id);
-
-    expect(service.listScanEligibleProjects()).toEqual([
-      { id: active.id, title: 'Scan Active' },
-    ]);
   });
 
   it('rejects archived status on create', () => {

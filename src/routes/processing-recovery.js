@@ -1,5 +1,6 @@
 import express from 'express';
 import { asyncRoute } from './async-route.js';
+import { requestSignal } from './request-signal.js';
 
 // Native recovery identifiers as the worker parses them; the worker validates
 // every value again against its records.
@@ -102,8 +103,6 @@ const NATIVE_FAILURES = Object.freeze({
   project_not_found: [404, 'PROJECT_NOT_FOUND', 'Project not found.'],
   project_directory_invalid: [409, 'RECOVERY_STORAGE_UNVERIFIED', 'The project has no recorded folder, so its storage was not checked or changed.'],
   project_not_owned: [409, 'RECOVERY_STORAGE_UNVERIFIED', 'The project folder could not be confirmed as this project\'s, so nothing was checked or changed.'],
-  project_busy: [409, 'PROJECT_OPERATION_IN_PROGRESS', 'Another operation of this project is in progress, so it was not rescanned and nothing was settled.'],
-  reconciliation_in_progress: [409, 'RECONCILIATION_IN_PROGRESS', 'A rescan of this project is already in progress.'],
   obligations_changed: [409, 'RECOVERY_CONFIRMATION_STALE', 'The affected items changed while they were read.'],
   generation_changed: [409, 'RECOVERY_DATABASE_CHANGED', 'The database was replaced since these records were read, so nothing was changed.'],
   scan_failed: [502, 'RECOVERY_SCAN_FAILED', 'The rescan failed, so nothing was settled.'],
@@ -149,11 +148,16 @@ const settledJob = (job) => (job ? {
   state: job.state, refused: job.refused, result: job.result, failure: job.failure,
 } : null);
 
-// What a scan reported, counted per coverage: the per-path list stays on the server.
+// What a scan's code for a requested path says of it.
+const COVERAGE = Object.freeze({
+  r: 'reconciled', m: 'missing', e: 'excluded', h: 'held', i: 'indeterminate',
+});
+
+// What a scan reported, counted per coverage.
 function scanSummary(scan) {
   if (!scan) return null;
   const counts = {};
-  for (const { coverage } of scan.coverage) counts[coverage] = (counts[coverage] || 0) + 1;
+  for (const code of scan.coverage) counts[COVERAGE[code]] = (counts[COVERAGE[code]] || 0) + 1;
   return { project: scan.project, paths: scan.coverage.length, counts };
 }
 
@@ -262,7 +266,7 @@ export function createProcessingRecoveryRouter({
       if (id === null) return undefined;
       const { database, ...fields } = body(req.body, ['database'], Object.keys(req.body ?? {}));
       served(database);
-      return res.json({ ok: true, ...(await run(id, fields)) });
+      return res.json({ ok: true, ...(await run(id, fields, requestSignal(res))) });
     } catch (error) {
       return handleError(error, res);
     }
@@ -300,17 +304,17 @@ export function createProcessingRecoveryRouter({
       })),
     };
   });
-  action('reconcile', async (id, value) => {
+  action('reconcile', async (id, value, signal) => {
     const { operationId, acceptCurrentFiles = false } = body(value, ['operationId'], ['acceptCurrentFiles']);
     if (typeof acceptCurrentFiles !== 'boolean') {
       throw new RecoveryRequestError('acceptCurrentFiles must be a boolean.', 'acceptCurrentFiles');
     }
-    return reconciliation(await nativeRecovery.reconcile(id, matching(operationId, OPERATION_ID, 'operationId'), { acceptCurrentFiles }));
+    return reconciliation(await nativeRecovery.reconcile(id, matching(operationId, OPERATION_ID, 'operationId'), { acceptCurrentFiles, signal }));
   });
-  action('accept-current-situation', async (id, value) => {
+  action('accept-current-situation', async (id, value, signal) => {
     const { operationId, obligations } = body(value, ['operationId', 'obligations']);
     return reconciliation(await nativeRecovery.acceptCurrentSituation(id, matching(operationId, OPERATION_ID, 'operationId'), {
-      obligations: matching(obligations, DIGEST, 'obligations'),
+      obligations: matching(obligations, DIGEST, 'obligations'), signal,
     }));
   });
   return router;

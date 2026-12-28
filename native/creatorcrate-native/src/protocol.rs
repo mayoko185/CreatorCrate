@@ -87,6 +87,9 @@
 //! `execution_accepted` or `not_abandonable`, changing nothing. It is the
 //! settlement of work nothing authorized, never a cancellation of accepted
 //! work, which `job_cancel` alone performs under its own authority. The
+//! application's own scan of a project (`crate::scan::scheduled`) has no
+//! request to cancel it under, so there its owner's `job_abandon` also stops
+//! one already accepted, as `job_cancel` stops others. The
 //! production composition offers none of the qualification workloads. Its
 //! `archive_staging` kind (`{ "kind", "project" }`) receives its Archive plans
 //! as that specification and stages every planned archive privately, as
@@ -563,6 +566,8 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                     .or_else(|| crate::helper::summary(result))
                     .or_else(|| crate::notifications::summary(result))
                     .or_else(|| crate::observations::summary(result))
+                    .or_else(|| crate::scan::summary(result))
+                    .or_else(|| crate::scan::scheduled::summary(result))
                 {
                     envelope["result"] = summary;
                 } else if let Some(summary) = crate::generated::summary_view(result)
@@ -984,6 +989,10 @@ fn archive_job(job: &Map<String, Value>) -> Result<ArchiveJob, String> {
 ///   `crate::backup::GRANT`, only where the composition grants the managed
 ///   Backup authority; its specification is a `crate::backup::Request`
 ///   (a creation or a deletion; listing and validation are reads).
+/// - `project_scan`: only where the composition grants the projects root and
+///   the database, gated as the session is; it names its project, and its
+///   scans run under their own grant (`crate::scan::grant`). It carries no
+///   specification (see `crate::scan::parse`).
 ///
 /// Every `input` is a relative path beneath the composition's input root.
 /// Only syntax is checked here; inputs are opened in the execution lane.
@@ -1166,6 +1175,16 @@ fn submitted_work(
         )));
         return Ok((grant.to_owned(), work));
     }
+    #[cfg(target_os = "linux")]
+    if kind == crate::scan::KIND {
+        let Some(recovery) = &jobs.recovery else {
+            return unsupported();
+        };
+        let asked = crate::scan::parse(job, jobs.engine)?;
+        let grant = crate::scan::grant(asked.project);
+        let work = Work::Continuation(Box::new(crate::scan::Scanning::new(Arc::clone(recovery.composition), asked)));
+        return Ok((grant, work));
+    }
     let recovery = kind == "recovery" && granted.recovery;
     #[cfg(target_os = "linux")]
     let qualification = jobs.staging.is_some();
@@ -1262,8 +1281,16 @@ fn unknown_job(job_id: u64, unknown: UnknownJob) -> (&'static str, String) {
 
 /// The transitions of one job, which a correlated session keeps in arrival
 /// order and, for a job with a delivery owner, serves only to that owner.
-const JOB_TRANSITIONS: [&str; 7] =
-    ["job_proceed", "notification_proceed", "job_cancel", "job_abandon", "job_registration", "job_report", "job_release"];
+const JOB_TRANSITIONS: [&str; 8] = [
+    "job_proceed",
+    "notification_proceed",
+    "scan_proceed",
+    "job_cancel",
+    "job_abandon",
+    "job_registration",
+    "job_report",
+    "job_release",
+];
 /// The retrieval and release of one job's retained result, which a
 /// correlated session keeps in arrival order with that job's transitions,
 /// and serves only to the result's owner.
@@ -1272,9 +1299,10 @@ const RESULT_REQUESTS: [&str; 3] = ["result_read", "result_release", "result_pub
 /// abandonment of its own unaccepted job, registration reports, legacy
 /// reports, a result's report publication (D3-DEC15) and its
 /// acknowledgement or surrender.
-const CONTROL_REQUESTS: [&str; 8] = [
+const CONTROL_REQUESTS: [&str; 9] = [
     "job_proceed",
     "notification_proceed",
+    "scan_proceed",
     "job_cancel",
     "job_abandon",
     "job_registration",
@@ -1525,15 +1553,15 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
     };
     let snapshot = |job: Snapshot| Reply::Job { id, job, owner: None };
     // A creation ticket is a credential for its derived owner, a
-    // notification operation may tell a claim's token, and an observation is
-    // no request's to see: a job that retains one
-    // is queried, transitioned and released only by the exact live delivery
+    // notification operation may tell a claim's token, and an observation and
+    // the application's own scans are no request's to see: a job that retains
+    // one is queried, transitioned and released only by the exact live delivery
     // owner of that job, never under an ordinary query's authorization, and
     // never in a session without delivery ownership.
     #[cfg(target_os = "linux")]
     let bears_ticket = |job: u64| {
         let kinds = [crate::issuance::KIND, crate::notifications::KIND, crate::observations::KIND];
-        jobs.engine.status(job).is_ok_and(|job| kinds.contains(&job.kind))
+        jobs.engine.status(job).is_ok_and(|job| kinds.contains(&job.kind) || crate::scan::scheduled::is_scheduled(job.kind))
     };
     #[cfg(not(target_os = "linux"))]
     let bears_ticket = |_: u64| false;
@@ -1627,7 +1655,8 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
                     "duplicate_submission",
                     format!("submission {submission} is not above the last admitted submission"),
                 ))),
-                Err(AdmissionError::CapacityReached) => Err(fail((
+                // No submission here asks to be alone under its grant.
+                Err(AdmissionError::CapacityReached | AdmissionError::Occupied) => Err(fail((
                     "capacity_reached",
                     "the waiting queue is full".into(),
                 ))),
@@ -1693,6 +1722,14 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
                     "not_abandonable",
                     format!("job {job_id} has no execution gate: its admission accepted it, and only its settlement ends it"),
                 ))),
+                // No request stands behind the application's own scan whose
+                // authority a cancellation could be asked under.
+                #[cfg(target_os = "linux")]
+                Err(AbandonRefused::Accepted)
+                    if jobs.engine.status(job_id).is_ok_and(|job| job.kind == crate::scan::scheduled::KIND) =>
+                {
+                    jobs.engine.cancel(job_id).map(snapshot).map_err(|unknown| fail(unknown_job(job_id, unknown)))
+                }
                 Err(AbandonRefused::Accepted) => Err(fail((
                     "execution_accepted",
                     format!("job {job_id}'s execution was accepted at its gate; only its settlement ends it"),
@@ -1993,21 +2030,28 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
             drop(checked);
             answer
         }
-        "job_proceed" | "notification_proceed" => {
+        "job_proceed" | "notification_proceed" | "scan_proceed" => {
             let job_id = job_id()?;
             let page = proceed_page(object).map_err(|message| fail(("malformed_message", message)))?;
             let request = kind;
             // The kind of a job never changes, so this holds for the gate
             // the page reaches.
             let kind = jobs.engine.status(job_id).map(|job| job.kind).ok();
-            // Neither class of work is ever authorized as the other.
+            // No class of work is ever authorized as another.
             #[cfg(target_os = "linux")]
-            if kind.is_some_and(|kind| (kind == crate::notifications::KIND) != (request == crate::notifications::PROCEED)) {
+            if kind.is_some_and(|kind| {
+                request
+                    != match kind {
+                        crate::notifications::KIND => crate::notifications::PROCEED,
+                        kind if crate::scan::scheduled::is_scheduled(kind) => crate::scan::scheduled::PROCEED,
+                        _ => "job_proceed",
+                    }
+            }) {
                 return Err(fail(("gate_mismatch", format!("job {job_id}'s specification is not delivered by \"{request}\""))));
             }
             if page.declaration.is_some_and(|d| d != Declared::default())
                 && let Some(kind) = kind
-                && (kind == "recovery" || LegacyOperation::from_kind(kind).is_some())
+                && (matches!(kind, "recovery" | "project_scan") || LegacyOperation::from_kind(kind).is_some())
             {
                 return Err(fail((
                     "malformed_message",
@@ -2287,7 +2331,7 @@ fn refused_page(job_id: u64, refused: ProceedError) -> (&'static str, String) {
     }
 }
 
-const JOB_REQUESTS: [&str; 18] = [
+const JOB_REQUESTS: [&str; 19] = [
     "job_submit",
     "job_query",
     "job_status",
@@ -2301,6 +2345,7 @@ const JOB_REQUESTS: [&str; 18] = [
     "report_release",
     "job_proceed",
     "notification_proceed",
+    "scan_proceed",
     "job_registration",
     "job_report",
     "engine_query",
@@ -2572,7 +2617,10 @@ const WHOLE: [(&str, &[&str], &[&str]); 28] = [
 fn respond(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
     let typed = parse_typed(payload)?;
     #[cfg(target_os = "linux")]
-    if let Some(answer) = authentication_request(&typed, payload, session).or_else(|| unbound_request(&typed, payload, session)) {
+    if let Some(answer) = authentication_request(&typed, payload, session)
+        .or_else(|| unbound_request(&typed, payload, session))
+        .or_else(|| scheduled_request(&typed, payload, session))
+    {
         return answer;
     }
     let whole = (&typed as &dyn Fields)
@@ -2590,7 +2638,7 @@ fn respond(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
 fn respond_typed(payload: &[u8], session: &Session) -> Result<Reply, Failure> {
     let typed = parse_typed(payload)?;
     #[cfg(target_os = "linux")]
-    if let Some(answer) = authentication_request(&typed, payload, session) {
+    if let Some(answer) = authentication_request(&typed, payload, session).or_else(|| scheduled_request(&typed, payload, session)) {
         return answer;
     }
     dispatch(&typed, session)
@@ -2667,6 +2715,72 @@ fn unbound_request(object: &dyn Fields, payload: &[u8], session: &Session) -> Op
             .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
         let observing = crate::observations::Observing::accept(kind, payload, recovery.composition, jobs.engine.resources()).map_err(fail)?;
         owned_phased_job(submission, crate::observations::GRANT, Work::Continuation(Box::new(observing)), id, jobs.engine, owners)
+    })())
+}
+
+/// A request of the application's own project scans
+/// (`crate::scan::scheduled`), checked by its frame alone; `None` for any
+/// other request. None is an action, so none is ever admitted for want of an
+/// authority, and each is refused with one.
+#[cfg(target_os = "linux")]
+fn scheduled_request(object: &dyn Fields, payload: &[u8], session: &Session) -> Option<Result<Reply, Failure>> {
+    use crate::scan::scheduled::{self, Asking};
+    let kind = object.text("type").filter(|kind| scheduled::REQUESTS.contains(kind))?;
+    let id = request_id(object);
+    let fail = |(code, message): (&'static str, String)| Failure { code, message, id };
+    Some((|| {
+        if object.present("authority") || object.present("authority_owner") {
+            return Err(fail(("malformed_message", format!("\"{kind}\" acts for no request and takes no authority"))));
+        }
+        let id = id.ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"id\" from 0 to 2^53-1"))))?;
+        let required = |capability: &str| fail(("unsupported_message", format!("\"{kind}\" requires the negotiated \"{capability}\" capability")));
+        let (Some(jobs), true) = (session.granted_jobs(), session.granted.recovery) else { return Err(required(RECOVERY_CAPABILITY)) };
+        let Some(owners) = session.owners else { return Err(required(CORRELATED_CAPABILITY)) };
+        let Some(recovery) = &jobs.recovery else {
+            return Err(fail(("unsupported_message", format!("\"{kind}\" requires a composition with an application database"))));
+        };
+        if kind != scheduled::READ && !jobs.gated {
+            return Err(fail(("unsupported_message", format!("\"{kind}\" requires a session that gates its jobs"))));
+        }
+        // Its members were skipped when the frame was read, not checked.
+        crate::specification::json::validate(payload, &|| false)
+            .map_err(|_| fail(("malformed_message", format!("\"{kind}\" is not JSON"))))?;
+        let scheduled::Request { generation, asking } = scheduled::Request::parse(kind, payload).map_err(fail)?;
+        let composition = recovery.composition;
+        let current = || scheduled::of_generation(composition, &generation).map_err(fail);
+        let submission = || {
+            integer_field(object, "submission")
+                .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))
+        };
+        match asking {
+            Asking::EligibleProjects => {
+                current()?;
+                let read = scheduled::eligible_projects(generation);
+                accept_read(recovery.reads, Accepted::Catalogue(crate::catalogue::Asked::Paged(read)), id, session)
+            }
+            Asking::Project(asked) => {
+                let submission = submission()?;
+                current()?;
+                let project = asked.project;
+                let work = Work::Continuation(Box::new(crate::scan::Scanning::new(Arc::clone(composition), asked)));
+                let admitted = owned_job(submission, &crate::scan::grant(project), work, Engine::submit_gated_alone, id, jobs.engine, owners)?;
+                Ok(admitted.unwrap_or_else(|| Reply::Tree(scheduled::skipped(id, project))))
+            }
+            Asking::Schedule(timing) => {
+                let submission = submission()?;
+                current()?;
+                let work = Work::Continuation(Box::new(scheduled::Scheduling::new(Arc::clone(composition), generation, timing)));
+                accepted(owned_job(submission, scheduled::SCHEDULE_GRANT, work, Engine::submit_gated, id, jobs.engine, owners)?, id)
+            }
+            Asking::Proceed(operation) => {
+                let named = integer_field(object, "job_id").and_then(|job| jobs.engine.status(job).ok());
+                if let Some(job) = named.filter(|job| scheduled::mismatched(job.kind, operation)) {
+                    return Err(fail(("gate_mismatch", format!("job {} is not one \"{kind}\" of {operation:?} proceeds", job.id))));
+                }
+                current()?;
+                job_request(kind, object, id, session, SpecificationAuthority::Unbound)
+            }
+        }
     })())
 }
 
@@ -3169,32 +3283,48 @@ fn notification_submission(object: &dyn Fields, id: u64, session: &Session) -> R
     let submission = integer_field(object, "submission")
         .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
     let work = Work::Continuation(Box::new(crate::notifications::Notifying::new(Arc::clone(recovery.composition))));
-    owned_job(submission, crate::notifications::GRANT, work, true, id, jobs.engine, owners)
+    accepted(owned_job(submission, crate::notifications::GRANT, work, Engine::submit_gated, id, jobs.engine, owners)?, id)
 }
 
 /// Admits a phased job that runs at once, its delivery owner reserved first.
 #[cfg(target_os = "linux")]
 fn owned_phased_job(submission: u64, project: &str, work: Work, id: u64, engine: &Engine, owners: &Owners) -> Result<Reply, Failure> {
-    owned_job(submission, project, work, false, id, engine, owners)
+    accepted(owned_job(submission, project, work, Engine::submit_issuance, id, engine, owners)?, id)
 }
 
-/// Admits a phased job, which waits at its gate if it is `gated`, its delivery
-/// owner reserved first.
+/// The reply to a submission that never asked to be alone under its grant, so
+/// that it is never refused for that.
 #[cfg(target_os = "linux")]
-fn owned_job(submission: u64, project: &str, work: Work, gated: bool, id: u64, engine: &Engine, owners: &Owners) -> Result<Reply, Failure> {
+fn accepted(admitted: Option<Reply>, id: u64) -> Result<Reply, Failure> {
+    admitted.ok_or_else(|| Failure { code: "capacity_reached", message: "the submission's grant is taken".into(), id: Some(id) })
+}
+
+/// Admits a job by `admit`, its delivery owner reserved first; `None` where
+/// it was to be alone under its grant and is not.
+#[cfg(target_os = "linux")]
+fn owned_job(
+    submission: u64,
+    project: &str,
+    work: Work,
+    admit: fn(&Engine, u64, &str, Work) -> Result<Snapshot, AdmissionError>,
+    id: u64,
+    engine: &Engine,
+    owners: &Owners,
+) -> Result<Option<Reply>, Failure> {
     let fail = |(code, message): (&'static str, String)| Failure { code, message, id: Some(id) };
     let token = reserve(owners, Pool::Active, |bound| match bound {
         Bound::Job(job) => engine.status(job).is_err(),
         _ => false,
     })
     .ok_or_else(|| fail(("delivery_capacity", "every delivery owner of the session is held; try again once one is released".into())))?;
-    let admitted = if gated { engine.submit_gated(submission, project, work) } else { engine.submit_issuance(submission, project, work) };
+    let admitted = admit(engine, submission, project, work);
     match &admitted {
         Ok(job) => owners.bind(token, Bound::Job(job.id)),
         Err(_) => owners.free(token),
     }
     match admitted {
-        Ok(job) => Ok(Reply::Job { id, job, owner: Some(token) }),
+        Ok(job) => Ok(Some(Reply::Job { id, job, owner: Some(token) })),
+        Err(AdmissionError::Occupied) => Ok(None),
         Err(AdmissionError::Invalid(message)) => Err(fail(("malformed_message", message.into()))),
         Err(AdmissionError::Duplicate) => {
             Err(fail(("duplicate_submission", format!("submission {submission} is not above the last admitted submission"))))
@@ -3274,7 +3404,7 @@ fn classify(payload: &[u8], session: &Session) -> Head {
     #[cfg(target_os = "linux")]
     let issuing = crate::issuance::REQUESTS.contains(&kind)
         || crate::observations::REQUESTS.contains(&kind)
-        || [crate::creations::CLOSE, crate::helper::CHANGE, crate::notifications::SUBMIT].contains(&kind);
+        || [crate::creations::CLOSE, crate::helper::CHANGE, crate::notifications::SUBMIT, crate::scan::scheduled::SUBMIT].contains(&kind);
     #[cfg(not(target_os = "linux"))]
     let issuing = false;
     let key = match kind {

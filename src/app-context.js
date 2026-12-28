@@ -76,8 +76,8 @@ export function createApplicationContext(
   // Phase: asset actions chunk 3 — constructed exactly once per application
   // context (i.e. once per process, since server.js creates exactly one
   // context) and threaded through every buildApp call below, including
-  // replaceDatabase and replaceAuthentication rebuilds. This is what makes the
-  // scanner and the asset action service share one lock across a live
+  // replaceDatabase and replaceAuthentication rebuilds. This is what makes
+  // processing and the asset action service share one lock across a live
   // database restore: buildApp always places it after `...opts`, so even a
   // stray same-named key in `opts` can never shadow the shared instance
   // with an independent one — exactly like onDatabaseReplaced below.
@@ -121,6 +121,11 @@ export function createApplicationContext(
       client: createNotificationClient({ connection: activeAppOpts.nativeConnection }),
       applicationLogger,
     });
+
+  // The process's scheduler of the application's own project scans, once it
+  // is made (server.js). It belongs to no graph: each of its cycles keeps to
+  // the graph it began in, and a maintenance ends the cycle.
+  let automaticProjectScans = null;
 
   function assertNoActiveProcessingJobs() {
     if (processingJobService.hasActiveJobs()) {
@@ -227,6 +232,13 @@ export function createApplicationContext(
       app.locals?.projectOwnershipAdoption?.pauseForMaintenance(),
       app.locals?.legacyManifestCleanup?.pauseForMaintenance(),
       app.locals?.comicMediaService?.pauseForMaintenance?.(),
+      // A project scan still waiting to be asked for ends at once.
+      app.locals?.stage4ScanFence?.pauseForMaintenance(),
+      // The application's own cycle of scans ends with the scan Core carries
+      // out for it, and none begins, nor records a time, until the release:
+      // by then the graph that serves is the replacement, or this one again.
+      // Released after the fence, which what it then records needs open.
+      automaticProjectScans?.pauseForMaintenance(),
       releaseNotificationRuntime.pauseForMaintenance(),
     ].filter(Boolean);
     return {
@@ -267,10 +279,18 @@ export function createApplicationContext(
     }
   }
 
+  // And for the application's own project scans, which only a wait can end.
+  function assertNoActiveAutomaticScans() {
+    if (automaticProjectScans && !automaticProjectScans.isIdle()) {
+      throw new Error('Cannot replace the application context while an automatic project scan is active.');
+    }
+  }
+
   function beginReplacement(db = current.db, app = current.app) {
     const graph = current;
     assertNoActiveComicOperations(app);
     assertNoActiveNotificationWork();
+    assertNoActiveAutomaticScans();
     const pause = pauseGeneratedImageWork(app, { replacesDatabase: true });
     try {
       return maintenanceOver(graph, db, app, pause);
@@ -348,6 +368,7 @@ export function createApplicationContext(
     current.app.locals?.generatedImagePublicationLifecycle?.stop();
     // F2: the replaced graph never serves or prepares comics again.
     current.app.locals?.comicMediaService?.stop?.();
+    current.app.locals?.stage4ScanFence?.supersede();
     current = { db: newDb, app: newApp };
     if (!maintenanceOwner) owner.release();
   }
@@ -387,6 +408,7 @@ export function createApplicationContext(
     current.app.locals?.generatedImagePublicationLifecycle?.stop();
     // Requests authorized under the replaced authentication standing end with it.
     current.app.locals?.comicMediaService?.stop?.();
+    current.app.locals?.stage4ScanFence?.supersede();
     current = { db: current.db, app: newApp };
   }
 
@@ -415,6 +437,9 @@ export function createApplicationContext(
     get legacyManifestCleanup() {
       return current.app.locals?.legacyManifestCleanup;
     },
+    get stage4ScanFence() {
+      return current.app.locals?.stage4ScanFence;
+    },
     get releaseNotificationRuntime() {
       return releaseNotificationRuntime;
     },
@@ -423,6 +448,10 @@ export function createApplicationContext(
     },
     get comicMediaService() {
       return current.app.locals?.comicMediaService;
+    },
+    /** Has every maintenance pause `scheduler`, cancel its cycle and await its end. */
+    attachAutomaticProjectScans(scheduler) {
+      automaticProjectScans = scheduler;
     },
     replaceDatabase,
     beginReplacement,

@@ -4,7 +4,7 @@
  * project produces independent rows; there is no live relationship back to the
  * defaults, so no later change of a default affects a project's category.
  *
- * The defaults are only read here, by the scan and by a project's creation.
+ * The defaults are only read here, by a project's creation.
  * CreatorCrate Core changes them (persistence/default_categories.rs).
  */
 
@@ -23,7 +23,6 @@ export class AssetCategoryError extends Error {
 }
 
 export function createAssetCategoryRepository(db) {
-  const listDefaultsStmt = db.prepare(`${SELECT_DEFAULTS} ORDER BY display_order ASC, id ASC`);
   const listEnabledDefaultsOrderedStmt = db.prepare(
     `${SELECT_DEFAULTS} WHERE enabled = 1 ORDER BY display_order ASC, id ASC`
   );
@@ -177,10 +176,6 @@ export function createAssetCategoryRepository(db) {
   });
 
   return {
-    listDefaults() {
-      return listDefaultsStmt.all();
-    },
-
     listProjectCategories(projectId) {
       return listProjectCategoriesStmt.all(projectId);
     },

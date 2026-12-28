@@ -274,6 +274,8 @@ pub struct Write<'a> {
     pub(super) conn: &'a Connection,
     pub(super) generation: &'a str,
     interruption: Option<&'a super::Interruption>,
+    /// The items this transaction made pending ([`super::holds`]).
+    admitted: super::holds::Admitted,
 }
 
 impl<'a> Write<'a> {
@@ -286,7 +288,12 @@ impl<'a> Write<'a> {
         generation: &'a str,
         interruption: Option<&'a super::Interruption>,
     ) -> Write<'a> {
-        Write { conn, generation, interruption }
+        Write { conn, generation, interruption, admitted: super::holds::Admitted::default() }
+    }
+
+    /// The items made pending, to be published once the transaction ended.
+    pub(super) fn into_admitted(self) -> super::holds::Admitted {
+        self.admitted
     }
 
     /// Fails with [`super::Failure::Interrupted`] once the attempt this
@@ -608,6 +615,9 @@ impl<'a> Write<'a> {
                 "{} is not a legacy operation being adopted",
                 id.as_str()
             )));
+        }
+        if outcome.pending {
+            self.admitted.note(id, item.ordinal);
         }
         self.touch(id)
     }
@@ -994,6 +1004,7 @@ impl<'a> Write<'a> {
                 id.as_str()
             )));
         }
+        self.admitted.note(id, ordinal);
         self.touch(id)
     }
 

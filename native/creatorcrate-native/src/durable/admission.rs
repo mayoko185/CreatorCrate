@@ -91,6 +91,25 @@ impl Names {
     fn same(self, a: &str, b: &str) -> bool {
         a == b || (self == Names::Folded && a.to_lowercase() == b.to_lowercase())
     }
+
+    /// Writes the key of `path` into `key`: two paths' keys are equal exactly
+    /// where [`relation`] finds them the same, so many paths can be compared
+    /// with many held ones without comparing each pair.
+    pub(crate) fn key_into(self, path: &str, key: &mut String) {
+        key.clear();
+        for component in path.split('/').filter(|component| !component.is_empty()) {
+            if !key.is_empty() {
+                key.push('/');
+            }
+            if self == Names::Exact {
+                key.push_str(component);
+            } else if component.is_ascii() {
+                key.extend(component.chars().map(|c| c.to_ascii_lowercase()));
+            } else {
+                key.push_str(&component.to_lowercase());
+            }
+        }
+    }
 }
 
 /// What an effect does to one entry.

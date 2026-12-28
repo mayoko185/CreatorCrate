@@ -338,9 +338,11 @@ function createInstallation(name) {
     issueSession,
     /** The `createApp` options of a graph of this installation. */
     composition({
-      database, now, connection, notifications, observations,
+      database, projectsRoot, now, connection, notifications, observations,
     } = {}) {
-      const nativeConnection = connection ?? issuingConnection(installation, { database, now, notifications, observations });
+      const nativeConnection = connection ?? issuingConnection(installation, {
+        database, projectsRoot, now, notifications, observations,
+      });
       return {
         nativeAuthority: createNativeAuthority({ connection: nativeConnection, client }),
         nativeConnection,
@@ -370,12 +372,12 @@ const refusal = (code) => new WorkerErrorResponse({ code, message: `the test con
  * answers is asked of it directly; with `observations` Core serves both.
  */
 export function issuingConnection(installation, {
-  database = () => null, now = () => Date.now(), notifications = false, observations = false,
+  database = () => null, projectsRoot = null, now = () => Date.now(), notifications = false, observations = false,
 } = {}) {
   const jobs = new Map();
   let nextJob = 0;
   const catalogue = createCatalogueCore(database);
-  const changes = createCatalogueChangeCore(database);
+  const changes = createCatalogueChangeCore(database, { projectsRoot });
   const ownedCreations = createCreationLedgerDouble({ database, now });
   const helperSessions = createHelperSessionDouble(database);
   const reads = new Map();
@@ -510,6 +512,8 @@ export function issuingConnection(installation, {
     jobs: true,
     recovery: true,
     correlated: true,
+    // Core's workers over the copies hold every job at its gate, as the host's does.
+    gated: true,
     session: '1',
     exited,
     fence() {},

@@ -44,6 +44,7 @@ pub mod creation;
 pub mod default_categories;
 pub mod defaults;
 pub mod generated;
+pub(crate) mod holds;
 pub mod identity;
 pub mod initialize;
 pub mod issuance;
@@ -60,6 +61,7 @@ pub mod primary_images;
 pub mod records;
 pub mod registration;
 pub mod releases;
+pub(crate) mod scan;
 mod schema;
 pub mod settings;
 pub mod signatures;
@@ -643,8 +645,12 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_generation(&tx, &self.generation)?;
-        let value = body(&Write::new(&tx, &self.generation))?;
-        tx.commit()?;
+        let write = Write::new(&tx, &self.generation);
+        let value = body(&write)?;
+        let admitted = write.into_admitted();
+        let committed = tx.commit();
+        admitted.publish(&self.conn);
+        committed?;
         #[cfg(test)]
         if lose {
             return Err(PersistenceError::Sqlite(rusqlite::Error::SqliteFailure(
@@ -735,10 +741,12 @@ impl Store {
         if let Err(error) = check_generation(&tx, &self.generation) {
             return Attempted::NotCommitted(error);
         }
-        let value = match body(&Write::interruptible(&tx, &self.generation, interruption)) {
+        let write = Write::interruptible(&tx, &self.generation, interruption);
+        let value = match body(&write) {
             Ok(value) => value,
             Err(error) => return Attempted::NotCommitted(error),
         };
+        let admitted = write.into_admitted();
         drop(armed);
         // The transaction is still open, so dropping it rolls it back.
         if stopped() {
@@ -758,11 +766,18 @@ impl Store {
             if !tx.is_autocommit() {
                 return match tx.execute_batch("ROLLBACK") {
                     Ok(()) if tx.is_autocommit() => Attempted::NotCommitted(error),
-                    _ => Attempted::Uncertain(error),
+                    _ => {
+                        admitted.publish(&tx);
+                        Attempted::Uncertain(error)
+                    }
                 };
             }
+            admitted.publish(&tx);
             return Attempted::Uncertain(error);
         }
+        #[cfg(test)]
+        scan::timed::committed();
+        admitted.publish(&tx);
         drop(tx);
         #[cfg(test)]
         if lose {

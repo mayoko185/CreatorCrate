@@ -28,7 +28,7 @@ import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
 import { openTestDatabase } from './helpers/database.js';
 import { archiveProjectRecord } from './helpers/catalogue-records.js';
-import { preferencesOf, storedSettings } from './helpers/saved-settings.js';
+import { categoryDefaultsOf, preferencesOf, storedSettings } from './helpers/saved-settings.js';
 import { catalogueReadsOf } from './helpers/catalogue-core.js';
 
 function validProjectInput(overrides = {}) {
@@ -1322,7 +1322,7 @@ describe('project asset category service', () => {
   // ─── global defaults isolation ─────────────────────────────────────
 
   it('never mutates global category defaults', () => {
-    const defaultsBefore = assetCategoryRepository.listDefaults();
+    const defaultsBefore = categoryDefaultsOf(db).listDefaults();
 
     const added = service.add(project.id, { displayName: 'Raw', directorySlug: 'raw' });
     service.editDisplayName(project.id, added.id, { displayName: 'Renamed' });
@@ -1331,6 +1331,6 @@ describe('project asset category service', () => {
     service.reorder(project.id, service.listForReorder(project.id).map((c) => c.id).reverse());
     service.delete(project.id, added.id);
 
-    expect(assetCategoryRepository.listDefaults()).toEqual(defaultsBefore);
+    expect(categoryDefaultsOf(db).listDefaults()).toEqual(defaultsBefore);
   });
 });
