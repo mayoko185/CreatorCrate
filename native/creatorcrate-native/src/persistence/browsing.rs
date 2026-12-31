@@ -75,6 +75,10 @@ pub mod tag {
     pub const OWNER: u8 = 21;
     /// A project the application's own scans scan: id.
     pub const SCANNED: u8 = 175;
+    /// None is told, as older projects are still being adopted: nothing.
+    pub const ADOPTING: u8 = 176;
+    /// What a project's page tells of its directory's ownership.
+    pub const OWNERSHIP: u8 = 177;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -746,6 +750,11 @@ impl Store {
         if generation != self.generation() {
             return Err(Halt::Refused(GENERATION_CHANGED, "the application database is not the one the read is about"));
         }
+        // A project adoption has not looked at yet would only be refused, and
+        // which ones those are is not known before it has looked at them all.
+        if !super::ownership::adopted(&self.conn)? {
+            return self.all(out, tag::ADOPTING, "SELECT 1", []);
+        }
         self.all(out, tag::SCANNED, &format!("SELECT id {ACTIVE_PROJECTS}"), [])
     }
 
@@ -863,10 +872,16 @@ impl Store {
         self.all(out, tag::PROJECT, &format!("SELECT {PROJECT_COLUMNS} {active} ORDER BY updated_at DESC, id DESC LIMIT ?"), [limit])
     }
 
-    /// One project (none when it does not exist) with its navigation counts
-    /// and its summary.
+    /// One project (none when it does not exist) with its navigation counts,
+    /// its summary and, if its directory's ownership is not established, what
+    /// the page tells of that. All of it is what the database records: the
+    /// project's storage is not looked at.
     pub fn browse_workspace(&self, out: &mut Snapshot<'_>, project: i64) -> Written {
         self.project(out, project)?;
+        let subject = super::ownership::subject(&self.conn, project)?;
+        if let Some(hint) = subject.and_then(|subject| subject.hint()) {
+            self.all(out, tag::OWNERSHIP, "SELECT ?1", [hint])?;
+        }
         self.navigation(out, project)?;
         self.summaries(out, "SELECT ?", &[Value::Integer(project)])
     }

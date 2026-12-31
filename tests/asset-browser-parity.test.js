@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
+import { createAssetCategoryRepository } from './helpers/category-records.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import { closeDatabase } from '../src/db.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';

@@ -9,12 +9,12 @@ import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { buildAutoRenamePlanRenderModel } from '../src/routes/assets.js';
 import { projectImagePolicyFingerprint, projectImagePresentationPolicy } from '../src/services/project-image-policy.js';
-import { AUTO_RENAME_ERROR_CODES, createAutoRenameService } from '../src/services/auto-rename-service.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
+import { AUTO_RENAME_ERROR_CODES, AutoRenameError } from '../src/native/auto-rename-client.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
+import { autoRenameClientOf } from './helpers/catalogue-changes-core.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -190,32 +190,23 @@ describe('category-scoped Auto Rename HTTP integration', () => {
     return [...html.matchAll(/data-auto-rename-asset-id="(\d+)"/g)].map((match) => Number(match[1]));
   }
 
-  async function buildInjectedApp(autoRenameService) {
+  async function buildInjectedApp(autoRenameClient) {
     const isolatedAppDataRoot = path.join(tmpDir, `injected-${Math.random().toString(16).slice(2)}`);
     fs.mkdirSync(isolatedAppDataRoot, { recursive: true });
     const authentication = installationAuthentication(isolatedAppDataRoot);
     const injectedApp = createApp(
       { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-      { appDataRoot: isolatedAppDataRoot, authentication, autoRenameService }
+      { appDataRoot: isolatedAppDataRoot, authentication, autoRenameClient }
     );
     const csrf = await getDisabledModeCsrf(injectedApp, isolatedAppDataRoot);
     return { app: injectedApp, ...csrf };
   }
 
-  // The real service with a fixed key, so identical inputs sign identical
-  // plans; hooks inject faults into its own phase-two and compensation moves.
-  function realAutoRenameService({ hooks = {}, coordinator = createProjectOperationCoordinator() } = {}) {
-    return createAutoRenameService({
-      projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-      projectRepository: createProjectRepository(db),
-      assetRepository,
-      assetCategoryRepository: createAssetCategoryRepository(db),
-      projectsRoot,
-      projectOperationCoordinator: coordinator,
-      signingKey: Buffer.from('creatorcrate-auto-rename-attempt-key'),
-      _hooks: hooks,
-    });
-  }
+  // Core ends an Apply like this where it cannot put a renamed file back, which
+  // native/creatorcrate-native/src/assets/numbering/tests.rs has it do.
+  const recoveryRequired = () => new AutoRenameError('Some of the renamed files could not be put back.', {
+    code: AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED,
+  });
 
   // A native review on an injected app; its rendered form is what a browser
   // without JavaScript would submit.
@@ -245,7 +236,6 @@ describe('category-scoped Auto Rename HTTP integration', () => {
       {
         appDataRoot,
         authentication,
-        autoRenameSigningKey: Buffer.from('creatorcrate-http-auto-rename-key'),
       }
     );
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));
@@ -591,9 +581,9 @@ describe('category-scoped Auto Rename HTTP integration', () => {
     const category = categories(id)[0];
     const asset = writeAsset(id, projectDir, 'asset.png', 'asset', { categoryId: category.id });
     const calls = [];
-    const planner = realAutoRenameService();
+    const planner = autoRenameClientOf(db, projectsRoot);
     const injected = await buildInjectedApp({
-      buildPlan: (input) => ({ ...planner.buildPlan(input), token: 'opaque-token' }),
+      buildPlan: async (input) => ({ ...await planner.buildPlan(input), token: 'opaque-token' }),
       applyPlan(...args) {
         calls.push(args);
         return { renamed: 1, unchanged: 0 };
@@ -634,9 +624,9 @@ describe('category-scoped Auto Rename HTTP integration', () => {
     expect(stale.text).toContain('rename preview is no longer current');
     expect(stale.text).not.toContain('999');
 
-    const planner = realAutoRenameService();
+    const planner = autoRenameClientOf(db, projectsRoot);
     const failing = await buildInjectedApp({
-      buildPlan: (input) => ({ ...planner.buildPlan(input), token: 'opaque' }),
+      buildPlan: async (input) => ({ ...await planner.buildPlan(input), token: 'opaque' }),
       applyPlan() {
         const error = new Error(`raw failure ${tmpDir} SQLITE /tmp`);
         error.code = AUTO_RENAME_ERROR_CODES.AUTO_RENAME_FAILED;
@@ -829,9 +819,9 @@ describe('category-scoped Auto Rename HTTP integration', () => {
 
     it('rebuilds the Apply redirect only from allowlisted context fields', async () => {
       const { id, category, assets } = await filteredCategoryProject('Allowlisted Context');
-      const planner = realAutoRenameService();
+      const planner = autoRenameClientOf(db, projectsRoot);
       const injected = await buildInjectedApp({
-        buildPlan: (input) => ({ ...planner.buildPlan(input), token: 'opaque-token' }),
+        buildPlan: async (input) => ({ ...await planner.buildPlan(input), token: 'opaque-token' }),
         applyPlan() { return { renamed: 1, unchanged: 0 }; },
       });
       const preview = await nativeInjectedPreview(injected, id, category.id, assets.map((asset) => asset.id));
@@ -1185,7 +1175,7 @@ describe('category-scoped Auto Rename HTTP integration', () => {
       const { id, projectDir } = await createProject('Json Apply Failures');
       const category = categories(id)[0];
       const source = writeAsset(id, projectDir, 'source.png', 'source', { categoryId: category.id });
-      const planner = realAutoRenameService();
+      const planner = autoRenameClientOf(db, projectsRoot);
       const failWith = async (code) => {
         const injected = await buildInjectedApp({
           buildPlan: (input) => planner.buildPlan(input),
@@ -1220,6 +1210,27 @@ describe('category-scoped Auto Rename HTTP integration', () => {
 
       const ownership = await failWith(AUTO_RENAME_ERROR_CODES.PROJECT_OWNERSHIP_UNAVAILABLE);
       expect(ownership.body).toMatchObject({ outcome: 'refused', message: expect.stringContaining('No files were renamed.') });
+
+      // What was never accepted did nothing, and is told so.
+      const failWithError = async (error) => {
+        const injected = await buildInjectedApp({ buildPlan: planner.buildPlan, applyPlan: async () => { throw error; } });
+        const reviewed = await injectedPreview(injected, id, category.id, [source.id]);
+        const refused = await jsonApply(id, { _csrf: injected.csrfToken, planToken: reviewed.planToken, attemptId: reviewed.attemptId }, injected.agent);
+        const { body } = await stateRead(id, category.id, reviewed.attemptId, injected.agent).expect(200);
+        expect(body.operation).toMatchObject({ state: 'completed', outcome: 'refused' });
+        return refused;
+      };
+      const unavailable = await failWithError(new CatalogueChangeError('not_performed'));
+      expect(unavailable.status).toBe(503);
+      expect(unavailable.body).toMatchObject({ code: 'AUTO_RENAME_UNAVAILABLE', outcome: 'refused', message: expect.stringContaining('Nothing was changed.') });
+      const unauthorized = await failWithError(new WorkerErrorResponse({ code: 'csrf_invalid', message: 'refused', id: null }));
+      expect(unauthorized.status).toBe(403);
+      expect(unauthorized.body).toMatchObject({ code: 'AUTO_RENAME_NOT_AUTHORIZED', outcome: 'refused' });
+      // What was, and whose outcome never came, is unknown.
+      const injectedLost = await buildInjectedApp({ buildPlan: planner.buildPlan, applyPlan: async () => { throw new CatalogueChangeError('uncertain'); } });
+      const lostReview = await injectedPreview(injectedLost, id, category.id, [source.id]);
+      const lost = await jsonApply(id, { _csrf: injectedLost.csrfToken, planToken: lostReview.planToken, attemptId: lostReview.attemptId }, injectedLost.agent).expect(500);
+      expect(lost.body).toMatchObject({ outcome: 'unknown', recoveryRequired: false });
 
       const unexpected = await failWith(null);
       expect(unexpected.body).toEqual({
@@ -1314,7 +1325,7 @@ describe('category-scoped Auto Rename HTTP integration', () => {
 
       // A refused attempt is recorded as refused.
       const stale = (await jsonPreview(f.id, f.category.id, order).expect(200)).body;
-      db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2001-01-01T00:00:00.000Z', f.a.id);
+      fs.writeFileSync(path.join(f.projectDir, f.dir, f.generated(1, 'png')), 'changed outside of the application');
       await jsonApply(f.id, { _csrf: csrfToken, planToken: stale.planToken, attemptId: stale.attemptId }).expect(409);
       expect((await stateRead(f.id, f.category.id, stale.attemptId).expect(200)).body.operation)
         .toMatchObject({ attemptId: stale.attemptId, state: 'completed', recorded: true, outcome: 'refused' });
@@ -1335,23 +1346,10 @@ describe('category-scoped Auto Rename HTTP integration', () => {
         .toEqual({ attemptId: unsent.attemptId, state: 'issued', recorded: false });
     });
 
-    it('records a real recovery-required Apply, so original database names are never read as unchanged files', async () => {
+    it('records a recovery-required Apply, so original database names are never read as unchanged files', async () => {
       const f = await fourAssetCategory('Json Receipt Recovery');
-      const service = createAutoRenameService({
-        projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-        projectRepository: createProjectRepository(db),
-        assetRepository,
-        assetCategoryRepository: createAssetCategoryRepository(db),
-        projectsRoot,
-        projectOperationCoordinator: createProjectOperationCoordinator(),
-        signingKey: Buffer.from('creatorcrate-auto-rename-receipt-recovery-key'),
-        _hooks: {
-          // The second file fails its final move, then restoring the first fails too.
-          beforePhase2Move({ index }) { if (index === 1) throw new Error('injected phase two failure'); },
-          beforeCompensationMove() { throw new Error('injected compensation failure'); },
-        },
-      });
-      const injected = await buildInjectedApp(service);
+      const planner = autoRenameClientOf(db, projectsRoot);
+      const injected = await buildInjectedApp({ buildPlan: planner.buildPlan, applyPlan: async () => { throw recoveryRequired(); } });
       const reviewed = (await injected.agent
         .post(`/projects/${f.id}/assets/auto-rename/preview`)
         .set('Accept', 'application/json')
@@ -1362,12 +1360,6 @@ describe('category-scoped Auto Rename HTTP integration', () => {
       const failed = await jsonApply(f.id, { _csrf: injected.csrfToken, planToken: reviewed.planToken, attemptId: reviewed.attemptId }, injected.agent).expect(500);
       expect(failed.body).toMatchObject({ code: AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED, outcome: 'recovery-required' });
 
-      // Partial filesystem: one file at its new name, the rest in temporary files.
-      const dir = path.join(f.projectDir, f.dir);
-      const files = fs.readdirSync(dir);
-      expect(files).toContain(f.generated(1, 'png'));
-      expect(files).not.toContain('a.png');
-      expect(files.filter((name) => name.includes('__creatorcrate_auto_rename_')).length).toBeGreaterThan(0);
       // The database still lists the original names.
       const state = await stateRead(f.id, f.category.id, reviewed.attemptId, injected.agent).expect(200);
       expect(state.body.assets).toContainEqual({ assetId: f.a.id, relativePath: f.a.relative_path });
@@ -1380,17 +1372,15 @@ describe('category-scoped Auto Rename HTTP integration', () => {
         outcome: 'recovery-required',
         message: 'Auto Rename could not fully restore the project files. Review the project directory before trying again.',
       });
-      expect(state.text).not.toContain('injected');
       expect(leaks(state.text, tmpDir)).toBe(false);
     });
 
     describe('Apply attempts of identical signed plans', () => {
-      const tempFiles = (f) => fs.readdirSync(path.join(f.projectDir, f.dir)).filter((name) => name.includes('__creatorcrate_auto_rename_'));
       const order = (f) => [f.a.id, f.b.id, f.c.id, f.d.id];
 
       it('A: gives every review its own attempt and keeps each attempt’s state apart', async () => {
         const f = await fourAssetCategory('Attempt Identity');
-        const injected = await buildInjectedApp(realAutoRenameService());
+        const injected = await buildInjectedApp(autoRenameClientOf(db, projectsRoot));
         const first = await injectedPreview(injected, f.id, f.category.id, order(f));
         const second = await injectedPreview(injected, f.id, f.category.id, order(f));
         // The signed plans are the same; the attempts are not.
@@ -1421,17 +1411,16 @@ describe('category-scoped Auto Rename HTTP integration', () => {
 
       it('B: an earlier restored attempt never stands in for a later recovery-required one', async () => {
         const f = await fourAssetCategory('Attempt Restored Then Recovery');
-        const faults = { phase2: false, compensation: false };
-        const injected = await buildInjectedApp(realAutoRenameService({
-          hooks: {
-            beforePhase2Move({ index }) { if (faults.phase2 && index === 1) throw new Error('injected phase two failure'); },
-            beforeCompensationMove() { if (faults.compensation) throw new Error('injected compensation failure'); },
-          },
-        }));
+        const core = autoRenameClientOf(db, projectsRoot);
+        let lost = false;
+        const injected = await buildInjectedApp({
+          buildPlan: core.buildPlan,
+          applyPlan: async (...args) => { if (lost) throw recoveryRequired(); return core.applyPlan(...args); },
+        });
         const originalFiles = fs.readdirSync(path.join(f.projectDir, f.dir)).sort();
 
-        // A fails and the service restores every file.
-        faults.phase2 = true;
+        // A cannot be recorded, and Core puts every file back.
+        db.exec("CREATE TRIGGER refuse BEFORE UPDATE ON assets BEGIN SELECT RAISE(ABORT, 'injected'); END");
         const attemptA = await injectedPreview(injected, f.id, f.category.id, order(f));
         const failedA = await injectedApply(injected, f.id, attemptA).expect(500);
         expect(failedA.body).toMatchObject({ code: AUTO_RENAME_ERROR_CODES.AUTO_RENAME_FAILED, outcome: 'restored' });
@@ -1443,7 +1432,7 @@ describe('category-scoped Auto Rename HTTP integration', () => {
         const attemptB = await injectedPreview(injected, f.id, f.category.id, order(f));
         expect(attemptB.planToken).toBe(attemptA.planToken);
         expect(attemptB.attemptId).not.toBe(attemptA.attemptId);
-        faults.compensation = true;
+        lost = true;
         const failedB = await injectedApply(injected, f.id, attemptB).expect(500);
         expect(failedB.body).toMatchObject({ code: AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED, outcome: 'recovery-required' });
 
@@ -1458,12 +1447,8 @@ describe('category-scoped Auto Rename HTTP integration', () => {
         });
         expect((await stateRead(f.id, f.category.id, attemptA.attemptId, injected.agent).expect(200)).body.operation)
           .toMatchObject({ attemptId: attemptA.attemptId, outcome: 'restored' });
-        // The real partial state; the database still lists original names,
-        // which the receipt, not the names, explains.
-        const files = fs.readdirSync(path.join(f.projectDir, f.dir));
-        expect(files).toContain(f.generated(1, 'png'));
-        expect(files).not.toContain('a.png');
-        expect(tempFiles(f).length).toBeGreaterThan(0);
+        // The database still lists original names, which the receipt, not the
+        // names, explains.
         expect(stateB.body.assets).toContainEqual({ assetId: f.a.id, relativePath: f.a.relative_path });
         expect(assetRepository.findById(f.a.id).relative_path).toBe(f.a.relative_path);
         expect(leaks(stateB.text, tmpDir)).toBe(false);
@@ -1473,7 +1458,7 @@ describe('category-scoped Auto Rename HTTP integration', () => {
       it('C: an earlier refusal never settles a later attempt whose POST has not run yet', async () => {
         const f = await fourAssetCategory('Attempt Refused Then Delayed');
         const coordinator = createProjectOperationCoordinator();
-        const injected = await buildInjectedApp(realAutoRenameService({ coordinator }));
+        const injected = await buildInjectedApp(autoRenameClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator }));
 
         // A meets a genuine project operation in progress.
         const attemptA = await injectedPreview(injected, f.id, f.category.id, order(f));
@@ -1560,10 +1545,12 @@ describe('category-scoped Auto Rename HTTP integration', () => {
       it('E: never runs one attempt twice, and an evicted attempt is unknown, never another attempt’s result', async () => {
         const f = await fourAssetCategory('Attempt Replay');
         let applies = 0;
-        const service = realAutoRenameService();
+        const core = autoRenameClientOf(db, projectsRoot);
+        // Every review after the second is the same one again.
+        let known = null;
         const injected = await buildInjectedApp({
-          buildPlan: (input) => service.buildPlan(input),
-          applyPlan: (...args) => { applies += 1; return service.applyPlan(...args); },
+          buildPlan: async (input) => known ?? core.buildPlan(input),
+          applyPlan: (...args) => { applies += 1; return core.applyPlan(...args); },
         });
         const reviewed = await injectedPreview(injected, f.id, f.category.id, order(f));
         await injectedApply(injected, f.id, reviewed).expect(200);
@@ -1584,6 +1571,7 @@ describe('category-scoped Auto Rename HTTP integration', () => {
           .toEqual({ attemptId: again.attemptId, state: 'issued', recorded: false });
 
         // Enough later reviews evict both; neither falls back to anything else.
+        known = await core.buildPlan({ projectId: f.id, categoryId: f.category.id, orderedAssetIds: order(f) });
         let newest = null;
         for (let index = 0; index < 500; index += 1) newest = await injectedPreview(injected, f.id, f.category.id, order(f));
         for (const attemptId of [reviewed.attemptId, again.attemptId]) {
@@ -1653,7 +1641,7 @@ describe('category-scoped Auto Rename HTTP integration', () => {
       const f = await fourAssetCategory('Native Attempt Required');
       const g = await fourAssetCategory('Native Attempt Other');
       let applies = 0;
-      const service = realAutoRenameService();
+      const service = autoRenameClientOf(db, projectsRoot);
       const injected = await buildInjectedApp({
         buildPlan: (input) => service.buildPlan(input),
         applyPlan: (...args) => { applies += 1; return service.applyPlan(...args); },

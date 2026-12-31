@@ -8,24 +8,23 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
-import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
-import { createProjectDirectoryOwnershipRepository } from '../../src/data/project-directory-ownership-repository.js';
-import { createProjectRepository } from '../../src/data/project-repository.js';
-import { createAutoRenameService } from '../../src/services/auto-rename-service.js';
+import { AUTO_RENAME_ERROR_CODES, AutoRenameError } from '../../src/native/auto-rename-client.js';
+import { autoRenameClientOf } from '../helpers/catalogue-changes-core.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { openTestDatabase } from '../helpers/database.js';
 
 // An Auto Rename Apply whose answer is lost, unreadable or delayed, in real
-// Chromium against the real Auto Rename service. Its outcome is settled only by
-// the server's receipt for that Apply attempt, never by database names or by
-// another attempt of an identical signed plan, and until then no other review
-// of the project can be applied, whatever dialog was dismissed. Faults are
-// injected into the service's own phase-two and compensation steps, and a
-// genuine project operation in progress is held on the service's own
-// coordinator. All data lives in a temporary root removed afterward.
+// Chromium against the Auto Rename of CreatorCrate Core. Its outcome is settled
+// only by the server's receipt for that Apply attempt, never by database names
+// or by another attempt of an identical signed plan, and until then no other
+// review of the project can be applied, whatever dialog was dismissed. Core
+// fails because the database refuses the new names, or is stood in for where it
+// cannot put the files back, and a genuine project operation in progress is
+// held on the client's own coordinator. All data lives in a temporary root removed afterward.
 const FILES = ['a-shot.png', 'b-shot.jpg', 'c-shot.png', 'd-shot.jpg'];
-const faults = { phase2: false, compensation: false };
+const ASIDE = `.creatorcrate-rename-${'a'.repeat(32)}`;
+// What fails: the new names cannot be recorded, nor the files put back.
+const faults = { recording: false, returning: false };
 const coordinator = createProjectOperationCoordinator();
 
 let server;
@@ -34,6 +33,19 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
+
+// What Core leaves, and answers, where it cannot put renamed files back: one
+// has its new name, another stands aside in Core's private directory, and the
+// records tell the names they had.
+function leaveAstray(projectId, plan) {
+  const { project_dir: directory } = db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(projectId);
+  const at = (name) => path.join(projectsRoot, directory, name);
+  const [first, second] = plan.items.filter((item) => item.status === 'rename');
+  fs.renameSync(at(first.currentRelativePath), at(first.proposedRelativePath));
+  fs.mkdirSync(at(ASIDE));
+  fs.renameSync(at(second.currentRelativePath), at(`${ASIDE}/1`));
+  throw new AutoRenameError('Some of the renamed files could not be put back.', { code: AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED });
+}
 
 test.beforeAll(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-auto-rename-uncertain-'));
@@ -44,26 +56,28 @@ test.beforeAll(async () => {
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
   db = openTestDatabase(path.join(root, 'test.db'));
-  const autoRenameService = createAutoRenameService({
-    projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-    projectRepository: createProjectRepository(db),
-    assetRepository: createAssetRepository(db),
-    assetCategoryRepository: createAssetCategoryRepository(db),
-    projectsRoot,
-    projectOperationCoordinator: coordinator,
-    signingKey: Buffer.from('creatorcrate-auto-rename-uncertain-browser-key'),
-    _hooks: {
-      beforePhase2Move({ index }) {
-        if (faults.phase2 && index === 1) throw new Error('injected phase two failure');
-      },
-      beforeCompensationMove() {
-        if (faults.compensation) throw new Error('injected compensation failure');
-      },
+  const core = autoRenameClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
+  const reviewed = new Map();
+  const autoRenameClient = {
+    async buildPlan(input) {
+      const plan = await core.buildPlan(input);
+      reviewed.set(plan.token, plan);
+      return plan;
     },
-  });
+    async applyPlan(projectId, token) {
+      if (faults.recording && faults.returning) leaveAstray(projectId, reviewed.get(token));
+      if (!faults.recording) return core.applyPlan(projectId, token);
+      db.exec("CREATE TRIGGER refuse_names BEFORE UPDATE ON assets BEGIN SELECT RAISE(ABORT, 'injected'); END");
+      try {
+        return await core.applyPlan(projectId, token);
+      } finally {
+        db.exec('DROP TRIGGER refuse_names');
+      }
+    },
+  };
   const authentication = installationAuthentication(appDataRoot);
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-    appDataRoot, authentication, useViteAssets: true, viteDistRoot, autoRenameService,
+    appDataRoot, authentication, useViteAssets: true, viteDistRoot, autoRenameClient,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
@@ -73,8 +87,8 @@ test.beforeAll(async () => {
 });
 
 test.afterEach(() => {
-  faults.phase2 = false;
-  faults.compensation = false;
+  faults.recording = false;
+  faults.returning = false;
 });
 
 test.afterAll(async () => {
@@ -95,7 +109,7 @@ async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-    categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+    categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
@@ -112,6 +126,7 @@ async function createProject(title) {
     generated: (number, extension) => `${slug}-wip-${String(number).padStart(2, '0')}.${extension}`,
     row: (id) => db.prepare('SELECT filename, relative_path FROM assets WHERE id = ?').get(id),
     files: () => fs.readdirSync(categoryDir).sort(),
+    aside: () => fs.existsSync(path.join(projectsRoot, project.project_dir, ASIDE)),
   };
 }
 
@@ -225,8 +240,8 @@ test('F1A: a lost answer of a failed, uncompensated Apply is reported from its r
   const { control, errors } = await open(page, `${f.url}?category=${f.categoryId}&extension=png`);
   const { a, b, c, d } = await filteredReview(page, f);
   await preview(page);
-  faults.phase2 = true;
-  faults.compensation = true;
+  faults.recording = true;
+  faults.returning = true;
   control.apply = 'lose';
   await applyButton(page).click();
 
@@ -239,12 +254,13 @@ test('F1A: a lost answer of a failed, uncompensated Apply is reported from its r
   await expect(notice(page)).toBeVisible();
   await expect(notice(page)).toHaveClass(/notice--error/);
 
-  // The real partial state: one file renamed, the other in a temporary file;
+  // The partial state: one file renamed, the other in a private directory;
   // the database still lists the original names.
   const files = f.files();
   expect(files).toContain(f.generated(1, 'png'));
   expect(files).not.toContain('c-shot.png');
-  expect(files.some((name) => name.includes('__creatorcrate_auto_rename_'))).toBe(true);
+  expect(files).not.toContain('a-shot.png');
+  expect(f.aside()).toBe(true);
   expect(f.row(c).filename).toBe('c-shot.png');
   expect(f.row(a).filename).toBe('a-shot.png');
   // The read saw the original names and still did not conclude anything from them.
@@ -255,8 +271,8 @@ test('F1A: a lost answer of a failed, uncompensated Apply is reported from its r
   await cancelButton(page).click();
   await expect(dialog(page)).toHaveCount(0);
   await expect(notice(page)).toContainText('could not fully restore the project files');
-  faults.phase2 = false;
-  faults.compensation = false;
+  faults.recording = false;
+  faults.returning = false;
   await expectBlockedReview(page, control);
   expect(applyPosts(control)).toHaveLength(1);
   expect(await orderValue(page)).toEqual([c, b, a, d]);
@@ -319,8 +335,8 @@ test('F1C: a malformed Apply answer is never retried and is settled only by the 
   const { control, errors } = await open(page, `${failing.url}?category=${failing.categoryId}&extension=png`);
   await filteredReview(page, failing);
   await preview(page);
-  faults.phase2 = true;
-  faults.compensation = true;
+  faults.recording = true;
+  faults.returning = true;
   control.apply = 'malformed';
   await applyButton(page).click();
   await expect(dialogError(page)).toContainText('could not fully restore the project files');
@@ -329,8 +345,8 @@ test('F1C: a malformed Apply answer is never retried and is settled only by the 
   expect(errors).toEqual([]);
 
   // The same unreadable answer for an Apply that committed reports the real counts.
-  faults.phase2 = false;
-  faults.compensation = false;
+  faults.recording = false;
+  faults.returning = false;
   const committed = await createProject('Uncertain F1C committed');
   const second = await open(page, `${committed.url}?category=${committed.categoryId}&extension=png`);
   const { a, c } = await filteredReview(page, committed);
@@ -385,7 +401,8 @@ test('F2A: a delayed original Apply keeps the project held across dismissal and 
   expect(f.row(c).filename).toBe(f.generated(1, 'png'));
   expect(f.row(a).filename).toBe(f.generated(2, 'png'));
   expect(f.files()).toEqual(expect.arrayContaining([f.generated(1, 'png'), f.generated(2, 'png'), 'b-shot.jpg', 'd-shot.jpg']));
-  expect(f.files().some((name) => name.includes('__creatorcrate_auto_rename_'))).toBe(false);
+  expect(f.files()).toHaveLength(FILES.length);
+  expect(f.aside()).toBe(false);
 
   // Released: a fresh review is no longer held.
   await preview(page);
@@ -466,7 +483,7 @@ function expectIdenticalPlans(control) {
   return { attemptA: first.get('attemptId'), attemptB: second.get('attemptId') };
 }
 
-// Holds a genuine project operation on the service's coordinator.
+// Holds a genuine project operation on the client's coordinator.
 function holdProject(projectId) {
   let release;
   const held = coordinator.runAsync(projectId, () => new Promise((resolve) => { release = resolve; }));
@@ -475,10 +492,10 @@ function holdProject(projectId) {
 
 async function restoredAttempt(page) {
   await preview(page);
-  faults.phase2 = true;
+  faults.recording = true;
   await applyButton(page).click();
   await expect(dialogError(page)).toContainText('Auto Rename failed. No files were renamed.');
-  faults.phase2 = false;
+  faults.recording = false;
   await cancelButton(page).click();
   await expect(dialog(page)).toHaveCount(0);
 }
@@ -493,8 +510,8 @@ test('F: an earlier restored attempt of the same plan never reports a later reco
 
   await preview(page);
   await expect(applyButton(page)).toBeEnabled();
-  faults.phase2 = true;
-  faults.compensation = true;
+  faults.recording = true;
+  faults.returning = true;
   control.apply = 'lose';
   await applyButton(page).click();
   await expect(dialogError(page)).toContainText('Auto Rename could not fully restore the project files.');
@@ -504,17 +521,18 @@ test('F: an earlier restored attempt of the same plan never reports a later reco
   expect(stateAttempts(control)).toEqual([attemptB]);
   await expect(notice(page)).toHaveClass(/notice--error/);
 
-  // The real partial state behind the report.
+  // The partial state behind the report.
   const files = f.files();
   expect(files).toContain(f.generated(1, 'png'));
   expect(files).not.toContain('c-shot.png');
-  expect(files.some((name) => name.includes('__creatorcrate_auto_rename_'))).toBe(true);
+  expect(files).not.toContain('a-shot.png');
+  expect(f.aside()).toBe(true);
   expect(f.row(c).filename).toBe('c-shot.png');
   expect(f.row(a).filename).toBe('a-shot.png');
 
   await cancelButton(page).click();
-  faults.phase2 = false;
-  faults.compensation = false;
+  faults.recording = false;
+  faults.returning = false;
   await expectBlockedReview(page, control);
   expect(applyPosts(control)).toHaveLength(2);
   expect(await orderValue(page)).toEqual([c, b, a, d]);

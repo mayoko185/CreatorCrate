@@ -11,10 +11,6 @@ vi.mock('../src/services/book-cover-multipart.js', async (original) => {
   const actual = await original();
   return { ...actual, parseBookCoverMultipart: vi.fn(actual.parseBookCoverMultipart) };
 });
-vi.mock('../src/services/managed-image-service.js', async (original) => {
-  const actual = await original();
-  return { ...actual, createManagedImageService: (...args) => ({ ...actual.createManagedImageService(...args) }) };
-});
 const deferred = () => {
   let resolve;
   const promise = new Promise((r) => { resolve = r; });
@@ -220,7 +216,6 @@ it('finishes shutdown after processing execution fails and ignores repeated sign
 it.each(['/notes/books', '/notes/books/1'])('refuses shutdown-first %s before multipart and graph work', async (route) => {
   const { parseBookCoverMultipart } = await import('../src/services/book-cover-multipart.js');
   parseBookCoverMultipart.mockClear();
-  const ingestion = vi.spyOn(app.locals.managedImageService, 'createCommittedImage');
   const validateNew = vi.spyOn(app.locals.bookService, 'validateCreateBook');
   const validateEdit = vi.spyOn(app.locals.bookService, 'validateUpdateBook');
   const json = app.response.json;
@@ -238,7 +233,7 @@ it.each(['/notes/books', '/notes/books/1'])('refuses shutdown-first %s before mu
     .field('_csrf', 'invalid').attach('cover', bytes, 'cover.png').expect(503);
   expect(res.body).toEqual({ status: 'error', message: 'Service temporarily unavailable for maintenance.' });
   expect(parseBookCoverMultipart).not.toHaveBeenCalled();
-  expect(ingestion).not.toHaveBeenCalled();
+  expect(app.locals.managedCovers.core.asked).toEqual([]);
   expect(validateNew).not.toHaveBeenCalled();
   expect(validateEdit).not.toHaveBeenCalled();
   expect(tracker.activeCount).toBe(0);
@@ -246,14 +241,12 @@ it.each(['/notes/books', '/notes/books/1'])('refuses shutdown-first %s before mu
 it.each(['new', 'edit'])('retains real %s durable Book/cover commit through suspended terminal handling', async (mode) => {
   const gate = deferred();
   const committed = deferred();
-  const service = app.locals.managedImageService;
-  const rollback = vi.spyOn(service, 'rollbackCommitted');
-  const compensate = vi.spyOn(service, 'compensate');
   const id = mode === 'edit' ? bookRecords(db).createBook({ title: 'Before' }).id : null;
   const { createBookWithUploadedCover } = await import('../src/middleware/book-create-multipart.js');
   const { updateBookWithUploadedCover } = await import('../src/middleware/book-edit-multipart.js');
   const work = admitted(async (req, res) => {
-    const deps = { bookService: app.locals.bookService, managedImageService: service };
+    // Asked outside a request, which alone has the authority to read the Book.
+    const deps = { managedCovers: app.locals.managedCovers, bookService: { ...app.locals.bookService, validateUpdateBook: async () => {} } };
     const result = mode === 'new' ? await createBookWithUploadedCover(req, res, deps, bytes)
       : await updateBookWithUploadedCover(req, res, deps, id, bytes);
     committed.resolve(result);
@@ -271,30 +264,22 @@ it.each(['new', 'edit'])('retains real %s durable Book/cover commit through susp
   gate.resolve();
   await work.result;
   await stopping;
-  expect(rollback).not.toHaveBeenCalled();
-  expect(compensate).not.toHaveBeenCalled();
+  expect(app.locals.managedCovers.core.asked).toEqual(['stage', mode === 'new' ? 'create_book' : 'update_book']);
 });
-it.each([false, true])('waits for disconnected cleanup (recovery required=%s)', async (recovery) => {
+it.each([false, true])('waits until what a disconnected request staged is given up (failing=%s)', async (failing) => {
   const gate = deferred();
   const cleaning = deferred();
-  const service = app.locals.managedImageService;
-  const compensate = service.compensate;
-  vi.spyOn(service, 'compensate').mockImplementation(async (...args) => {
+  const { core } = app.locals.managedCovers;
+  core.before = async (operation) => {
+    if (operation !== 'discard') return;
     cleaning.resolve();
     await gate.promise;
     expect(db.open).toBe(true);
-    if (recovery) throw new Error('retained recovery source');
-    return compensate(...args);
-  });
+    if (failing) throw new Error('not given up');
+  };
+  core.after = (operation) => { if (operation === 'stage') work.res.emit('close'); };
   const { createBookWithUploadedCover } = await import('../src/middleware/book-create-multipart.js');
-  const ingest = service.createCommittedImage;
-  vi.spyOn(service, 'createCommittedImage').mockImplementation(async (...args) => {
-    const result = await ingest(...args);
-    work.res.emit('close');
-    return result;
-  });
-  const work = admitted((req, res) => createBookWithUploadedCover(req, res,
-    { bookService: app.locals.bookService, managedImageService: service }, bytes));
+  const work = admitted((req, res) => createBookWithUploadedCover(req, res, app.locals, bytes));
   const outcome = work.result.catch((err) => err);
   await cleaning.promise;
   const files = () => fs.readdirSync(path.join(tmp, 'assets'), { recursive: true, withFileTypes: true })
@@ -308,10 +293,10 @@ it.each([false, true])('waits for disconnected cleanup (recovery required=%s)', 
   expect(tracker.activeCount).toBe(1);
   gate.resolve();
   const result = await outcome;
-  if (recovery) expect(result.code).toBe('RECOVERY_REQUIRED');
-  else expect(result).toBeNull();
+  // Core gives it up by itself where that was not told.
+  expect(result).toBeNull();
   await stopping;
-  expect(files()).toEqual(recovery ? retained : []);
+  expect(files()).toEqual(failing ? retained : []);
   expect(h.exit).toHaveBeenCalledWith(0);
 });
 it('stops release notification admission and drains an in-flight send before database retirement', async () => {

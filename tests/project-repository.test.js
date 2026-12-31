@@ -5,7 +5,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { openTestDatabase } from './helpers/database.js';
 import { observeCatalogueReads } from './helpers/catalogue-core.js';
 import { withCatalogueReads } from './helpers/catalogue-reads.js';
@@ -31,82 +31,12 @@ describe('project repository', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('creates a project without obsolete date fields', () => {
-    const project = repository.create(sampleProject({ title: 'Sunset Sketch' }));
-    expect(project.title).toBe('Sunset Sketch');
-    expect(project.status).toBe('tbd');
-    expect(project.project_type).toBe('images');
-    expect(project).not.toHaveProperty('priority');
-    expect(project).not.toHaveProperty('planned_date');
-    expect(project).not.toHaveProperty('published_date');
-    expect(project.slug).toBe('sunset-sketch');
-    expect(project.archived_at).toBeNull();
-  });
-
   it('finds a project by id', () => {
     const created = repository.create(sampleProject({ title: 'Portrait Study' }));
     const found = repository.findById(created.id);
     expect(found).toBeTruthy();
     expect(found.id).toBe(created.id);
     expect(found.project_type).toBe('images');
-  });
-
-  it('requires explicit Status and Project Type values at the create boundary', () => {
-    expect(() => repository.create(sampleProject({ status: undefined })))
-      .toThrow('Project creation requires an explicit status.');
-    expect(() => repository.create(sampleProject({ projectType: undefined })))
-      .toThrow('Project creation requires an explicit projectType.');
-  });
-
-  it('updates a project without obsolete date fields', () => {
-    const created = repository.create(sampleProject({ title: 'Landscape', projectType: 'comic' }));
-    const unchangedType = repository.update(created.id, {
-      ...sampleProject({ title: 'Landscape', projectType: undefined }),
-      status: 'in-progress',
-    });
-    expect(unchangedType.project_type).toBe('comic');
-
-    const updated = repository.update(created.id, {
-      ...sampleProject({ title: 'Mountain Landscape' }),
-      status: 'in-progress',
-      projectType: 'animation',
-    });
-    expect(updated.title).toBe('Mountain Landscape');
-    expect(updated.status).toBe('in-progress');
-    expect(updated.project_type).toBe('animation');
-    expect(updated).not.toHaveProperty('priority');
-    expect(updated).not.toHaveProperty('planned_date');
-    expect(updated).not.toHaveProperty('published_date');
-  });
-
-  it('updates only active projects at the repository boundary', () => {
-    const active = repository.create(sampleProject({ title: 'Active Project' }));
-    const timestampArchived = repository.create(sampleProject({ title: 'Timestamp Archived' }));
-    const legacyStatusArchived = repository.create(sampleProject({ title: 'Legacy Status Archived' }));
-    archiveProjectRecord(db, timestampArchived.id);
-    db.prepare("UPDATE projects SET status = 'archived', archived_at = NULL WHERE id = ?")
-      .run(legacyStatusArchived.id);
-
-    const activeResult = repository.update(active.id, sampleProject({ title: 'Active Updated' }));
-    const timestampArchivedResult = repository.update(
-      timestampArchived.id,
-      sampleProject({ title: 'Timestamp Archived Updated' }),
-    );
-    const legacyStatusArchivedResult = repository.update(
-      legacyStatusArchived.id,
-      sampleProject({ title: 'Legacy Status Archived Updated' }),
-    );
-
-    expect(activeResult.title).toBe('Active Updated');
-    expect(repository.findById(active.id).title).toBe('Active Updated');
-    expect(timestampArchivedResult).toBeUndefined();
-    expect(repository.findById(timestampArchived.id).title).toBe('Timestamp Archived');
-    expect(legacyStatusArchivedResult).toBeUndefined();
-    expect(repository.findById(legacyStatusArchived.id)).toMatchObject({
-      title: 'Legacy Status Archived',
-      status: 'archived',
-      archived_at: null,
-    });
   });
 
   it('archives a project and preserves the record', () => {
@@ -116,27 +46,6 @@ describe('project repository', () => {
     expect(archived.archived_at).toBeTruthy();
     const found = repository.findById(created.id);
     expect(found.archived_at).toBeTruthy();
-  });
-
-  it('creates and updates a project with the completed status', () => {
-    const created = repository.create(sampleProject({ title: 'Finished Piece', status: 'completed' }));
-    expect(created.status).toBe('completed');
-    const found = repository.findById(created.id);
-    expect(found.status).toBe('completed');
-
-    const other = repository.create(sampleProject({ title: 'Transitioning' }));
-    const updated = repository.update(other.id, {
-      ...sampleProject({ title: 'Transitioning' }),
-      status: 'completed',
-    });
-    expect(updated.status).toBe('completed');
-  });
-
-  it('detects slug conflicts', () => {
-    repository.create(sampleProject({ title: 'Conflict Test' }));
-    expect(repository.slugExists('conflict-test')).toBe(true);
-    expect(repository.slugExists('conflict-test', { excludeId: 1 })).toBe(false);
-    expect(repository.slugExists('unused')).toBe(false);
   });
 
   it('filters by status', async () => {
@@ -670,27 +579,6 @@ describe('project repository', () => {
   });
 
   describe('project_dir', () => {
-    it('defaults to null for new projects', () => {
-      const project = repository.create(sampleProject({ title: 'Dir Test' }));
-      expect(project.project_dir).toBeNull();
-    });
-
-    it('can set and retrieve project_dir', () => {
-      const project = repository.create(sampleProject({ title: 'Dir Update' }));
-      const updated = repository.setProjectDir(project.id, '000001-dir-update');
-      expect(updated.project_dir).toBe('000001-dir-update');
-
-      const found = repository.findById(project.id);
-      expect(found.project_dir).toBe('000001-dir-update');
-    });
-
-    it('can set project_dir to null', () => {
-      const project = repository.create(sampleProject({ title: 'Dir Nullable' }));
-      repository.setProjectDir(project.id, '000001-dir-nullable');
-      const cleared = repository.setProjectDir(project.id, null);
-      expect(cleared.project_dir).toBeNull();
-    });
-
     it('preserves project_dir across an archive', () => {
       const project = repository.create(sampleProject({ title: 'Dir Archive' }));
       repository.setProjectDir(project.id, '000001-dir-archive');

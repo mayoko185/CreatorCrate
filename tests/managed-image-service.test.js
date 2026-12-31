@@ -1,68 +1,30 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import crypto from 'node:crypto';
 import { crc32 } from 'node:zlib';
 import sharp from 'sharp';
-import { closeDatabase } from '../src/db.js';
-import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
-import { createManagedImageService, MANAGED_IMAGE_LIMITS,
-  revalidateCommittedManagedImageBuffer, validateManagedImageBuffer } from '../src/services/managed-image-service.js';
-import { createManagedAssetStorage } from '../src/storage/managed-asset-storage.js';
-import { createApp } from './helpers/app.js';
+import { MANAGED_IMAGE_LIMITS, revalidateCommittedManagedImageBuffer, validateManagedImageBuffer } from '../src/services/managed-image-service.js';
 import { buildDerivativePipeline } from '../src/services/preview-service.js';
 import { makeAnimatedWebp, makeSolidAnimatedWebp, rebuildWebp, setWebpCanvas,
   webpChunks as inspectWebpChunks } from './helpers/animated-webp.js';
-import { openTestDatabase } from './helpers/database.js';
 
-const isReferenced = (db, id) => db.prepare('SELECT 1 FROM book_primary_images WHERE managed_asset_id = ?').get(id) !== undefined;
-
-const id = '01234567-0123-4123-8123-0123456789ab';
 const image = (format = 'png', width = 8, height = 6) => sharp({ create: {
   width, height, channels: 3, background: '#123456',
 } }).toFormat(format).toBuffer();
 
-describe.each(['native', 'mutable fallback', 'unavailable'])('managed image ingestion (%s birth time)', (birthTime) => {
-  let tmp, root, db, repository, service;
-  beforeEach(() => {
-    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-managed-ingest-'));
-    root = path.join(tmp, 'assets');
-    db = openTestDatabase();
-    repository = createManagedAssetRepository(db);
-    service = createManagedImageService({ managedAssetRoot: root, managedAssetRepository: repository });
-    if (birthTime !== 'native') {
-      let tick = 0n;
-      for (const name of ['lstatSync', 'fstatSync']) {
-        const original = fs[name];
-        vi.spyOn(fs, name).mockImplementation((...args) => {
-          const result = original(...args);
-          // Model an unreliable ctime-derived birth time deterministically,
-          // without depending on filesystem timestamp granularity.
-          result.ctimeNs = ++tick;
-          result.birthtimeNs = birthTime === 'unavailable' ? undefined : result.ctimeNs;
-          return result;
-        });
-      }
-    }
-  });
-  afterEach(() => {
-    vi.restoreAllMocks();
-    closeDatabase(db);
-    fs.rmSync(tmp, { recursive: true, force: true });
-  });
-  const staging = (root) => fs.existsSync(path.join(root, '.staging')) ? fs.readdirSync(path.join(root, '.staging')) : [];
-  function configured(overrides = {}) {
-    return createManagedImageService({ managedAssetRoot: root, managedAssetRepository: repository, ...overrides });
-  }
+describe('managed image validation', () => {
   async function invalid(bytes) {
-    await expect(service.createCommittedImage({ bytes })).rejects.toMatchObject({
+    await expect(validateManagedImageBuffer(bytes)).rejects.toMatchObject({
       name: 'ManagedImageError', code: 'INVALID_IMAGE',
       message: 'A valid PNG, JPEG or WebP image, including bounded animated WebP, within the managed image limits is required.',
     });
-    expect(staging(root)).toEqual([]);
-    expect(db.prepare('SELECT count(*) n FROM managed_assets').get().n).toBe(0);
-    if (fs.existsSync(path.join(root, 'book-covers'))) expect(fs.readdirSync(path.join(root, 'book-covers'))).toEqual([]);
+  }
+  // What is told of an accepted image, whose bytes stay as they were submitted.
+  async function accepted(bytes) {
+    const submitted = Buffer.from(bytes);
+    const told = await validateManagedImageBuffer(bytes);
+    expect(bytes.equals(submitted)).toBe(true);
+    expect(told).toMatchObject({ sizeBytes: bytes.length, sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
+    return told;
   }
 
   function chunk(type, payload) {
@@ -113,13 +75,8 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
       payload[24] = (payload[24] & ~0x10) | (hint ? 0x10 : 0);
       await invalid(extendedWebp(payload, alpha ? 0 : 0x10));
       const valid = extendedWebp(payload, alpha ? 0x10 : 0);
-      const { record, ownershipToken } = await service.createCommittedImage({ bytes: valid });
       expect(webpChunkTypes(valid)).toEqual(['VP8X', 'VP8L']);
-      expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(valid);
-      expect(repository.findById(record.id)).toEqual(record);
-      expect(staging(root)).toEqual([]);
-      service.rollbackCommitted(ownershipToken);
-      service.compensate(ownershipToken);
+      await accepted(valid);
     }
   });
   it.each([['ICCP', 0x20], ['EXIF', 0x08], ['XMP ', 0x04]])(
@@ -134,17 +91,12 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
       await invalid(withChunk(0));
       await invalid(extendedWebp(bytes, flag));
       const valid = withChunk(flag);
-      const { record } = await service.createCommittedImage({ bytes: valid });
-      expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(valid);
-      expect(repository.findById(record.id)).toEqual(record);
-      expect(staging(root)).toEqual([]);
+      await accepted(valid);
     },
   );
   it('preserves valid unknown ancillary chunks', async () => {
     const bytes = extendedWebp(await image('webp'), 0, [], [chunk('test', Buffer.from('unknown'))]);
-    const { record } = await service.createCommittedImage({ bytes });
-    expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(bytes);
-    expect(staging(root)).toEqual([]);
+    await accepted(bytes);
   });
   it('rejects lossy WebP declaring alpha without ALPH even when Sharp decodes it', async () => {
     const bytes = await image('webp');
@@ -158,13 +110,7 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
     ]));
     expect(webpChunkTypes(malformed)).toEqual(['VP8X', 'VP8 ']);
     await expect(sharp(malformed).raw().toBuffer()).resolves.toBeInstanceOf(Buffer);
-    await expect(service.createCommittedImage({ bytes: malformed })).rejects.toMatchObject({
-      name: 'ManagedImageError', code: 'INVALID_IMAGE',
-      message: 'A valid PNG, JPEG or WebP image, including bounded animated WebP, within the managed image limits is required.',
-    });
-    expect(db.prepare('SELECT count(*) n FROM managed_assets').get().n).toBe(0);
-    expect(staging(root)).toEqual([]);
-    expect(fs.readdirSync(path.join(root, 'book-covers'))).toEqual([]);
+    await invalid(malformed);
   });
   it.each([false, true])('accepts ordinary lossless VP8L without ALPH (alpha=%s)', async (alpha) => {
     const bytes = await sharp({ create: { width: 8, height: 6, channels: alpha ? 4 : 3,
@@ -172,10 +118,7 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
       .webp({ lossless: true }).toBuffer();
     expect(webpChunkTypes(bytes)).toEqual(['VP8L']);
     expect((await sharp(bytes).metadata()).hasAlpha).toBe(alpha);
-    const { record } = await service.createCommittedImage({ bytes });
-    expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(bytes);
-    expect(repository.findById(record.id)).toEqual(record);
-    expect(staging(root)).toEqual([]);
+    await accepted(bytes);
   });
   it('rejects appended image chunks and nested complete WebP despite adjusted RIFF size', async () => {
     const bytes = await image('webp');
@@ -207,78 +150,12 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
     expect(types).toEqual(expect.arrayContaining(['VP8X', 'ICCP', 'EXIF', 'XMP ', lossless ? 'VP8L' : 'VP8 ']));
     expect(types.includes('ALPH')).toBe(!lossless);
     expect(extended[20] & 0x10).toBe(0x10);
-    const { record } = await service.createCommittedImage({ bytes: extended });
-    expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(extended);
-    expect(staging(root)).toEqual([]);
-  });
-
-  it.each(['staging', 'final'])('retains a substituted %s directory', async (location) => {
-    const storage = createManagedAssetStorage({ managedAssetRoot: root });
-    let replaced;
-    if (location === 'staging') {
-      service = configured({ storage: { ...storage, publish(op, ...args) {
-        replaced = op.stageDir;
-        fs.renameSync(replaced, path.join(tmp, 'original-directory'));
-        fs.mkdirSync(replaced);
-        fs.writeFileSync(path.join(replaced, 'foreign'), 'foreign');
-        return storage.publish(op, ...args);
-      } } });
-      await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
-    } else {
-      const { record, ownershipToken } = await service.createCommittedImage({ bytes: await image() });
-      service.rollbackCommitted(ownershipToken);
-      replaced = path.dirname(path.join(root, record.storage_key));
-      fs.renameSync(replaced, path.join(tmp, 'original-directory'));
-      fs.mkdirSync(replaced);
-      fs.writeFileSync(path.join(replaced, 'foreign'), 'foreign');
-      expect(() => service.compensate(ownershipToken)).toThrow(expect.objectContaining({ code: 'RECOVERY_REQUIRED' }));
-    }
-    expect(fs.readFileSync(path.join(replaced, 'foreign'), 'utf8')).toBe('foreign');
-  });
-  it.each([0n, undefined, 1])('fails safe when stable file identity is invalid (%s)', async (inode) => {
-    const { record, ownershipToken } = await service.createCommittedImage({ bytes: await image() });
-    service.rollbackCommitted(ownershipToken);
-    const original = fs.lstatSync;
-    vi.spyOn(fs, 'lstatSync').mockImplementation((...args) => {
-      const result = original(...args); result.ino = inode; return result;
-    });
-    expect(() => service.compensate(ownershipToken)).toThrow(expect.objectContaining({ code: 'RECOVERY_REQUIRED' }));
-    expect(fs.existsSync(path.join(root, record.storage_key))).toBe(true);
-  });
-  it('keeps storage ownership across writes, child creation and hard-link publication', async () => {
-    const storage = createManagedAssetStorage({ managedAssetRoot: root });
-    const bytes = await image('webp');
-    const op = storage.stage(bytes, id);
-    const child = path.join(op.stageDir, 'owned-child');
-    fs.writeFileSync(child, 'child');
-    fs.unlinkSync(child);
-    expect(fs.readFileSync(op.stagePath)).toEqual(bytes);
-    storage.publish(op, 'webp', crypto.createHash('sha256').update(bytes).digest('hex'));
-    expect(storage.cleanStaging(op)).toBe(true);
-    expect(storage.compensate(op)).toBe(true);
-    expect(staging(root)).toEqual([]);
-    expect(fs.readdirSync(path.join(root, 'book-covers'))).toEqual([]);
+    await accepted(extended);
   });
 
   it.each([['png', 'png', 'image/png'], ['jpeg', 'jpg', 'image/jpeg'], ['webp', 'webp', 'image/webp']])(
-    'commits verified %s bytes and correct metadata with generated contained paths', async (format, extension, mime) => {
-      const bytes = await image(format);
-      const { record, ownershipToken } = await service.createCommittedImage({ bytes,
-        filename: '../../foreign.svg', mimeType: 'image/svg+xml' });
-      expect(record).toMatchObject({ namespace: 'book-covers', mime_type: mime,
-        size_bytes: bytes.length, width: 8, height: 6,
-        sha256: crypto.createHash('sha256').update(bytes).digest('hex') });
-      expect(record.created_at).toEqual(expect.any(String));
-      expect(record.storage_key).toBe(`book-covers/${record.id}/source.${extension}`);
-      expect(record.id).toMatch(/^[0-9a-f-]{36}$/);
-      const final = path.resolve(root, record.storage_key);
-      expect(path.relative(root, final).startsWith('..')).toBe(false);
-      expect(fs.readFileSync(final)).toEqual(bytes);
-      expect(repository.findById(record.id)).toEqual(record);
-      expect(staging(root)).toEqual([]);
-      expect(Object.keys(ownershipToken)).toEqual([]);
-      expect(() => service.compensate(ownershipToken)).toThrow(expect.objectContaining({ code: 'COMMITTED_ASSET' }));
-      expect(fs.readFileSync(final)).toEqual(bytes);
+    'tells of a verified %s everything Core is told', async (format, extension, mimeType) => {
+      expect(await accepted(await image(format))).toMatchObject({ extension, mimeType, width: 8, height: 6, animated: false, frameCount: 1 });
     });
 
   it.each(['png', 'jpeg', 'webp'])('rejects truncated %s pixel data', async (format) => {
@@ -288,8 +165,7 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
   it('rejects garbage, SVG despite MIME spoofing, GIF and TIFF', async () => {
     await invalid(Buffer.from('not an image'));
     const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>');
-    await expect(service.createCommittedImage({ bytes: svg, filename: 'image.png', mimeType: 'image/png' }))
-      .rejects.toMatchObject({ code: 'INVALID_IMAGE' });
+    await invalid(svg);
     await invalid(await image('gif'));
     await invalid(await image('tiff'));
   });
@@ -313,8 +189,7 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
   });
   it('accepts progressive JPEG without mistaking scan data for metadata', async () => {
     const bytes = await sharp(await image()).jpeg({ progressive: true }).toBuffer();
-    const { record } = await service.createCommittedImage({ bytes });
-    expect(record.mime_type).toBe('image/jpeg');
+    expect((await accepted(bytes)).mimeType).toBe('image/jpeg');
   });
   it('accepts animated WebP but continues rejecting multi-page TIFF', async () => {
     const raw = Buffer.alloc(4 * 8 * 3, 100);
@@ -324,19 +199,15 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
         .toFormat(format).toBuffer();
       expect((await sharp(bytes).metadata()).pages).toBe(2);
       if (format === 'webp') {
-        const { record } = await service.createCommittedImage({ bytes });
-        expect(record).toMatchObject({ width: 4, height: 4, mime_type: 'image/webp' });
-        expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(bytes);
+        expect(await accepted(bytes)).toMatchObject({ width: 4, height: 4, mimeType: 'image/webp', frameCount: 2 });
       } else await invalid(bytes);
     }
   });
-  it('rejects encoded overflow, empty/multiple images and unsupported namespace', async () => {
-    await expect(service.createCommittedImage(null)).rejects.toMatchObject({ code: 'INVALID_IMAGE' });
+  it('rejects encoded overflow and what is no image', async () => {
+    await invalid(null);
     await invalid(Buffer.alloc(MANAGED_IMAGE_LIMITS.bytes + 1));
     await invalid(Buffer.alloc(0));
     await invalid([await image(), await image()]);
-    await expect(service.createCommittedImage({ bytes: await image(), namespace: '../projects' }))
-      .rejects.toMatchObject({ code: 'INVALID_IMAGE' });
   });
   it('rejects excessive axes and pixels', async () => {
     await invalid(await image('png', 16_385, 1));
@@ -350,193 +221,13 @@ describe.each(['native', 'mutable fallback', 'unavailable'])('managed image inge
     extra.write('raNd', 4); // Unknown ancillary chunk: valid PNG padding.
     extra.writeUInt32BE(crc32(extra.subarray(4, extra.length - 4)), extra.length - 4);
     const padded = Buffer.concat([bytes.subarray(0, -12), extra, bytes.subarray(-12)]);
-    const { record } = await service.createCommittedImage({ bytes: padded });
-    expect(record.size_bytes).toBe(MANAGED_IMAGE_LIMITS.bytes);
-    expect(record.width).toBe(16_384);
+    expect(await accepted(padded)).toMatchObject({ sizeBytes: MANAGED_IMAGE_LIMITS.bytes, width: 16_384 });
   });
   it('rejects inconsistent PNG dimensions even with a valid header checksum', async () => {
     const bytes = await image();
     bytes.writeUInt32BE(100, 16);
     bytes.writeUInt32BE(crc32(bytes.subarray(12, 29)), 29);
     await invalid(bytes);
-  });
-  it('copies submitted bytes before asynchronous decoding', async () => {
-    const bytes = await image();
-    const original = Buffer.from(bytes);
-    const pending = service.createCommittedImage({ bytes });
-    bytes.fill(0);
-    const { record } = await pending;
-    expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(original);
-  });
-  it('never overwrites a previous committed asset on ID collision or ordinary validation failure', async () => {
-    service = configured({ generateId: () => id });
-    const { record } = await service.createCommittedImage({ bytes: await image() });
-    const before = fs.readFileSync(path.join(root, record.storage_key));
-    await expect(service.createCommittedImage({ bytes: await image('jpeg') })).rejects.toMatchObject({ code: 'COLLISION' });
-    await expect(service.createCommittedImage({ bytes: Buffer.from('bad') })).rejects.toMatchObject({ code: 'INVALID_IMAGE' });
-    expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(before);
-    expect(repository.findById(id)).toEqual(record);
-    expect(staging(root)).toEqual([]);
-  });
-  it('exclusive link collision retains the foreign file and reports recovery', async () => {
-    const link = fs.linkSync;
-    vi.spyOn(fs, 'linkSync').mockImplementation((source, target) => {
-      fs.writeFileSync(target, 'foreign', { flag: 'wx' });
-      return link(source, target);
-    });
-    service = configured({ generateId: () => id });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
-    expect(fs.readFileSync(path.join(root, 'book-covers', id, 'source.png'), 'utf8')).toBe('foreign');
-    expect(repository.findById(id)).toBeUndefined();
-    expect(staging(root)).toEqual([]);
-  });
-  it('cleans publication and staging after failed persistence', async () => {
-    vi.spyOn(repository, 'insertCommitted').mockImplementation(() => { throw new Error('unsafe private path'); });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({
-      code: 'DATABASE_ERROR', message: 'Managed image persistence failed.',
-    });
-    expect(fs.readdirSync(path.join(root, 'book-covers'))).toEqual([]);
-    expect(staging(root)).toEqual([]);
-  });
-  it('retains a substituted published file when failed persistence needs cleanup', async () => {
-    vi.spyOn(repository, 'insertCommitted').mockImplementation((record) => {
-      const final = path.join(root, record.storageKey);
-      fs.renameSync(final, path.join(tmp, 'original'));
-      fs.writeFileSync(final, 'foreign');
-      throw new Error('failed');
-    });
-    service = configured({ generateId: () => id });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
-    expect(fs.readFileSync(path.join(root, 'book-covers', id, 'source.png'), 'utf8')).toBe('foreign');
-    expect(staging(root)).toEqual([]);
-  });
-  it('retains a record/source after an uncertain insert result', async () => {
-    const insert = repository.insertCommitted;
-    vi.spyOn(repository, 'insertCommitted').mockImplementation((record) => { insert(record); throw new Error(); });
-    service = configured({ generateId: () => id });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
-    expect(fs.existsSync(path.join(root, repository.findById(id).storage_key))).toBe(true);
-    expect(staging(root)).toEqual([]);
-  });
-  it('cleans staging and the empty owned final directory on publication failure', async () => {
-    vi.spyOn(fs, 'linkSync').mockImplementation(() => { throw new Error('unavailable'); });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
-    expect(staging(root)).toEqual([]);
-    expect(fs.readdirSync(path.join(root, 'book-covers'))).toEqual([]);
-  });
-  it('cleans partial staged writes on flush failure', async () => {
-    vi.spyOn(fs, 'fsyncSync').mockImplementation(() => { throw new Error(); });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
-    expect(staging(root)).toEqual([]);
-  });
-  it('publishes identical submissions as distinct immutable assets', async () => {
-    const bytes = await image();
-    const first = await service.createCommittedImage({ bytes });
-    const second = await service.createCommittedImage({ bytes });
-    expect(first.record.id).not.toBe(second.record.id);
-    for (const { record } of [first, second]) expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(bytes);
-  });
-  it('retains foreign staging and reports recovery rather than recursively removing it', async () => {
-    const storage = createManagedAssetStorage({ managedAssetRoot: root });
-    const publish = storage.publish;
-    let stagePath;
-    service = configured({ storage: { ...storage, publish(op, ...args) {
-      stagePath = op.stagePath;
-      fs.renameSync(op.stagePath, path.join(tmp, 'original'));
-      fs.writeFileSync(op.stagePath, 'foreign');
-      return publish(op, ...args);
-    } } });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
-    expect(fs.readFileSync(stagePath, 'utf8')).toBe('foreign');
-  });
-  it('does not delete a committed source when staging cleanup fails', async () => {
-    const storage = createManagedAssetStorage({ managedAssetRoot: root });
-    service = configured({ generateId: () => id, storage: { ...storage, cleanStaging: () => false } });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
-    expect(repository.findById(id)).toBeDefined();
-    expect(fs.existsSync(path.join(root, repository.findById(id).storage_key))).toBe(true);
-  });
-  it('guards compensation after a caller rollback and rejects forged tokens', async () => {
-    const bytes = await image();
-    const unrelated = await service.createCommittedImage({ bytes });
-    const { record, ownershipToken } = await service.createCommittedImage({ bytes: await image() });
-    expect(() => service.compensate({})).toThrow(expect.objectContaining({ code: 'INVALID_TOKEN' }));
-    for (const wrong of [{}, { ...ownershipToken }, record, unrelated.record]) {
-      expect(() => service.rollbackCommitted(wrong)).toThrow(expect.objectContaining({ code: 'INVALID_TOKEN' }));
-    }
-    expect(() => configured().rollbackCommitted(ownershipToken)).toThrow(expect.objectContaining({ code: 'INVALID_TOKEN' }));
-    // The later synchronous Book operation fails, after async ingestion finishes.
-    expect(() => db.transaction(() => {
-      db.exec("INSERT INTO books (id, title, sort_order) VALUES (1, 'Failed Book', 0)");
-      db.prepare('INSERT INTO book_primary_images (book_id, managed_asset_id) VALUES (1, ?)').run(record.id);
-      throw new Error('later Book operation failed');
-    })()).toThrow('later Book operation failed');
-    expect(() => service.compensate(ownershipToken)).toThrow(expect.objectContaining({ code: 'COMMITTED_ASSET' }));
-    service.rollbackCommitted(ownershipToken);
-    expect(repository.findById(record.id)).toBeUndefined();
-    expect(fs.existsSync(path.join(root, record.storage_key))).toBe(true);
-    service.compensate(ownershipToken);
-    expect(fs.existsSync(path.join(root, record.storage_key))).toBe(false);
-    expect(repository.findById(unrelated.record.id)).toEqual(unrelated.record);
-    expect(fs.readFileSync(path.join(root, unrelated.record.storage_key))).toEqual(bytes);
-    expect(() => service.compensate(unrelated.ownershipToken)).toThrow(expect.objectContaining({ code: 'COMMITTED_ASSET' }));
-    expect(() => service.rollbackCommitted(ownershipToken)).toThrow(expect.objectContaining({ code: 'INVALID_TOKEN' }));
-  });
-  it('preserves a Book-referenced managed record and file during rollback refusal', async () => {
-    const bytes = await image();
-    const { record, ownershipToken } = await service.createCommittedImage({ bytes });
-    db.exec("INSERT INTO books (id, title, sort_order) VALUES (1, 'Book', 0)");
-    db.prepare('INSERT INTO book_primary_images (book_id, managed_asset_id) VALUES (1, ?)').run(record.id);
-    expect(() => service.rollbackCommitted(ownershipToken)).toThrow(expect.objectContaining({ code: 'ROLLBACK_REFUSED' }));
-    expect(() => service.compensate(ownershipToken)).toThrow(expect.objectContaining({ code: 'COMMITTED_ASSET' }));
-    expect(repository.findById(record.id)).toEqual(record);
-    expect(isReferenced(db, record.id)).toBe(true);
-    expect(fs.readFileSync(path.join(root, record.storage_key))).toEqual(bytes);
-  });
-  it('preserves mutated records and files during rollback refusal', async () => {
-    const { record, ownershipToken } = await service.createCommittedImage({ bytes: await image() });
-    db.prepare('UPDATE managed_assets SET width = width + 1 WHERE id = ?').run(record.id);
-    expect(() => service.rollbackCommitted(ownershipToken)).toThrow(expect.objectContaining({ code: 'ROLLBACK_REFUSED' }));
-    expect(repository.findById(record.id).width).toBe(record.width + 1);
-    expect(fs.existsSync(path.join(root, record.storage_key))).toBe(true);
-  });
-  it('retains a replaced source during later compensation', async () => {
-    const { record, ownershipToken } = await service.createCommittedImage({ bytes: await image() });
-    service.rollbackCommitted(ownershipToken);
-    const final = path.join(root, record.storage_key);
-    fs.renameSync(final, path.join(tmp, 'original'));
-    fs.writeFileSync(final, 'foreign');
-    expect(() => service.compensate(ownershipToken)).toThrow(expect.objectContaining({ code: 'RECOVERY_REQUIRED' }));
-    expect(fs.readFileSync(final, 'utf8')).toBe('foreign');
-  });
-  it('rejects unsafe generated IDs before touching storage', async () => {
-    service = configured({ generateId: () => '../escape' });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
-    expect(fs.existsSync(root)).toBe(false);
-  });
-  it('rejects directory junctions instead of publishing outside the root', async () => {
-    fs.mkdirSync(root);
-    const foreign = path.join(tmp, 'foreign'); fs.mkdirSync(foreign);
-    fs.symlinkSync(foreign, path.join(root, 'book-covers'), 'junction');
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
-    expect(fs.readdirSync(foreign)).toEqual([]);
-  });
-  it('rejects changed staged bytes before publication', async () => {
-    const storage = createManagedAssetStorage({ managedAssetRoot: root });
-    const publish = storage.publish;
-    service = configured({ storage: { ...storage, publish(op, ...args) {
-      fs.writeFileSync(op.stagePath, 'tampered'); return publish(op, ...args);
-    } } });
-    await expect(service.createCommittedImage({ bytes: await image() })).rejects.toMatchObject({ code: 'STORAGE_ERROR' });
-    expect(staging(root)).toEqual([]);
-    expect(fs.readdirSync(path.join(root, 'book-covers'))).toEqual([]);
-  });
-  it('composes lazily beneath appDataRoot without routes or Project storage', async () => {
-    const app = createApp({ appName: 'test', db }, { appDataRoot: tmp });
-    expect(fs.existsSync(root)).toBe(false);
-    const { record } = await app.locals.managedImageService.createCommittedImage({ bytes: await image() });
-    expect(fs.existsSync(path.join(root, record.storage_key))).toBe(true);
-    expect(app.locals.managedAssetRepository.findById(record.id)).toEqual(record);
   });
 });
 

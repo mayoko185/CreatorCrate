@@ -13,7 +13,9 @@
 //! it by position: a Chapter's Pages, the contents of a Book and its chosen
 //! Pages are indices into the Book's own lists. [`Import::of`] checks all of
 //! that, and what decides that a cover cannot be linked is read before
-//! anything is written.
+//! anything is written. A cover the archive brings itself is named by what it
+//! was staged as; its file is in its place before the transaction begins
+//! (`crate::covers`).
 //!
 //! **What an import holds** is counted when it is checked
 //! ([`Import::working_bytes`]). The plan stays the text that was delivered
@@ -32,7 +34,7 @@ use rusqlite::{OptionalExtension, Statement, params};
 
 use super::PersistenceError;
 use super::category::management::{js_trim, utf16_units};
-use super::covers;
+use super::covers::{self, Managed};
 use super::creation::{Decided, Refusal};
 use super::previews;
 use super::records::Write;
@@ -79,6 +81,16 @@ struct Counts {
     ids: usize,
     /// The longest text, as it is written in the plan.
     text: usize,
+    /// The covers the archive brings itself.
+    staged: usize,
+}
+
+/// The cover a Book of a plan is given.
+#[derive(Clone, Copy)]
+enum Cover {
+    Asset(i64),
+    /// The next of those the archive brings.
+    Staged,
 }
 
 /// A checked plan: its text and what was counted of it.
@@ -268,7 +280,15 @@ impl Counts {
                 return Err("the plan chooses a Page twice".to_owned());
             }
         }
-        book.cover.map_or(Ok(()), |cover| self.locator(cover))
+        match book.cover {
+            Some(cover) if cover.is_object() => {
+                staged_as(cover)?;
+                self.staged += 1;
+                Ok(())
+            }
+            Some(cover) => self.locator(cover),
+            None => Ok(()),
+        }
     }
 }
 
@@ -281,7 +301,30 @@ fn locator(asset: Node<'_>) -> Result<[Node<'_>; 2], String> {
     }
 }
 
+/// `{ "staged": <what the cover was staged as> }`.
+fn staged_as(cover: Node<'_>) -> Result<String, String> {
+    cover.fields(["staged"])[0].filter(Node::is_string).and_then(|node| node.string()).ok_or_else(|| "the plan names a cover by nothing".to_owned())
+}
+
 impl Import {
+    /// What the covers the archive brings were staged as, in the order of
+    /// their Books.
+    pub fn staged(&self) -> Result<Vec<String>, String> {
+        let [books] = fields(Node::root(&self.text), ["books"])?;
+        let mut staged = Vec::with_capacity(self.counts.staged);
+        for book in books.elements() {
+            if let Some(cover) = book.fields(["cover"])[0].filter(Node::is_object) {
+                staged.push(staged_as(cover)?);
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Whether the archive brings covers of its own.
+    pub fn brings_covers(&self) -> bool {
+        self.counts.staged > 0
+    }
+
     /// The plan the accepted JSON text `specification` holds as `"books"`,
     /// checked completely. The text itself is given later ([`Import::keep`]).
     pub fn of(specification: &[u8]) -> Result<Import, String> {
@@ -308,7 +351,7 @@ impl Import {
         let lists = allocated(2 + ID_BYTES * ids);
         heap_of(&self.text)
             + TEXT_COPIES * allocated(text)
-            + allocated(books * size_of::<Option<i64>>())
+            + allocated(books * size_of::<Option<Cover>>())
             + allocated(pages * size_of::<Place>())
             + allocated(chapters)
             + allocated((chapters + pages) * size_of::<i64>())
@@ -501,9 +544,8 @@ impl Write<'_> {
         }
     }
 
-    /// The assets the plan links as covers, one for each Book, or why one
-    /// cannot be linked.
-    fn planned_covers(&self, books: Node<'_>, count: usize) -> Result<Decided<Vec<Option<i64>>>, PersistenceError> {
+    /// The cover the plan gives each Book, or why an asset cannot be linked.
+    fn planned_covers(&self, books: Node<'_>, count: usize) -> Result<Decided<Vec<Option<Cover>>>, PersistenceError> {
         let mut covers = Vec::with_capacity(count);
         let select = format!("SELECT a.id, a.is_present = 1, COALESCE(a.extension, ''), COALESCE(a.mime_type, '') {FIND_ASSET}");
         let mut asset = self.conn.prepare(&select)?;
@@ -512,6 +554,10 @@ impl Write<'_> {
                 covers.push(None);
                 continue;
             };
+            if cover.is_object() {
+                covers.push(Some(Cover::Staged));
+                continue;
+            }
             let [slug, path] = locator(cover).map_err(PersistenceError::Conflict)?;
             let found = asset
                 .query_row([plain(slug)?, plain(path)?], |row| {
@@ -520,7 +566,7 @@ impl Write<'_> {
                 })
                 .optional()?;
             match found.flatten() {
-                Some(asset) => covers.push(Some(asset)),
+                Some(asset) => covers.push(Some(Cover::Asset(asset))),
                 None => return Ok(Err(Refusal::code(COVER_CHANGED))),
             }
         }
@@ -528,9 +574,14 @@ impl Write<'_> {
     }
 
     /// Creates every Book of the plan at the end of the shelf, with all of
-    /// its revisions, however many the application keeps otherwise.
-    pub fn import_books(&self, import: &Import) -> Result<Decided<Imported>, PersistenceError> {
-        let Counts { books: count, associations, pages, chapters, revisions, ids, .. } = import.counts;
+    /// its revisions, however many the application keeps otherwise. `images`
+    /// are the covers the archive brings, in the order of their Books.
+    pub fn import_books(&self, import: &Import, images: &[Managed]) -> Result<Decided<Imported>, PersistenceError> {
+        let Counts { books: count, associations, pages, chapters, revisions, ids, staged, .. } = import.counts;
+        if images.len() != staged {
+            return Err(PersistenceError::Conflict("the covers of the plan are not those that were published".to_owned()));
+        }
+        let mut images = images.iter();
         let [books] = parts(Node::root(&import.text), ["books"])?;
         let covers = match self.planned_covers(books, count)? {
             Ok(covers) => covers,
@@ -639,8 +690,15 @@ impl Write<'_> {
             for page in chosen.elements() {
                 choose.execute([id, page_ids[index(page, page_ids.len()).map_err(PersistenceError::Conflict)?]])?;
             }
-            if let Some(asset) = cover {
-                self.store_cover(id, *asset)?;
+            match cover {
+                None => {}
+                Some(Cover::Asset(asset)) => {
+                    self.store_cover(id, *asset)?;
+                }
+                Some(Cover::Staged) => {
+                    let image = images.next().ok_or_else(|| PersistenceError::Conflict("a cover of the plan was not published".to_owned()))?;
+                    self.store_managed_cover(id, image)?;
+                }
             }
             created.push(told);
         }

@@ -17,9 +17,12 @@ fn a_request_names_a_type_the_core_completes_and_what_the_read_needs() {
     };
     let id = "a".repeat(32);
     assert!(asked("creation_status", tags(json!({ "operation_id": id }))).is_ok());
+    let category = json!({ "operation_type": "projects.asset-category.disabled.create", "scope": "project:1:asset-categories", "operation_id": id });
+    assert!(asked("creation_status", category).is_ok());
     assert!(asked("creation_list", tags(json!({ "limit": 50, "after": { "rank": 2, "issued_at": 5, "operation_id": id } }))).is_ok());
     for (kind, request, code) in [
-        ("creation_status", json!({ "operation_type": "projects.asset-category.disabled.create", "scope": "project:1:asset-categories", "operation_id": id }), "unsupported_type"),
+        ("creation_status", json!({ "operation_type": "projects.asset-category.create", "scope": "project:1:asset-categories", "operation_id": id }), "unsupported_type"),
+        ("creation_status", json!({ "operation_type": "projects.asset-category.disabled.create", "scope": "project:01:asset-categories", "operation_id": id }), "invalid_scope"),
         ("creation_status", json!({ "operation_type": TAG_CREATE, "scope": "books", "operation_id": id }), "invalid_scope"),
         ("creation_status", tags(json!({ "operation_id": "A" })), "input_invalid"),
         ("creation_list", tags(json!({})), "malformed_message"),

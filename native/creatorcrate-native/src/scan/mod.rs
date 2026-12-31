@@ -13,6 +13,13 @@
 //! another traversal and at most [`REEXAMINATIONS`] times. A scan that does not
 //! see everything through to that transaction changes nothing.
 //!
+//! **A move.** The project can be renamed while it is scanned, and its
+//! directory with it. The scan has the directory itself open, so it is not
+//! disturbed: where the directory is no longer at the name the scan has, it
+//! goes on with the name the project's record gives it now, and while the move
+//! is not recorded yet it waits for that alone ([`Wait::Settle`]), holding
+//! nothing the move could wait for.
+//!
 //! **Lane.** A project's scans run in the order they were submitted, under a
 //! grant of their own ([`grant`]) that no other work takes, so a scan neither
 //! waits for a project's other work nor holds it up: what is still acting on
@@ -52,7 +59,7 @@ use crate::jobs::writer::{Decision, WriteClass, WriteOutcome, Written};
 use crate::jobs::{Completion, Continuation, Disposition, Engine, Execution, Identity, Next, Retained, SCAN_LANE, Wait};
 use crate::persistence::holds::Watch;
 use crate::persistence::records::Write;
-use crate::persistence::scan::{AssetsStamp, Compared, Decided, Marks, Reconciled, Reconciling, Unopened};
+use crate::persistence::scan::{AssetsStamp, Compared, Decided, IDENTITY_CHANGED, Marks, Reconciled, Reconciling, Unopened, Whereabouts};
 use crate::persistence::{PersistenceError, Store};
 use crate::recovery::job::{self, Composition};
 use crate::recovery::legacy::{ProjectCoverage, ReconciliationRequest};
@@ -179,6 +186,9 @@ pub(crate) fn summary(retained: &Retained) -> Option<Value> {
 enum End {
     Stopped,
     Failed(&'static str, Option<String>),
+    /// The directory of the project's owner `owner` is not at `directory`:
+    /// `code`, unless it was moved.
+    Astray { code: &'static str, directory: String, owner: String },
 }
 
 impl From<Full> for End {
@@ -284,7 +294,11 @@ impl Working {
             Err(Unopened::Refused(code, detail)) => return Err(End::Failed(code, detail)),
         };
         began.seal();
-        let root = Root::open(composition.projects(), asked.project, &opening.directory, &opening.owner)?;
+        let root = match Root::open(composition.projects(), asked.project, &opening.directory, &opening.owner) {
+            Ok(root) => root,
+            Err(code @ root::PROJECT_DIRECTORY_MISSING) => return Err(End::Astray { code, directory: opening.directory, owner: opening.owner }),
+            Err(code) => return Err(code.into()),
+        };
         Ok(Some(Working {
             generation,
             phase: Phase::Walk,
@@ -364,7 +378,9 @@ impl Working {
             }
             Phase::Inspect => {
                 if self.inspect(request, execution)? {
-                    self.root.still(composition.projects())?;
+                    if let Err(code) = self.root.still(composition.projects()) {
+                        return Err(End::Astray { code, directory: self.directory.clone(), owner: self.owner.clone() });
+                    }
                     self.phase = Phase::Reconcile;
                     // Kept, and perhaps grown, where the scan was here before.
                     if self.writing == 0 {
@@ -473,6 +489,10 @@ pub(crate) struct Scanning {
     composition: Arc<Composition>,
     asked: Asked,
     working: Option<Box<Working>>,
+    /// The unfinished move the scan waited for, and whether no job has it: what
+    /// an interruption left is not waited for again.
+    awaited: Option<String>,
+    abandoned: bool,
     /// Called before each step once the scan has begun, with what the step
     /// does and what the scan holds.
     #[cfg(test)]
@@ -488,6 +508,8 @@ impl Scanning {
             composition,
             asked,
             working: None,
+            awaited: None,
+            abandoned: false,
             #[cfg(test)]
             before: None,
         }
@@ -520,6 +542,38 @@ impl Scanning {
         working.advance(&self.composition, &self.asked, execution)
     }
 
+    /// Goes on where the project's directory is now, once that is recorded, or
+    /// ends with `code`.
+    fn astray(mut self: Box<Self>, execution: &Execution<'_>, code: &'static str, directory: &str, owner: &str) -> Next {
+        let observed = execution.settlement_epoch();
+        let project = self.asked.project;
+        let read = open(&self.composition).and_then(|store| {
+            let found = store.read(|store| store.whereabouts(project, directory, owner)).and_then(|found| found)?;
+            let generation = store.generation().to_owned();
+            store.close()?;
+            Ok((generation, found?))
+        });
+        match read {
+            Ok((_, Whereabouts::At(name))) => {
+                if let Some(working) = self.working.as_mut() {
+                    if let Err(code) = working.root.follow(project, &name) {
+                        return self.end(execution, Err(code.into()));
+                    }
+                    working.directory = name;
+                    working.phase = Phase::Inspect;
+                }
+                Next::Await(self, Wait::Yield)
+            }
+            Ok((generation, Whereabouts::Moving(operation))) if !(self.abandoned && self.awaited.as_ref() == Some(&operation)) => {
+                self.abandoned = false;
+                self.awaited = Some(operation.clone());
+                Next::Await(self, Wait::Settle { generation: generation.into(), operation: operation.into(), observed })
+            }
+            Ok(_) => self.end(execution, Err(code.into())),
+            Err(end) => self.end(execution, Err(end)),
+        }
+    }
+
     fn send(self: Box<Self>, reservation: Reservation) -> Next {
         Next::Await(self, Wait::Write { class: WriteClass::Ordinary, reservation })
     }
@@ -534,6 +588,8 @@ impl Scanning {
                 let message = format!("the project scan failed ({code})");
                 (Err((code, detail)), Err(message))
             }
+            // Never ended with (`Scanning::astray`), and nothing but its code to tell.
+            Err(End::Astray { code, .. }) => (Err((code, None)), Err(format!("the project scan failed ({code})"))),
         };
         execution.retain_held(Arc::new(Outcome { project: self.asked.project, ended, request: self.asked.request.clone() }));
         Next::Done(settled)
@@ -560,6 +616,12 @@ impl Scanning {
                 let Some(working) = self.working.as_mut() else { return self.end(execution, Err(SCAN_DATABASE_FAILED.into())) };
                 working.reexamine();
                 Next::Await(self, Wait::Yield)
+            }
+            Some(Decided::Moved) => {
+                drop(reservation);
+                let Some(working) = self.working.as_ref() else { return self.end(execution, Err(SCAN_DATABASE_FAILED.into())) };
+                let (directory, owner) = (working.directory.clone(), working.owner.clone());
+                self.astray(execution, IDENTITY_CHANGED, &directory, &owner)
             }
             Some(Decided::Outgrown) => {
                 let grown = match self.working.as_mut() {
@@ -599,13 +661,15 @@ impl Continuation for Scanning {
     }
 
     fn resume(mut self: Box<Self>, execution: &Execution<'_>, completion: Completion) -> Next {
+        self.abandoned |= matches!(completion, Completion::Unowned);
         match completion {
-            Completion::Started | Completion::Authorized(_) | Completion::Resumed => match self.step(execution) {
+            Completion::Started | Completion::Authorized(_) | Completion::Resumed | Completion::Settled | Completion::Unowned => match self.step(execution) {
                 Ok(false) => Next::Await(self, Wait::Yield),
                 Ok(true) => Next::Await(
                     self,
                     Wait::Reserve { class: Class::Ordinary, needs: vec![(Resource::DatabaseRequests, Need::count(1))] },
                 ),
+                Err(End::Astray { code, directory, owner }) => self.astray(execution, code, &directory, &owner),
                 Err(end) => self.end(execution, Err(end)),
             },
             Completion::Reserved(reservation) => self.send(reservation),

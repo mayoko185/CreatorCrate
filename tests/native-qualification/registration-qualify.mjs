@@ -23,7 +23,7 @@ import { openDatabase, closeDatabase } from '/app/src/db.js';
 import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
 // The outgoing Restore's rotation, from the mounted historical reference.
 import { rotateCreationGenerationForRestore } from '/app/reference/src/data/creation-operation-repository.js';
-import { createProjectRepository } from '/app/src/data/project-repository.js';
+import { createProjectRepository } from './project-records.mjs';
 import { createAssetRepository } from '/app/src/data/asset-repository.js';
 import { createRegistrationReceipts } from '/app/src/native/registration-receipts.js';
 import { bundledWorkerPath } from '/app/src/native/worker-supervisor.js';

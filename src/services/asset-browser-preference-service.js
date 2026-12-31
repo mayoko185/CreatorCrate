@@ -4,7 +4,6 @@ import {
   assertPositiveIntegerId,
   validateDirectorySlug,
 } from './asset-category-validation.js';
-import { ProjectArchivedError } from './project-asset-category-service.js';
 import { ProjectNotFoundError } from './project-service.js';
 
 export { AssetCategoryValidationError, ProjectNotFoundError };
@@ -115,7 +114,8 @@ function extractExplicitCategory(value) {
  * Ownership and enabled state of a named category are no foreign key: a
  * preference may keep naming a category that was disabled, and one that was
  * deleted, which reading it resolves with an explicit fallback reason.
- * CreatorCrate Core checks and stores a change.
+ * CreatorCrate Core checks and stores a change; a project's is one of its
+ * categories' (native-category-management.js).
  *
  * @param {object} deps
  * @param {object} deps.settings - the request's settings (src/native/request-settings.js)
@@ -134,7 +134,7 @@ export function createAssetBrowserPreferenceService({ settings, changes = null, 
 
   // A change's refusal in this service's terms. What is read afterwards is
   // read anew either way.
-  async function changed(run, projectId) {
+  async function changed(run) {
     try {
       const done = await run();
       await settings.refresh();
@@ -142,8 +142,6 @@ export function createAssetBrowserPreferenceService({ settings, changes = null, 
     } catch (error) {
       if (!(error instanceof CatalogueChangeRefusal)) throw error;
       await settings.refresh();
-      if (error.code === 'project_not_found') throw new ProjectNotFoundError(projectId);
-      if (error.code === 'project_archived') throw new ProjectArchivedError(projectId);
       throw error.fields ? new AssetCategoryValidationError(error.fields) : error;
     }
   }
@@ -173,13 +171,6 @@ export function createAssetBrowserPreferenceService({ settings, changes = null, 
      */
     async getProjectPreference(projectId) {
       return (await readProject(projectId)).preference;
-    },
-
-    /** Stores `inherit`, `all`, or `category:<id>` of an enabled category of the project. */
-    async setProjectPreference(projectId, value) {
-      assertPositiveIntegerId(projectId, 'projectId');
-      const { mode, category_id: categoryId } = await changed(() => changes.setProjectBrowserDefault(projectId, value), projectId);
-      return { mode, categoryId };
     },
 
     /**

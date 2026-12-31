@@ -991,6 +991,79 @@ fn recording_compares_every_fact_in_sqlite_and_copies_no_row() {
     store.close().unwrap();
 }
 
+/// The paths `watch` was told of.
+fn published(watch: &super::holds::Watch) -> Vec<String> {
+    let mut paths = Vec::new();
+    assert!(watch.visit(|path| {
+        paths.push(path.to_owned());
+        true
+    }));
+    paths
+}
+
+/// Every write that makes an item pending tells the watches of its paths,
+/// only once its transaction committed: also one that renews a protection
+/// released before, and one that records an outcome of an item never
+/// admitted. One rolled back, or that leaves an item released, tells nothing.
+#[test]
+fn every_write_that_makes_an_item_pending_is_published_once_it_committed() {
+    let scratch = Scratch::new();
+    let path = database(&scratch, "app.db", Some(schema::EFFECTS_SQL));
+    let mut store = Store::open(&path).unwrap();
+    let op = id(1);
+    store
+        .write(|w| {
+            w.insert_operation(&operation(1))?;
+            w.advance(&op, Phase::Preparing, Phase::Executing)?;
+            for ordinal in 0..6 {
+                w.insert_item(&op, &item(ordinal, Effect::Capture, &format!("dir/{ordinal}.png"), None))?;
+            }
+            w.insert_item(&op, &item(6, Effect::Move, "to.png", Some("from.png")))
+        })
+        .unwrap();
+    let released = || ItemOutcome { pending: false, ..outcome(ItemState::NotApplied) };
+    let held = || outcome(ItemState::Applied);
+    type Writing<'a> = Box<dyn Fn(&Write<'_>) -> Result<(), PersistenceError> + 'a>;
+    let writes: [(&str, Writing<'_>, &[&str]); 6] = [
+        ("one item", Box::new(|w| w.record_item(&op, 0, &held())), &["dir/0.png"]),
+        ("a run of items", Box::new(|w| w.record_items(&op, 1..4, &held())), &["dir/1.png", "dir/2.png", "dir/3.png"]),
+        ("a transition", Box::new(|w| w.transition_item(&op, 4, &released(), &held()).map(|_| ())), &["dir/4.png"]),
+        ("an outcome", Box::new(|w| w.record_outcome(&op, 5, &held()).map(|_| ())), &["dir/5.png"]),
+        ("an admission", Box::new(|w| w.admit_item(&op, 6)), &["to.png", "from.png"]),
+        ("both ends", Box::new(|w| w.record_item(&op, 6, &held())), &["to.png", "from.png"]),
+    ];
+    store.write(|w| w.record_items(&op, 0..5, &released())).unwrap();
+    for (what, write, paths) in &writes {
+        let watch = store.watch_holds(7, "projects", 4096).unwrap();
+        let elsewhere = store.watch_holds(8, "projects", 4096).unwrap();
+        let undone = || PersistenceError::Conflict("undone".to_owned());
+        assert!(store.write(|w| write(w).and_then(|()| Err::<(), _>(undone()))).is_err());
+        assert!(matches!(store.attempt(|w| write(w).and_then(|()| Err::<(), _>(undone()))), Attempted::NotCommitted(_)));
+        assert!(published(&watch).is_empty(), "{what}: rolled back");
+        store
+            .write(|w| {
+                write(w)?;
+                assert!(published(&watch).is_empty(), "{what}: before the commit");
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(published(&watch), *paths, "{what}");
+        assert!(published(&elsewhere).is_empty(), "{what}: another project");
+    }
+
+    // Released, and its protection renewed.
+    let watch = store.watch_holds(7, "projects", 4096).unwrap();
+    store.write(|w| w.record_items(&op, 0..7, &released())).unwrap();
+    assert!(published(&watch).is_empty(), "a release protects nothing");
+    assert!(matches!(store.attempt(|w| w.record_items(&op, 2..4, &held())), Attempted::Committed(())));
+    assert_eq!(published(&watch), ["dir/2.png", "dir/3.png"]);
+    // What refuses a run, or an item, tells nothing of what it had changed.
+    assert!(store.write(|w| w.record_items(&op, 5..9, &held())).is_err());
+    assert!(store.write(|w| w.record_item(&op, 9, &held())).is_err());
+    assert_eq!(published(&watch).len(), 2);
+    store.close().unwrap();
+}
+
 fn clone_outcome(outcome: &ItemOutcome) -> ItemOutcome {
     ItemOutcome {
         state: outcome.state,

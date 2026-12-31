@@ -205,12 +205,15 @@
                   </div>
                 {% endif %}
               </div>
+              {% if not isArchived %}
+                <div class="category-enabled-status sr-only" data-category-enabled-status role="status" aria-live="polite" aria-atomic="true"></div>
+              {% endif %}
             </div>
           </article>
         {% endfor %}
       </div>
       {% if not isArchived %}
-        <div class="category-reorder-live-region sr-only" data-category-reorder-live aria-live="polite" aria-atomic="true"></div>
+        <div class="category-reorder-live-region sr-only" data-category-reorder-live role="status" aria-live="polite" aria-atomic="true"></div>
       {% endif %}
     {% else %}
       {% set emptyHeading = "No categories yet" %}

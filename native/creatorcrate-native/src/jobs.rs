@@ -2552,6 +2552,12 @@ enum Dispatch {
 }
 
 impl Job {
+    /// Whether it has claimed all of the storage of `project`
+    /// ([`Execution::engage`]).
+    fn has_whole(&self, project: &str) -> bool {
+        self.footprint.as_deref().is_some_and(|held| held.whole() && held.binding().project == project)
+    }
+
     /// Whether it is a project scan, by its grant.
     fn scans(&self) -> bool {
         self.project.starts_with(SCAN_LANE)
@@ -2928,8 +2934,7 @@ impl Table {
         job.phased
             || !self.jobs.values().any(|other| {
                 other.state == JobState::Running
-                    && other.project == job.project
-                    && (other.grant || other.footprint.is_some())
+                    && (other.project == job.project && (other.grant || other.footprint.is_some()) || other.has_whole(&job.project))
             })
     }
 
@@ -4810,6 +4815,42 @@ impl Execution<'_> {
     /// The executing job's ID.
     pub(crate) fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Whether a job runs under the grant of `project` now, or has claimed all
+    /// of its storage.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn granted(&self, project: &str) -> bool {
+        self.shared
+            .lock()
+            .jobs
+            .values()
+            .any(|job| job.state == JobState::Running && (job.grant && job.project == project || job.has_whole(project)))
+    }
+
+    /// Claims the whole binding `footprint` names, at once or not at all:
+    /// whether this job, which holds no footprint, does so now. Refused while a
+    /// running job has the grant of the binding's project, or `grant`, or holds
+    /// a footprint of the binding. While it is held no job of the project is
+    /// selected and no claim of the binding is given; it is given up with
+    /// [`Execution::release_footprint`] or as the job ends. Queued jobs hold
+    /// nothing, so none is in the way.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn engage(&self, footprint: Arc<dyn Footprint>, grant: &str) -> bool {
+        let mut table = self.shared.lock();
+        let project = footprint.binding().project;
+        let taken = |job: &Job| job.state == JobState::Running && job.grant && job.project == grant;
+        if table.retirement.is_some()
+            || table.jobs.get(&self.id).is_none_or(|job| job.footprint.is_some())
+            || table.excluder(self.id, project, footprint.as_ref()).is_some()
+            || table.jobs.values().any(taken)
+        {
+            // Dropped after the table is unlocked (F8).
+            drop(table);
+            return false;
+        }
+        table.install(self.id, footprint);
+        true
     }
 
     /// Whether `needs` could ever be reserved for `class` beside what the
@@ -7379,7 +7420,7 @@ impl Engine {
         let granted = table
             .jobs
             .iter()
-            .find(|(_, job)| job.state == JobState::Running && job.grant && job.project == project)
+            .find(|(_, job)| job.state == JobState::Running && (job.grant && job.project == project || job.has_whole(project)))
             .map(|(id, _)| *id);
         if let Some(job) = granted {
             drop(table);

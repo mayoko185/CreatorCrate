@@ -34,13 +34,6 @@ const ASSET_COLUMNS = [
   'updated_at',
 ];
 
-// ON CONFLICT(project_id, relative_path) for a newly written file: a restored
-// row or a changed size/mtime is a new source instance. Re-upserting the same
-// observed tuple keeps the generation.
-const SOURCE_REPLACED_ON_CONFLICT = `CASE WHEN assets.is_present = 0
-  OR assets.size_bytes IS NOT excluded.size_bytes
-  OR assets.modified_at IS NOT excluded.modified_at THEN 1 ELSE 0 END`;
-
 const ALLOWED_SORTS = {
   filename: { column: 'filename COLLATE NOCASE' },
   size: { column: 'size_bytes' },
@@ -93,7 +86,7 @@ function buildAssetBrowserOrderClause(sortBy, order, { includeProjectSort = fals
 const CATEGORY_JOIN = 'LEFT JOIN project_asset_categories c ON c.project_id = a.project_id AND c.id = a.category_id';
 
 const QUALIFIED_ASSET_COLUMNS = ASSET_COLUMNS.map((column) => `a.${column}`).join(', ');
-const AUTO_RENAME_CATEGORY_COLUMNS = [
+const CATEGORY_COLUMNS = [
   'c.id AS category_record_id',
   'c.project_id AS category_project_id',
   'c.display_name AS category_display_name',
@@ -299,13 +292,13 @@ export function createAssetRepository(db) {
     ${ASSET_PROCESSING_SCOPE_ORDER}
   `);
 
-  // Same-ID location update for asset rename/move (Phase: asset actions
-  // chunk 1). Identifies the row by project_id + id + the caller-supplied
-  // expected old relative_path so a stale/racing caller updates nothing.
+  // Same-ID location update for an in-place conversion.
+  // Identifies the row by project_id + id + the caller-supplied expected old
+  // relative_path so a stale/racing caller updates nothing.
   // The UNIQUE(project_id, relative_path) index (idx_assets_project_path)
   // makes a destination already owned by another row fail this statement
   // with a SQLITE_CONSTRAINT_UNIQUE error rather than silently overwriting
-  // it; the wrapping method below translates that into a conflict result.
+  // it; executeAssetLocationUpdate translates that into a conflict.
   const updateAssetLocationStmt = db.prepare(`
     UPDATE assets
     SET relative_path = ?,
@@ -321,26 +314,6 @@ export function createAssetRepository(db) {
         missing_since = NULL,
         updated_at = datetime('now')
     WHERE project_id = ? AND id = ? AND relative_path = ?
-    RETURNING ${ASSET_COLUMNS.join(', ')}
-  `);
-
-  const upsertStmt = db.prepare(`
-    INSERT INTO assets (project_id, relative_path, category_id, nested_path, filename, extension, mime_type, size_bytes, modified_at, source_animated, is_present, last_seen_at, missing_since)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, datetime('now'), NULL)
-    ON CONFLICT(project_id, relative_path) DO UPDATE SET
-      source_generation = assets.source_generation + (${SOURCE_REPLACED_ON_CONFLICT}),
-      category_id = excluded.category_id,
-      nested_path = excluded.nested_path,
-      filename = excluded.filename,
-      extension = excluded.extension,
-      mime_type = excluded.mime_type,
-      size_bytes = excluded.size_bytes,
-      modified_at = excluded.modified_at,
-      source_animated = excluded.source_animated,
-      is_present = 1,
-      last_seen_at = datetime('now'),
-      missing_since = NULL,
-      updated_at = datetime('now')
     RETURNING ${ASSET_COLUMNS.join(', ')}
   `);
 
@@ -442,78 +415,13 @@ export function createAssetRepository(db) {
     RETURNING ${ASSET_COLUMNS.join(', ')}
   `);
 
-  const upsertManyTx = db.transaction((projectId, assets) => {
-    if (!Array.isArray(assets)) {
-      throw new TypeError('Asset upsert input must be an array.');
-    }
-
-    return assets.map((data) => upsertStmt.get(
-      projectId,
-      data.relativePath,
-      data.categoryId ?? null,
-      data.nestedPath ?? '',
-      data.filename,
-      data.extension,
-      data.mimeType,
-      data.sizeBytes,
-      data.modifiedAt || null,
-      data.sourceAnimated == null ? null : Number(data.sourceAnimated),
-    ));
-  });
-
   const deleteAssetStmt = db.prepare(`
     DELETE FROM assets
     WHERE project_id = ? AND id = ? AND relative_path = ?
     RETURNING ${ASSET_COLUMNS.join(', ')}
   `);
 
-  const deleteManyTx = db.transaction((projectId, expectedAssets) => {
-    if (!Array.isArray(expectedAssets)) {
-      throw new TypeError('Asset delete input must be an array.');
-    }
-
-    const deleted = [];
-    for (const expected of expectedAssets) {
-      const asset = deleteAssetStmt.get(projectId, expected.assetId, expected.relativePath);
-      if (!asset) {
-        const error = new Error('Asset delete did not match the expected database state.');
-        error.code = 'NOT_FOUND';
-        throw error;
-      }
-      deleted.push(asset);
-    }
-    return deleted;
-  });
-
-  const deleteMissingAssetStmt = db.prepare(`
-    DELETE FROM assets
-    WHERE project_id = ? AND id = ? AND relative_path = ? AND is_present = 0
-    RETURNING ${ASSET_COLUMNS.join(', ')}
-  `);
-
-  const deleteMissingManyTx = db.transaction((projectId, expectedAssets) => {
-    if (!Array.isArray(expectedAssets)) {
-      throw new TypeError('Missing asset delete input must be an array.');
-    }
-
-    const deleted = [];
-    for (const expected of expectedAssets) {
-      const asset = deleteMissingAssetStmt.get(projectId, expected.assetId, expected.relativePath);
-      if (!asset) {
-        const error = new Error('Missing asset delete did not match the expected database state.');
-        error.code = 'NOT_FOUND';
-        throw error;
-      }
-      deleted.push(asset);
-    }
-    return deleted;
-  });
-
   // ─── Phase 2 chunk 2: project-category mutation support ────────────────
-
-  const countAssetsByCategoryStmt = db.prepare(`
-    SELECT COUNT(*) AS c FROM assets WHERE project_id = ? AND category_id = ?
-  `);
 
   function executeAssetLocationUpdate(projectId, assetId, expectedOldRelativePath, data) {
     let updated;
@@ -548,69 +456,6 @@ export function createAssetRepository(db) {
 
     return updated;
   }
-
-  // SQLite checks the UNIQUE(project_id, relative_path) index immediately.
-  // Stage every changed row through a unique temporary path first so swaps and
-  // cycles can commit as one transaction without exposing an intermediate
-  // database state to callers.
-  const updateAssetLocationsTx = db.transaction((projectId, updates) => {
-    if (!Array.isArray(updates)) {
-      throw new TypeError('Asset location updates must be an array.');
-    }
-
-    for (const update of updates) {
-      if (update.expectedDatabaseFilename === undefined) continue;
-      const current = findByIdStmt.get(update.assetId);
-      const matches = current
-        && current.project_id === projectId
-        && current.relative_path === update.expectedOldRelativePath
-        && current.filename === update.expectedDatabaseFilename
-        && current.category_id === (update.expectedDatabaseCategoryId ?? null)
-        && (current.nested_path ?? '') === (update.expectedDatabaseNestedPath ?? '')
-        && current.size_bytes === update.expectedDatabaseSizeBytes
-        && current.modified_at === (update.expectedDatabaseModifiedAt || null)
-        && (current.is_present === 1 || current.is_present === true) === Boolean(update.expectedDatabasePresent);
-      if (!matches) {
-        const stale = new Error('Asset database state no longer matches the signed plan.');
-        stale.code = 'STALE_STATE';
-        throw stale;
-      }
-    }
-
-    for (const update of updates) {
-      executeAssetLocationUpdate(
-        projectId,
-        update.assetId,
-        update.expectedOldRelativePath,
-        {
-          relativePath: update.temporaryRelativePath,
-          filename: update.temporaryFilename,
-          extension: update.temporaryExtension,
-          mimeType: update.temporaryMimeType,
-          categoryId: update.categoryId,
-          nestedPath: update.temporaryNestedPath,
-          sizeBytes: update.sizeBytes,
-          modifiedAt: update.modifiedAt,
-        },
-      );
-    }
-
-    return updates.map((update) => executeAssetLocationUpdate(
-      projectId,
-      update.assetId,
-      update.temporaryRelativePath,
-      {
-        relativePath: update.relativePath,
-        filename: update.filename,
-        extension: update.extension,
-        mimeType: update.mimeType,
-        categoryId: update.categoryId,
-        nestedPath: update.nestedPath,
-        sizeBytes: update.sizeBytes,
-        modifiedAt: update.modifiedAt,
-      },
-    ));
-  });
 
   const applyAssetConversionsTx = db.transaction((projectId, {
     moves = [],
@@ -1038,33 +883,10 @@ export function createAssetRepository(db) {
     },
 
     /**
-     * Find the selected assets for one project in the exact default order used
-     * by the asset browser. The order expression is deliberately shared with
-     * the browser page/viewer queries rather than reproduced by a service.
-     *
-     * @param {number} projectId
-     * @param {number[]} ids
-     * @returns {import('./asset-repository.js').AssetRecord[]}
-     */
-    findProjectAssetsByIdsInBrowserOrder(projectId, ids) {
-      if (!Array.isArray(ids) || ids.length === 0) return [];
-      const unique = [...new Set(ids)];
-      const placeholders = unique.map(() => '?').join(',');
-      const sql = `
-        SELECT ${QUALIFIED_ASSET_COLUMNS}, ${AUTO_RENAME_CATEGORY_COLUMNS}
-        FROM assets a
-        ${CATEGORY_JOIN}
-        WHERE a.project_id = ? AND a.id IN (${placeholders})
-        ${buildAssetBrowserOrderClause('filename', 'asc')}
-      `;
-      return db.prepare(sql).all(projectId, ...unique);
-    },
-
-    /**
      * Find every indexed asset in one exact project-owned category, in the
      * Assets-browser order (canonical filename ascending by default). This
-     * intentionally has no filters, LIMIT, or OFFSET: Auto Rename must
-     * receive the complete category membership rather than a browser subset.
+     * intentionally has no filters, LIMIT, or OFFSET: what is done to a whole
+     * category must receive its complete membership, not a browser subset.
      * The optional sort/order reuse the browser page's order clause, so a
      * filtered or paginated browser page is always a subsequence of this
      * complete order.
@@ -1085,7 +907,7 @@ export function createAssetRepository(db) {
       const sql = `
         SELECT
           ${QUALIFIED_ASSET_COLUMNS},
-          ${AUTO_RENAME_CATEGORY_COLUMNS},
+          ${CATEGORY_COLUMNS},
           (SELECT COUNT(DISTINCT ra.release_id)
            FROM release_assets ra
            JOIN releases r ON r.id = ra.release_id
@@ -1225,111 +1047,6 @@ export function createAssetRepository(db) {
     },
 
     /**
-     * Update an existing asset's location and derived metadata in place,
-     * preserving its id. Used by asset rename/move (Phase: asset actions
-     * chunk 1) after the filesystem move succeeds. This method performs no
-     * filesystem operation itself.
-     *
-     * The row is identified by project_id + id + `expectedOldRelativePath`
-     * (the caller's last-known relative_path) so a stale caller — or one
-     * racing another mutation on the same row — updates nothing instead of
-     * clobbering a path it no longer matches. `id`, `project_id`, and
-     * `created_at` are never modified, and release_assets rows (associations,
-     * roles, sort_order) are untouched since they reference the unchanged
-     * asset id.
-     *
-     * @param {number} projectId
-     * @param {number} assetId
-     * @param {string} expectedOldRelativePath
-     * @param {object} data
-     * @param {string} data.relativePath - new relative_path
-     * @param {string} data.filename
-     * @param {string} data.extension
-     * @param {string} data.mimeType
-     * @param {number|null} [data.categoryId]
-     * @param {string} [data.nestedPath]
-     * @param {number} data.sizeBytes
-     * @param {string|null} data.modifiedAt
-     * @returns {{ ok: true, asset: import('./asset-repository.js').AssetRecord } | { ok: false, reason: 'NOT_FOUND' | 'DESTINATION_CONFLICT' }}
-     */
-    updateAssetLocation(projectId, assetId, expectedOldRelativePath, data) {
-      let updated;
-      try {
-        updated = updateAssetLocationStmt.get(
-          data.relativePath,
-          data.filename,
-          data.extension,
-          data.mimeType,
-          data.categoryId ?? null,
-          data.nestedPath ?? '',
-          data.sizeBytes,
-          data.modifiedAt || null,
-          projectId,
-          assetId,
-          expectedOldRelativePath,
-        );
-      } catch (err) {
-        if (isAssetPathUniqueConstraintError(err)) {
-          return { ok: false, reason: 'DESTINATION_CONFLICT' };
-        }
-        throw err;
-      }
-
-      if (!updated) {
-        return { ok: false, reason: 'NOT_FOUND' };
-      }
-
-      return { ok: true, asset: updated };
-    },
-
-    /**
-     * Update several asset locations atomically, staging through temporary
-     * relative paths so selected-source swaps and cycles do not violate the
-     * immediate UNIQUE(project_id, relative_path) index.
-     *
-     * @param {number} projectId
-     * @param {Array<{
-     *   assetId: number,
-     *   expectedOldRelativePath: string,
-     *   temporaryRelativePath: string,
-     *   temporaryFilename: string,
-     *   temporaryExtension: string,
-     *   temporaryMimeType: string,
-     *   temporaryNestedPath: string,
-     *   relativePath: string,
-     *   filename: string,
-     *   extension: string,
-     *   mimeType: string,
-     *   categoryId: number|null,
-     *   nestedPath: string,
-     *   sizeBytes: number,
-     *   modifiedAt: string|null,
-     *   expectedDatabaseFilename: string,
-     *   expectedDatabaseCategoryId: number|null,
-     *   expectedDatabaseNestedPath: string,
-     *   expectedDatabaseSizeBytes: number,
-     *   expectedDatabaseModifiedAt: string|null,
-     *   expectedDatabasePresent: boolean,
-     * }>} updates
-     * @returns {import('./asset-repository.js').AssetRecord[]}
-     */
-    updateAssetLocations(projectId, updates) {
-      return updateAssetLocationsTx(projectId, updates);
-    },
-
-    /**
-     * Upsert several asset records atomically. Used after a batch filesystem
-     * copy has completed so a database failure cannot leave only part of the
-     * copied batch indexed.
-     * @param {number} projectId
-     * @param {Array<object>} assets
-     * @returns {import('./asset-repository.js').AssetRecord[]}
-     */
-    upsertMany(projectId, assets) {
-      return upsertManyTx(projectId, assets);
-    },
-
-    /**
      * Apply one already-completed conversion batch atomically. Filesystem
      * work is intentionally performed by the asset-processing service before
      * this method is called; this transaction only keeps the indexed rows
@@ -1382,62 +1099,6 @@ export function createAssetRepository(db) {
     applyAssetPromptEdits(projectId, updates) {
       return applyAssetPromptEditsTx(projectId, updates);
     },
-
-    /**
-     * Permanently delete several project-owned asset rows atomically. Each
-     * expected relative path is matched with its ID so stale callers cannot
-     * delete a row after its location has changed. Foreign-key cascades remove
-     * release, primary-image, and tag references according to the schema.
-     * @param {number} projectId
-     * @param {Array<{assetId: number, relativePath: string}>} expectedAssets
-     * @returns {import('./asset-repository.js').AssetRecord[]}
-     */
-    deleteMany(projectId, expectedAssets) {
-      return deleteManyTx(projectId, expectedAssets);
-    },
-
-    /**
-     * Permanently delete several project-owned asset rows that are currently
-     * marked missing. Each expected relative path is matched with its ID, and
-     * the presence predicate is part of the DELETE so a present row can never
-     * be removed through this operation. Foreign-key cascades remove asset
-     * references according to the schema.
-     * @param {number} projectId
-     * @param {Array<{assetId: number, relativePath: string}>} expectedAssets
-     * @returns {import('./asset-repository.js').AssetRecord[]}
-     */
-    deleteMissingMany(projectId, expectedAssets) {
-      return deleteMissingManyTx(projectId, expectedAssets);
-    },
-
-  /**
-   * Find missing assets for a project.
-   * @param {number} projectId
-   * @returns {import('./asset-repository.js').AssetRecord[]}
-   */
-  findMissingByProjectId(projectId) {
-    return db.prepare(`
-      SELECT ${ASSET_COLUMNS.join(', ')}
-      FROM assets
-      WHERE project_id = ? AND is_present = 0
-      ORDER BY missing_since DESC
-    `).all(projectId);
-  },
-
-    // ─── Phase 2 chunk 2: project-category mutation support ──────────────
-
-    /**
-     * Count every asset row (present or missing) referencing a project
-     * category. Used to decide whether a category can be safely deleted.
-     * @param {number} projectId
-     * @param {number} categoryId
-     * @returns {number}
-     */
-    countByCategoryId(projectId, categoryId) {
-      return countAssetsByCategoryStmt.get(projectId, categoryId).c;
-    },
-
-    // ─── Phase 6D: Asset Browser Queries ──────────────────────────────────
 
   };
 }

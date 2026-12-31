@@ -1,15 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AssetCategoryValidationError, parseEnabledField, validateCategoryInput } from '../src/services/asset-category-validation.js';
-
-const errorsOf = (input) => {
-  try {
-    validateCategoryInput(input);
-    return {};
-  } catch (error) {
-    expect(error).toBeInstanceOf(AssetCategoryValidationError);
-    return error.errors;
-  }
-};
+import { AssetCategoryValidationError, parseEnabledField, validateDirectorySlug } from '../src/services/asset-category-validation.js';
 
 describe('asset category validation', () => {
   describe('enabled form parsing', () => {
@@ -29,16 +19,8 @@ describe('asset category validation', () => {
     });
   });
 
-  it('tells a display name and a slug apart', () => {
-    expect(Object.keys(errorsOf({ displayName: 'My Cool Category!', directorySlug: 'Not Valid Slug' }))).toEqual(['directorySlug']);
-    expect(Object.keys(errorsOf({ displayName: '  ', directorySlug: 'valid-slug' }))).toEqual(['displayName']);
-    expect(Object.keys(errorsOf({ displayName: 'a'.repeat(101), directorySlug: 'valid-slug' }))).toEqual(['displayName']);
-    expect(validateCategoryInput({ displayName: " Client's Final Cuts! ", directorySlug: 'client-final-cuts' }))
-      .toEqual({ displayName: "Client's Final Cuts!", directorySlug: 'client-final-cuts' });
-  });
-
   it.each(['final', 'exports-full', 'a1-b2-c3'])('accepts the slug %j', (directorySlug) => {
-    expect(errorsOf({ displayName: 'Valid Name', directorySlug })).toEqual({});
+    expect(validateDirectorySlug(directorySlug)).toBeNull();
   });
 
   it.each([
@@ -46,6 +28,6 @@ describe('asset category validation', () => {
     'source.', 'source ', 'project.json', 'PROJECT.JSON', 'Project.Json', 'CON', 'con', 'PRN', 'aux', 'NUL', 'COM1', 'com9', 'LPT1', 'lpt9',
     'Final', 'source_final', 'source--final', '-source', 'source-',
   ])('rejects the slug %j', (directorySlug) => {
-    expect(errorsOf({ displayName: 'Valid Name', directorySlug }).directorySlug).toBeTruthy();
+    expect(validateDirectorySlug(directorySlug)).toEqual(expect.any(String));
   });
 });

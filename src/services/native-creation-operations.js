@@ -1,4 +1,4 @@
-// Native creation operations (NAA-TKT-D01 to D06). The ledger, adapters and transactions stay the
+// Native creation operations (NAA-TKT-D01 to D06). The adapters are the
 // orchestrator's (services/creation-operation-orchestrator.js); every keyed
 // value is the native authentication owner's:
 //
@@ -9,8 +9,8 @@
 //   named type and scope; the orchestrator then applies the requested type,
 //   scope and admission rules to the verified claims);
 // - each payload's keyed fingerprint (`creation_fingerprint`), established
-//   before the orchestrator's transactions, which therefore stay synchronous
-//   and never wait for IPC;
+//   before the orchestrator verifies the delivery, which it does in one
+//   synchronous step;
 // - original tickets (`creation_issue`, or `creation_prepare` for a native
 //   form's page) and verification-only recovery tickets (`creation_recover`;
 //   `creation_resume` for a form resumed by a GET), each issued by one native
@@ -19,11 +19,10 @@
 //   native job decides eligibility, writes the row (an exclusive check in the
 //   same transaction) and signs the ticket of exactly the committed row.
 //
-// A type whose adapter declares `ledger: 'native'` is the worker's entirely:
-// its operations' status, listing and Close are the worker's as well
+// The operations' status, listing and Close are the worker's as well
 // (`creation_status`, `creation_list`, `creation_close`), each under the
-// request's own authority, which alone derives the owner they are for.
-// Nothing of such a type is read or written through this process's database.
+// request's own authority, which alone derives the owner they are for. Nothing
+// of the ledger is read or written through this process's database.
 //
 // Nothing here signs, derives or reconstructs a ticket, and nothing retries
 // an issuance: an uncertain commitment or a committed row that could not be
@@ -54,12 +53,11 @@ const AUTHORITY = new Set([
  * @param {object} deps
  * @param {ReturnType<import('../auth/native-authority.js').createNativeAuthority>} deps.authority
  * @param {object} deps.orchestrator - the graph's orchestrator (over a native request service)
- * @param {object} deps.repository - the graph's creation-operation repository
  * @param {() => object} deps.channel - the host session's job channel
  * @param {(req: object) => object} deps.evidenceOf - the request's native evidence
  * @param {() => number} [deps.now]
  */
-export function createNativeCreationOperations({ authority, orchestrator, repository, channel, evidenceOf, now = () => Date.now() }) {
+export function createNativeCreationOperations({ authority, orchestrator, channel, evidenceOf, now = () => Date.now() }) {
   /**
    * The orchestrator of one request, over its natively established owner,
    * ticket verifications and payload fingerprints: `{ orchestrator, ownerKey }`.
@@ -74,7 +72,7 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
     const ownerKey = owner?.ownerKey ?? null;
     const verifications = new Map();
     const fingerprints = new Map();
-    const service = createNativeRequestCreationService({ repository, ownerKey, verifications, fingerprints, now });
+    const service = createNativeRequestCreationService({ ownerKey, verifications, fingerprints });
     const scoped = orchestrator.forRequest(service);
     if (ownerKey === null) return { orchestrator: scoped, ownerKey };
     for (const ticket of tickets) {
@@ -173,7 +171,7 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
     }
   }
 
-  // ── The worker's own ledger (`ledger: 'native'`) ──────────────────────
+  // ── The worker's ledger ───────────────────────────────────────────────
 
   const READ = { pollMs: 2 };
 
@@ -181,8 +179,7 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
     return { operation_type: operationType, scope, ...more };
   }
 
-  // An operation as the worker tells it, as the disposition a status read of
-  // the orchestrator's own ledger gives.
+  // An operation as the worker tells it, as a typed disposition.
   const standingDisposition = async (scoped, adapter, scope, standing) => (
     scoped.completeStoredResults(adapter, receiptDisposition(scoped, adapter, scope, standing))
   );
@@ -230,12 +227,11 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
     readLedger('creation_status', namedOf(operationType, scope, { operation_id: operationId }))
   );
 
-  /** The orchestrator's `status`: what the ticket `request` carries became. */
+  /** What the operation of the ticket `request` carries became. Read-only. */
   async function status(scoped, request) {
     const found = scoped.ticketClaims(request);
     if (!found.claims) return found;
     const { adapter, claims } = found;
-    if (adapter.ledger !== 'native') return scoped.status(request);
     const { failed, standing, generation } = await standingOf(adapter.operationType, claims.targetScope, claims.operationId);
     if (failed) return failed;
     return standing ? standingDisposition(scoped, adapter, claims.targetScope, standing) : absentDisposition(claims, generation);
@@ -264,32 +260,34 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
     return { ...base, disposition: 'outcome-unknown', retryable: true };
   }
 
-  /** The orchestrator's `close`, by the ticket the request carries. */
+  /** Closes the operation of the ticket the request carries, so that no later delivery can run it. */
   async function close(scoped, request) {
     const found = scoped.ticketClaims(request);
     if (!found.claims) return found;
     const { adapter, claims } = found;
-    if (adapter.ledger !== 'native') return scoped.close(request);
     const { failed, generation } = await standingOf(adapter.operationType, claims.targetScope, claims.operationId);
     if (failed) return failed;
     return closeStored(scoped, adapter, claims.targetScope, claims.operationId, () => absentDisposition(claims, generation));
   }
 
-  /** The orchestrator's `closeById`, by the owner's operation id. */
+  /** Likewise the owner's operation of an id. */
   async function closeById(scoped, request) {
     const target = scoped.operationTarget(request);
     if (!target.adapter) return target;
-    if (target.adapter.ledger !== 'native') return scoped.closeById(request);
     if (!OPERATION_ID.test(request.operationId)) return { disposition: 'input-invalid' };
     return closeStored(scoped, target.adapter, target.scope, request.operationId, () => ({ disposition: 'not-found' }));
   }
 
-  /** The orchestrator's `list`: one page of the owner's operations of one type and scope. */
+  /**
+   * One page of the owner's operations of one type and scope: no tickets,
+   * fingerprints or payloads. `nextCursor` continues after its last row, or
+   * is null; `counts` are the scope's totals of admitted unresolved and of
+   * unused deliverable operations.
+   */
   async function list(scoped, request) {
     const target = scoped.operationTarget(request);
     if (!target.adapter) return target;
     const { adapter, scope } = target;
-    if (adapter.ledger !== 'native') return scoped.list(request);
     const { limit, cursor = null } = request;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_RECOVERY_LIMIT) return { disposition: 'invalid-limit' };
     const after = cursor === null ? null : decodeRecoveryCursor(cursor);
@@ -330,11 +328,11 @@ export function createNativeCreationOperations({ authority, orchestrator, reposi
     };
   }
 
-  // The orchestrator's `recoveryStatus`.
+  // The standing of the owner's operation of an id, and whether it is
+  // deliverable; or a final disposition.
   async function recoveryStatus(scoped, request) {
     const target = scoped.operationTarget(request);
     if (!target.adapter) return target;
-    if (target.adapter.ledger !== 'native') return scoped.recoveryStatus(request);
     if (!OPERATION_ID.test(request.operationId)) return { disposition: 'input-invalid' };
     const { failed, standing } = await standingOf(target.adapter.operationType, target.scope, request.operationId);
     if (failed) return failed;

@@ -8,7 +8,9 @@
 //! establishes that the directory at that name is still the one that was read:
 //! by its file ID where the storage reports one, and where it does not (SMB
 //! without server file IDs reports 0, which any two directories share) by
-//! proving the directory at that name again.
+//! proving the directory at that name again. A project that was renamed
+//! meanwhile has the same directory under another name, so the scan goes on
+//! with what it has once that is confirmed there ([`Root::follow`]).
 
 use rustix::fs::{AtFlags, FileType};
 
@@ -67,11 +69,16 @@ fn prove(projects: &ContainedRoot, name: &str, owner: &str) -> Result<ContainedR
     }
 }
 
+/// Whether `name` is one the directory of project `id` can have.
+fn canonical(id: i64, name: &str) -> bool {
+    Project::recorded(id, name.to_owned()).is_ok() && name.starts_with(&format!("{id:06}-"))
+}
+
 impl Root {
     /// The directory the record of project `id` names, proven its own by the
     /// token `owner`, or the application's code for why it is not.
     pub(crate) fn open(projects: &ContainedRoot, id: i64, name: &str, owner: &str) -> Result<Root, &'static str> {
-        if Project::recorded(id, name.to_owned()).is_err() || !name.starts_with(&format!("{id:06}-")) {
+        if !canonical(id, name) {
             return Err(PROJECT_DIRECTORY_INVALID);
         }
         let directory = prove(projects, name, owner)?;
@@ -90,6 +97,16 @@ impl Root {
             (Ok(named), Ok(held)) if named == held => Ok(held),
             _ => Err(IDENTITY_CHANGED),
         }
+    }
+
+    /// Has the directory be looked for at `name`, which the record of project
+    /// `id` gives it now. Whether it is there is for [`Root::still`] to tell.
+    pub(crate) fn follow(&mut self, id: i64, name: &str) -> Result<(), &'static str> {
+        if !canonical(id, name) {
+            return Err(PROJECT_DIRECTORY_INVALID);
+        }
+        name.clone_into(&mut self.name);
+        Ok(())
     }
 
     /// Confirms that the directory read is still the project's.

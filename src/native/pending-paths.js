@@ -131,7 +131,6 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
   const writeIfClearTx = db.transaction((projectId, paths, write) => (
     conflicts(projectId, paths).length > 0 ? { written: false } : { written: true, value: write() }
   ));
-  const atomicallyTx = db.transaction((write) => write());
 
   return {
     read,
@@ -162,31 +161,6 @@ export function createNativePendingPaths(db, { rootLabel } = {}) {
      */
     writeIfClear(projectId, paths, write) {
       return writeIfClearTx.immediate(projectId, paths, write);
-    },
-
-    /**
-     * Runs the synchronous SQLite `write` in one IMMEDIATE transaction, for a
-     * caller that decides path by path: the protection it reads inside, with
-     * `heldBy`, stays current until its write commits. Never hold it across
-     * filesystem, codec or IPC work.
-     */
-    atomically(write) {
-      return atomicallyTx.immediate(write);
-    },
-
-    /**
-     * A predicate over one read of the project's pending paths, for a caller
-     * that classifies many paths. It answers for the moment of that read.
-     * @param {number} projectId
-     * @returns {(relativePath: string) => boolean}
-     */
-    heldBy(projectId) {
-      const keys = protectedKeys(projectId).map((entry) => entry.key);
-      if (keys.length === 0) return () => false;
-      return (relativePath) => {
-        const key = footprintKey(relativePath);
-        return keys.some((held) => intersectsKey(key, held));
-      };
     },
   };
 }

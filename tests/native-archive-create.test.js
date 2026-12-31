@@ -8,11 +8,9 @@ import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createGeneratedArtifactRepository } from '../src/data/generated-artifact-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, createProjectService } from './helpers/project-records.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createProjectService } from '../src/services/project-service.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createAssetProcessingService } from '../src/services/asset-processing-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
@@ -62,7 +60,6 @@ describe('native Archive planning and registration', () => {
     const assetCategoryService = createAssetCategoryService(categoryRepository);
     const projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create({

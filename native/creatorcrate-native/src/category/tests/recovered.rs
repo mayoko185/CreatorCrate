@@ -296,6 +296,37 @@ fn recovery_jobs_settle_withhold_and_refuse_category_deletions_by_their_records(
     store.close().unwrap();
 }
 
+/// A deletion whose round was refused is put back by recovery. Its capture,
+/// released before, is protected again for that, and a scan under way is told.
+#[test]
+fn a_refused_deletion_put_back_renews_its_protection_and_tells_a_scan() {
+    let fx = Fixture::new();
+    fx.category(40, "r-wm", true);
+    let scope = fx.scope();
+    let mut store = fx.composition.store().unwrap();
+    let id = interrupted_capture(&mut store, &scope, versioned(40, "r-wm"), "r-wm", false);
+    store.write(|w| crate::recovery::classify_items(w, &id)).unwrap();
+    drop(scope);
+    issued(&fx, &id, "attention", PERMIT, None);
+    connection(&fx.database())
+        .execute("UPDATE native_operation_items SET state = 'applied', pending = 0 WHERE operation_id = ?1", [id.as_str()])
+        .unwrap();
+    assert!(!fx.path("r-wm").exists());
+    let watch = store.watch_holds(7, "projects", 4096).unwrap();
+    let engine = engine_with_writer(&fx.database());
+    let summary = check(&production(&fx), &engine);
+    assert!(fx.path("r-wm").is_dir() && fx.category_exists(40), "{summary}");
+    let mut told = Vec::new();
+    assert!(watch.visit(|path| {
+        told.push(path.to_owned());
+        true
+    }));
+    assert!(!told.is_empty() && told.iter().all(|path| path == "r-wm"), "{told:?}");
+    assert_eq!((record(&fx, &id).phase, fx.pending()), (Phase::Settled, 0));
+    assert!(engine.join().settled());
+    store.close().unwrap();
+}
+
 /// N2 / RC-02 Finding 3: an Archive operation that records a category
 /// deletion's context on its third member is malformed category evidence.
 /// No generic entry issues, registers, requests again or disposes of

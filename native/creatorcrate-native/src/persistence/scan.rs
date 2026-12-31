@@ -99,6 +99,14 @@ pub(crate) fn assets_stamp(conn: &Connection, project: i64) -> Result<AssetsStam
     Ok(AssetsStamp { count, hash: hasher.finish() })
 }
 
+/// The items that protect paths of project `?1` recorded under label `?2`,
+/// as `item`: those pending of every operation not settled, of any database
+/// generation.
+pub(super) const PENDING_ITEMS: &str = "native_operation_items AS item
+         JOIN native_operations AS operation ON operation.operation_id = item.operation_id
+         WHERE item.pending = 1 AND operation.phase <> 'settled'
+           AND operation.project_id = ?1 AND operation.root_label = ?2";
+
 /// Adds the paths protected now to `into`, and with `since` those recorded
 /// since then whatever became of them. The items `exempt` names are not
 /// protected from the scan it was made for; another item's protection of the
@@ -127,13 +135,7 @@ fn protected(
         }
         Ok(Ok(()))
     };
-    let mut pending = conn.prepare(
-        "SELECT item.operation_id, item.ordinal, item.path, item.source_path
-         FROM native_operation_items AS item
-         JOIN native_operations AS operation ON operation.operation_id = item.operation_id
-         WHERE item.pending = 1 AND operation.phase <> 'settled'
-           AND operation.project_id = ?1 AND operation.root_label = ?2",
-    )?;
+    let mut pending = conn.prepare(&format!("SELECT item.operation_id, item.ordinal, item.path, item.source_path FROM {PENDING_ITEMS}"))?;
     let mut rows = pending.query(params![project, root_label])?;
     while let Some(row) = rows.next()? {
         if !exempted(row)? && add(row, 2..4)?.is_err() {
@@ -230,7 +232,36 @@ fn requested(checked: Result<(), DurableError>) -> Result<Option<String>, Persis
     }
 }
 
+/// Where the records have a project's directory, for one who has it at a name
+/// where it is not.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Whereabouts {
+    /// At that very name.
+    There,
+    /// At another, which a move gave it since.
+    At(String),
+    /// An operation that moves it is not finished; its id.
+    Moving(String),
+}
+
 impl Store {
+    /// Where the directory of `project` is that its owner `owner` had at
+    /// `directory`, or why there is none to scan any more.
+    pub(crate) fn whereabouts(&self, project: i64, directory: &str, owner: &str) -> Result<Result<Whereabouts, &'static str>, PersistenceError> {
+        let (now, owned) = match bound(read_standing(&self.conn, project)?) {
+            Ok(bound) => bound,
+            Err(code @ (PROJECT_NOT_FOUND | ARCHIVED_SCAN)) => return Ok(Err(code)),
+            Err(_) => return Ok(Err(IDENTITY_CHANGED)),
+        };
+        if owned != owner {
+            return Ok(Err(IDENTITY_CHANGED));
+        }
+        if now != directory {
+            return Ok(Ok(Whereabouts::At(now)));
+        }
+        Ok(Ok(self.moving_project(project)?.map_or(Whereabouts::There, Whereabouts::Moving)))
+    }
+
     /// Watches what comes to be protected in `project`
     /// ([`Watch::begin`]); to be called before [`Store::open_scan`].
     pub(crate) fn watch_holds(&self, project: i64, root_label: &str, bytes: usize) -> Option<std::sync::Arc<Watch>> {
@@ -543,6 +574,8 @@ pub(crate) enum Decided {
     Refused(&'static str, Option<String>),
     /// The project's rows are not those the files were compared with.
     Changed,
+    /// The project's directory has another name now.
+    Moved,
     /// The paths protected now do not fit [`Reconciling::bytes`].
     Outgrown,
     /// What came to be protected during the scan is not known in full.
@@ -581,6 +614,7 @@ impl Write<'_> {
         timed::began(scan.bytes);
         match bound(read_standing(conn, scan.project)?) {
             Ok((directory, owner)) if directory == scan.directory && owner == scan.owner => {}
+            Ok((_, owner)) if owner == scan.owner => return Ok(Decided::Moved),
             Err(code @ (PROJECT_NOT_FOUND | ARCHIVED_SCAN)) => return Ok(Decided::Refused(code, None)),
             _ => return Ok(Decided::Refused(IDENTITY_CHANGED, None)),
         }

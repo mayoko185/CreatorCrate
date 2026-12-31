@@ -28,7 +28,7 @@
  * value the existing parser does not accept. Excluded: transport (CSRF,
  * ticket).
  *
- * Both are created by CreatorCrate Core (`completion` and `ledger` 'native'):
+ * Both are created by CreatorCrate Core:
  * its admission and completion transactions write the entity, its stable
  * result identity (migration 055) and the receipt, and it alone reads that
  * ledger afterwards. Validation and uniqueness are its decisions; a refusal is
@@ -132,13 +132,10 @@ export function createSettingsCreationAdapters() {
     defineCreationAdapter({
       operationType: TAG_CREATE_OPERATION,
       label: 'Create tag',
-      execution: 'database',
       keyEnforcement: 'required',
       refusalCodes: Object.keys(TAG_CREATION_REFUSALS),
       ...fixedScope(TAG_CREATION_SCOPE),
       canonicalize: canonicalizeTag,
-      completion: 'native',
-      ledger: 'native',
       presentNativeResult: ({ entity }) => ({ id: entity.id, displayName: entity.display_name }),
       describeRefusal(code) {
         return TAG_CREATION_REFUSALS[code] ? { message: TAG_CREATION_REFUSALS[code] } : null;
@@ -150,13 +147,10 @@ export function createSettingsCreationAdapters() {
     defineCreationAdapter({
       operationType: ASSET_CATEGORY_DEFAULT_CREATE_OPERATION,
       label: 'Add asset category default',
-      execution: 'database',
       keyEnforcement: 'required',
       refusalCodes: Object.keys(ASSET_CATEGORY_DEFAULT_CREATION_REFUSALS),
       ...fixedScope(ASSET_CATEGORY_DEFAULT_CREATION_SCOPE),
       canonicalize: canonicalizeCategoryDefault,
-      completion: 'native',
-      ledger: 'native',
       presentNativeResult: ({ entity }) => ({
         id: entity.id, displayName: entity.display_name, directorySlug: entity.directory_slug, enabled: entity.enabled,
       }),

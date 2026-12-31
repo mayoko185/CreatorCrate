@@ -7,7 +7,7 @@ import {
   closeAssetFile,
 } from '../../src/storage/asset-file.js';
 import { StorageError } from '../../src/storage/path-manager.js';
-import { formatProjectDirName } from '../../src/storage/project-storage.js';
+import { formatProjectDirName } from '../helpers/project-records.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────
 

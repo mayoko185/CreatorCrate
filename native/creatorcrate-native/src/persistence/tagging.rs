@@ -229,7 +229,7 @@ impl Write<'_> {
         })
     }
 
-    fn tags_exist(&self, wanted: &[i64]) -> Result<bool, PersistenceError> {
+    pub(super) fn tags_exist(&self, wanted: &[i64]) -> Result<bool, PersistenceError> {
         let mut statement = self.conn.prepare("SELECT 1 FROM tags WHERE id = ?1")?;
         for id in wanted {
             self.check_interrupted()?;
@@ -241,7 +241,7 @@ impl Write<'_> {
     }
 
     /// Writes only the difference: an assignment that stays is not rewritten.
-    fn replace_tags(
+    pub(super) fn replace_tags(
         &self,
         table: &'static str,
         owner: &'static str,

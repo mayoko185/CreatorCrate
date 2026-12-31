@@ -25,8 +25,8 @@
 //! is then registered and its operation cleaned up; the disposal is the
 //! shared cleanup restricted to that one action (`Cleanup::targeted`).
 //!
-//! **Check** coordinates (REC-01, REC-03). Each unsettled generated or
-//! category operation of the project is read under its ownership and entered as a
+//! **Check** coordinates (REC-01, REC-03). Each unsettled generated,
+//! category or asset operation of the project is read under its ownership and entered as a
 //! child job of its own (`jobs::Execution::enter_child`), only with capacity
 //! of the free protected share (`jobs::Class::Entry`), reserved before the
 //! ownership is handed over. Every entry needs the same, whatever its
@@ -544,9 +544,13 @@ impl Checking {
         let category = extent.label == crate::category::LABEL;
         // A category creation likewise (`crate::category::creation::CreationSettling`).
         let creation = extent.label == crate::category::creation::LABEL;
+        // A change of an asset's file is resolved by its own recovery, which
+        // delivers the same result.
+        let asset = extent.label == crate::persistence::assets::LABEL;
         let kind = match kind_of(&extent.label)
             .or(category.then_some(&crate::category::KIND))
             .or(creation.then_some(&crate::category::creation::KIND))
+            .or(asset.then_some(&crate::assets::recovery::KIND))
         {
             Some(kind) if extent.native && extent.current_generation && extent.phase != Phase::Settled.as_str() => kind,
             _ => return Tried::Done,
@@ -599,6 +603,16 @@ impl Checking {
             }
             if creation {
                 let settling: Box<dyn Continuation> = Box::new(crate::category::creation::CreationSettling::recovered(
+                    entered_operation,
+                    authority,
+                    scope,
+                    (request, reservation),
+                    report,
+                ));
+                return settling;
+            }
+            if asset {
+                let settling: Box<dyn Continuation> = Box::new(crate::assets::recovery::Settling::recovered(
                     entered_operation,
                     authority,
                     scope,

@@ -53,7 +53,7 @@ vi.mock('../src/services/cbr-cb7-page-reader.js', async (original) => {
 
 const { closeDatabase } = await import('../src/db.js');
 const { openTestDatabase } = await import('./helpers/database.js');
-const { createProjectRepository } = await import('../src/data/project-repository.js');
+const { createProjectRepository } = await import('./helpers/project-records.js');
 const { createAssetRepository } = await import('./helpers/stored-assets.js');
 const { createPreviewService } = await import('../src/services/preview-service.js');
 const { createComicMediaService } = await import('../src/services/comic-media-service.js');

@@ -351,8 +351,10 @@ impl Write<'_> {
     /// this transaction: an Add's slug is free, an enablement's exact
     /// category still names the directory, compared exactly in the
     /// statement (an existing category's stored slug, of any length, is
-    /// never copied out to be compared). The precondition of the directory's
-    /// admission and the first check of its registration.
+    /// never copied out to be compared), and that no active recovery evidence
+    /// of an outgoing processing writer names the directory or anything
+    /// beneath it (`in_use`). The precondition of the directory's admission
+    /// and of an enablement over an existing directory.
     pub fn creation_eligible(&self, creation: &Creation) -> Result<Result<(), String>, PersistenceError> {
         self.creation_eligible_under(creation, &creation.original.owner)
     }
@@ -360,6 +362,20 @@ impl Write<'_> {
     /// [`Write::creation_eligible`] under the ownership token `owner`: the
     /// binding of a request whose token is read in this same transaction.
     pub fn creation_eligible_under(&self, creation: &Creation, owner: &str) -> Result<Result<(), String>, PersistenceError> {
+        if let Err(why) = self.creation_facts(creation, owner)? {
+            return Ok(Err(why));
+        }
+        if self.recovery_evidence_within(creation.project_id, &creation.slug)? {
+            return Ok(Err(refusal("in_use", "unsettled processing recovery evidence names the category directory")));
+        }
+        Ok(Ok(()))
+    }
+
+    /// The binding and catalogue facts alone, which the registration of a
+    /// directory already created checks again. Recovery evidence is not asked
+    /// for there: the directory has been protected since its admission, and
+    /// refusing would remove a directory such evidence names.
+    fn creation_facts(&self, creation: &Creation, owner: &str) -> Result<Result<(), String>, PersistenceError> {
         if let Err(why) = self.creation_bound_under(creation, owner)? {
             return Ok(Err(why));
         }
@@ -541,7 +557,7 @@ impl Write<'_> {
                 })
             }
             Mode::Enable { category_id } => {
-                if let Err(why) = self.creation_eligible(creation)? {
+                if let Err(why) = self.creation_facts(creation, &creation.original.owner)? {
                     return Ok(Err(why));
                 }
                 let was = self.enabled_now(creation.project_id, *category_id)?;

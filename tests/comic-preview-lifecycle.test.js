@@ -8,7 +8,7 @@ import express from 'express';
 import request from 'supertest';
 import http from 'node:http';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository, normalizeGeneratedImagePublication } from '../src/data/generated-image-publication-repository.js';

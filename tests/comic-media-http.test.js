@@ -51,9 +51,9 @@ const { closeDatabase } = await import('../src/db.js');
 const { openTestDatabase } = await import('./helpers/database.js');
 const { createApp } = await import('./helpers/app.js');
 const { createApplicationContext, enableAuthentication } = await import('./helpers/app.js');
-const { createProjectRepository } = await import('../src/data/project-repository.js');
+const { createProjectRepository } = await import('./helpers/project-records.js');
 const { createAssetRepository } = await import('./helpers/stored-assets.js');
-const { formatProjectDirName } = await import('../src/storage/project-storage.js');
+const { formatProjectDirName } = await import('./helpers/project-records.js');
 const { createPreviewService } = await import('../src/services/preview-service.js');
 const { createMediaService } = await import('../src/services/media-service.js');
 const { createComicMediaService, COMIC_REVISION_RE } = await import('../src/services/comic-media-service.js');
@@ -910,8 +910,6 @@ describe('application integration', () => {
     const idle = async () => {
       await context.generatedImageRebuildService?.waitForIdle();
       await context.generatedImagePublicationLifecycle?.waitForIdle();
-      await context.projectOwnershipAdoption?.waitForIdle();
-      await context.legacyManifestCleanup?.waitForIdle();
     };
     const replacement = openTestDatabase(path.join(ctxHarness.tmpDir, 'replacement.db'), { ownGeneration: true });
     try {
@@ -934,8 +932,7 @@ describe('application integration', () => {
       expect((await request(handler).get(pages[0].url)).status).toBe(404);
       expect((await request(handler).get(comic.base + '/comic')).status).toBe(404);
     } finally {
-      for (const owner of [context.generatedImageRebuildService, context.generatedImagePublicationLifecycle,
-        context.projectOwnershipAdoption, context.legacyManifestCleanup]) owner?.stop();
+      for (const owner of [context.generatedImageRebuildService, context.generatedImagePublicationLifecycle]) owner?.stop();
       context.releaseNotificationRuntime?.stop();
       await idle();
       await context.releaseNotificationRuntime?.waitForIdle();

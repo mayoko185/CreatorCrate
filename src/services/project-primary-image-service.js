@@ -1,23 +1,21 @@
 /**
  * The primary image of a project: one of its own assets, or none.
  *
- * CreatorCrate Core tells which it is, and selects and clears it as far as
- * the database alone decides it
- * (native/creatorcrate-native/src/persistence/primary_images.rs). Selecting a
- * Krita document needs its file, which alone tells whether it holds a merged
- * image, and stays one operation of this process, over its own repositories.
- * An image is only ever referred to: nothing here stores or deletes a file.
+ * CreatorCrate Core alone tells, selects and clears it: by the database
+ * (native/creatorcrate-native/src/persistence/primary_images.rs), and for a
+ * Krita document, whose file alone tells whether it holds a merged image, by
+ * having that read (native/creatorcrate-native/src/krita.rs). An image is only
+ * ever referred to: nothing stores or deletes a file.
  */
-import { createProjectRepository } from '../data/project-repository.js';
-import { createAssetRepository } from '../data/asset-repository.js';
-import {
-  createProjectPrimaryImageRepository,
-  PRIMARY_IMAGE_PROVENANCE,
-} from '../data/project-primary-image-repository.js';
 import { CatalogueChangeError, CatalogueChangeRefusal } from '../native/catalogue-changes.js';
 import { CatalogueReadError } from '../native/catalogue-client.js';
 import { refusesAuthority } from '../native/request-authority.js';
-import { classifyPreviewable } from './preview-service.js';
+
+/** Who made a selection: the user, or a scan. */
+export const PRIMARY_IMAGE_PROVENANCE = Object.freeze({
+  MANUAL: 'manual',
+  AUTOMATIC: 'automatic',
+});
 
 export const PRIMARY_IMAGE_ERROR_CODES = Object.freeze({
   INVALID_ID: 'INVALID_ID',
@@ -26,6 +24,7 @@ export const PRIMARY_IMAGE_ERROR_CODES = Object.freeze({
   ASSET_NOT_FOUND: 'ASSET_NOT_FOUND',
   ASSET_MISSING: 'ASSET_MISSING',
   ASSET_UNSUPPORTED: 'ASSET_UNSUPPORTED',
+  SOURCE_CHANGED: 'SOURCE_CHANGED',
   STALE_CLEAR: 'STALE_CLEAR',
   DATABASE_ERROR: 'DATABASE_ERROR',
 });
@@ -37,6 +36,7 @@ const ERROR_STATUS = Object.freeze({
   ASSET_NOT_FOUND: 404,
   ASSET_MISSING: 422,
   ASSET_UNSUPPORTED: 422,
+  SOURCE_CHANGED: 409,
   STALE_CLEAR: 409,
   DATABASE_ERROR: 500,
 });
@@ -59,16 +59,13 @@ function assertCanonicalPositiveId(value, label) {
   }
 }
 
-function isArchived(project) {
-  return Boolean(project.archived_at) || project.status === 'archived';
-}
-
 const MESSAGES = Object.freeze({
   PROJECT_NOT_FOUND: (projectId) => `Project ${projectId} not found.`,
   PROJECT_ARCHIVED: (projectId) => `Project ${projectId} is archived and cannot be modified.`,
   ASSET_NOT_FOUND: (_, assetId) => `Asset ${assetId} not found.`,
   ASSET_MISSING: (_, assetId) => `Asset ${assetId} is marked missing and cannot be selected.`,
   ASSET_UNSUPPORTED: (_, assetId) => `Asset ${assetId} is not supported as a primary image.`,
+  SOURCE_CHANGED: (_, assetId) => `The file of asset ${assetId} changed while it was read.`,
   STALE_CLEAR: (projectId, assetId) => `Primary image selection for project ${projectId} no longer matches asset ${assetId}.`,
 });
 
@@ -83,6 +80,7 @@ const REFUSALS = Object.freeze({
   ASSET_NOT_FOUND: 'ASSET_NOT_FOUND',
   ASSET_MISSING: 'ASSET_MISSING',
   ASSET_UNSUPPORTED: 'ASSET_UNSUPPORTED',
+  SOURCE_CHANGED: 'SOURCE_CHANGED',
   STALE_CLEAR: 'STALE_CLEAR',
 });
 
@@ -106,33 +104,21 @@ function databaseFailure(err) {
  * @param {object} deps
  * @param {object} deps.reads - Core's project reads (catalogue-client.js)
  * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
- * @param {import('better-sqlite3').Database} deps.db - for selecting a Krita document, with the repositories
- * @param {ReturnType<typeof createProjectRepository>} [deps.projectRepository]
- * @param {ReturnType<typeof createAssetRepository>} [deps.assetRepository]
- * @param {ReturnType<typeof createProjectPrimaryImageRepository>} [deps.projectPrimaryImageRepository]
- * @param {(project: object, asset: object) => {quality?: string}|Promise<{quality?: string}>} [deps.previewProbe]
+ * @param {object} deps.documents - Core's selection of Krita documents (krita-selection-client.js)
  * @param {object} [deps.applicationLogger]
  */
 export function createProjectPrimaryImageService({
   reads,
   changes,
-  db,
-  projectRepository,
-  assetRepository,
-  projectPrimaryImageRepository,
-  previewProbe,
+  documents,
   applicationLogger = null,
 } = {}) {
   if (typeof reads?.primaryImage !== 'function' || typeof changes?.selectPrimaryImage !== 'function') {
     throw new Error('createProjectPrimaryImageService requires the Core project reads and changes.');
   }
-  if (!db || typeof db.transaction !== 'function') {
-    throw new Error('createProjectPrimaryImageService requires a db dependency.');
+  if (typeof documents?.selectPrimaryImage !== 'function') {
+    throw new Error('createProjectPrimaryImageService requires the Core selection of Krita documents.');
   }
-
-  const projects = projectRepository ?? createProjectRepository(db);
-  const assets = assetRepository ?? createAssetRepository(db);
-  const primaryImages = projectPrimaryImageRepository ?? createProjectPrimaryImageRepository(db);
 
   function logActivity(event, projectId, context = {}) {
     try {
@@ -149,57 +135,14 @@ export function createProjectPrimaryImageService({
     }
   }
 
-  // The project and its present Krita document, as recorded now.
-  function requireKrita(projectId, assetId) {
-    const project = projects.findById(projectId);
-    if (!project) throw problem('PROJECT_NOT_FOUND', projectId, assetId);
-    if (isArchived(project)) throw problem('PROJECT_ARCHIVED', projectId, assetId);
-    const asset = assets.findById(assetId);
-    if (!asset || asset.project_id !== projectId) throw problem('ASSET_NOT_FOUND', projectId, assetId);
-    if (asset.is_present !== 1 && asset.is_present !== true) throw problem('ASSET_MISSING', projectId, assetId);
-    const { supported, kind, extension } = classifyPreviewable(asset);
-    if (!supported || kind !== 'krita' || extension !== 'kra') throw problem('ASSET_UNSUPPORTED', projectId, assetId);
-    return { project, asset };
-  }
-
-  // The probe took its time: what it was asked about is decided again in the
-  // transaction that selects it.
-  const selectKritaTx = db.transaction((projectId, assetId) => {
-    requireKrita(projectId, assetId);
-    const previous = primaryImages.findByProjectId(projectId);
-    const stored = primaryImages.setPrimaryImage(projectId, assetId, PRIMARY_IMAGE_PROVENANCE.MANUAL);
-    if (
-      !stored
-      || stored.project_id !== projectId
-      || stored.asset_id !== assetId
-      || stored.provenance !== PRIMARY_IMAGE_PROVENANCE.MANUAL
-    ) {
-      throw new Error('Primary image repository returned an invalid selection.');
-    }
-    return previous?.asset_id !== assetId || previous?.provenance !== PRIMARY_IMAGE_PROVENANCE.MANUAL;
-  });
-
-  async function selectKrita(projectId, assetId) {
-    if (typeof previewProbe !== 'function') throw problem('ASSET_UNSUPPORTED', projectId, assetId);
-    const { project, asset } = requireKrita(projectId, assetId);
-    let probed;
-    try {
-      probed = await previewProbe(project, asset);
-    } catch (err) {
-      throw err instanceof ProjectPrimaryImageError ? err : problem('ASSET_UNSUPPORTED', projectId, assetId, err);
-    }
-    if (probed?.quality !== 'merged') throw problem('ASSET_UNSUPPORTED', projectId, assetId);
-    return selectKritaTx(projectId, assetId);
-  }
-
-  // Core refuses a Krita document, which it cannot read, and nothing else of
-  // what this process could select. Whether the selection is another one.
+  // Core refuses a Krita document as an image like any other: its file has to
+  // be read first. Whether the selection is another one.
   async function select(projectId, assetId) {
     try {
       return (await changes.selectPrimaryImage(projectId, assetId)).changed;
     } catch (err) {
-      if (err instanceof CatalogueChangeRefusal && err.code === 'ASSET_NEEDS_PROBE') return selectKrita(projectId, assetId);
-      throw refused(err, projectId, assetId);
+      if (!(err instanceof CatalogueChangeRefusal) || err.code !== 'ASSET_NEEDS_PROBE') throw err;
+      return (await documents.selectPrimaryImage(projectId, assetId)).changed;
     }
   }
 
@@ -234,7 +177,7 @@ export function createProjectPrimaryImageService({
       try {
         changed = await select(projectId, assetId);
       } catch (err) {
-        throw databaseFailure(err);
+        throw databaseFailure(refused(err, projectId, assetId));
       }
       if (changed) logActivity('asset.primary_image.changed', projectId, { primaryImageSet: true });
       return { project_id: projectId, asset_id: assetId, provenance: PRIMARY_IMAGE_PROVENANCE.MANUAL };

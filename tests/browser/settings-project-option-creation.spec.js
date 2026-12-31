@@ -9,7 +9,7 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
-} from '../../src/services/project-option-catalogue-reader.js';
+} from '../helpers/project-option-catalogue-reader.js';
 import { openTestDatabase } from '../helpers/database.js';
 
 // ID-07.2d — Settings → Defaults Project Status / Project Type "Add" through

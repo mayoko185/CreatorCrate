@@ -1,9 +1,9 @@
 // NAA-WP7-C-D08: the native irrecoverable-pepper closure may close only
-// `accepted` operations of the atomic `database` execution model. Its closed
-// allowlist (DATABASE_MODEL_TYPES in the native persistence::pepper_loss) must
-// equal exactly the operation types every registered production adapter
-// declares with that model, and its reserved outcome code must be refused to
-// every adapter.
+// `accepted` operations whose execution is one database transaction, as every
+// keyed creation's is. Its closed allowlist (DATABASE_MODEL_TYPES in the native
+// persistence::pepper_loss) must equal exactly the operation types the
+// production adapters register, and its reserved outcome code must be refused
+// to every adapter.
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -43,9 +43,7 @@ function registeredAdapters() {
       reads: { notes: { created: async () => new Map() }, books: { find: async () => null, chapter: async () => ({}) }, projects: { find: async () => null } },
     }),
     ...createProcessingPresetCreationAdapters({ reads: { createdPresets: async () => new Map() } }),
-    // Both completions of the disabled category type are the database model.
-    ...createProjectAssetCategoryCreationAdapters({ projectsRoot: '/unused-projects-root' }),
-    ...createProjectAssetCategoryCreationAdapters({ projectsRoot: '/unused-projects-root', completion: 'native' }),
+    ...createProjectAssetCategoryCreationAdapters({ reads: { find: async () => null } }),
     ...createProjectOptionCreationAdapters(),
     ...createReleaseCreationAdapters({ reads: { projects: { find: async () => null }, assets: { context: async () => null } } }),
     ...createReleaseSignatureCreationAdapters(),
@@ -55,21 +53,17 @@ function registeredAdapters() {
 }
 
 describe('irrecoverable-pepper closure allowlist (NAA-WP7-C-D08)', () => {
-  it('equals the operation types every registered adapter declares with the database model', () => {
+  it('equals the operation types of the registered adapters', () => {
     const adapters = registeredAdapters();
     expect(adapters.length).toBeGreaterThan(0);
-    for (const adapter of adapters) {
-      expect(adapter.execution, adapter.operationType).toBe('database');
-    }
-    const database = [...new Set(adapters.filter((adapter) => adapter.execution === 'database').map((adapter) => adapter.operationType))].sort();
-    expect(nativeAllowlist().sort()).toEqual(database);
+    expect(nativeAllowlist().sort()).toEqual(adapters.map((adapter) => adapter.operationType).sort());
   });
 
   it('reserves the closure outcome code beside the owner Close code', () => {
     expect(CLOSED_AFTER_PEPPER_LOSS).toBe('CLOSED_AFTER_PEPPER_LOSS');
     for (const code of [CLOSED_AFTER_PEPPER_LOSS, CLOSED_BY_OWNER]) {
-      expect(() => createWidgetAdapter({}, { refusalCodes: [code] })).toThrow(CreationAdapterContractError);
+      expect(() => createWidgetAdapter({ refusalCodes: [code] })).toThrow(CreationAdapterContractError);
     }
-    expect(() => createWidgetAdapter({}, { refusalCodes: ['WIDGET_PART_REFUSED'] })).not.toThrow();
+    expect(() => createWidgetAdapter({ refusalCodes: ['WIDGET_PART_REFUSED'] })).not.toThrow();
   });
 });

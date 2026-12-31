@@ -56,8 +56,8 @@ test.beforeAll(async () => {
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
   // Counts how often the real service runs, whatever the browser saw.
-  const service = app.locals.projectService;
-  const deleteProject = service.deleteProject.bind(service);
+  const service = app.locals.projectClient;
+  const { deleteProject } = service;
   service.deleteProject = (...args) => {
     serviceCalls += 1;
     return deleteProject(...args);
@@ -249,6 +249,46 @@ async function expectSameDocument(page, url) {
 
 const LIST = '/projects?view=list&sort=title&order=asc';
 const SCOPE = 'This deletes the project, its releases, its assets and its project folder with every file in it';
+
+// CreatorCrate Core deletes a project in a process of its own, so a step of it
+// is made to fail on disk, by what the storage it acts on holds or permits.
+
+// From the moment Core has set the project's folder aside something else has
+// the folder's name, until `release`. The projects folder itself stays open:
+// Core keeps its workspace in it.
+function takeFolderNameOnceAside(project) {
+  const aside = { folder: null };
+  const watching = setInterval(() => {
+    const [quarantined] = quarantineEntries();
+    if (!quarantined || fs.existsSync(project.dir)) return;
+    clearInterval(watching);
+    fs.mkdirSync(project.dir);
+    aside.folder = path.join(projectsRoot, quarantined);
+  }, 5);
+  aside.release = () => {
+    clearInterval(watching);
+    if (aside.folder !== null) fs.rmdirSync(project.dir);
+  };
+  return aside;
+}
+
+// Nothing can be removed from a folder of the project, until `remove` removes
+// what is left of it.
+function keepFromRemoval(project) {
+  const closed = path.join(project.dir, 'closed');
+  fs.mkdirSync(closed);
+  fs.writeFileSync(path.join(closed, 'stays.txt'), 'x');
+  fs.chmodSync(closed, 0o555);
+  const folder = () => quarantineEntries().map((name) => path.join(projectsRoot, name))[0] ?? null;
+  return {
+    folder,
+    remove() {
+      const left = folder();
+      fs.chmodSync(path.join(left, 'closed'), 0o755);
+      fs.rmSync(left, { recursive: true, force: true });
+    },
+  };
+}
 
 test('A: Projects — local confirmation; Cancel/Escape/backdrop/requestSubmit send nothing; one confirmed POST deletes in place', async ({ page }) => {
   const target = createProject('Delete A');
@@ -579,29 +619,23 @@ test('I: restoration failure — recovery required keeps Project Detail, drafts 
   const { control, errors } = await open(page, url);
   await editFromHeading(page, project);
   await notesField(page).fill('Draft through recovery');
-  const actualRename = fs.renameSync;
-  let staged = null;
-  fs.renameSync = (source, destination) => {
-    if (source === project.dir && path.basename(destination).startsWith('.cc-quarantine-')) {
-      actualRename(source, destination);
-      staged = destination;
-      return undefined;
-    }
-    if (staged && source === staged) throw new Error('restore failed');
-    return actualRename(source, destination);
-  };
-  db.exec("CREATE TRIGGER fail_delete_i BEFORE DELETE ON projects BEGIN SELECT RAISE(ABORT, 'delete fault'); END");
+  const aside = takeFolderNameOnceAside(project);
+  // It fails late, so that the name is taken by then.
+  db.exec(`CREATE TRIGGER fail_delete_i BEFORE DELETE ON projects BEGIN SELECT CASE WHEN (
+    WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 6000000) SELECT count(*) FROM n
+  ) > 0 THEN RAISE(ABORT, 'delete fault') END; END`);
   try {
     await openDeleteConfirmation(page);
     await confirmButton(page).click();
     await expect(dialogStatus(page)).toContainText('The project was not deleted, but its folder could not be put back where it was after the deletion failed.');
     await expect(dialogStatus(page)).toContainText('Your unsaved changes are kept.');
   } finally {
-    fs.renameSync = actualRename;
+    aside.release();
     db.exec('DROP TRIGGER fail_delete_i');
   }
   expect(project.exists()).toBe(true);
   expect(project.folder()).toBe(false);
+  const staged = aside.folder;
   expect(fs.existsSync(path.join(staged, 'owned-file.txt'))).toBe(true);
   await expect(editDialog(page)).toBeVisible();
   await expect(notesField(page)).toHaveValue('Draft through recovery');
@@ -651,24 +685,14 @@ test('J: cleanup failure after commit — never a clean success; the page is ret
   const url = `/projects/${project.id}`;
   const { control, errors } = await open(page, url);
   await editFromHeading(page, project);
-  const actualRm = fs.rmSync;
+  const kept = keepFromRemoval(project);
   let stuck = null;
-  fs.rmSync = (target, options) => {
-    if (path.basename(String(target)).startsWith('.cc-quarantine-')) {
-      stuck = target;
-      fs.rmSync = actualRm;
-      const error = new Error('permission denied');
-      error.code = 'EACCES';
-      throw error;
-    }
-    return actualRm(target, options);
-  };
   try {
     await openDeleteConfirmation(page);
     await confirmButton(page).click();
     await expect(feedback(page)).toContainText(`Project “${project.title}” was deleted, but its folder could not be fully removed`);
   } finally {
-    fs.rmSync = actualRm;
+    stuck = kept.folder();
   }
   await expect(feedback(page)).toHaveClass(/notice--error/);
   await expect(feedback(page)).not.toContainText('Opening Projects');
@@ -692,7 +716,7 @@ test('J: cleanup failure after commit — never a clean success; the page is ret
   await feedback(page).getByRole('link', { name: 'Go to Projects' }).click();
   await page.waitForURL(`${baseURL}/projects`);
   expect(control.posts).toHaveLength(1);
-  actualRm(stuck, { recursive: true, force: true });
+  kept.remove();
   expect(errors).toEqual([]);
 });
 
@@ -1050,24 +1074,14 @@ test('F1-B8: deep link to its Assets — cleanup incomplete keeps the recovery n
   const { url } = deepLink(project);
   const { control, errors } = await open(page, url);
   await loaded(page);
-  const actualRm = fs.rmSync;
+  const kept = keepFromRemoval(project);
   let stuck = null;
-  fs.rmSync = (target, options) => {
-    if (path.basename(String(target)).startsWith('.cc-quarantine-')) {
-      stuck = target;
-      fs.rmSync = actualRm;
-      const error = new Error('permission denied');
-      error.code = 'EACCES';
-      throw error;
-    }
-    return actualRm(target, options);
-  };
   try {
     await openDeleteConfirmation(page);
     await confirmButton(page).click();
     await expect(feedback(page)).toContainText(`Project “${project.title}” was deleted, but its folder could not be fully removed`);
   } finally {
-    fs.rmSync = actualRm;
+    stuck = kept.folder();
   }
   await expect(editDialog(page)).toBeHidden();
   await page.keyboard.press('Escape');
@@ -1080,6 +1094,6 @@ test('F1-B8: deep link to its Assets — cleanup incomplete keeps the recovery n
   expect(project.exists()).toBe(false);
   expect(control.posts).toHaveLength(1);
   expect(serviceCalls).toBe(1);
-  if (stuck) actualRm(stuck, { recursive: true, force: true });
+  if (stuck) kept.remove();
   expect(errors).toEqual([]);
 });

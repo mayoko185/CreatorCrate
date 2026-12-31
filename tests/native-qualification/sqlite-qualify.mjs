@@ -19,7 +19,7 @@ import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import { openDatabase, closeDatabase } from '/app/src/db.js';
 import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
-import { createProjectRepository } from '/app/src/data/project-repository.js';
+import { createProjectRepository } from './project-records.mjs';
 import { createBackupService } from '/app/reference/src/services/backup-service.js';
 import { managedUploadTracker } from '/app/reference/src/services/managed-upload-tracker.js';
 import { startNativeWorker, bundledWorkerPath } from '/app/src/native/worker-supervisor.js';

@@ -5,9 +5,9 @@
 // (protocol/authentication/tests/connected/scans.rs).
 import { describe, expect, it, vi } from 'vitest';
 import { createScheduledScanClient } from '../src/native/scan-client.js';
-import { createStage4ScanFence } from '../src/native/stage4-scan-fence.js';
 import { nativeJobChannel } from '../src/native/job-delivery.js';
 import { runWithRequestAuthority } from '../src/native/request-authority.js';
+import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
 import {
   WorkerErrorResponse, encodeRequestBody, readJobReply, readProjectScan, readScanSchedule, requestExpectation,
 } from '../src/native/worker-protocol.js';
@@ -81,9 +81,8 @@ function session(endings = [], { projects = [[]], refuse = null } = {}) {
     return reply(fields.job_id, job.authorized ? { state: 'running', gate: { state: 'authorized' } }
       : { state: 'running', gate: { state: 'waiting', token: TOKEN, received: 0 } });
   }
-  const fence = createStage4ScanFence();
   return {
-    connection, fence, jobs, sent,
+    connection, jobs, sent,
     of: (type) => sent.filter(([sentType]) => sentType === type).map(([, fields]) => fields),
     /** Nothing it was given is kept: no record, owner, read or delivery. */
     settled() {
@@ -92,7 +91,7 @@ function session(endings = [], { projects = [[]], refuse = null } = {}) {
       expect([...jobs.values()].map(({ released }) => released)).toEqual([...jobs.values()].map(() => 1));
       expect(sent.map(([type]) => type)).not.toContain('close');
     },
-    client: createScheduledScanClient({ connection, generation: GENERATION, fence, pollMs: 1 }),
+    client: createScheduledScanClient({ connection, generation: GENERATION, pollMs: 1 }),
   };
 }
 
@@ -139,36 +138,11 @@ describe('the application\'s own project scans', () => {
     bed.settled();
   });
 
-  it('waits for the file actions of the project, and repeats a scan one took place beside once', async () => {
-    const bed = session([() => { bed.fence.mutate(7, () => {}); return completed({ added: 1, total: 4 }); }, completed({ updated: 1, total: 4 })]);
-    let end;
-    void bed.fence.mutate(7, () => new Promise((resolve) => { end = resolve; }));
-    const scan = bed.client.scanScheduledProject(7);
-    await new Promise((resolve) => { setTimeout(resolve, 5); });
-    expect(bed.sent).toEqual([]);
-    end();
-    await expect(scan).resolves.toMatchObject({ skipped: false, added: 1, updated: 1, total: 4 });
-    expect(bed.of('scan_submit')).toHaveLength(2);
-    bed.settled();
-  });
-
-  it('leaves the repetition to another scan of the project that began since', async () => {
-    const disturbed = (ending) => {
-      const bed = session([() => { bed.fence.mutate(7, () => {}); return ending; }, SKIPPED]);
-      return bed;
-    };
-    const seen = disturbed(completed({ added: 1, total: 4 }));
-    await expect(seen.client.scanScheduledProject(7)).resolves.toMatchObject({ skipped: false, added: 1, total: 4 });
-    seen.settled();
-    const moved = disturbed(failed('IDENTITY_CHANGED'));
-    await expect(moved.client.scanScheduledProject(7)).resolves.toEqual({ skipped: true });
-    moved.settled();
-  });
-
   it('tells why Core reconciled nothing, and releases the record all the same', async () => {
-    for (const code of ['UNBOUND', 'ARCHIVED_SCAN', 'SCAN_CAPACITY_EXCEEDED']) {
+    for (const code of ['UNBOUND', 'ARCHIVED_SCAN', 'SCAN_CAPACITY_EXCEEDED', 'IDENTITY_CHANGED']) {
       const bed = session([failed(code)]);
       await expect(bed.client.scanScheduledProject(7)).rejects.toMatchObject({ name: 'ProjectScanError', code });
+      expect(bed.of('scan_submit')).toHaveLength(1);
       bed.settled();
     }
   });
@@ -185,30 +159,35 @@ describe('the application\'s own project scans', () => {
     bed.settled();
   });
 
-  it('asks for nothing once cancelled, paused, stopped or replaced', async () => {
-    const aborted = AbortSignal.abort();
-    const closed = [
-      [session(), { signal: aborted }], [session(), {}, (fence) => fence.pauseForMaintenance()],
-      [session(), {}, (fence) => fence.stop()], [session(), {}, (fence) => fence.supersede()],
-    ];
-    for (const [bed, options, close] of closed) {
-      close?.(bed.fence);
-      for (const ask of [
-        () => bed.client.listEligibleProjects(options), () => bed.client.scanScheduledProject(7, options),
-        () => bed.client.recordScheduleTiming({ nextScheduledAt: null, ...options }),
-      ]) await expect(ask()).rejects.toMatchObject({ code: 'SCAN_INTERRUPTED' });
-      expect(bed.sent).toEqual([]);
-    }
+  it('asks for nothing once cancelled', async () => {
+    const bed = session();
+    const signal = AbortSignal.abort();
+    for (const ask of [
+      () => bed.client.listEligibleProjects({ signal }), () => bed.client.scanScheduledProject(7, { signal }),
+      () => bed.client.recordScheduleTiming({ nextScheduledAt: null, signal }),
+    ]) await expect(ask()).rejects.toMatchObject({ code: 'SCAN_INTERRUPTED' });
+    expect(bed.sent).toEqual([]);
   });
 
-  it('ends its wait for a file action with the signal', async () => {
-    const bed = session();
-    const cancel = new AbortController();
-    void bed.fence.mutate(7, () => new Promise(() => {}));
-    const scan = bed.client.scanScheduledProject(7, { signal: cancel.signal });
-    cancel.abort();
-    await expect(scan).rejects.toMatchObject({ code: 'SCAN_INTERRUPTED' });
-    expect(bed.sent).toEqual([]);
+  it.each([
+    ['a maintenance pauses', (scheduler) => scheduler.pauseForMaintenance().waitForIdle()],
+    ['the shutdown stops', (scheduler) => { scheduler.stop(); return scheduler.waitForIdle(); }],
+  ])('ends the scan under way when %s the scheduler, and asks for nothing more', async (_name, close) => {
+    const bed = session([RUNNING], { projects: [[7, 8]] });
+    const scheduler = createAutomaticProjectScanScheduler({
+      intervalMinutes: 5, getScanDependencies: () => ({ scheduledScans: bed.client }), logger: { log() {}, error() {} },
+    });
+    const cycle = scheduler.runCycle();
+    await vi.waitFor(() => expect(bed.jobs.get(1)?.authorized).toBe(true));
+    await close(scheduler);
+    await expect(cycle).resolves.toMatchObject({ scanned: 0, failed: 0, skipped: true, reason: 'interrupted' });
+    expect(bed.of('job_abandon')).toEqual([{ job_id: 1 }]);
+    const asked = bed.sent.length;
+    await expect(scheduler.runCycle()).resolves.toMatchObject({ skipped: true });
+    expect(bed.sent).toHaveLength(asked);
+    // Neither the other project nor a time.
+    expect(bed.of('scan_submit')).toHaveLength(1);
+    bed.settled();
   });
 
   it('is over, not failed, once Core serves another database, wherever Core says so', async () => {
@@ -240,11 +219,10 @@ describe('the application\'s own project scans', () => {
     bed.settled();
   });
 
-  it('belongs to one graph: a connection, its generation and its fence', () => {
-    const { connection, fence } = session();
-    expect(() => createScheduledScanClient({ generation: GENERATION, fence })).toThrow('worker connection');
-    expect(() => createScheduledScanClient({ connection, generation: null, fence })).toThrow('generation');
-    expect(() => createScheduledScanClient({ connection, generation: GENERATION })).toThrow('fence');
+  it('belongs to one graph: a connection and its generation', () => {
+    const { connection } = session();
+    expect(() => createScheduledScanClient({ generation: GENERATION })).toThrow('worker connection');
+    expect(() => createScheduledScanClient({ connection, generation: null })).toThrow('generation');
   });
 });
 

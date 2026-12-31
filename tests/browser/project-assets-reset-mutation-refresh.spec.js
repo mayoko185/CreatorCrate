@@ -130,7 +130,7 @@ async function createProject(title) {
   const categories = app.locals.projectAssetCategoryService;
   for (const [displayName, directorySlug] of [['WIP', 'wip'], ['Refs', 'refs']]) {
     if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === directorySlug)) {
-      categories.add(project.id, { displayName, directorySlug });
+      categories.addWithDirectory(project.id, { displayName, directorySlug });
     }
   }
   const category = (slug) => categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === slug);

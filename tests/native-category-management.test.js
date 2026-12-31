@@ -1,27 +1,28 @@
 // L3 web integration of native category management: the translation of the worker's retained
 // category summaries into the existing refusals and truthful native outcomes, and the keyed
-// disabled creation's native delivery through the orchestrator (verification without any ledger
-// transaction, presentation of the worker's decision). The worker side is the native crate's own
-// tests; the connected application path is verified against the real worker separately (DBF-L3-WP3
-// connected verification). These are response-contract tests over a stand-in processing client.
+// disabled creation's native delivery through the orchestrator (verification, presentation of the
+// worker's decision). The worker side is the native crate's own tests, and the changes over a real
+// one are project-asset-categories-http and project-disabled-category-creation-http. These are
+// response-contract tests over stand-in clients.
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createCreationOperationRepository } from './helpers/creation-ledger.js';
-import {
-  CreationAdapterContractError,
-} from '../src/services/creation-operation-orchestrator.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
 import {
   createProjectAssetCategoryCreationAdapters,
   PROJECT_DISABLED_CATEGORY_CREATE_OPERATION as TYPE,
 } from '../src/services/project-asset-category-creation-operations.js';
-import { createNativeCategoryManagement, NativeCategoryOutcomeError } from '../src/services/native-category-management.js';
-import { NativeProcessingError, categoryAddGrant } from '../src/native/processing-client.js';
 import {
-  AssetCategoryNotFoundError, ProjectArchivedError, ProjectAssetCategoryError,
-} from '../src/services/project-asset-category-service.js';
+  createNativeCategoryManagement, NativeCategoryOutcomeError, ProjectArchivedError, ProjectAssetCategoryError,
+} from '../src/services/native-category-management.js';
+import { categoryAddGrant, createCategoryDirectoryClient } from '../src/native/category-directory-client.js';
+import { createProjectHold } from '../src/native/project-hold.js';
+import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { AssetCategoryNotFoundError } from '../src/services/asset-category-service.js';
 import { AssetCategoryValidationError } from '../src/services/asset-category-validation.js';
 import { ProjectNotFoundError } from '../src/services/project-service.js';
 import { createCreationServiceDouble, createIssuingOrchestrator } from './helpers/native-authentication-double.js';
@@ -36,9 +37,14 @@ function stand(summaries) {
   };
   return {
     calls,
-    processing: {
-      async manageCategoryCatalogue(request) { calls.push(['catalogue', request]); return next('catalogue'); },
-      async createCategoryDirectory(request) { calls.push(['create', request]); return next('create'); },
+    catalogue: {
+      async decide(...request) { calls.push(['catalogue', ...request]); return next('catalogue'); },
+      async createDisabled(...request) { calls.push(['create_disabled', ...request]); return next('catalogue'); },
+    },
+    directories: {
+      async add(project, target) { calls.push(['add', project.id, target]); return next('create'); },
+      async enable(project, target) { calls.push(['enable', project.id, target]); return next('create'); },
+      async remove(project, target) { calls.push(['remove', project.id, target]); return next('remove'); },
     },
   };
 }
@@ -46,13 +52,20 @@ function stand(summaries) {
 function management(summaries, { category = { id: 7, directory_slug: 'art' }, project = { id: 1, status: 'tbd' } } = {}) {
   const logged = [];
   const s = stand(summaries);
+  const applicationLogger = { info: (record) => logged.push(record.event) };
+  const refreshed = [];
   const native = createNativeCategoryManagement({
-    processing: s.processing,
-    projects: { findById: () => project },
-    categories: { findProjectCategoryById: () => category, listProjectCategories: () => [1, 2, 3] },
-    applicationLogger: { info: (record) => logged.push(record.event) },
+    catalogue: s.catalogue,
+    directories: s.directories,
+    reads: {
+      categories: async () => (project && {
+        project, categories: [{ id: 5, directory_slug: 'stored' }, { id: 6, directory_slug: 'x' }, ...(category ? [category] : [])],
+      }),
+    },
+    settings: { refresh: async () => { refreshed.push(s.calls.length); } },
+    applicationLogger,
   });
-  return { native, calls: s.calls, logged };
+  return { native, calls: s.calls, logged, refreshed };
 }
 
 const created = (over = {}) => ({
@@ -73,14 +86,14 @@ describe('native category management: physical outcomes (category_create)', () =
   it('a registered Add returns its category and records one creation activity', async () => {
     const { native, calls, logged } = management({ create: [created()] });
     expect(await native.add(1, { displayName: ' A ', directorySlug: 'a' })).toEqual({ categoryId: 9 });
-    expect(calls[0][1]).toEqual({ projectId: 1, target: { mode: 'add', displayName: ' A ', slug: 'a' } });
+    expect(calls).toEqual([['add', 1, { displayName: ' A ', slug: 'a' }]]);
     expect(logged).toEqual(['asset_category.created']);
   });
 
   it('lone surrogates reach the worker as U+FFFD; non-text fields as empty text', async () => {
     const { native, calls } = management({ create: [created()] });
     await native.add(1, { displayName: 'a\ud800', directorySlug: ['x'] });
-    expect(calls[0][1].target).toEqual({ mode: 'add', displayName: 'a�', slug: '' });
+    expect(calls[0][2]).toEqual({ displayName: 'a�', slug: '' });
   });
 
   it('an unregistered or unrecorded creation is unfinished, never a success', async () => {
@@ -164,19 +177,166 @@ describe('native category management: physical outcomes (category_create)', () =
       create: [created({ mode: 'enable', outcome: 'enabled', directory: 'existing', changed: false, phase: null }),
         created({ mode: 'enable', outcome: 'enabled', changed: true })],
     });
-    expect(await native.setEnabled(1, 7, true)).toEqual({ changed: false });
-    expect(calls[0][1]).toEqual({ projectId: 1, target: { mode: 'enable', categoryId: 7, slug: 'art' } });
+    expect(await native.enable(1, 7)).toEqual({ changed: false });
+    expect(calls[0]).toEqual(['enable', 1, { categoryId: 7, slug: 'art' }]);
     expect(logged).toEqual([]);
-    expect(await native.setEnabled(1, 7, true)).toEqual({ changed: true });
+    expect(await native.enable(1, 7)).toEqual({ changed: true });
     expect(logged).toEqual(['asset_category.enabled']);
   });
 
   it('a missing category is refused before any native work (archived first, as the service ordered it)', async () => {
     const missing = management({ create: [] }, { category: null });
-    expect(await rejection(missing.native.setEnabled(1, 7, true))).toBeInstanceOf(AssetCategoryNotFoundError);
+    expect(await rejection(missing.native.enable(1, 7))).toBeInstanceOf(AssetCategoryNotFoundError);
     const archived = management({ create: [] }, { category: null, project: { id: 1, status: 'archived', archived_at: '2026-01-01' } });
-    expect(await rejection(archived.native.setEnabled(1, 7, true))).toBeInstanceOf(ProjectArchivedError);
+    expect(await rejection(archived.native.enable(1, 7))).toBeInstanceOf(ProjectArchivedError);
     expect(missing.calls.length + archived.calls.length).toBe(0);
+  });
+});
+
+describe('native category management: deletions (category_delete)', () => {
+  const removal = (over = {}) => ({
+    category_id: 7, operation_id: 'c'.repeat(32), outcome: 'deleted', directory: 'captured', refusal: null, reason: null,
+    detail: null, phase: 'settled', failure: null, ...over,
+  });
+
+  it('names its exact target, is recorded once it is registered, and reads the settings again', async () => {
+    const { native, calls, logged, refreshed } = management({ remove: [removal(), removal({ directory: 'absent' })] });
+    await native.delete(1, 7);
+    await native.delete(1, 7);
+    expect(calls).toEqual([['remove', 1, { categoryId: 7, slug: 'art' }], ['remove', 1, { categoryId: 7, slug: 'art' }]]);
+    expect(logged).toEqual(['asset_category.deleted', 'asset_category.deleted']);
+    expect(refreshed).toEqual([1, 2]);
+  });
+
+  it('refusals keep their classes, with nothing recorded', async () => {
+    const codes = {
+      has_assets: 'HAS_ASSETS', not_empty: 'NOT_EMPTY', in_use: 'IN_USE', changed: 'CONCURRENT_MODIFICATION',
+      not_registered: 'NOT_DELETED', wrong_type: 'PATH_UNSAFE', link: 'PATH_UNSAFE', some_future_code: 'PATH_UNSAFE',
+    };
+    for (const [refusal, code] of Object.entries(codes)) {
+      const { native, logged } = management({ remove: [removal({ outcome: 'refused', refusal })] });
+      // eslint-disable-next-line no-await-in-loop
+      const error = await rejection(native.delete(1, 7));
+      expect(error, refusal).toBeInstanceOf(ProjectAssetCategoryError);
+      expect([error.code, logged], refusal).toEqual([code, []]);
+    }
+    const { native } = management({ remove: ['category_missing', 'archived'].map((refusal) => removal({ outcome: 'refused', refusal })) });
+    expect(await rejection(native.delete(1, 7))).toBeInstanceOf(AssetCategoryNotFoundError);
+    expect(await rejection(native.delete(1, 7))).toBeInstanceOf(ProjectArchivedError);
+  });
+
+  it('what is not settled is unconfirmed with its standing; what certainly did not happen is not', async () => {
+    for (const over of [
+      { outcome: 'unregistered', phase: 'registering' }, { outcome: 'uncertain', directory: null, phase: 'attention' },
+      { outcome: 'unrecorded', phase: 'executing' }, { outcome: 'failed', phase: null }, { outcome: 'stopped', phase: 'cleanup' },
+    ]) {
+      const { native, logged, refreshed } = management({ remove: [removal(over)] });
+      // eslint-disable-next-line no-await-in-loop
+      const error = await rejection(native.delete(1, 7));
+      expect([error.notice, error.status], over.outcome).toEqual(['category_delete_unconfirmed', 500]);
+      expect(error.outcome).toMatchObject({ outcome: over.outcome, operationId: 'c'.repeat(32), phase: over.phase });
+      expect([logged, refreshed]).toEqual([[], [1]]);
+    }
+    for (const over of [{ outcome: 'failed', operation_id: null, phase: null, directory: null }, { outcome: 'stopped', phase: 'settled', directory: null }]) {
+      const { native } = management({ remove: [removal(over)] });
+      // eslint-disable-next-line no-await-in-loop
+      expect((await rejection(native.delete(1, 7))).code).toBe('NATIVE_NOT_COMMITTED');
+    }
+  });
+
+  it('a lost answer is unknown and never asked for again; a missing or archived target is refused before Core is asked', async () => {
+    const lost = management({ remove: [new CatalogueChangeError('uncertain')] });
+    const error = await rejection(lost.native.delete(1, 7));
+    expect([error.notice, error.outcome, lost.calls.length, lost.refreshed]).toEqual(['category_outcome_unknown', { outcome: 'unknown' }, 1, [1]]);
+    const missing = management({ remove: [] }, { category: null });
+    expect(await rejection(missing.native.delete(1, 7))).toBeInstanceOf(AssetCategoryNotFoundError);
+    const gone = management({ remove: [] }, { project: null });
+    for (const ask of [() => gone.native.delete(1, 7), () => gone.native.enable(1, 7), () => gone.native.add(1, {}), () => gone.native.list(1)]) {
+      // eslint-disable-next-line no-await-in-loop
+      expect(await rejection(ask())).toBeInstanceOf(ProjectNotFoundError);
+    }
+    const archived = management({ remove: [] }, { project: { id: 1, status: 'archived' } });
+    for (const ask of [() => archived.native.delete(1, 7), () => archived.native.enable(1, 7), () => archived.native.add(1, {})]) {
+      // eslint-disable-next-line no-await-in-loop
+      expect(await rejection(ask())).toBeInstanceOf(ProjectArchivedError);
+    }
+    expect((await archived.native.list(1)).map(({ id }) => id)).toEqual([5, 6, 7]);
+    expect([missing, gone, archived].flatMap(({ calls }) => calls)).toEqual([]);
+  });
+});
+
+describe('the client of category directories', () => {
+  const PROJECT = { id: 7, project_dir: '000007-p', status: 'tbd', archived_at: null };
+  // A channel whose one job answers `told`; what it was asked is kept.
+  function over(told, coordinator = createProjectOperationCoordinator()) {
+    const asked = [];
+    let end = null;
+    const channel = {
+      reserve: () => ({ release() {} }),
+      admit: async (_, job) => { asked.push({ job }); return 1; },
+      async follow(delivery, { prepare, consume, projectOperationCoordinator }) {
+        Object.assign(asked.at(-1), await prepare(), { projectOperationCoordinator, held: coordinator.isActive(7) });
+        delivery.authorized = true;
+        if (end) await new Promise((resolve) => { end.now = resolve; });
+        return consume({ result: told });
+      },
+    };
+    const client = createCategoryDirectoryClient({ channel: () => channel, hold: createProjectHold(coordinator) });
+    return { client, asked, coordinator, pause: () => { end = {}; return () => end.now(); } };
+  }
+  const busy = () => new Error('busy');
+
+  it('submits each kind under its own label, with the project as it was read, within the project\'s hold', async () => {
+    const create = over({ category_create: { mode: 'add', outcome: 'created' } });
+    expect(await create.client.add(PROJECT, { displayName: 'W', slug: 'wm' }, busy)).toEqual({ mode: 'add', outcome: 'created' });
+    expect(create.asked).toEqual([{
+      job: { kind: 'category_create', project: categoryAddGrant(7, 'wm') }, paths: 1, projectOperationCoordinator: null, held: true,
+      text: JSON.stringify({ scope: { project_id: 7, directory: '000007-p', archived: false }, creation: { mode: 'add', display_name: 'W', slug: 'wm' } }),
+    }]);
+    const enable = over({ category_create: { mode: 'enable', category_id: 3, outcome: 'enabled' } });
+    await enable.client.enable({ ...PROJECT, status: 'archived' }, { categoryId: 3, slug: 'wm' }, busy);
+    expect(enable.asked[0].job).toEqual({ kind: 'category_create', project: 'category-enable:7:3' });
+    expect(JSON.parse(enable.asked[0].text)).toEqual({
+      scope: { project_id: 7, directory: '000007-p', archived: true }, creation: { mode: 'enable', category_id: 3, slug: 'wm' },
+    });
+    const remove = over({ category_deletion: { category_id: 3, outcome: 'deleted' } });
+    expect(await remove.client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy)).toEqual({ category_id: 3, outcome: 'deleted' });
+    expect(remove.asked[0].job).toEqual({ kind: 'category_delete', project: 'category:7:3' });
+    expect(JSON.parse(remove.asked[0].text).category).toEqual({ id: 3, slug: 'wm' });
+    for (const { coordinator } of [create, enable, remove]) expect(coordinator.isActive(7)).toBe(false);
+  });
+
+  it('an outcome of another target, or none, tells nothing of this one', async () => {
+    for (const [told, ask] of [
+      [{ category_deletion: { category_id: 4, outcome: 'deleted' } }, (c) => c.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy)],
+      [{ category_create: { mode: 'enable', category_id: 4 } }, (c) => c.enable(PROJECT, { categoryId: 3, slug: 'wm' }, busy)],
+      [{ category_create: { mode: 'enable', category_id: 3 } }, (c) => c.add(PROJECT, { displayName: 'W', slug: 'wm' }, busy)],
+      [{}, (c) => c.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy)],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      expect(await rejection(ask(over(told).client))).toMatchObject({ name: 'CatalogueChangeError', disposition: 'uncertain' });
+    }
+  });
+
+  it('is refused at once beside other work of this process, asking nothing; two of its own go on beside each other', async () => {
+    const { client, asked, coordinator, pause } = over({ category_deletion: { category_id: 3, outcome: 'deleted' } });
+    let done;
+    const running = coordinator.runAsync(7, () => new Promise((resolve) => { done = resolve; }));
+    expect((await rejection(client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy))).message).toBe('busy');
+    expect(asked).toEqual([]);
+    done();
+    await running;
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    const end = pause();
+    const first = client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    const second = client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy);
+    await new Promise((resolve) => { setTimeout(resolve, 0); });
+    expect(asked).toHaveLength(2);
+    end();
+    await second;
+    expect(coordinator.isActive(7)).toBe(true);
+    void first;
   });
 });
 
@@ -187,6 +347,7 @@ describe('native category management: catalogue decisions (category_catalogue)',
     const { native, calls } = management({ catalogue: [committed({ outcome: 'uncertain', changed: null })] });
     const error = await rejection(native.move(1, 7, 'up'));
     expect(error.notice).toBe('category_outcome_unknown');
+    expect(calls).toEqual([['catalogue', 1, 'move', { category: 7, direction: 'up' }]]);
     expect(calls).toHaveLength(1);
   });
 
@@ -207,19 +368,49 @@ describe('native category management: catalogue decisions (category_catalogue)',
   it('delivery failures tell nothing changed from an unknown outcome', async () => {
     const { native } = management({
       catalogue: [
-        new NativeProcessingError('native_busy', 'busy'),
-        new NativeProcessingError('native_unavailable', 'gone'),
-        new NativeProcessingError('not_executed', 'did not run'),
-        new NativeProcessingError('outcome_unknown', 'lost'),
-        null,
+        new CatalogueChangeError('not_performed', { busy: true }),
+        new CatalogueChangeError('not_performed', { cause: new Error('gone') }),
+        new CatalogueChangeError('not_performed', { cause: { code: 'specification_too_large' } }),
+        new CatalogueChangeError('uncertain'),
       ],
     });
     const rename = () => native.rename(1, 7, 'x');
     expect((await rejection(rename())).notice).toBe('category_native_busy');
     expect((await rejection(rename())).notice).toBe('category_native_unavailable');
-    expect((await rejection(rename())).notice).toBe('category_native_unavailable');
+    expect((await rejection(rename())).code).toBe('NATIVE_NOT_COMMITTED');
     expect((await rejection(rename())).notice).toBe('category_outcome_unknown');
-    expect((await rejection(rename())).notice).toBe('category_outcome_unknown');
+  });
+
+  it('a refusal of the request\'s own authority stays what it is', async () => {
+    const denied = new WorkerErrorResponse({ code: 'csrf_invalid', message: 'denied', id: null });
+    const { native, refreshed } = management({ catalogue: [denied, denied] });
+    expect(await rejection(native.disable(1, 7))).toBe(denied);
+    expect(await native.createDisabled(1, { intent: {} }, { ticket: 't' })).toEqual({ disposition: 'not-run' });
+    expect(refreshed).toEqual([]);
+  });
+
+  // MR-2-WP4-R1-N4: what the request shows afterwards is read after the change.
+  it('reads the settings again after every change it asked for, whatever became of it, and after no other', async () => {
+    const asked = [
+      [(native) => native.rename(1, 7, 'x'), committed()],
+      [(native) => native.disable(1, 7), committed({ operation: 'disable' })],
+      [(native) => native.reorder(1, [7]), committed({ operation: 'reorder', changed: false })],
+      [(native) => native.move(1, 7, 'up'), committed({ operation: 'move', changed: false })],
+      [(native) => native.setProjectPreference(1, 'all'), committed({ operation: 'preference', preference: { mode: 'all', category_id: null } })],
+      [(native) => native.createDisabled(1, { intent: {} }, { ticket: 't' }), { fields: null, keyed: { disposition: 'closed', replayed: true } }],
+      [(native) => native.rename(1, 7, 'x'), committed({ outcome: 'refused', refusal: 'category_not_found' })],
+      [(native) => native.rename(1, 7, 'x'), committed({ outcome: 'uncertain' })],
+      [(native) => native.rename(1, 7, 'x'), new CatalogueChangeError('uncertain')],
+    ];
+    for (const [ask, answer] of asked) {
+      const { native, refreshed } = management({ catalogue: [answer] });
+      // eslint-disable-next-line no-await-in-loop
+      await ask(native).catch(() => {});
+      expect(refreshed, JSON.stringify(answer)).toEqual([1]);
+    }
+    const { native, refreshed } = management({ catalogue: [new CatalogueChangeError('not_performed', { busy: true })] });
+    await rejection(native.rename(1, 7, 'x'));
+    expect(refreshed).toEqual([]);
   });
 
   it('activity follows the worker\'s changed field; a preference reports what was stored', async () => {
@@ -229,7 +420,7 @@ describe('native category management: catalogue decisions (category_catalogue)',
         committed({ operation: 'preference', changed: null, preference: { mode: 'category', category_id: 3 } })],
     });
     await native.rename(1, 7, 'same');
-    await native.setEnabled(1, 7, false);
+    await native.disable(1, 7);
     await native.reorder(1, [4, 3, 2, 1]);
     expect(await native.setProjectPreference(1, 'category:3')).toEqual({ mode: 'category', categoryId: 3 });
     expect(logged).toEqual(['asset_category.disabled', 'asset_category.reordered']);
@@ -248,11 +439,10 @@ describe('bounded Add grant and deterministic outcomes (DBF-L3-WP3-C1)', () => {
   });
 
   it('a refused request is not saved, never worker unavailability; a closed or lost worker stays unavailable', async () => {
-    const refusedBy = (code) => new NativeProcessingError(code, 'refused');
-    const notRun = (code) => new NativeProcessingError('not_executed', 'did not run', { cause: { code } });
+    const refusedBy = (code) => new CatalogueChangeError('not_performed', { cause: { code } });
     const { native } = management({
       create: [refusedBy('malformed_message'), refusedBy('unsupported_job'), refusedBy('invalid_request'),
-        notRun('specification_too_large'), refusedBy('admission_closed'), refusedBy('native_unavailable'), notRun('engine_shutdown')],
+        refusedBy('specification_too_large'), refusedBy('admission_closed'), refusedBy('native_unavailable'), refusedBy('engine_shutdown')],
     });
     const add = () => native.add(1, { displayName: 'A', directorySlug: 'a' });
     for (let i = 0; i < 4; i += 1) {
@@ -279,7 +469,7 @@ describe('bounded Add grant and deterministic outcomes (DBF-L3-WP3-C1)', () => {
       expect(error).toBeInstanceOf(ProjectAssetCategoryError);
       expect(error.code).toBe('NATIVE_NOT_COMMITTED');
     }
-    for (let i = 0; i < 2; i += 1) expect((await rejection(native.setEnabled(1, 7, true))).code).toBe('NATIVE_NOT_COMMITTED');
+    for (let i = 0; i < 2; i += 1) expect((await rejection(native.enable(1, 7))).code).toBe('NATIVE_NOT_COMMITTED');
     expect(logged).toEqual([]);
   });
 
@@ -377,9 +567,9 @@ describe('unsettled creation: physical standing, business refusal and settlement
     const { native, logged } = management({
       create: [d1({ mode: 'enable', category_id: 7 }), d1({ mode: 'enable', category_id: 7, refusal: 'changed', directory: 'kept', compensation: 'not_applied', phase: 'attention' })],
     });
-    const first = await rejection(native.setEnabled(1, 7, true));
+    const first = await rejection(native.enable(1, 7));
     expect([first.notice, first.status]).toEqual(['category_create_unfinished', 500]);
-    const second = await rejection(native.setEnabled(1, 7, true));
+    const second = await rejection(native.enable(1, 7));
     // `changed` is not a conflict: the kept folder is still named, without a 409.
     expect([second.notice, second.status]).toEqual(['category_create_refused_unsettled', 500]);
     expect(logged).toEqual([]);
@@ -418,7 +608,7 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
     const repository = createCreationOperationRepository(db);
     const service = createCreationServiceDouble({ installation: '5'.repeat(64), repository });
     orchestrator = createIssuingOrchestrator({
-      db, repository, service, adapters: createProjectAssetCategoryCreationAdapters({ projectsRoot: tmpDir, completion: 'native' }),
+      database: db, repository, service, adapters: createProjectAssetCategoryCreationAdapters({ reads: { find: async () => null } }),
     });
     owner = orchestrator.resolveOwnerKey({ auth: { enabled: false }, visitorSecret: 'visitor' });
   });
@@ -431,14 +621,6 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
   const issued = () => orchestrator.issue({ ownerKey: owner, operationType: TYPE, scope });
   const verify = (ticket, value = input) => orchestrator.verifyNativeDelivery({ ticket, ownerKey: owner, operationType: TYPE, scope, input: value });
 
-  it('the natively completed type has no create(); the orchestrator never admits it', () => {
-    const adapter = orchestrator.getAdapter(TYPE);
-    expect(adapter.completion).toBe('native');
-    expect(Object.hasOwn(adapter, 'create')).toBe(false);
-    const { ticket } = issued();
-    expect(() => orchestrator.deliver({ ticket, ownerKey: owner, operationType: TYPE, scope, input })).toThrow(CreationAdapterContractError);
-  });
-
   it('verification reads and writes no ledger row and hands the exact verified claims, fingerprint and intent', async () => {
     const { ticket, operationId } = issued();
     const before = db.prepare('SELECT state, payload_fingerprint FROM creation_operations WHERE operation_id = ?').get(operationId);
@@ -449,7 +631,7 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
     const disposition = await orchestrator.completeNatively(verified.delivery, async (d) => {
       delivered = d;
       expect(db.inTransaction).toBe(false);
-      return { disposition: 'committed', replayed: false, result: { state: 'available', id: 5, record: { id: 5, project_id: 1, display_name: 'Sketches', display_order: 3, enabled: false } } };
+      return { disposition: 'committed', replayed: false, result: { state: 'available', entity: { id: 5, project_id: 1, display_name: 'Sketches', directory_slug: 'sketches', enabled: false } } };
     });
     expect(delivered.claims).toMatchObject({ operationId, ownerKey: owner, operationType: TYPE, targetScope: scope, capability: 'deliver' });
     expect(delivered.fingerprint).toMatchObject({ version: 1 });
@@ -472,12 +654,13 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
     expect(digests[2]).not.toBe(digests[0]);
   });
 
-  it('a historical result is presented only through the identity-paired reader, never from the intent', async () => {
-    const verified = verify(issued().ticket);
-    const disposition = await orchestrator.completeNatively(verified.delivery, async () => ({
-      disposition: 'historical', state: 'committed', result: { state: 'available', id: 5, record: { id: 5, project_id: 1, display_name: 'X', enabled: false } },
+  it('a historical result is presented as it was told, never from the intent', async () => {
+    const historical = (result) => orchestrator.completeNatively(verify(issued().ticket).delivery, async () => ({
+      disposition: 'historical', state: 'committed', result,
     }));
-    expect(disposition).toMatchObject({ disposition: 'historical', executable: false, result: { state: 'deleted' } });
+    expect(await historical({ state: 'deleted' })).toMatchObject({ disposition: 'historical', executable: false, result: { state: 'deleted' } });
+    expect(await historical({ state: 'available', entity: { id: 5, project_id: 1, display_name: 'X', directory_slug: 'stored', enabled: false } }))
+      .toMatchObject({ result: { state: 'available', result: { displayName: 'X', directorySlug: 'stored' } } });
   });
 
   it('a first rejection carries its field messages; a replayed one does not', async () => {
@@ -512,18 +695,23 @@ describe('keyed disabled creation delivered natively (L3-D2)', () => {
         operation: 'create_disabled', outcome: 'committed', fields: null,
         category: { id: 5, project_id: 1, display_name: 'Sketches', display_order: 3, enabled: false },
         keyed: { operation_id: 'o', disposition: 'committed', newly_bound: true, replayed: false, state: 'committed', outcome_code: null, result: { state: 'available', category_id: 5 } },
-      }, new NativeProcessingError('outcome_unknown', 'lost'), new NativeProcessingError('not_executed', 'x')],
+      }, {
+        operation: 'create_disabled', outcome: 'committed', fields: null,
+        category: { id: 5, project_id: 1, display_name: 'Sketches', display_order: 3, enabled: false },
+        keyed: { operation_id: 'o', disposition: 'historical', replayed: true, state: 'committed', outcome_code: null, result: { state: 'available', category_id: 5 } },
+      }, new CatalogueChangeError('uncertain'), new CatalogueChangeError('not_performed'), new CatalogueChangeError('not_performed', { busy: true })],
     });
     const verified = { claims: { operationId: 'o', generation: 'g', ownerKey: 'k', operationType: TYPE, targetScope: scope, admissionDeadline: 1, capability: 'deliver' }, fingerprint: { version: 1, digest: 'd' }, intent: { displayName: 'S', directorySlug: 's' } };
     expect(await native.createDisabled(1, verified, { ticket: 'original-ticket' })).toMatchObject({
-      disposition: 'committed', replayed: false, result: { state: 'available', id: 5, record: { id: 5 } },
+      disposition: 'committed', replayed: false, result: { state: 'available', entity: { id: 5, directory_slug: 's' } },
     });
-    // The request's exact original ticket and canonical intent are the
-    // creation its own native authority must bind.
-    expect(calls[0][1].creation).toEqual({
-      ticket: 'original-ticket', operationType: TYPE, targetScope: scope, displayName: 'S', directorySlug: 's',
+    // Core did not match this intent with the operation's, so its slug is read.
+    expect(await native.createDisabled(1, verified, { ticket: 'original-ticket' })).toMatchObject({
+      disposition: 'historical', result: { state: 'available', entity: { id: 5, directory_slug: 'stored' } },
     });
-    expect(await native.createDisabled(1, verified)).toEqual({ disposition: 'outcome-unknown' });
-    expect(await native.createDisabled(1, verified)).toEqual({ disposition: 'not-run' });
+    expect(calls[0]).toEqual(['create_disabled', 1, verified, { ticket: 'original-ticket' }]);
+    expect(await native.createDisabled(1, verified, {})).toEqual({ disposition: 'outcome-unknown' });
+    expect(await native.createDisabled(1, verified, {})).toEqual({ disposition: 'unavailable' });
+    expect(await native.createDisabled(1, verified, {})).toEqual({ disposition: 'busy' });
   });
 });

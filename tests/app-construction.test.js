@@ -14,12 +14,9 @@ import path from 'node:path';
 
 const dependencyInstrumentation = vi.hoisted(() => ({
   appMetaRepositories: [],
-  bookRepositories: [],
   bookServices: [],
   chapterServices: [],
   noteServices: [],
-  tagRepositories: [],
-  preferenceRepositories: [],
   projectServices: [],
   preferenceServices: [],
   pageDefaultsServices: [],
@@ -30,7 +27,7 @@ const dependencyInstrumentation = vi.hoisted(() => ({
   projectAssetCategoryServices: [],
   primaryImageRepositories: [],
   primaryImageServices: [],
-  autoRenameServices: [],
+  autoRenameClients: [],
   workflowQueryServices: [],
   openLocallySettingsServices: [],
   assetRouters: [],
@@ -39,18 +36,6 @@ const dependencyInstrumentation = vi.hoisted(() => ({
   projectAssetCategoryRouters: [],
   settingsRouters: [],
 }));
-
-vi.mock('../src/data/asset-browser-preference-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createAssetBrowserPreferenceRepository(...args) {
-      const repository = actual.createAssetBrowserPreferenceRepository(...args);
-      dependencyInstrumentation.preferenceRepositories.push({ args, repository });
-      return repository;
-    },
-  };
-});
 
 vi.mock('../src/data/app-meta-repository.js', async (importOriginal) => {
   const actual = await importOriginal();
@@ -76,18 +61,6 @@ vi.mock('../src/services/book-page-preview-settings-service.js', async (importOr
   };
 });
 
-vi.mock('../src/data/book-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createBookRepository(...args) {
-      const repository = actual.createBookRepository(...args);
-      dependencyInstrumentation.bookRepositories.push({ args, repository });
-      return repository;
-    },
-  };
-});
-
 vi.mock('../src/services/book-service.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
@@ -108,18 +81,6 @@ vi.mock('../src/services/chapter-service.js', async (importOriginal) => {
       const service = actual.createChapterService(...args);
       dependencyInstrumentation.chapterServices.push({ args, service });
       return service;
-    },
-  };
-});
-
-vi.mock('../src/data/tag-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createTagRepository(...args) {
-      const repository = actual.createTagRepository(...args);
-      dependencyInstrumentation.tagRepositories.push({ args, repository });
-      return repository;
     },
   };
 });
@@ -220,26 +181,14 @@ vi.mock('../src/services/asset-tag-service.js', async (importOriginal) => {
   };
 });
 
-vi.mock('../src/services/project-asset-category-service.js', async (importOriginal) => {
+vi.mock('../src/services/native-category-management.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    createProjectAssetCategoryService(...args) {
-      const service = actual.createProjectAssetCategoryService(...args);
+    createNativeCategoryManagement(...args) {
+      const service = actual.createNativeCategoryManagement(...args);
       dependencyInstrumentation.projectAssetCategoryServices.push({ args, service });
       return service;
-    },
-  };
-});
-
-vi.mock('../src/data/project-primary-image-repository.js', async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    createProjectPrimaryImageRepository(...args) {
-      const repository = actual.createProjectPrimaryImageRepository(...args);
-      dependencyInstrumentation.primaryImageRepositories.push({ args, repository });
-      return repository;
     },
   };
 });
@@ -256,14 +205,14 @@ vi.mock('../src/services/project-primary-image-service.js', async (importOrigina
   };
 });
 
-vi.mock('../src/services/auto-rename-service.js', async (importOriginal) => {
+vi.mock('../src/native/auto-rename-client.js', async (importOriginal) => {
   const actual = await importOriginal();
   return {
     ...actual,
-    createAutoRenameService(...args) {
-      const service = actual.createAutoRenameService(...args);
-      dependencyInstrumentation.autoRenameServices.push({ args, service });
-      return service;
+    createAutoRenameClient(...args) {
+      const client = actual.createAutoRenameClient(...args);
+      dependencyInstrumentation.autoRenameClients.push({ args, client });
+      return client;
     },
   };
 });
@@ -347,19 +296,14 @@ import { createProjectAssetCategoriesRouter } from '../src/routes/project-asset-
 import { createSettingsRouter } from '../src/routes/settings.js';
 import { closeDatabase, databaseGeneration } from '../src/db.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, createProjectService } from './helpers/project-records.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createProjectService } from '../src/services/project-service.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
-import { AssetActionError } from '../src/services/asset-action-service.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { requestSettings } from '../src/native/request-settings.js';
 import { NOTE_REVISION_RETENTION_KEY } from '../src/services/note-revision-settings-service.js';
 import { withRequestSettings } from './helpers/saved-settings.js';
-import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
-import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { openTestDatabase } from './helpers/database.js';
 
 describe('app construction — asset actions chunk 3 wiring', () => {
@@ -392,11 +336,12 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     );
   }
 
-  it('exposes the constructed asset action service on app.locals', () => {
+  it('gives every asset action to CreatorCrate Core alone', () => {
     const app = buildApp();
-    expect(app.locals.assetActionService).toBeTruthy();
-    expect(typeof app.locals.assetActionService.renameAsset).toBe('function');
-    expect(typeof app.locals.assetActionService.moveAsset).toBe('function');
+    expect(app.locals).not.toHaveProperty('assetActionService');
+    for (const action of ['renameAsset', 'renameAssetBasename', 'moveAsset', 'moveAssets', 'copyAssets', 'deleteAssets', 'renameAssets', 'removeMissingAssets']) {
+      expect(typeof app.locals.assetActionClient[action]).toBe('function');
+    }
   });
 
   it('scans through Core alone: at a request, and of its own for the database it serves', () => {
@@ -408,53 +353,31 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(Object.keys(app.locals)).not.toContain('assetScanner');
   });
 
-  it('gives every graph a fence and a scan client of its own', () => {
+  it('gives every graph scan clients of its own', () => {
     const [one, other] = [buildApp(), buildApp()];
-    expect(one.locals.stage4ScanFence).not.toBe(other.locals.stage4ScanFence);
     expect(one.locals.scanClient).not.toBe(other.locals.scanClient);
+    expect(one.locals.scheduledScans).not.toBe(other.locals.scheduledScans);
   });
 
-  it('passes the exact injected asset-category service to projectService', () => {
-    const fakeCategory = { display_name: 'Fake', directory_slug: 'fake', display_order: 0, enabled: 1 };
-    let copyCallCount = 0;
-    const fakeAssetCategoryService = {
-      listDefaults() {
-        return [fakeCategory];
-      },
-      copyDefaultsForProject(projectId) {
-        copyCallCount++;
-        return [{ ...fakeCategory, id: 1, project_id: projectId }];
-      },
-      listProjectCategories() {
-        return [];
-      },
-    };
-    const app = buildApp({ assetCategoryService: fakeAssetCategoryService });
-
-    const project = app.locals.projectService.create({
-      title: 'DI Check', description: '', notes: '', status: 'tbd', projectType: 'images',
-      priority: 'normal', plannedDate: null, publishedDate: null, patreonUrl: null,
-    });
-
-    expect(copyCallCount).toBe(1);
-
-    const projectDir = resolveProjectDir(projectsRoot, project.project_dir);
-    expect(fs.existsSync(path.join(projectDir, 'fake'))).toBe(true);
-    expect(fs.existsSync(path.join(projectDir, MANIFEST_FILENAME))).toBe(false);
+  it('gives projects to Core, and the project service no database, repository or folder', () => {
+    const app = buildApp();
+    expect(dependencyInstrumentation.projectServices).toHaveLength(1);
+    const { args } = dependencyInstrumentation.projectServices[0];
+    expect(args).toHaveLength(1);
+    expect(Object.keys(args[0]).sort()).toEqual(['applicationLogger', 'catalogueChanges', 'catalogueReads']);
+    expect(args[0].applicationLogger).toBe(app.locals.applicationLogger);
   });
 
   it('constructs and wires the Notes service and router explicitly', () => {
     const app = buildApp();
 
     expect(dependencyInstrumentation.noteServices).toHaveLength(1);
-    expect(dependencyInstrumentation.bookRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.bookServices).toHaveLength(1);
     expect(dependencyInstrumentation.chapterServices).toHaveLength(1);
     expect(dependencyInstrumentation.noteRouters).toHaveLength(1);
 
     const { args: serviceArgs, service: noteService } = dependencyInstrumentation.noteServices[0];
     const { args: routerArgs } = dependencyInstrumentation.noteRouters[0];
-    const { repository: bookRepository } = dependencyInstrumentation.bookRepositories[0];
     const { args: bookServiceArgs, service: bookService } = dependencyInstrumentation.bookServices[0];
     const { args: chapterServiceArgs, service: chapterService } = dependencyInstrumentation.chapterServices[0];
 
@@ -463,7 +386,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       changes: expect.objectContaining({ updateBook: expect.any(Function) }),
       applicationLogger: app.locals.applicationLogger,
     };
-    expect(bookServiceArgs[0]).toEqual({ ...hierarchy, bookRepository, bookPrimaryImageService: app.locals.bookPrimaryImageService });
+    expect(bookServiceArgs[0]).toEqual({ ...hierarchy, bookPrimaryImageService: app.locals.bookPrimaryImageService });
     expect(app.locals.bookService).toBe(bookService);
     expect(chapterServiceArgs[0]).toEqual(hierarchy);
     expect(app.locals.chapterService).toBe(chapterService);
@@ -538,13 +461,10 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(appMetaRepositoryArgs[0]).toBe(db);
     expect(app.locals.appMetaRepository).toBe(appMetaRepository);
 
-    const [ofRequests, ofCreation, ...others] = dependencyInstrumentation.pageDefaultsServices;
+    const [ofRequests, ...others] = dependencyInstrumentation.pageDefaultsServices;
     expect(others).toEqual([]);
     expect(ofRequests.args[0]).toEqual({ settings: requestSettings, changes: expect.anything() });
     expect(app.locals.pageDefaultsService).toBe(ofRequests.service);
-    expect(ofCreation.args[0].settings).toBe(appMetaRepository);
-    expect(ofCreation.args[0]).not.toHaveProperty('changes');
-    expect(dependencyInstrumentation.projectServices[0].args[2].pageDefaultsService).toBe(ofCreation.service);
     expect(dependencyInstrumentation.settingsRouters[0].args[0].pageDefaultsService).toBeUndefined();
   });
 
@@ -604,32 +524,26 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     });
 
     expect(app.locals.appMetaRepository).toBe(appMetaRepository);
-    // Only the one a project's creation reads in its own transaction.
-    expect(dependencyInstrumentation.pageDefaultsServices.map(({ args }) => args[0].settings)).toEqual([appMetaRepository]);
+    expect(dependencyInstrumentation.pageDefaultsServices).toHaveLength(0);
     expect(dependencyInstrumentation.preferenceServices).toHaveLength(0);
     expect(app.locals.pageDefaultsService).toBe(pageDefaultsService);
     expect(app.locals.nsfwFilterSettingsService).toBe(nsfwFilterSettingsService);
     expect(app.locals.assetBrowserPreferenceService).toBe(assetBrowserPreferenceService);
-    expect(dependencyInstrumentation.preferenceRepositories).toHaveLength(1);
   });
 
   it('wires every tag service to the one Core catalogue without route consumption', () => {
     const app = buildApp();
 
-    expect(dependencyInstrumentation.tagRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.tagServices).toHaveLength(1);
     expect(dependencyInstrumentation.projectTagServices).toHaveLength(1);
     expect(dependencyInstrumentation.assetTagServices).toHaveLength(1);
 
-    const { args: repositoryArgs } = dependencyInstrumentation.tagRepositories[0];
     const { args: tagServiceArgs, service: tagService } = dependencyInstrumentation.tagServices[0];
     const { args: projectTagServiceArgs, service: projectTagService } =
       dependencyInstrumentation.projectTagServices[0];
     const { args: assetTagServiceArgs, service: assetTagService } =
       dependencyInstrumentation.assetTagServices[0];
 
-    // The tag statements belong to physical project writes alone.
-    expect(repositoryArgs[0]).toBe(db);
     expect(tagServiceArgs[0]).toEqual({
       tags: expect.objectContaining({ list: expect.any(Function) }),
       changes: expect.objectContaining({ ensureTag: expect.any(Function) }),
@@ -640,7 +554,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       expect(given.changes).toBe(tagServiceArgs[0].changes);
       expect(given.applicationLogger).toBe(app.locals.applicationLogger);
     }
-    expect(dependencyInstrumentation.projectServices[0].args[2].catalogueChanges).toBe(tagServiceArgs[0].changes);
+    expect(dependencyInstrumentation.projectServices[0].args[0].catalogueChanges).toBe(tagServiceArgs[0].changes);
     expect(app.locals.tagService).toBe(tagService);
     expect(app.locals.projectTagService).toBe(projectTagService);
     expect(app.locals.assetTagService).toBe(assetTagService);
@@ -680,63 +594,47 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(app.locals.assetTagService).toBe(assetTagService);
   });
 
-  it('constructs one shared primary-image repository and service from the application database', () => {
+  it('constructs one shared primary-image service over Core alone', () => {
     const app = buildApp();
 
-    expect(dependencyInstrumentation.primaryImageRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.primaryImageServices).toHaveLength(1);
     expect(dependencyInstrumentation.workflowQueryServices).toHaveLength(1);
 
-    const { args: repositoryArgs, repository } = dependencyInstrumentation.primaryImageRepositories[0];
     const { args: serviceArgs, service } = dependencyInstrumentation.primaryImageServices[0];
-    const projectService = dependencyInstrumentation.projectServices[0].service;
 
-    expect(repositoryArgs[0]).toBe(db);
     expect(serviceArgs[0]).toEqual(expect.objectContaining({
       reads: dependencyInstrumentation.preferenceServices[0].args[0].reads,
       changes: dependencyInstrumentation.tagServices[0].args[0].changes,
-      db,
-      projectRepository: projectService.repository,
-      // The graph's own, shared with its other services.
-      assetRepository: dependencyInstrumentation.autoRenameServices[0].args[0].assetRepository,
-      projectPrimaryImageRepository: repository,
+      documents: { selectPrimaryImage: expect.any(Function), selectBookCover: expect.any(Function) },
     }));
-    expect(app.locals.projectPrimaryImageRepository).toBe(repository);
+    // Neither a database, a repository nor a probe: nothing is left to fall back to.
+    expect(Object.keys(serviceArgs[0]).sort()).toEqual(['applicationLogger', 'changes', 'documents', 'reads']);
     expect(app.locals.projectPrimaryImageService).toBe(service);
     expect(dependencyInstrumentation.assetRouters[0].args[0].projectPrimaryImageService).toBe(service);
   });
 
-  it('constructs one app-scoped Auto Rename service from shared repositories and injects it into Assets', () => {
-    const coordinator = createProjectOperationCoordinator();
-    const app = buildApp({
-      projectOperationCoordinator: coordinator,
-      autoRenameSigningKey: Buffer.from('app-construction-auto-rename-key'),
-    });
+  it('has Core carry out Auto Rename through the application\'s one asset action client, and injects that into Assets', () => {
+    const app = buildApp();
 
-    expect(dependencyInstrumentation.autoRenameServices).toHaveLength(1);
-    const { args, service } = dependencyInstrumentation.autoRenameServices[0];
-    expect(args[0]).toEqual(expect.objectContaining({
-      projectRepository: dependencyInstrumentation.projectServices[0].service.repository,
-      assetRepository: dependencyInstrumentation.primaryImageServices[0].args[0].assetRepository,
-      assetCategoryRepository: expect.objectContaining({ findProjectCategoryById: expect.any(Function) }),
-      projectsRoot,
-      projectOperationCoordinator: coordinator,
-      signingKey: Buffer.from('app-construction-auto-rename-key'),
-    }));
-    expect(app.locals.autoRenameService).toBe(service);
-    expect(dependencyInstrumentation.assetRouters[0].args[0].autoRenameService).toBe(service);
+    expect(dependencyInstrumentation.autoRenameClients).toHaveLength(1);
+    const { args, client } = dependencyInstrumentation.autoRenameClients[0];
+    expect(args[0].actions).toBe(app.locals.assetActionClient);
+    // Neither a repository, a folder nor a key: nothing is left to fall back to.
+    expect(Object.keys(args[0]).sort()).toEqual(['actions', 'reads']);
+    expect(app.locals.autoRenameClient).toBe(client);
+    expect(dependencyInstrumentation.assetRouters[0].args[0].autoRenameClient).toBe(client);
   });
 
-  it('accepts an injected Auto Rename service without constructing a replacement', () => {
+  it('accepts an injected Auto Rename client without constructing a replacement', () => {
     const injected = {
       buildPlan: () => {},
       applyPlan: () => {},
     };
-    const app = buildApp({ autoRenameService: injected });
+    const app = buildApp({ autoRenameClient: injected });
 
-    expect(dependencyInstrumentation.autoRenameServices).toHaveLength(0);
-    expect(app.locals.autoRenameService).toBe(injected);
-    expect(dependencyInstrumentation.assetRouters[0].args[0].autoRenameService).toBe(injected);
+    expect(dependencyInstrumentation.autoRenameClients).toHaveLength(0);
+    expect(app.locals.autoRenameClient).toBe(injected);
+    expect(dependencyInstrumentation.assetRouters[0].args[0].autoRenameClient).toBe(injected);
   });
 
   it('wires the Dashboard query service to page defaults without the retired section configuration', () => {
@@ -799,7 +697,6 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(dependencyInstrumentation.projectAssetCategoryManagementRouters).toHaveLength(0);
     expect(dependencyInstrumentation.projectAssetCategoryRouters).toHaveLength(0);
     expect(dependencyInstrumentation.settingsRouters).toHaveLength(1);
-    expect(app.locals.assetActionService).toBeNull();
     expect(app.locals.assetProcessingService).toBeNull();
     expect(app.locals.projectAssetCategoryService).toBeNull();
     expect(app.locals.projectPrimaryImageService).toBeTruthy();
@@ -829,7 +726,8 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(dependencies.workflowQueryService).toBeTruthy();
     expect(dependencies.releaseService).toBeTruthy();
     expect(dependencies.projectAssetCategoryService).toBe(app.locals.projectAssetCategoryService);
-    expect(dependencies.assetActionService).toBe(app.locals.assetActionService);
+    expect(dependencies.assetActionClient).toBe(app.locals.assetActionClient);
+    expect(dependencies).not.toHaveProperty('assetActionService');
     expect(dependencies.assetBrowserPreferenceService).toBe(app.locals.assetBrowserPreferenceService);
     expect(dependencies.projectPrimaryImageService).toBe(app.locals.projectPrimaryImageService);
     expect(dependencyInstrumentation.projectAssetCategoryManagementRouters[0].args[0]).toMatchObject({
@@ -855,6 +753,11 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     })).toThrow(
       'createProjectAssetCategoryManagementRouter requires a projectAssetCategoryService dependency.'
     );
+    expect(() => createProjectAssetCategoryManagementRouter({
+      assetBrowserPreferenceService: { resolveEffectiveCategory() {} }, projectAssetCategoryService: { list() {} },
+    })).toThrow(
+      'createProjectAssetCategoryManagementRouter requires a projectAssetCategoryService dependency.'
+    );
   });
 
   it('fails clearly when either other preference-aware router dependency is absent', () => {
@@ -866,40 +769,22 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     );
   });
 
-  it('passes one preference repository instance through the complete app graph', () => {
+  it('constructs one category service, over the clients of Core and the settings of the request', () => {
     const app = buildApp();
 
-    expect(dependencyInstrumentation.preferenceRepositories).toHaveLength(1);
     expect(dependencyInstrumentation.projectServices).toHaveLength(1);
     expect(dependencyInstrumentation.preferenceServices).toHaveLength(1);
     expect(dependencyInstrumentation.projectAssetCategoryServices).toHaveLength(1);
 
-    const { args: repositoryArgs, repository } = dependencyInstrumentation.preferenceRepositories[0];
-    const { args: projectServiceArgs } = dependencyInstrumentation.projectServices[0];
     const { args: preferenceServiceArgs, service: preferenceService } = dependencyInstrumentation.preferenceServices[0];
     const { args: categoryServiceArgs } = dependencyInstrumentation.projectAssetCategoryServices[0];
 
-    expect(repositoryArgs[0]).toBe(db);
-    expect(projectServiceArgs[2].assetBrowserPreferenceRepository).toBe(repository);
-    expect(projectServiceArgs[2].projectOptionCatalogueService.getStatusCatalogue().map(({ value }) => value))
-      .toEqual(['tbd', 'planned', 'in-progress', 'ready', 'completed']);
-    expect(projectServiceArgs[2].projectRepository).toBe(app.locals.projectService.repository);
     // The preferences themselves are read with the request and changed by Core.
     expect(preferenceServiceArgs[0]).not.toHaveProperty('preferenceRepository');
     expect(preferenceServiceArgs[0].settings).toBe(requestSettings);
-    expect(categoryServiceArgs[0].assetBrowserPreferenceRepository).toBe(repository);
+    expect(Object.keys(categoryServiceArgs[0]).sort()).toEqual(['applicationLogger', 'catalogue', 'directories', 'reads', 'settings']);
+    expect(categoryServiceArgs[0].settings).toBe(requestSettings);
     expect(app.locals.assetBrowserPreferenceService).toBe(preferenceService);
-  });
-
-  it('shares one project-directory ownership repository between project and category services', () => {
-    buildApp();
-
-    const { args: projectServiceArgs } = dependencyInstrumentation.projectServices[0];
-    const { args: categoryServiceArgs } = dependencyInstrumentation.projectAssetCategoryServices[0];
-    const ownershipRepository = projectServiceArgs[2].projectDirectoryOwnershipRepository;
-
-    expect(typeof ownershipRepository?.findByProjectId).toBe('function');
-    expect(categoryServiceArgs[0].projectDirectoryOwnershipRepository).toBe(ownershipRepository);
   });
 
   it('passes the exact app-scoped preference service to all rooted preference-aware routers', () => {
@@ -951,18 +836,17 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     ).get(project.id).count).toBe(0);
   });
 
-  it('does not throw constructing the app (proves the assets router accepts the action service dependency)', () => {
+  it('does not throw constructing the app (proves the assets router accepts its dependencies)', () => {
     expect(() => buildApp()).not.toThrow();
   });
 
-  it('gives the asset action service the supplied coordinator instance', () => {
+  it('gives the asset action client the supplied coordinator instance', async () => {
     const coordinator = createProjectOperationCoordinator();
     const app = buildApp({ projectOperationCoordinator: coordinator });
 
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
     const projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     const project = projectService.create({
@@ -970,35 +854,22 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       plannedDate: null, publishedDate: null, patreonUrl: null,
     });
 
-    let actionErr;
-    coordinator.run(project.id, () => {
-      try {
-        app.locals.assetActionService.renameAsset(project.id, 1, 'x.png');
-        expect.unreachable();
-      } catch (err) {
-        actionErr = err;
-      }
-    });
+    let answered;
+    coordinator.run(project.id, () => { answered = app.locals.assetActionClient.deleteAssets(project.id, [1]).catch((err) => err); });
 
-    // It throws only because THIS externally-held coordinator instance
-    // (constructed here in the test, not by createApp) is locked for
-    // project.id — proving the service was built around the injected instance
-    // rather than defaulting to an independent one.
-    expect(actionErr).toBeInstanceOf(AssetActionError);
-    expect(actionErr.code).toBe('PROJECT_BUSY');
-
-    // The coordinator is free again once the outer .run() above returns —
-    // proving the shared instance is the only thing that was ever locked.
+    // Refused only because THIS externally-held coordinator instance is the
+    // one the client checks: another one would not know of the operation.
+    expect(await answered).toMatchObject({ name: 'AssetActionError', code: 'PROJECT_BUSY' });
+    // The coordinator is free again once the outer .run() above returns.
     expect(coordinator.isActive(project.id)).toBe(false);
   });
 
-  it('defaults to its own coordinator when none is injected', () => {
+  it('defaults to its own coordinator when none is injected', async () => {
     const app = buildApp();
 
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
     const projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     const project = projectService.create({
@@ -1006,13 +877,16 @@ describe('app construction — asset actions chunk 3 wiring', () => {
       plannedDate: null, publishedDate: null, patreonUrl: null,
     });
 
-    // A rename of an unknown asset hits ASSET_NOT_FOUND quickly — enough to
-    // prove the default coordinator accepted and released the lock without
-    // requiring real concurrent contention: a second one is refused for the
-    // same reason, not because the project is busy.
+    // A move of an unknown asset is refused quickly — enough to prove the
+    // default coordinator accepted and released the project without requiring
+    // real concurrent contention: a second one is refused for the same
+    // reason, not because the project is busy.
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      expect(() => app.locals.assetActionService.renameAsset(project.id, 999999, 'x.png'))
-        .toThrow(expect.objectContaining({ name: 'AssetActionError', code: 'ASSET_NOT_FOUND' }));
+      // Asked for beside no web request, Core refuses it itself.
+      // eslint-disable-next-line no-await-in-loop
+      const refused = await app.locals.assetActionClient.moveAssets(project.id, [999999], 1).catch((err) => err);
+      expect(refused).toBeInstanceOf(Error);
+      expect(refused.code).not.toBe('PROJECT_BUSY');
     }
   });
 });

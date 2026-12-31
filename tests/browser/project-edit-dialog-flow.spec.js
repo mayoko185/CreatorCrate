@@ -235,8 +235,8 @@ test('a service failure keeps the dialog and draft with a safe message', async (
     const navigations = trackNavigations(page);
     await markDocument(page);
     const { dialog } = await openEdit(page);
-    const update = app.locals.projectService.update;
-    app.locals.projectService.update = () => { throw new Error(`EACCES private detail ${os.tmpdir()}`); };
+    const update = app.locals.projectClient.update;
+    app.locals.projectClient.update = () => { throw new Error(`EACCES private detail ${os.tmpdir()}`); };
 
     try {
       await dialog.locator('#title').fill('Never Saved');
@@ -246,7 +246,7 @@ test('a service failure keeps the dialog and draft with a safe message', async (
       await expect(dialog.locator('#title')).toHaveValue('Never Saved');
       await expect(dialog).not.toContainText('EACCES');
     } finally {
-      app.locals.projectService.update = update;
+      app.locals.projectClient.update = update;
     }
     expect(projectRow(db, project.id).title).toBe('Original Title');
     expect(navigations).toEqual([]);

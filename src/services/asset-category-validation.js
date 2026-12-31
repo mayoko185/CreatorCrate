@@ -12,9 +12,6 @@ export class AssetCategoryValidationError extends Error {
   }
 }
 
-const DISPLAY_NAME_MIN = 1;
-const DISPLAY_NAME_MAX = 100;
-
 const DIRECTORY_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 const RESERVED_DEVICE_NAMES = new Set([
@@ -73,17 +70,6 @@ export function validateDirectorySlug(value) {
     return 'Directory slug must be lowercase alphanumeric segments separated by single hyphens.';
   }
   return null;
-}
-
-export function validateDisplayName(value) {
-  const name = typeof value === 'string' ? value.trim() : '';
-  if (name.length < DISPLAY_NAME_MIN) {
-    return { name, error: 'Display name is required.' };
-  }
-  if (name.length > DISPLAY_NAME_MAX) {
-    return { name, error: `Display name must be ${DISPLAY_NAME_MAX} characters or fewer.` };
-  }
-  return { name, error: null };
 }
 
 /**
@@ -150,30 +136,4 @@ export function parseEnabledField(value, { defaultValue, fieldLabel = 'enabled' 
   throw new AssetCategoryValidationError({
     [fieldLabel]: 'Enabled value must be 0, 1, on, off, true, or false.',
   });
-}
-
-/**
- * Validate a combined { displayName, directorySlug } category input payload.
- * @returns {{ displayName: string, directorySlug: string }}
- * @throws {AssetCategoryValidationError}
- */
-export function validateCategoryInput(input) {
-  const errors = {};
-
-  const { name: displayName, error: nameError } = validateDisplayName(input.displayName);
-  if (nameError) {
-    errors.displayName = nameError;
-  }
-
-  const directorySlug = typeof input.directorySlug === 'string' ? input.directorySlug : '';
-  const slugError = validateDirectorySlug(directorySlug);
-  if (slugError) {
-    errors.directorySlug = slugError;
-  }
-
-  if (Object.keys(errors).length > 0) {
-    throw new AssetCategoryValidationError(errors);
-  }
-
-  return { displayName, directorySlug };
 }

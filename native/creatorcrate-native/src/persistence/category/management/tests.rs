@@ -374,30 +374,30 @@ fn a_complete_reorder_is_validated_against_the_current_membership() {
 fn moves_are_one_decision_each_from_the_current_order() {
     let mut db = Db::new();
     db.conn().execute("UPDATE project_asset_categories SET updated_at = '2000-01-01 00:00:00'", []).unwrap();
-    assert_eq!(db.write(|w| w.move_category(7, 41, Direction::Up)), Ok(Moved { changed: true }));
+    assert_eq!(db.write(|w| w.move_category(7, 41, Direction::Up)), Ok(Moved { changed: true, count: 3 }));
     assert_eq!(db.positions(7), [(41, 0), (40, 1), (42, 2)]);
-    assert_eq!(db.write(|w| w.move_category(7, 41, Direction::Down)), Ok(Moved { changed: true }));
+    assert_eq!(db.write(|w| w.move_category(7, 41, Direction::Down)), Ok(Moved { changed: true, count: 3 }));
     assert_eq!(db.positions(7), [(40, 0), (41, 1), (42, 2)]);
 
     // Two independent requests both moving 42 up from the same order.
-    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true }));
-    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true }));
+    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true, count: 3 }));
+    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true, count: 3 }));
     assert_eq!(db.order(7), [42, 40, 41]);
 
     // A competing complete reorder commits first: the move decides from it.
     db.write(|w| w.reorder_categories(7, &[40, 41, 42])).unwrap();
-    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true }));
+    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true, count: 3 }));
     assert_eq!(db.order(7), [40, 42, 41]);
 
     // The boundary changes no position but rewrites the order contiguously.
     db.conn().execute("UPDATE project_asset_categories SET display_order = display_order * 3 + 1 WHERE project_id = 7", []).unwrap();
-    assert_eq!(db.write(|w| w.move_category(7, 40, Direction::Up)), Ok(Moved { changed: false }));
+    assert_eq!(db.write(|w| w.move_category(7, 40, Direction::Up)), Ok(Moved { changed: false, count: 3 }));
     assert_eq!(db.positions(7), [(40, 0), (42, 1), (41, 2)]);
-    assert_eq!(db.write(|w| w.move_category(7, 41, Direction::Down)), Ok(Moved { changed: false }));
+    assert_eq!(db.write(|w| w.move_category(7, 41, Direction::Down)), Ok(Moved { changed: false, count: 3 }));
     assert_eq!(db.positions(7), [(40, 0), (42, 1), (41, 2)]);
 
     db.conn().execute("UPDATE project_asset_categories SET display_order = 0 WHERE project_id = 7", []).unwrap();
-    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true }));
+    assert_eq!(db.write(|w| w.move_category(7, 42, Direction::Up)), Ok(Moved { changed: true, count: 3 }));
     assert_eq!(db.positions(7), [(40, 0), (42, 1), (41, 2)]);
     assert_eq!(db.positions(9), [(50, 0)]);
     assert_eq!(

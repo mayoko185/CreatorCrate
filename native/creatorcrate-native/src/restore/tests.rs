@@ -1395,6 +1395,49 @@ fn a_restore_is_not_refused_for_background_work_which_stops_for_it() {
     fx.finish();
 }
 
+/// Adoption belongs to the database that is served: a Restore stops what it is
+/// doing, and in the restored database it begins from that one's own record,
+/// taking the markers that are there over and replacing none.
+#[test]
+fn the_adoption_of_projects_begins_again_in_the_database_a_restore_serves() {
+    use crate::ownership::background::tests::Driven;
+    use crate::persistence::ownership::tests::adopted_in;
+    let fx = Fixture::production();
+    let directory = fx.scratch.path.join("projects/000001-p");
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("project.json"), r#"{"schemaVersion":3,"id":1,"slug":"stale","assetCategories":[]}"#).unwrap();
+    connection(&fx.database)
+        .execute_batch("INSERT INTO projects (id, title, slug, status, project_type, project_dir) VALUES (1, 'p', 'p', 'tbd', 'images', '000001-p')")
+        .unwrap();
+    let row = || {
+        let sql = "SELECT token FROM project_directory_ownership WHERE project_id = 1 AND state = 'bound'";
+        connection(&fx.database).query_row(sql, [], |row| row.get::<_, String>(0)).ok()
+    };
+    // Of before the projects were adopted.
+    let older = fx.derived("creatorcrate-2026-01-01T000000Z.sqlite", |_| {});
+    let mut driven = Driven::new(&fx.engine, &fx.composition);
+    driven.until("it is adopted", || row().is_some() && adopted_in(&fx.database, &fx.generation));
+    let (token, marker) = (row().unwrap(), fs::read(directory.join(".creatorcrate-owner")).unwrap());
+
+    let prepared = prepare(&fx, &older);
+    assert_eq!(prepared["outcome"], "prepared", "{prepared}");
+    let held = prepared["token"].as_str().unwrap();
+    assert_eq!(install(&fx, held)["outcome"], "installed");
+    let generation = fx.composition.generation();
+    assert_ne!(generation, fx.generation);
+    // Nothing is entered before the restored database is adopted, whatever is
+    // due, so nothing of it is ready.
+    for _ in 0..20 {
+        driven.later(Duration::from_secs(3_600));
+        assert!(driven.turn());
+    }
+    assert!(row().is_none() && !adopted_in(&fx.database, &generation));
+    assert_eq!(settle(&fx, held)["outcome"], "settled");
+    driven.until("it is adopted again", || row().is_some() && adopted_in(&fx.database, &generation));
+    assert_eq!((row().unwrap(), fs::read(directory.join(".creatorcrate-owner")).unwrap()), (token, marker));
+    fx.finish();
+}
+
 /// Background work that cannot stop, such as a physical call on storage that
 /// does not return, is met as any accepted work is: the installation is
 /// refused after a bounded wait and changes nothing.

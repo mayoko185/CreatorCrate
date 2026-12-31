@@ -4,22 +4,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import {
-  createBookImportAssociationRepository,
-} from '../src/data/book-import-association-repository.js';
-import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { closeDatabase } from '../src/db.js';
 import { applicationLogsOf, loggerOver } from './helpers/application-logs.js';
 import {
-  createBookImportAssociationPersistenceService,
-} from '../src/services/book-import-association-persistence-service.js';
-import {
   createBookImportOrchestrationService,
 } from '../src/services/book-import-orchestration-service.js';
-import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { managedCoversOf } from './helpers/managed-cover-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const WHEN = '2026-09-18 12:00:00';
@@ -98,16 +92,13 @@ describe('Book import orchestration', () => {
   let db;
   let tmpDir;
   let managedRoot;
-  let managedImages;
+  let managedCovers;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-book-import-orchestration-'));
     managedRoot = path.join(tmpDir, 'managed');
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    managedImages = createManagedImageService({
-      managedAssetRoot: managedRoot,
-      managedAssetRepository: createManagedAssetRepository(db),
-    });
+    managedCovers = managedCoversOf(() => db, managedRoot);
   });
 
   afterEach(() => {
@@ -134,9 +125,9 @@ describe('Book import orchestration', () => {
 
   function service(overrides = {}) {
     return createBookImportOrchestrationService({
-      db,
+      reads: catalogueReadsOf(db).books,
       changes: catalogueChangesOf(db),
-      managedImageService: managedImages,
+      managedCovers,
       applicationLogger: realLogger(),
       ...overrides,
     });
@@ -145,13 +136,6 @@ describe('Book import orchestration', () => {
   it('resolves Page and revision locators with fresh IDs and reports mixed misses deterministically', async () => {
     const animated = await makeAnimatedWebp(2);
     const { project, asset } = insertProjectAsset();
-    const projects = createProjectRepository(db);
-    const assets = createAssetRepository(db);
-    const projectSpy = vi.spyOn(projects, 'findBySlug');
-    const assetSpy = vi.spyOn(assets, 'findByProjectIdAndPath');
-    const associationPersistenceService = createBookImportAssociationPersistenceService({
-      db, projectRepository: projects, assetRepository: assets,
-    });
     db.prepare("INSERT INTO books (title, sort_order) VALUES ('Imported one', 0)").run();
     const persistedLogger = realLogger();
     const logSpy = vi.fn((input) => {
@@ -166,7 +150,7 @@ describe('Book import orchestration', () => {
     const missingProjects = [projectLocator('missing-project')];
     const missingAssets = [assetLocator('portable-project', 'art/missing.png')];
     const assetsWithMissingProjects = [assetLocator('missing-asset-project', 'art/orphan.png')];
-    const result = await service({ applicationLogger: logger, associationPersistenceService })
+    const result = await service({ applicationLogger: logger })
       .importValidatedPlan(plan([
         book('one', {
           title: 'Imported one',
@@ -272,11 +256,8 @@ describe('Book import orchestration', () => {
       asset_ids_json: JSON.stringify([asset.id]),
     });
     expect(new Set(result.destinationBookIds).size).toBe(4);
-    expect(projectSpy.mock.calls.filter(([slug]) => slug === 'portable-project')).toHaveLength(1);
-    expect(assetSpy.mock.calls.filter(([, relativePath]) => relativePath === 'art/page.png'))
-      .toHaveLength(1);
-    expect(assetSpy.mock.calls.some(([, relativePath]) => relativePath === 'art/orphan.png'))
-      .toBe(false);
+    // Cover by cover, and then every Book at once.
+    expect(managedCovers.core.asked).toEqual(['stage', 'stage', 'import_books']);
     expect(logSpy).toHaveBeenCalledOnce();
     const activity = applicationLogsOf(db).findPage({ kind: 'activity' });
     expect(activity).toHaveLength(1);
@@ -305,13 +286,7 @@ describe('Book import orchestration', () => {
       unresolvedProjectCount: 1,
       unresolvedAssetCount: 2,
     });
-    const repository = { ...createBookImportAssociationRepository(db) };
-    const insertProject = vi.spyOn(repository, 'insertPageProject');
-    const insertAsset = vi.spyOn(repository, 'insertPageAsset');
-
-    const result = await service({
-      associationPersistenceService: createBookImportAssociationPersistenceService({ db, repository }),
-    }).importValidatedPlan(plan([
+    const result = await service().importValidatedPlan(plan([
       book('covered', {
         cover: { kind: 'managed', media: media(animated) }, pageAssociations: named(), revisionAssociations: named(),
       }),
@@ -323,12 +298,7 @@ describe('Book import orchestration', () => {
       asset_ids_json: JSON.stringify([first.asset.id, second.asset.id]),
     }));
 
-    // The Pages are connected, and everything is reported, in the archive's order.
-    const pageIds = db.prepare('SELECT id FROM notes ORDER BY id').pluck().all();
-    expect(insertProject.mock.calls)
-      .toEqual(pageIds.flatMap((id) => [[id, second.project.id], [id, first.project.id]]));
-    expect(insertAsset.mock.calls)
-      .toEqual(pageIds.flatMap((id) => [[id, second.asset.id], [id, first.asset.id]]));
+    // Everything is reported in the archive's order.
     const reportOf = (key) => {
       const scopes = [null, `${key}-revision`];
       const told = (revisionKey, locator) => ({ sourceBookKey: key, pageKey: `${key}-page`, revisionKey, locator });
@@ -350,84 +320,52 @@ describe('Book import orchestration', () => {
     ])));
   });
 
-  it('keeps each connection of a revision once and still counts every locator that resolved', async () => {
+  it('gives up every cover and records nothing when the import fails', async () => {
     const animated = await makeAnimatedWebp(2);
-    const [first, second] = ['alpha', 'beta'].map((slug) => insertProjectAsset(slug));
-    const projectRepository = createProjectRepository(db);
-    const { findBySlug } = projectRepository;
-    vi.spyOn(projectRepository, 'findBySlug')
-      .mockImplementation((slug) => findBySlug.call(projectRepository, slug.replace('other-', '')));
-    const slugs = ['beta', 'alpha', 'other-beta'];
-    const result = await service({
-      associationPersistenceService: createBookImportAssociationPersistenceService({ db, projectRepository }),
-    }).importValidatedPlan(plan([book('covered', {
-      cover: { kind: 'managed', media: media(animated) },
-      revisionAssociations: associations({
-        projects: slugs.map((slug) => projectLocator(slug)), assets: slugs.map((slug) => assetLocator(slug)),
-      }),
-    })]));
-
-    expect(db.prepare('SELECT project_ids_json, asset_ids_json FROM note_revisions').all()).toEqual([{
-      project_ids_json: JSON.stringify([first.project.id, second.project.id]),
-      asset_ids_json: JSON.stringify([first.asset.id, second.asset.id]),
-    }]);
-    expect(result.associations).toMatchObject({ resolvedProjectAssociationCount: 3, resolvedAssetAssociationCount: 3 });
-  });
-
-  it('rolls back all Books and compensates all media after a later-Book association write failure', async () => {
-    const animated = await makeAnimatedWebp(2);
-    insertProjectAsset();
-    const base = createBookImportAssociationRepository(db);
-    let insertions = 0;
-    const repository = {
-      ...base,
-      insertPageProject(...args) {
-        insertions += 1;
-        if (insertions === 2) throw new Error('Injected later association failure');
-        return base.insertPageProject(...args);
-      },
-    };
-    const associationPersistenceService = createBookImportAssociationPersistenceService({ db, repository });
+    db.exec("CREATE TRIGGER refuse BEFORE INSERT ON books WHEN NEW.title = 'Imported second' BEGIN SELECT RAISE(ABORT, 'no'); END");
     const applicationLogger = { record: vi.fn(async () => true) };
-
-    await expect(service({ associationPersistenceService, applicationLogger })
-      .importValidatedPlan(plan([
-        book('first', {
-          cover: { kind: 'managed', media: media(animated) },
-          pageAssociations: associations({ projects: [projectLocator()] }),
-        }),
-        book('second', {
-          cover: { kind: 'managed', media: media(animated) },
-          pageAssociations: associations({ projects: [projectLocator()] }),
-        }),
-      ]))).rejects.toMatchObject({ code: 'IMPORT_PERSISTENCE_FAILED' });
-
-    expect(db.prepare('SELECT COUNT(*) FROM books').pluck().get()).toBe(0);
-    expect(db.prepare('SELECT COUNT(*) FROM notes').pluck().get()).toBe(0);
-    expect(db.prepare('SELECT COUNT(*) FROM note_projects').pluck().get()).toBe(0);
-    expect(db.prepare('SELECT COUNT(*) FROM managed_assets').pluck().get()).toBe(0);
+    const cover = () => ({ kind: 'managed', media: media(animated) });
+    await expect(service({ applicationLogger }).importValidatedPlan(plan([book('first', { cover: cover() }), book('second', { cover: cover() })])))
+      .rejects.toMatchObject({ name: 'ManagedImageError', code: 'DATABASE_ERROR' });
+    expect(db.prepare('SELECT (SELECT COUNT(*) FROM books) + (SELECT COUNT(*) FROM notes) + (SELECT COUNT(*) FROM managed_assets)').pluck().get()).toBe(0);
     expect(applicationLogger.record).not.toHaveBeenCalled();
   });
 
-  it('does not downgrade an Asset resolver fault to unresolved', async () => {
+  it('gives up what it staged when a later cover cannot be', async () => {
     const animated = await makeAnimatedWebp(2);
-    insertProjectAsset();
-    const assetRepository = createAssetRepository(db);
-    vi.spyOn(assetRepository, 'findByProjectIdAndPath')
-      .mockImplementation(() => { throw new TypeError('Injected resolver failure'); });
-    const associationPersistenceService = createBookImportAssociationPersistenceService({
-      db, assetRepository,
-    });
-    const applicationLogger = { record: vi.fn(async () => true) };
-
-    await expect(service({ associationPersistenceService, applicationLogger })
-      .importValidatedPlan(plan([book('fault', {
-        cover: { kind: 'managed', media: media(animated) },
-        pageAssociations: associations({ assets: [assetLocator()] }),
-      })]))).rejects.toMatchObject({ code: 'IMPORT_PERSISTENCE_FAILED' });
+    let staged = 0;
+    managedCovers.core.before = (operation) => { if (operation === 'stage' && (staged += 1) === 2) throw new Error('no space'); };
+    const cover = () => ({ kind: 'managed', media: media(animated) });
+    await expect(service().importValidatedPlan(plan([book('first', { cover: cover() }), book('second', { cover: cover() })])))
+      .rejects.toMatchObject({ code: 'STORAGE_ERROR' });
+    expect(managedCovers.core.asked).toEqual(['stage', 'stage', 'discard']);
+    expect(managedCovers.core.staged.size).toBe(0);
     expect(db.prepare('SELECT COUNT(*) FROM books').pluck().get()).toBe(0);
-    expect(db.prepare('SELECT COUNT(*) FROM managed_assets').pluck().get()).toBe(0);
-    expect(applicationLogger.record).not.toHaveBeenCalled();
+  });
+
+  it('does not take a failed look at a linked asset for an asset that is not there', async () => {
+    const animated = await makeAnimatedWebp(2);
+    const failure = new Error('Injected resolver failure');
+    await expect(service({ reads: { coverLink: async () => { throw failure; } } }).importValidatedPlan(plan([book('fault', {
+      cover: { kind: 'project_asset', source: assetLocator(), media: media(animated) },
+    })]))).rejects.toBe(failure);
+    expect(managedCovers.core.asked).toEqual([]);
+  });
+
+  it.each([
+    ['asset_not_found', () => {}],
+    ['asset_missing', (asset) => db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(asset.id)],
+    ['asset_unsupported', (asset) => db.prepare("UPDATE assets SET extension = 'txt', mime_type = 'text/plain' WHERE id = ?").run(asset.id)],
+    // Whether a Krita document could be linked is not asked.
+    ['asset_unsupported', (asset) => db.prepare("UPDATE assets SET extension = 'kra', mime_type = 'application/x-krita' WHERE id = ?").run(asset.id)],
+  ])('uses the archive\'s own copy for an asset it cannot link: %s', async (unresolvedReason, change) => {
+    const animated = await makeAnimatedWebp(2);
+    change(insertProjectAsset().asset);
+    const source = unresolvedReason === 'asset_not_found' ? assetLocator('portable-project', 'art/other.png') : assetLocator();
+    const result = await service().importValidatedPlan(plan([book('copied', { cover: { kind: 'project_asset', source, media: media(animated) } })]));
+    expect(result.books[0].coverOutcome).toEqual({ kind: 'managed', sourceKind: 'project_asset', relinked: false, locator: source, unresolvedReason });
+    const [stored] = db.prepare('SELECT m.* FROM managed_assets m JOIN book_primary_images p ON p.managed_asset_id = m.id').all();
+    expect(fs.readFileSync(path.join(managedRoot, stored.storage_key))).toEqual(animated);
   });
 
   it('keeps the committed import and media when post-commit activity throws', async () => {

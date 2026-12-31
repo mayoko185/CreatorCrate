@@ -1,5 +1,6 @@
 import { admittedUpload } from './helpers/book-upload-lifetime.js';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import sharp from 'sharp';
 import { ManagedImageError } from '../src/services/managed-image-service.js';
 import { EventEmitter } from 'node:events';
 import { createManagedUploadTracker } from '../src/services/managed-upload-tracker.js';
@@ -154,6 +155,10 @@ it('tracks independent operations and idempotent completion without cancellation
 });
 
 describe.each(['new', 'edit'])('%s managed upload tracking', (mode) => {
+  let image;
+  beforeAll(async () => {
+    image = await sharp({ create: { width: 2, height: 2, channels: 3, background: 'red' } }).png().toBuffer();
+  });
   function setup() {
     const tracker = createManagedUploadTracker();
     const req = Object.assign(new EventEmitter(), { body: { title: 'Book', expectedCoverKind: 'none' } });
@@ -162,20 +167,22 @@ describe.each(['new', 'edit'])('%s managed upload tracking', (mode) => {
       expect(tracker.hasActive()).toBe(true);
       return { id: 1 };
     });
+    // Core's side of one operation: what it stages, and what is given up after it.
     const service = {
-      createCommittedImage: vi.fn(async () => {
+      stage: vi.fn(async () => {
         expect(tracker.hasActive()).toBe(true);
-        return { record: { id: 'managed' }, ownershipToken: {} };
+        return 'managed';
       }),
-      rollbackCommitted: vi.fn(() => expect(tracker.hasActive()).toBe(true)),
-      compensate: vi.fn(() => expect(tracker.hasActive()).toBe(true)),
+      discard: vi.fn(async () => expect(tracker.hasActive()).toBe(true)),
     };
-    const bookService = { validateCreateBook() {}, validateUpdateBook() {},
-      createBookWithManagedPrimaryImage: save, updateBookWithManagedPrimaryImage: save };
+    const managedCovers = { async operate(body) {
+      try { return await body({ stage: service.stage }); } finally { if (save.mock.calls.length === 0) await service.discard(); }
+    } };
+    const bookService = { validateCreateBook() {}, async validateUpdateBook() {}, createBookWithCover: save, updateBookWithCover: save };
     const run = (request = req, response = res) => {
-      const deps = { bookService, managedImageService: service, managedUploadTracker: tracker };
-      return mode === 'new' ? createBookWithUploadedCover(request, response, deps, Buffer.from('image'))
-        : updateBookWithUploadedCover(request, response, deps, 1, Buffer.from('image'));
+      const deps = { bookService, managedCovers, managedUploadTracker: tracker };
+      return mode === 'new' ? createBookWithUploadedCover(request, response, deps, image)
+        : updateBookWithUploadedCover(request, response, deps, 1, image);
     };
     return { tracker, req, res, save, service, run };
   }
@@ -187,10 +194,10 @@ describe.each(['new', 'edit'])('%s managed upload tracking', (mode) => {
   it('stays active through ingestion and durable save, then ignores response disconnect', async () => {
     const s = setup();
     const gate = deferred();
-    s.service.createCommittedImage.mockImplementation(async () => {
+    s.service.stage.mockImplementation(async () => {
       expect(s.tracker.activeCount).toBe(1);
       await gate.promise;
-      return { record: { id: 'managed' }, ownershipToken: {} };
+      return 'managed';
     });
     const result = s.run();
     expect(s.tracker.hasActive()).toBe(true);
@@ -198,12 +205,12 @@ describe.each(['new', 'edit'])('%s managed upload tracking', (mode) => {
     expect(await result).toEqual({ id: 1 });
     idle(s);
     s.res.emit('close');
-    expect(s.service.rollbackCommitted).not.toHaveBeenCalled();
+    expect(s.service.discard).not.toHaveBeenCalled();
   });
   it.each(['INVALID_IMAGE', 'STORAGE_ERROR', 'RECOVERY_REQUIRED'])('releases after ingestion %s failure settles', async (code) => {
     const s = setup();
     const gate = deferred();
-    s.service.createCommittedImage.mockImplementation(async () => { await gate.promise; throw new ManagedImageError(code); });
+    s.service.stage.mockImplementation(async () => { await gate.promise; throw new ManagedImageError(code); });
     const result = s.run();
     const rejected = expect(result).rejects.toMatchObject({ code });
     expect(s.tracker.hasActive()).toBe(true);
@@ -211,41 +218,32 @@ describe.each(['new', 'edit'])('%s managed upload tracking', (mode) => {
     await rejected;
     idle(s);
   });
-  it.each(['success', 'rollback-refused', 'compensation-failed'])('tracks failed save cleanup until %s terminates', async (outcome) => {
+  it('stays active until a failed save has settled', async () => {
     const s = setup();
     const entered = deferred();
     const gate = deferred();
-    s.save.mockImplementation(() => { throw new Error('book failed'); });
-    s.service.rollbackCommitted.mockImplementation(async () => {
-      expect(s.tracker.hasActive()).toBe(true);
-      if (outcome === 'rollback-refused') { entered.resolve(); await gate.promise; throw new Error(); }
-    });
-    s.service.compensate.mockImplementation(async () => {
-      expect(s.tracker.hasActive()).toBe(true);
-      entered.resolve();
-      await gate.promise;
-      if (outcome === 'compensation-failed') throw new Error();
-    });
-    const result = s.run();
-    const rejected = expect(result).rejects.toThrow(outcome === 'success' ? 'book failed' : 'requires recovery');
+    s.save.mockImplementation(async () => { entered.resolve(); await gate.promise; throw new Error('book failed'); });
+    const rejected = expect(s.run()).rejects.toThrow('book failed');
     await entered.promise;
     expect(s.tracker.hasActive()).toBe(true);
     gate.resolve();
     await rejected;
     idle(s);
-    if (outcome === 'rollback-refused') expect(s.service.compensate).not.toHaveBeenCalled();
   });
   it.each(['aborted', 'close'])('keeps cancelled work active through ingestion and cleanup (%s)', async (event) => {
     const s = setup();
     const ingest = deferred();
     const cleaning = deferred();
     const cleanup = deferred();
-    s.service.createCommittedImage.mockImplementation(async () => {
+    const staging = deferred();
+    s.service.stage.mockImplementation(async () => {
+      staging.resolve();
       await ingest.promise;
-      return { record: { id: 'managed' }, ownershipToken: {} };
+      return 'managed';
     });
-    s.service.compensate.mockImplementation(async () => { cleaning.resolve(); await cleanup.promise; });
+    s.service.discard.mockImplementation(async () => { cleaning.resolve(); await cleanup.promise; });
     const result = s.run();
+    await staging.promise;
     (event === 'aborted' ? s.req : s.res).emit(event);
     expect(s.tracker.hasActive()).toBe(true);
     ingest.resolve();
@@ -260,9 +258,11 @@ describe.each(['new', 'edit'])('%s managed upload tracking', (mode) => {
     const s = setup();
     const gate = deferred();
     const first = deferred();
-    s.service.createCommittedImage.mockImplementationOnce(async () => { await first.promise; return { record: { id: 'a' }, ownershipToken: {} }; })
-      .mockImplementationOnce(async () => { await gate.promise; return { record: { id: 'b' }, ownershipToken: {} }; });
+    const staging = deferred();
+    s.service.stage.mockImplementationOnce(async () => { staging.resolve(); await first.promise; return 'a'; })
+      .mockImplementationOnce(async () => { await gate.promise; return 'b'; });
     const a = s.run();
+    await staging.promise;
     s.req.emit('aborted');
     const otherReq = Object.assign(new EventEmitter(), { body: s.req.body });
     const otherRes = new EventEmitter();

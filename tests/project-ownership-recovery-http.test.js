@@ -11,13 +11,13 @@ import path from 'node:path';
 import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createProjectOwnershipAdoptionRepository } from '../src/data/project-ownership-adoption-repository.js';
+import { adoptionRecords } from './helpers/project-ownership.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import {
   PROJECT_OWNERSHIP_MARKER_FILENAME,
   readProjectOwnershipMarker,
   serializeProjectOwnershipMarker,
-} from '../src/storage/project-ownership-marker.js';
+} from './helpers/project-records.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -38,7 +38,7 @@ describe('project ownership recovery HTTP', () => {
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    const adoption = createProjectOwnershipAdoptionRepository(db);
+    const adoption = adoptionRecords(db);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG });
     const { agent, csrfToken } = await authenticate(app);
     ctx = { tmpDir, projectsRoot, db, adoption, app, agent, csrfToken };
@@ -60,9 +60,8 @@ describe('project ownership recovery HTTP', () => {
     const project = await createProject(title);
     ctx.db.prepare('DELETE FROM project_directory_ownership WHERE project_id = ?').run(project.id);
     fs.unlinkSync(project.marker);
-    ctx.adoption.initialize();
     ctx.adoption.complete();
-    ctx.adoption.setClassification(project.id, { status: 'recovery-required', reason: 'manifest-missing' });
+    ctx.adoption.note(project.id);
     return project;
   }
 
@@ -94,7 +93,7 @@ describe('project ownership recovery HTTP', () => {
     expect(res.text).not.toContain(token);
     expect(res.text).not.toMatch(TOKEN_RE);
     expect(res.text).not.toContain(ctx.projectsRoot);
-    expect(ctx.adoption.getClassification(project.id)).toBeNull();
+    expect(ctx.adoption.noted(project.id)).toBeNull();
   });
 
   it('a plain form confirmation redirects to the project', async () => {
@@ -132,7 +131,7 @@ describe('project ownership recovery HTTP', () => {
     const res = await post(project.id, { statusVersion: shown.statusVersion }).expect(503);
     expect(res.headers['retry-after']).toBe('60');
     expect(res.body).toMatchObject({ code: 'RECOVERY_UNAVAILABLE', reason: 'project-directory-missing' });
-    expect(ctx.adoption.getClassification(project.id)).toMatchObject({ reason: 'manifest-missing' });
+    expect(ctx.adoption.noted(project.id)).toMatchObject({ reason: 'manifest-missing' });
   });
 
   it('refuses a marker whose token another project owns (409) without exposing it', async () => {

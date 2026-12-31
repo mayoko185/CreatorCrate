@@ -46,9 +46,9 @@ const { createApplicationContext, enableAuthentication } = await import('./helpe
 const { createNativeRestoreDouble } = await import('./helpers/native-restore-double.js');
 const { readCreationGeneration } = await import('../src/data/creation-operation-repository.js');
 const { managedUploadTracker: tracker } = await import('../src/services/managed-upload-tracker.js');
-const { createProjectRepository } = await import('../src/data/project-repository.js');
+const { createProjectRepository } = await import('./helpers/project-records.js');
 const { createAssetRepository } = await import('./helpers/stored-assets.js');
-const { formatProjectDirName } = await import('../src/storage/project-storage.js');
+const { formatProjectDirName } = await import('./helpers/project-records.js');
 const { createPreviewService } = await import('../src/services/preview-service.js');
 const { createComicMediaService } = await import('../src/services/comic-media-service.js');
 const { createComicRuntime } = await import('../src/services/comic-runtime.js');
@@ -205,15 +205,12 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  for (const owner of [context.generatedImageRebuildService, context.generatedImagePublicationLifecycle,
-    context.projectOwnershipAdoption, context.legacyManifestCleanup]) owner?.stop();
+  for (const owner of [context.generatedImageRebuildService, context.generatedImagePublicationLifecycle]) owner?.stop();
   context.releaseNotificationRuntime?.stop();
   // Fail-closed scenarios deliberately retain maintenance until this isolated graph is torn down.
   lastOwner?.release();
   await context.generatedImageRebuildService?.waitForIdle();
   await context.generatedImagePublicationLifecycle?.waitForIdle();
-  await context.projectOwnershipAdoption?.waitForIdle();
-  await context.legacyManifestCleanup?.waitForIdle();
   await context.releaseNotificationRuntime?.waitForIdle();
   try {
     await runtime.preparationCache?.whenIdle();
@@ -607,8 +604,6 @@ const COMIC_REFUSAL = /comic operations are active/;
 async function settleBackgroundWork() {
   await context.generatedImageRebuildService?.waitForIdle();
   await context.generatedImagePublicationLifecycle?.waitForIdle();
-  await context.projectOwnershipAdoption?.waitForIdle();
-  await context.legacyManifestCleanup?.waitForIdle();
   await tracker.waitForIdle();
 }
 

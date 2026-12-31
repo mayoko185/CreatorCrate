@@ -1,6 +1,7 @@
 import express from 'express';
 import {
   ProjectAlreadyArchivedError,
+  ProjectConflictError,
   ProjectDeletionError,
   ProjectNotFoundError,
   ProjectValidationError,
@@ -120,7 +121,7 @@ function buildProjectEditDialogUrl(projectId, returnLocation) {
   return `/projects/${projectId}?${query}`;
 }
 
-export function createProjectsRouter({ appName, projectService, workflowQueryService }) {
+export function createProjectsRouter({ appName, projectService, projectClient, workflowQueryService }) {
   const router = express.Router();
 
   router.get('/', asyncRoute(async (req, res, next) => {
@@ -384,7 +385,7 @@ export function createProjectsRouter({ appName, projectService, workflowQuerySer
       validateSubmittedTagsExist(sources.tags, parsedTags);
       const input = parseProjectInput(req.body);
       const resetValues = buildProjectCreateResetValues(sources);
-      const project = projectService.create(input, { tagIds: parsedTags.tagIds });
+      const project = await projectClient.create(input, { tagIds: parsedTags.tagIds });
       if (isEnhancedProjectCreateRequest(req)) {
         // The New Project dialog stays on its host page; the next open starts
         // from the page's fresh New Project defaults again.
@@ -398,13 +399,14 @@ export function createProjectsRouter({ appName, projectService, workflowQuerySer
       }
       res.redirect(`/projects/${project.id}`);
     } catch (err) {
+      const failed = describeChangeFailure(err, 'Project creation failed. Please try again.').message;
       if (isEnhancedProjectCreateRequest(req)) {
         const validation = err instanceof ProjectValidationError;
         res.status(validation ? 422 : 500).json({
           status: 'error',
           message: validation
             ? (err.errors?.general || 'Fix the highlighted fields and try again.')
-            : 'Project creation failed. Please try again.',
+            : failed,
           errors: validation ? err.errors : {},
         });
         return;
@@ -426,7 +428,7 @@ export function createProjectsRouter({ appName, projectService, workflowQuerySer
         projectService,
         workflowQueryService,
         status: 500,
-        errors: { general: 'Project creation failed. Please try again.' },
+        errors: { general: failed },
         parsedTags,
       });
     }
@@ -506,10 +508,7 @@ export function createProjectsRouter({ appName, projectService, workflowQuerySer
       const tags = await getTagService(req).listTags();
       validateSubmittedTagsExist(tags, parsedTags);
       const input = parseProjectInput(req.body);
-      const project = projectService.update(id, input, { tagIds: parsedTags.tagIds });
-      if (!project) {
-        return json ? sendProjectNotFoundJson(res) : next(createNotFound());
-      }
+      const project = await projectClient.update(id, input, { tagIds: parsedTags.tagIds });
       if (json) {
         // The Edit Project dialog stays on its host page and adopts the saved
         // model as its baseline; the host refreshes its own project content.
@@ -545,22 +544,23 @@ export function createProjectsRouter({ appName, projectService, workflowQuerySer
         }
         return;
       }
-      // A known ownership refusal (e.g. renaming an unrecovered project's
-      // folder) is a state conflict reported with its path-free message via
-      // the error's own status; anything else is an internal failure. Either
-      // way, render the detail dialog with a safe message and preserved values.
-      const ownershipRefused = err instanceof ProjectOwnershipError;
+      // A known refusal (renaming an unrecovered project's folder, or one
+      // that other work has) is a state conflict reported with its path-free
+      // message via the error's own status; anything else is an internal
+      // failure. Either way, render the detail dialog with a safe message and
+      // preserved values.
+      const refused = err instanceof ProjectOwnershipError || err instanceof ProjectConflictError;
       const existing = await projectService.find(id);
       if (!existing || !await renderProjectDetailPage(req, res, {
         appName,
         workflowQueryService,
         id,
-        status: ownershipRefused ? err.status : 500,
+        status: refused ? err.status : 500,
         projectEditDialogOpen: true,
         projectEditReturnTo,
         projectEditForm: {
           values: createFormValues(req.body),
-          errors: { general: ownershipRefused ? err.message : 'Project update failed. Please try again.' },
+          errors: { general: refused ? err.message : describeChangeFailure(err, 'Project update failed. Please try again.').message },
           selectedTagIds: buildSubmittedSelectedTagIds(parsedTags),
         },
       })) {
@@ -588,27 +588,24 @@ export function createProjectsRouter({ appName, projectService, workflowQuerySer
     return res.redirect('/projects');
   }));
 
-  router.post('/:id/delete', (req, res, next) => {
+  router.post('/:id/delete', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     // The Edit Project dialog deletes in place (Accept: application/json);
     // any other request keeps the native redirect and error pages below.
     if (isEnhancedProjectEditRequest(req)) {
-      return handleProjectDeleteJson(res, projectService, id);
+      return handleProjectDeleteJson(res, projectClient, id);
     }
     if (id === null) {
       return next(createNotFound());
     }
 
     try {
-      projectService.deleteProject(id);
-      res.redirect('/projects');
+      await projectClient.deleteProject(id);
     } catch (err) {
-      if (err instanceof ProjectNotFoundError) {
-        return next(createNotFound());
-      }
-      next(err);
+      return next(err instanceof ProjectNotFoundError ? createNotFound() : err);
     }
-  });
+    return res.redirect('/projects');
+  }));
 
   return router;
 }
@@ -675,7 +672,7 @@ async function renderProjectDetailPage(req, res, {
       projectDir: workspace.project.project_dir,
     }),
     notice: resolveNotice(req.query.notice),
-    ownershipNotice: getProjectOwnershipAttention(req, id),
+    ownershipNotice: workspace.ownershipNotice,
   });
   return true;
 }
@@ -707,11 +704,6 @@ function buildProjectRelatedNotes(req, workflowQueryService, projectId, { projec
       }
     },
   });
-}
-
-// PM-1C2B: SQLite-only ownership hint; never reads the project folder.
-function getProjectOwnershipAttention(req, projectId) {
-  return req.app?.locals?.projectOwnershipRecoveryService?.getAttentionHint?.(projectId) ?? null;
 }
 
 function getPageDefaultsService(req) {
@@ -1090,32 +1082,30 @@ async function handleProjectArchiveJson(res, projectService, id) {
   });
 }
 
-// WP11A-2: the enhanced Project Delete (Edit Project dialog). The service,
-// its rules (any existing project, archived or not; its releases go with it;
-// the folder only through the ownership-verified quarantine) and its activity
-// log are unchanged. `outcome` says only what the service established, never
-// what an HTTP status alone suggests:
-//   deleted                     200 — the project row (and its releases)
-//                                     committed as deleted and the staged folder
-//                                     was removed (cleanup 'complete').
-//   refused                     404 PROJECT_NOT_FOUND / 409 PROJECT_OWNERSHIP —
-//                                     refused before anything was deleted; an
-//                                     ownership refusal leaves the folder where
-//                                     it was (or puts it back).
+// The enhanced Project Delete (Edit Project dialog). Any existing project,
+// archived or not, is deleted with its releases, and its folder only through an
+// ownership-verified quarantine. `outcome` says only what CreatorCrate Core
+// established, from its records of the database it deleted in and the folder it
+// moved, never what an HTTP status alone suggests:
+//   deleted                     200 — the project (and its releases) is deleted
+//                                     and its folder was removed (cleanup
+//                                     'complete').
+//   refused                     404 PROJECT_NOT_FOUND / 409 PROJECT_OWNERSHIP,
+//                                     PROJECT_BUSY, PROJECT_RECOVERY_PENDING —
+//                                     refused before anything was deleted; the
+//                                     folder is where it was.
 //   failed                      500 PROJECT_DELETE_FAILED — nothing was
-//                                     deleted: staging failed before any move,
-//                                     or the folder was put back and the
-//                                     database deletion rolled back.
+//                                     deleted: Core was not asked, or the folder
+//                                     was not moved or was put back.
 //   deleted-cleanup-incomplete  500 PROJECT_DELETE_CLEANUP_INCOMPLETE — the
-//                                     project is deleted, but its staged folder
-//                                     could not be removed (recoveryRequired).
+//                                     project is deleted, but its folder could
+//                                     not be removed (recoveryRequired).
 //   recovery-required           500 PROJECT_DELETE_RECOVERY_REQUIRED — the
-//                                     project was not deleted, but its staged
-//                                     folder could not be put back.
-//   unknown                     500 PROJECT_DELETE_UNKNOWN — anything else.
-// Each service outcome is cross-checked against the project row, read again in
-// the same synchronous request (the service and the database are synchronous,
-// so no other request runs in between); a contradiction is 'unknown'.
+//                                     project was not deleted, but its folder
+//                                     could not be put back.
+//   unknown                     500 PROJECT_DELETE_UNKNOWN — anything else, and
+//                                     records that contradict each other. No later
+//                                     read of the project is taken for the answer.
 // Messages are fixed: no path, staging name, SQL or stack is ever sent.
 const PROJECT_DELETE_DESTINATION = '/projects';
 const PROJECT_DELETE_JSON_MESSAGES = Object.freeze({
@@ -1128,16 +1118,7 @@ const PROJECT_DELETE_JSON_MESSAGES = Object.freeze({
   unknown: 'Could not confirm whether the project was deleted.',
 });
 
-/** 'present' | 'absent' | 'unknown' — a read-only observation of one project row. */
-function readProjectRowPresence(projectService, id) {
-  try {
-    return projectService.findById(id) ? 'present' : 'absent';
-  } catch {
-    return 'unknown';
-  }
-}
-
-function handleProjectDeleteJson(res, projectService, id) {
+async function handleProjectDeleteJson(res, projectClient, id) {
   res.set('Cache-Control', 'no-store');
   const send = (status, code, outcome, message, extra = {}) => sendProjectEditJsonError(res, status, code, message, {
     outcome, ...extra,
@@ -1145,72 +1126,56 @@ function handleProjectDeleteJson(res, projectService, id) {
   const missing = () => send(404, 'PROJECT_NOT_FOUND', 'refused', PROJECT_DELETE_JSON_MESSAGES.missing);
   if (id === null) return missing();
 
-  let existing;
-  try {
-    existing = projectService.findById(id);
-  } catch {
-    // Nothing has been attempted yet.
-    return send(500, 'PROJECT_DELETE_FAILED', 'failed', PROJECT_DELETE_JSON_MESSAGES.failed, { projectId: id });
-  }
-  if (!existing) return missing();
-  const title = existing.title;
-  const deletedProject = { id: existing.id, title, deleted: true };
-  const terminal = {
-    projectId: existing.id,
-    project: deletedProject,
+  const terminal = (title) => ({
+    projectId: id,
+    project: { id, title, deleted: true },
     // The project's own pages (Project Detail, Project Assets) no longer
     // exist; this is the native Delete's own destination.
     projectPagesRemain: false,
     redirect: PROJECT_DELETE_DESTINATION,
-  };
+  });
 
+  let deleted;
   try {
-    projectService.deleteProject(id);
+    deleted = await projectClient.deleteProject(id);
   } catch (err) {
-    const row = readProjectRowPresence(projectService, id);
-    const unknown = () => send(500, 'PROJECT_DELETE_UNKNOWN', 'unknown', PROJECT_DELETE_JSON_MESSAGES.unknown, { projectId: existing.id });
-    if (err instanceof ProjectNotFoundError) return row === 'absent' ? missing() : unknown();
+    if (err instanceof ProjectNotFoundError) return missing();
     if (err instanceof ProjectOwnershipError) {
-      return row === 'present'
-        ? send(err.status || 409, 'PROJECT_OWNERSHIP', 'refused', `${err.message} Nothing was deleted.`, { projectId: existing.id })
-        : unknown();
+      return send(err.status || 409, 'PROJECT_OWNERSHIP', 'refused', `${err.message} Nothing was deleted.`, { projectId: id });
     }
-    if (err instanceof ProjectDeletionError) {
-      if (err.outcome === 'cleanup_incomplete' && row === 'absent') {
-        return send(500, 'PROJECT_DELETE_CLEANUP_INCOMPLETE', 'deleted-cleanup-incomplete',
-          `Project “${title}” ${PROJECT_DELETE_JSON_MESSAGES.cleanupIncomplete}`, {
-            ...terminal, recoveryRequired: true, cleanup: 'incomplete',
-          });
-      }
-      if (err.outcome === 'recovery_required' && row === 'present') {
-        return send(500, 'PROJECT_DELETE_RECOVERY_REQUIRED', 'recovery-required',
-          PROJECT_DELETE_JSON_MESSAGES.recoveryRequired, { projectId: existing.id, recoveryRequired: true });
-      }
-      if ((err.outcome === 'restored' || err.outcome === 'not_changed') && row === 'present') {
-        return send(500, 'PROJECT_DELETE_FAILED', 'failed', PROJECT_DELETE_JSON_MESSAGES.failed, { projectId: existing.id });
-      }
+    if (err instanceof ProjectConflictError) {
+      return send(err.status, err.code, 'refused', `${err.message} Nothing was deleted.`, { projectId: id });
     }
-    return unknown();
-  }
-
-  // The service returned normally only after the database deletion committed
-  // and any staged folder was removed.
-  if (readProjectRowPresence(projectService, id) !== 'absent') {
-    return send(500, 'PROJECT_DELETE_UNKNOWN', 'unknown', PROJECT_DELETE_JSON_MESSAGES.unknown, { projectId: existing.id });
+    if (err instanceof ProjectDeletionError && err.outcome === 'cleanup_incomplete') {
+      return send(500, 'PROJECT_DELETE_CLEANUP_INCOMPLETE', 'deleted-cleanup-incomplete',
+        `Project “${err.project.title}” ${PROJECT_DELETE_JSON_MESSAGES.cleanupIncomplete}`, {
+          ...terminal(err.project.title), recoveryRequired: true, cleanup: 'incomplete',
+        });
+    }
+    if (err instanceof ProjectDeletionError && err.outcome === 'recovery_required') {
+      return send(500, 'PROJECT_DELETE_RECOVERY_REQUIRED', 'recovery-required',
+        PROJECT_DELETE_JSON_MESSAGES.recoveryRequired, { projectId: id, recoveryRequired: true });
+    }
+    const nothingDeleted = err instanceof ProjectDeletionError || refusesAuthority(err)
+      || (err instanceof CatalogueChangeError && err.disposition === 'not_performed');
+    return nothingDeleted
+      ? send(500, 'PROJECT_DELETE_FAILED', 'failed', PROJECT_DELETE_JSON_MESSAGES.failed, { projectId: id })
+      : send(500, 'PROJECT_DELETE_UNKNOWN', 'unknown', PROJECT_DELETE_JSON_MESSAGES.unknown, { projectId: id });
   }
   return res.json({
     status: 'success',
     outcome: 'deleted',
-    message: `Project “${title}” deleted.`,
+    message: `Project “${deleted.title}” deleted.`,
     cleanup: 'complete',
-    ...terminal,
+    ...terminal(deleted.title),
   });
 }
 
 // Validation (including the archived-project refusal) keeps its field and
-// general messages; an ownership refusal keeps its path-free message and
-// status; anything else is reported without backend detail. Every failure
-// leaves the project as it was (the service compensates folder renames).
+// general messages; a refusal because of the project's folder, or of other work
+// on it, keeps its path-free message and status; anything else is reported
+// without backend detail. Every failure but one whose outcome is unknown, which
+// says so, leaves the project's record as it was.
 function sendProjectUpdateJsonError(res, err) {
   if (err instanceof ProjectNotFoundError) return sendProjectNotFoundJson(res);
   if (err instanceof ProjectValidationError) {
@@ -1220,7 +1185,9 @@ function sendProjectUpdateJsonError(res, err) {
   if (err instanceof ProjectOwnershipError) {
     return sendProjectEditJsonError(res, err.status || 409, 'PROJECT_OWNERSHIP', err.message, { errors: {} });
   }
-  return sendProjectEditJsonError(res, 500, 'PROJECT_UPDATE_FAILED', 'Project update failed. Please try again.', { errors: {} });
+  if (err instanceof ProjectConflictError) return sendProjectEditJsonError(res, err.status, err.code, err.message, { errors: {} });
+  const { message } = describeChangeFailure(err, 'Project update failed. Please try again.');
+  return sendProjectEditJsonError(res, 500, 'PROJECT_UPDATE_FAILED', message, { errors: {} });
 }
 
 function isEnhancedProjectsNsfwRequest(req) {

@@ -3,8 +3,10 @@ import {
   markEnhancementBound,
 } from './dom.js';
 import {
-  confirmedProjectAssetCategoryRedirect,
+  categoryChangeMessage,
+  categoryChangeOutcome,
   notifyProjectAssetCategoriesChanged,
+  tellCategoryChange,
 } from './project-asset-category-sync.js';
 
 const CATEGORY_REORDER_LIST_SELECTOR = '[data-category-reorder-list]';
@@ -169,23 +171,44 @@ function restoreCategoryOrder(state) {
   updateCategoryOrderMetadata(state.list);
 }
 
-function announceCategoryReorderFailure(state) {
-  if (state.live) state.live.textContent = 'Could not update the category order. The previous order was restored.';
+// Puts the previous order back only for a change that certainly was not saved.
+// One that may have been leaves the order as it was asked for, and from then on
+// no order is known to be the saved one until the categories are read again.
+function settleCategoryReorderFailure(state, outcome) {
+  const known = !state.unconfirmed;
+  if (outcome.state === 'refused') restoreCategoryOrder(state);
+  else state.unconfirmed = true;
+  state.form.setAttribute?.('data-category-reorder-state', outcome.state === 'refused' ? 'error' : 'unconfirmed');
+  state.failureTold = true;
+  tellCategoryChange(state.live, categoryChangeMessage(outcome, {
+    failure: 'Could not update the category order.',
+    restored: known ? 'The previous order was restored.' : '',
+    question: 'whether the category order was saved',
+    saved: 'the saved order',
+  }), { failed: true });
 }
+
+function tellCategoryReorderProgress(state, message) {
+  state.failureTold = false;
+  tellCategoryChange(state.live, message);
+}
+
+const NOT_SENT = Object.freeze({ state: 'refused', recovery: false, reason: '' });
 
 function persistCategoryOrder(state, { item = null, keyboard = false } = {}) {
   const currentIds = categoryOrder(state.list);
-  if (sameCategoryOrder(currentIds, state.confirmedIds)) return false;
+  if (!state.unconfirmed && sameCategoryOrder(currentIds, state.confirmedIds)) return false;
   if (state.submitting) return false;
 
   const input = state.form.querySelector?.('[data-category-order-input]');
   if (!input) {
-    restoreCategoryOrder(state);
-    announceCategoryReorderFailure(state);
+    settleCategoryReorderFailure(state, NOT_SENT);
     return false;
   }
 
   state.submitting = true;
+  // A drag announces no move that would have replaced the last failure.
+  if (state.failureTold) tellCategoryReorderProgress(state, '');
   state.pendingItem = item;
   state.pendingKeyboard = keyboard;
   state.pendingFocus = keyboard
@@ -195,6 +218,7 @@ function persistCategoryOrder(state, { item = null, keyboard = false } = {}) {
   state.form.setAttribute?.('aria-busy', 'true');
   state.form.setAttribute?.('data-category-reorder-state', 'pending');
 
+  let outcome = NOT_SENT;
   Promise.resolve().then(() => {
     if (typeof globalThis.fetch !== 'function' || typeof globalThis.FormData !== 'function'
       || typeof globalThis.URLSearchParams !== 'function') {
@@ -203,19 +227,21 @@ function persistCategoryOrder(state, { item = null, keyboard = false } = {}) {
 
     const action = state.form.action || state.form.getAttribute?.('action');
     const method = String(state.form.method || state.form.getAttribute?.('method') || 'POST').toUpperCase();
+    const body = new globalThis.URLSearchParams(new globalThis.FormData(state.form));
+    outcome = categoryChangeOutcome(null);
     return globalThis.fetch(action, {
       method,
       // Send urlencoded, not multipart — the server only parses urlencoded/JSON
       // bodies, so a raw FormData request would fail CSRF (403). See enhanceAutoSubmit.
-      body: new globalThis.URLSearchParams(new globalThis.FormData(state.form)),
+      body,
       credentials: 'same-origin',
       redirect: 'follow',
     });
   }).then((response) => {
     const projectManagement = state.list.closest?.('#project-asset-category-management-dialog');
-    if (projectManagement
-      ? !confirmedProjectAssetCategoryRedirect(response, 'category_reordered')
-      : !response?.ok) throw new Error('Category reorder failed.');
+    outcome = categoryChangeOutcome(response, projectManagement ? 'category_reordered' : null);
+    if (outcome.state !== 'confirmed') throw new Error('Category reorder failed.');
+    state.unconfirmed = false;
     state.confirmedIds = categoryOrder(state.list);
     state.submitting = false;
     state.form.removeAttribute?.('aria-busy');
@@ -228,9 +254,7 @@ function persistCategoryOrder(state, { item = null, keyboard = false } = {}) {
     const focusTarget = state.pendingKeyboard ? state.pendingFocus : null;
     state.submitting = false;
     state.form.removeAttribute?.('aria-busy');
-    state.form.setAttribute?.('data-category-reorder-state', 'error');
-    restoreCategoryOrder(state);
-    announceCategoryReorderFailure(state);
+    settleCategoryReorderFailure(state, outcome);
     focusTarget?.focus?.();
     state.pendingItem = null;
     state.pendingKeyboard = false;
@@ -244,8 +268,7 @@ function announceCategoryMove(state, item) {
   const items = updateCategoryOrderMetadata(state.list);
   const index = items.indexOf(item);
   if (index === -1) return;
-  const live = state.live;
-  if (live) live.textContent = `${categoryLabel(item)} moved to position ${index + 1} of ${items.length}.`;
+  tellCategoryReorderProgress(state, `${categoryLabel(item)} moved to position ${index + 1} of ${items.length}.`);
 }
 
 function finishCategoryDrag(state) {
@@ -281,6 +304,8 @@ export function enhanceCategoryReorder(scope = globalThis.document) {
       dropBefore: null,
       dragAllowed: true,
       submitting: false,
+      unconfirmed: false,
+      failureTold: false,
       pendingItem: null,
       pendingKeyboard: false,
       pendingFocus: null,

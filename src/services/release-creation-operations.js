@@ -47,8 +47,7 @@
  * `publishedDate` (always none on creation) and `expectedPatreonUrl`
  * (update-only) are excluded.
  *
- * The Release is created by CreatorCrate Core (`completion` and `ledger`
- * 'native'): its admission and completion transactions write the Release,
+ * The Release is created by CreatorCrate Core: its admission and completion transactions write the Release,
  * its attachments in their order, its platforms, its stable result identity
  * and the receipt, and it alone reads that ledger afterwards. Whether the
  * Project, its category and its assets are still eligible and every field is
@@ -329,9 +328,6 @@ const describedBy = (refusals) => (code) => (refusals[code] ? { message: refusal
  */
 export function createReleaseCreationAdapters({ reads }) {
   const shared = {
-    execution: 'database',
-    completion: 'native',
-    ledger: 'native',
     keyEnforcement: 'required',
   };
   const withAssets = {

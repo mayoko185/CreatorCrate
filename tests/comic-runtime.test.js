@@ -33,9 +33,9 @@ const { openTestDatabase } = await import('./helpers/database.js');
 const { createApp } = await import('./helpers/app.js');
 const { createApplicationContext, enableAuthentication } = await import('./helpers/app.js');
 const { createShutdownHandler } = await import('../src/server.js');
-const { createProjectRepository } = await import('../src/data/project-repository.js');
+const { createProjectRepository } = await import('./helpers/project-records.js');
 const { createAssetRepository } = await import('./helpers/stored-assets.js');
-const { formatProjectDirName } = await import('../src/storage/project-storage.js');
+const { formatProjectDirName } = await import('./helpers/project-records.js');
 const {
   ComicPreparationCacheError, createComicPreparationCache, defaultComicPreparationCacheRoot,
 } = await import('../src/services/comic-preparation-cache.js');
@@ -114,13 +114,10 @@ function makeHarness() {
     tmpDir, appDataRoot, projectsRoot, db, runtime, context, freshDatabase, addComic,
     async cleanup() {
       for (const ctx of contexts) {
-        for (const owner of [ctx.generatedImageRebuildService, ctx.generatedImagePublicationLifecycle,
-          ctx.projectOwnershipAdoption, ctx.legacyManifestCleanup]) owner?.stop();
+        for (const owner of [ctx.generatedImageRebuildService, ctx.generatedImagePublicationLifecycle]) owner?.stop();
         ctx.releaseNotificationRuntime?.stop();
         await ctx.generatedImageRebuildService?.waitForIdle();
         await ctx.generatedImagePublicationLifecycle?.waitForIdle();
-        await ctx.projectOwnershipAdoption?.waitForIdle();
-        await ctx.legacyManifestCleanup?.waitForIdle();
         await ctx.releaseNotificationRuntime?.waitForIdle();
       }
       for (const created of runtimes) await created.close();
@@ -168,8 +165,6 @@ function withTemporaryDirectory(directory, fn) {
 async function backgroundIdle(ctx) {
   await ctx.generatedImageRebuildService?.waitForIdle();
   await ctx.generatedImagePublicationLifecycle?.waitForIdle();
-  await ctx.projectOwnershipAdoption?.waitForIdle();
-  await ctx.legacyManifestCleanup?.waitForIdle();
 }
 
 function logger() {

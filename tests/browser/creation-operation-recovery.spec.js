@@ -9,10 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { closeDatabase } from '../../src/db.js';
-import { prepareNativeCreationForm, runCreationDelivery } from '../../src/routes/creation-operations.js';
+import { prepareNativeCreationForm, runNativeCreationDelivery } from '../../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../../src/middleware/creation-operation-transport.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
-import { addShelf, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from '../helpers/creation-fixture-domain.js';
+import { addShelf, createWidgetAdapter, createWidgetCore, installFixtureSchema, shelfScope, WIDGET_TYPE } from '../helpers/creation-fixture-domain.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
 
@@ -128,7 +128,7 @@ window.__fixtureReplaceDialog = () => {
 };
 `;
 
-function fixtureRouter(getApp) {
+function fixtureRouter(getApp, core) {
   const router = express.Router();
   const widgets = (db) => db.prepare('SELECT id, title FROM fixture_widgets ORDER BY id').all();
   router.get('/fixture/host.js', (_req, res) => res.type('text/javascript').send(HOST_SCRIPT));
@@ -139,11 +139,11 @@ function fixtureRouter(getApp) {
   router.get('/fixture/shelves/1/widgets.json', (_req, res) => res.json({ widgets: widgets(getApp().locals.fixtureDb) }));
   router.post('/fixture/shelves/1/widgets', (req, res) => {
     const native = !req.get('Idempotency-Key') && req.is('application/x-www-form-urlencoded') === 'application/x-www-form-urlencoded';
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator: getApp().locals.creationOperationOrchestrator, req, res, operationType: WIDGET_TYPE, scope: shelfScope(1),
       input: separateCreationTransport(req.body),
       native: native ? { fallbackLocation: '/fixture/shelves/1' } : null,
-      legacy: () => res.status(400).json({ status: 'error', message: 'Unkeyed fixture creation is not supported.' }),
+      deliverNatively: core.deliver,
     });
   });
   router.get('/fixture/widgets/:id', (req, res) => {
@@ -192,7 +192,7 @@ async function withFixture(page, run, { hooks = {} } = {}) {
     installFixtureSchema(db);
     addShelf(db, 1);
     let app;
-    const adapter = createWidgetAdapter(hooks, {
+    const adapter = createWidgetAdapter({
       label: 'Fixture widget',
       describeScope: () => 'Shelf 1',
       nativeFormLocation: ({ operationId }) => `/fixture/shelves/1/widgets/new?resumeOperation=${operationId}`,
@@ -204,7 +204,7 @@ async function withFixture(page, run, { hooks = {} } = {}) {
       assetMode: 'production',
       assetManifest: createAssetManifest({ requiredEntries: [VITE_ENTRY_KEY] }),
       creationOperationAdapters: [adapter],
-      creationOperationIntegrationRouter: fixtureRouter(() => app),
+      creationOperationIntegrationRouter: fixtureRouter(() => app, createWidgetCore({ database: () => db, hooks })),
     });
     app.locals.fixtureDb = db;
     server = app.listen(0, '127.0.0.1');

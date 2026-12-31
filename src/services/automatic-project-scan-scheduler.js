@@ -14,8 +14,8 @@ function isPromiseLike(value) {
     typeof value.then === 'function';
 }
 
-// The graph's own word that its work is over, not that it failed
-// (ScanInterruptedError, src/native/stage4-scan-fence.js).
+// The client's own word that its work is over, not that it failed
+// (ScanInterruptedError, src/native/scan-client.js).
 function isInterruption(error) {
   return error?.code === 'SCAN_INTERRUPTED';
 }
@@ -39,7 +39,7 @@ function isInterruption(error) {
  *
  * @param {object} deps
  * @param {number|null} deps.intervalMinutes - null disables scheduling
- * @param {() => {scheduledScans: object, watermarkService?: object, projectOwnershipAdoption?: object}} deps.getScanDependencies
+ * @param {() => {scheduledScans: object, watermarkService?: object}} deps.getScanDependencies
  *   - of the graph serving now; `scheduledScans` as createScheduledScanClient
  *   (src/native/scan-client.js) makes them
  * @param {typeof setInterval} [deps.setIntervalFn]
@@ -182,7 +182,7 @@ export function createAutomaticProjectScanScheduler({
 
       const dependencies = getScanDependencies();
       const scheduledScans = resolveScheduledScans(dependencies);
-      const { watermarkService, projectOwnershipAdoption: adoption } = dependencies;
+      const { watermarkService } = dependencies;
       if (watermarkService && typeof watermarkService.scanWatermarks === 'function') {
         try {
           const watermarkResult = watermarkService.scanWatermarks();
@@ -196,21 +196,18 @@ export function createAutomaticProjectScanScheduler({
       }
       if (signal.aborted) return interrupted(summary);
 
-      // PM-1C1: project scans never race ahead of the one-time ownership
-      // adoption pass. Wait for an in-flight run; if the pass still has not
-      // classified every existing project, skip project scans this cycle
-      // (the next interval tries again). Projects left unresolved by a
-      // completed pass do not hold scanning back: each fails closed alone.
-      if (adoption && typeof adoption.isInitialPassComplete === 'function' && !adoption.isInitialPassComplete()) {
-        await adoption.waitForIdle?.();
-        if (signal.aborted) return interrupted(summary);
-        if (!adoption.isInitialPassComplete()) {
-          logger.log('[CreatorCrate] Automatic project scan deferred; project ownership adoption is still running.');
-          return { ...summary, skipped: true, reason: 'ownership-adoption-pending' };
-        }
+      // Project scans never race ahead of Core's one pass that adopts older
+      // projects: until it looked at every one, Core names none, and the next
+      // interval asks again. Projects the pass left unresolved do not hold
+      // scanning back: each fails closed alone.
+      const projects = await scheduledScans.listEligibleProjects({ signal });
+      if (signal.aborted) return interrupted(summary);
+      if (projects === null) {
+        logger.log('[CreatorCrate] Automatic project scan deferred; project ownership adoption is still running.');
+        return { ...summary, skipped: true, reason: 'ownership-adoption-pending' };
       }
 
-      for (const projectId of await scheduledScans.listEligibleProjects({ signal })) {
+      for (const projectId of projects) {
         if (signal.aborted) return interrupted(summary);
         try {
           // eslint-disable-next-line no-await-in-loop

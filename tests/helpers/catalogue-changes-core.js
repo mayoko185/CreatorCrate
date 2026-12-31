@@ -1,5 +1,6 @@
 /**
- * Catalogue changes of a test's database, and the scans of its projects,
+ * Catalogue changes of a test's database, the creation, change and deletion of
+ * its projects, the renaming and movement of its assets, its projects' scans and the recovery of their directories' ownership,
  * decided and written by CreatorCrate Core itself.
  *
  * Core writes a database file, and a test's database may be private to its
@@ -13,12 +14,21 @@
  * binds is the stand-in owner's to check (native-authentication-double.js).
  */
 import Database from 'better-sqlite3';
+import { ASSET_CHANGE_JOB_KIND, createAssetActionClient } from '../../src/native/asset-action-client.js';
+import { createAutoRenameClient } from '../../src/native/auto-rename-client.js';
 import { createCatalogueChanges } from '../../src/native/catalogue-changes.js';
+import { CATEGORY_CATALOGUE_JOB_KIND, createCategoryCatalogueClient } from '../../src/native/category-catalogue-client.js';
+import { CATEGORY_CREATE_JOB_KIND, CATEGORY_DELETE_JOB_KIND, createCategoryDirectoryClient } from '../../src/native/category-directory-client.js';
+import { KRITA_SELECTION_JOB_KIND, createKritaSelectionClient } from '../../src/native/krita-selection-client.js';
+import { createProjectHold } from '../../src/native/project-hold.js';
+import { PROJECT_JOB_KIND, createProjectClient } from '../../src/native/project-client.js';
+import { OWNERSHIP_RECOVERY_JOB_KIND } from '../../src/native/project-ownership-client.js';
 import { NOTIFICATION_SUBMIT, OBSERVATIONS, PROJECT_SCAN, SCAN_SUBMIT } from '../../src/native/worker-protocol.js';
-import { asCore, channelOver, startCoreOver } from './catalogue-core.js';
+import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { asCore, catalogueReadsOf, channelOver, startCoreOver } from './catalogue-core.js';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
-const KINDS = new Set(['catalogue_change', PROJECT_SCAN]);
+const KINDS = new Set(['catalogue_change', PROJECT_JOB_KIND, ASSET_CHANGE_JOB_KIND, PROJECT_SCAN, OWNERSHIP_RECOVERY_JOB_KIND, CATEGORY_CATALOGUE_JOB_KIND, CATEGORY_CREATE_JOB_KIND, CATEGORY_DELETE_JOB_KIND, KRITA_SELECTION_JOB_KIND]);
 // Every table a catalogue change writes, parents first; a scan writes assets too.
 const TABLES = [
   'projects', 'tags', 'project_tags', 'asset_tags', 'project_primary_images', 'app_meta', 'creation_operations', 'tag_creation_operations',
@@ -31,14 +41,20 @@ const TABLES = [
   'releases', 'release_assets', 'release_creation_operations', 'release_signature_creation_operations',
   'social_prep_sessions', 'social_prep_session_assets', 'release_social_platforms', 'social_prep_creation_operations',
   'release_notification_occurrences', 'release_notification_deliveries', 'release_notification_channel_destinations',
-  'application_logs',
+  'project_directory_ownership', 'application_logs',
 ];
+// A project's deletion takes everything that refers to it along, and its
+// creation gives it categories. What Core records of the operation itself is
+// left out: a test that looks at that reads Core's own database (`readLive`).
+const PROJECT_TABLES = ['projects', 'project_asset_categories', 'assets', ...TABLES.filter((table) => table !== 'projects')];
+// A disabled category's creation leaves its operation's result with it.
+const CATEGORY_TABLES = ['project_asset_categories', ...TABLES, 'project_asset_category_creation_operations'];
 // A table whose rows trade unique values: a changed one is written anew, once
 // every changed one is gone.
 const TRADING = new Set(['book_contents', 'project_related_note_order']);
 // Of app_meta, only what a change can write: Core keeps its own values there.
 const ONLY = {
-  app_meta: `WHERE key LIKE 'project_options.%' OR key LIKE 'page_defaults%' OR key LIKE 'images.%' OR key IN ('display.clock_format',
+  app_meta: `WHERE key LIKE 'project_options.%' OR key LIKE 'page_defaults%' OR key LIKE 'images.%' OR key LIKE 'project_ownership.%' OR key IN ('display.clock_format',
     'notes.revision_retention_count', 'nsfw_filter.enabled', 'open_locally.windows_projects_path', 'asset_browser.default_category',
     'preview.default_category', 'processing.watermark.default_id', 'releases.description_signatures', 'social_prep.enabled',
     'social_prep.platforms', 'release_notifications.settings', 'release_notifications.recent_results',
@@ -59,6 +75,10 @@ function adopt(db, changed, tables) {
     // Their effects are in the copy already, and a ledger row reaches its
     // final state here in one step.
     for (const { name } of triggers) db.exec(`DROP TRIGGER "${name}"`);
+    // A release keeps its project from being deleted before it.
+    for (const id of db.prepare('SELECT id FROM projects').pluck().all()) {
+      if (!changed.prepare('SELECT 1 FROM projects WHERE id = ?').get(id)) db.prepare('DELETE FROM releases WHERE project_id = ?').run(id);
+    }
     for (const table of tables) {
       const info = db.pragma(`table_info(${table})`);
       const columns = info.map(({ name }) => name);
@@ -69,6 +89,12 @@ function adopt(db, changed, tables) {
       for (const [id] of before) if (!after.has(id)) remove.run(...JSON.parse(id));
       const differs = ([id, row]) => JSON.stringify(before.get(id)) !== JSON.stringify(row);
       if (TRADING.has(table)) for (const entry of after) if (before.has(entry[0]) && differs(entry)) remove.run(...JSON.parse(entry[0]));
+      // Assets may have each other's paths, and too much refers to them to take
+      // them away for it.
+      if (table === 'assets') {
+        const step = db.prepare("UPDATE assets SET relative_path = '.trading/' || id WHERE id = ?");
+        for (const entry of after) if (before.has(entry[0]) && differs(entry)) step.run(...JSON.parse(entry[0]));
+      }
       const rest = columns.filter((name) => !key.includes(name));
       const write = db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})
         ON CONFLICT (${key.join(', ')}) DO ${rest.length === 0 ? 'NOTHING'
@@ -84,7 +110,7 @@ function adopt(db, changed, tables) {
  * `database()`, and the application's own notification operations,
  * observations and scans, one after another, as the application's write owner
  * does.
- * With `projectsRoot` it scans the projects there as well. `owns(type,
+ * With `projectsRoot` it scans the projects there, and recovers them, as well. `owns(type,
  * fields)` tells whether a request is about any of these.
  */
 export function createCatalogueChangeCore(database, { projectsRoot = null } = {}) {
@@ -101,10 +127,15 @@ export function createCatalogueChangeCore(database, { projectsRoot = null } = {}
     let core;
     try {
       const scans = fields.job?.kind === PROJECT_SCAN || (type === SCAN_SUBMIT && fields.operation === 'project');
-      core = await startCoreOver(db, { changing: true, projectsRoot: scans ? projectsRoot : null });
+      const projects = fields.job?.kind === PROJECT_JOB_KIND;
+      const directories = [CATEGORY_CREATE_JOB_KIND, CATEGORY_DELETE_JOB_KIND].includes(fields.job?.kind);
+      const categories = directories || fields.job?.kind === CATEGORY_CATALOGUE_JOB_KIND;
+      const assets = scans || fields.job?.kind === ASSET_CHANGE_JOB_KIND;
+      const looks = assets || projects || directories || [OWNERSHIP_RECOVERY_JOB_KIND, KRITA_SELECTION_JOB_KIND].includes(fields.job?.kind);
+      core = await startCoreOver(db, { changing: true, projectsRoot: looks ? projectsRoot : null });
       const reply = await core.worker.jobRequest(type, fields);
       next += 1;
-      jobs.set(next, { db, core, done, jobId: reply.job_id, owner: reply.owner, adopted: false, tables: scans ? ['assets', ...TABLES] : TABLES });
+      jobs.set(next, { db, core, done, jobId: reply.job_id, owner: reply.owner, adopted: false, tables: projects ? PROJECT_TABLES : categories ? CATEGORY_TABLES : assets ? ['assets', ...TABLES] : TABLES });
       return { ...reply, job_id: next };
     } catch (err) {
       await core?.end();
@@ -135,6 +166,8 @@ export function createCatalogueChangeCore(database, { projectsRoot = null } = {}
       if (type === 'job_submit' || type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT || OBSERVATIONS.has(type)) return consume(await submit(type, fields));
       const id = fields.job_id;
       const job = jobs.get(id);
+      // The one change that writes assets; what refers to them goes with them.
+      if (type === 'job_proceed' && fields.data?.includes('"operation":"remove_missing_assets"')) job.tables = ['assets', ...TABLES];
       const reply = await job.core.worker.jobRequest(type, { ...fields, job_id: job.jobId }, { owner: job.owner });
       if (TERMINAL.has(reply.state)) await finish(id, job);
       if (type === 'job_release') {
@@ -147,8 +180,43 @@ export function createCatalogueChangeCore(database, { projectsRoot = null } = {}
   };
 }
 
+/** The production client of projects over a real worker of `db` and the projects in `projectsRoot`. */
+export function projectClientOf(db, projectsRoot, { projectOperationCoordinator = createProjectOperationCoordinator() } = {}) {
+  const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
+  return createProjectClient({ channel: () => channel, projectOperationCoordinator });
+}
+
+/** The production client of asset actions, likewise. */
+export function assetActionClientOf(db, projectsRoot, { projectOperationCoordinator = createProjectOperationCoordinator() } = {}) {
+  const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
+  return createAssetActionClient({ changes: createCatalogueChanges({ channel: () => channel }), channel: () => channel, projectOperationCoordinator });
+}
+
+/** The production client of the selection of Krita documents, likewise, which has the codec adapter of this tree read them. */
+export function kritaSelectionsOf(db, projectsRoot = null) {
+  const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
+  return createKritaSelectionClient({ channel: () => channel });
+}
+
+/** The production client of Auto Rename, likewise. */
+export function autoRenameClientOf(db, projectsRoot, options) {
+  return createAutoRenameClient({ actions: assetActionClientOf(db, projectsRoot, options), reads: catalogueReadsOf(db).assets });
+}
+
 /** The production client of catalogue changes over a real worker of `db`, for tests of what composes it. */
 export function catalogueChangesOf(db) {
   const channel = channelOver(createCatalogueChangeCore(() => db));
   return createCatalogueChanges({ channel: () => channel });
+}
+
+/** The production client of the category changes that concern the database alone, likewise. */
+export function categoryCatalogueOf(db) {
+  const channel = channelOver(createCatalogueChangeCore(() => db));
+  return createCategoryCatalogueClient({ channel: () => channel });
+}
+
+/** The production client of what creates or deletes a category's directory, over the projects in `projectsRoot`, likewise. */
+export function categoryDirectoriesOf(db, projectsRoot, { projectOperationCoordinator = createProjectOperationCoordinator() } = {}) {
+  const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
+  return createCategoryDirectoryClient({ channel: () => channel, hold: createProjectHold(projectOperationCoordinator) });
 }

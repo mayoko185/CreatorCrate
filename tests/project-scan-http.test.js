@@ -27,10 +27,11 @@ describe('project scans over HTTP', () => {
   let assets;
   let coordinator;
   let image;
+  let projectsRoot;
 
   beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-project-scan-'));
-    const projectsRoot = path.join(tmpDir, 'projects');
+    projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     coordinator = createProjectOperationCoordinator();
@@ -90,66 +91,58 @@ describe('project scans over HTTP', () => {
 
     const asset = row('a.png');
     const { scan } = app.locals.scanClient;
+    const actions = [];
     vi.spyOn(app.locals.scanClient, 'scan').mockImplementation((...args) => {
       const scanning = scan(...args);
-      // The project is being scanned: the action goes ahead all the same.
-      expect(app.locals.assetActionService.renameAsset(project.id, asset.id, 'c.png')).toMatchObject({ relative_path: 'c.png' });
+      // The project is being scanned: an action goes ahead all the same.
+      actions.push(app.locals.assetActionClient.renameAsset(project.id, asset.id, 'c.png'));
       return scanning;
     });
     const scanned = await json().expect(200);
+    expect(await actions[0]).toMatchObject({ relative_path: 'c.png' });
     expect(scanned.body.scan).toMatchObject({ missing: 0, total: 1 });
     expect(row('c.png')).toMatchObject({ id: asset.id, is_present: 1 });
   });
 
-  it('waits in this process for a file action under way, and repeats the scan one took place in', async () => {
-    const { stage4ScanFence: fence } = app.locals;
-    fs.writeFileSync(path.join(dir, 'a.png'), image);
-    let end;
-    const action = fence.mutate(project.id, () => new Promise((resolve) => { end = resolve; }));
-    let answered = false;
-    const waiting = json().then((response) => { answered = true; return response; });
-    await new Promise((resolve) => { setTimeout(resolve, 150); });
-    expect(answered).toBe(false);
-    end();
-    await action;
-    expect((await waiting).body.scan).toMatchObject({ added: 1 });
-
+  it('is carried out once, also where actions of the project took place meanwhile, which leave no other row', async () => {
+    for (const name of ['a.png', 'b.png', 'c.png']) fs.writeFileSync(path.join(dir, name), image);
+    await json().expect(200);
+    const [renamed, copied, deleted] = ['a.png', 'b.png', 'c.png'].map((name) => row(name).id);
+    const category = db.prepare('SELECT id, directory_slug FROM project_asset_categories WHERE project_id = ? AND enabled = 1 ORDER BY display_order').get(project.id);
     logsOf(app).clear();
     const { scan } = app.locals.scanClient;
+    const { assetActionClient } = app.locals;
+    let actions;
     vi.spyOn(app.locals.scanClient, 'scan').mockImplementation((...args) => {
       const scanning = scan(...args);
-      // Asked for by then, and still running in Core.
-      setImmediate(() => fence.mutate(project.id, () => {}));
+      actions = Promise.all([
+        assetActionClient.renameAsset(project.id, renamed, 'renamed.png'),
+        assetActionClient.copyAssets(project.id, [copied], category.id),
+        assetActionClient.deleteAssets(project.id, [deleted]),
+      ]);
       return scanning;
     });
     await json().expect(200);
-    expect(logsOf(app).findPage({}).filter(({ event }) => event === 'project.scan.completed')).toHaveLength(2);
+    await actions;
+    expect(logsOf(app).findPage({}).filter(({ event }) => event === 'project.scan.completed')).toHaveLength(1);
+    const listed = () => db.prepare('SELECT relative_path, is_present FROM assets WHERE project_id = ? ORDER BY relative_path').raw().all(project.id);
+    const expected = [['b.png', 1], [`${category.directory_slug}/b.png`, 1], ['renamed.png', 1]].sort(([a], [b]) => (a < b ? -1 : 1));
+    expect(listed()).toEqual(expected);
+    expect(row('renamed.png').id).toBe(renamed);
+    vi.restoreAllMocks();
+    expect((await json().expect(200)).body.scan).toEqual({ added: 0, updated: 0, missing: 0, total: 3 });
+    expect(listed()).toEqual(expected);
   });
 
-  it('counts exactly the application\'s own file actions, whichever way they are asked for', () => {
-    const { stage4ScanFence: fence, assetActionService, autoRenameService, projectService, projectAssetCategoryService } = app.locals;
-    const counts = (action) => {
-      const mutate = fence.unchanged(project.id, epoch());
-      expect(mutate).toBe(true);
-      const before = epoch();
-      try { action(); } catch { /* a refusal is counted too */ }
-      return !fence.unchanged(project.id, before);
-    };
-    let known = 0;
-    const epoch = () => { while (!fence.unchanged(project.id, known)) known += 1; return known; };
-    for (const action of [
-      () => assetActionService.renameAsset(project.id, 1, 'x.png'), () => assetActionService.renameAssetBasename(project.id, 1, 'x'),
-      () => assetActionService.moveAsset(project.id, 1, 1), () => assetActionService.moveAssets(project.id, [1], 1),
-      () => assetActionService.copyAssets(project.id, [1], 1), () => assetActionService.deleteAssets(project.id, [1]),
-      () => autoRenameService.applyPlan(project.id, 'x'), () => projectService.update(project.id, { title: 'Renamed' }),
-      () => projectAssetCategoryService.add(project.id, { displayName: 'New', directorySlug: 'new' }),
-      () => projectAssetCategoryService.setEnabled(project.id, 1, false), () => projectAssetCategoryService.delete(project.id, 1),
-      () => projectService.deleteProject(project.id),
-    ]) expect(counts(action)).toBe(true);
-    for (const read of [
-      () => projectService.findById(project.id), () => autoRenameService.buildPlan({ projectId: project.id, categoryId: 1 }),
-      () => assetActionService.removeMissingAssets(project.id),
-    ]) expect(counts(read)).toBe(false);
+  it('finds the project\'s folder where Core renamed it, and Core deletes it with the project', async () => {
+    const folders = () => fs.readdirSync(projectsRoot).filter((name) => /^\d{6}-/.test(name));
+    const renamed = await request(app).post(`/projects/${project.id}`).set('Accept', 'application/json').type('form')
+      .send({ title: 'Renamed by Core', status: 'tbd' }).expect(200);
+    expect(renamed.body.project.title).toBe('Renamed by Core');
+    expect(folders()).toEqual([expect.stringMatching(/-renamed-by-core$/)]);
+    await json().expect(200);
+    await request(app).post(`/projects/${project.id}/delete`).set('Accept', 'application/json').send({}).expect(200);
+    expect(folders()).toEqual([]);
   });
 
   it('refuses a request without its own CSRF evidence before anything is scanned', async () => {

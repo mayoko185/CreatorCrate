@@ -56,10 +56,7 @@
 //! members are read, and one `EXISTS` query tells whether any later member
 //! names a category deletion ([`Write::identified`]).
 //!
-//! **Registration.** The business decisions and rows are kept the same as
-//! the application's own non-native category deletion (`deleteCategoryRows`,
-//! `src/services/project-asset-category-service.js`):
-//! the category must still name the captured directory and have no
+//! **Registration.** The category must still name the captured directory and have no
 //! referencing asset, present or missing; the project's matching default
 //! category preference is reset to `inherit`; the row is deleted and the
 //! remaining categories' order compacted to `0..n` in `display_order, id`

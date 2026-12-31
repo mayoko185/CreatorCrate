@@ -3,8 +3,9 @@
 //
 //   <node> src/native/codec-adapter.js <operation> [<expected>]
 //
-// with a private prepared file as standard input, reads its standard output and
-// supervises, kills and reaps it. It performs exactly one bounded codec
+// with a private prepared file, or for krita_merged_probe the document itself,
+// as standard input, reads its standard output and supervises, kills and reaps
+// it. It performs exactly one bounded codec
 // operation with existing application codec functionality and exits: it never
 // opens a path, chooses inputs, writes a file, starts a process or decides a
 // job outcome. <expected> is a decimal value the worker knows from the input it
@@ -64,6 +65,14 @@
 //   memory at once, inside a WebAssembly heap of at most 2 GiB per instance,
 //   and writes nothing until the container is complete.
 //
+// - krita_merged_probe <bytes>: standard input is a .kra document, opened by
+//   the worker for reading alone and exactly <bytes> long. Tells which image it
+//   holds, {"quality":"merged"|"thumbnail"|null}, by the application's own
+//   reader and its limits (probeKritaPreview); null for a document that is no
+//   readable archive, is encrypted, exceeds a limit or holds neither image. That
+//   is an answer about the document, not a failure. Entries are read through the
+//   descriptor and discarded: nothing is extracted or held.
+//
 // Sharp runs with one libvips thread and no operation cache. Watermark
 // rendering decodes under Sharp's default input pixel limit, as production
 // does, so the decoder refuses an image whose header announces more pixels
@@ -82,9 +91,9 @@ import process from 'node:process';
 import { Readable } from 'node:stream';
 import { crc32 } from 'node:zlib';
 import yauzl from 'yauzl';
-import { assertSafeMemberPath, assertUnambiguous } from '../services/archive-member-listing.js';
-import { ARCHIVE_SOURCE_IMAGE_EXTENSIONS, streamZipArchive } from '../services/archive-processing.js';
-import { create7zArchive } from '../services/watermark-7z.js';
+
+// The application's code is imported by the operations that use it: the start of
+// this process is part of every run.
 
 // An Archive holds as many entries as its plan names, so the worker's expected
 // manifest length and entry count, not a cap, bound what the adapter holds.
@@ -164,6 +173,7 @@ function preparedEntries(expectedManifestBytes) {
 }
 
 async function zipEncode(expectedManifestBytes) {
+  const { streamZipArchive } = await import('../services/archive-processing.js');
   const entries = preparedEntries(expectedManifestBytes).map(({ name, offset, size }) => ({
     name,
     // Positioned reads of the shared standard input; it is never closed here.
@@ -273,6 +283,7 @@ function checkLocalMetadata(entry, local, centralDirectoryOffset) {
 
 // `expectedEntries` is null only for the read qualification's zip_verify.
 async function zipList(verify, expectedEntries) {
+  const { assertSafeMemberPath, assertUnambiguous } = await import('../services/archive-member-listing.js');
   const zipfile = await openArchive();
   // Before any entry is read, yauzl's entry cursor is the central directory
   // offset (the CBZ page reader relies on the same).
@@ -520,6 +531,7 @@ function archiveMemberSettings(options) {
 async function archiveRender() {
   const { header, parts: [source] } = framedInput(1);
   const { sourceExtension } = header;
+  const { ARCHIVE_SOURCE_IMAGE_EXTENSIONS } = await import('../services/archive-processing.js');
   if (typeof sourceExtension !== 'string' || !ARCHIVE_SOURCE_IMAGE_EXTENSIONS.has(sourceExtension)) {
     throw new CodecInputError('the prepared header names no Archive source extension');
   }
@@ -538,9 +550,23 @@ async function archiveRender() {
 }
 
 async function sevenZipEncode(expectedManifestBytes) {
+  const { create7zArchive } = await import('../services/watermark-7z.js');
   // The existing encoder takes every entry whole.
   const entries = preparedEntries(expectedManifestBytes).map(({ name, offset, size }) => ({ name, buffer: readExactly(offset, size) }));
   await emit(await create7zArchive(entries));
+}
+
+async function kritaMergedProbe(expectedBytes) {
+  const { KritaPreviewExtractionError, probeKritaPreview } = await import('../storage/krita-preview-extractor.js');
+  const size = inputSize(UNBOUNDED_INPUT_BYTES);
+  if (size !== expectedBytes) throw new CodecInputError(`the document has ${size} bytes, not the expected ${expectedBytes}`);
+  let quality = null;
+  try {
+    ({ quality } = await probeKritaPreview({ handle: STDIN, stat: { size } }, { extension: 'kra' }));
+  } catch (err) {
+    if (!(err instanceof KritaPreviewExtractionError)) throw err;
+  }
+  await emit(JSON.stringify({ quality }));
 }
 
 // Each operation and the expected value it takes: required, optional
@@ -554,6 +580,7 @@ const OPERATIONS = Object.freeze({
   image_inspect: [imageInspect, null],
   archive_render: [archiveRender, null],
   sevenzip_encode: [sevenZipEncode, '<manifest-bytes>'],
+  krita_merged_probe: [kritaMergedProbe, '<bytes>'],
 });
 const DECIMAL = /^(0|[1-9][0-9]*)$/;
 

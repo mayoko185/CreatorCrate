@@ -14,11 +14,11 @@ import { openDatabase, closeDatabase } from '../src/db.js';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication, issuingConnection } from './helpers/native-authentication-double.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
-import { runCreationDelivery } from '../src/routes/creation-operations.js';
+import { runNativeCreationDelivery } from '../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../src/middleware/creation-operation-transport.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf, TEST_PASSWORD, TEST_USERNAME } from './helpers/auth.js';
 import {
-  addShelf, counts, createWidgetAdapter, GADGET_TYPE, installFixtureSchema, shelfScope, WIDGET_TYPE,
+  addShelf, counts, createWidgetAdapter, createWidgetCore, GADGET_TYPE, installFixtureSchema, shelfScope, WIDGET_TYPE,
 } from './helpers/creation-fixture-domain.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -27,23 +27,18 @@ const PEPPER = 'c'.repeat(64);
 const T0 = 1_800_000_000_000;
 const DAY = 24 * 60 * 60 * 1000;
 
-function fixtureRouter(getApp) {
+function fixtureRouter(getApp, core) {
   const router = express.Router();
   const deliver = (operationType) => (req, res) => {
     if (!/^[1-9][0-9]{0,8}$/.test(req.params.shelfId)) return res.status(404).json({ status: 'error' });
     const orchestrator = getApp().locals.creationOperationOrchestrator;
     const native = req.is('application/x-www-form-urlencoded') === 'application/x-www-form-urlencoded';
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator, req, res, operationType,
       scope: shelfScope(Number(req.params.shelfId)),
       input: separateCreationTransport(req.body),
       native: native ? { fallbackLocation: `/fixture/shelves/${req.params.shelfId}` } : null,
-      legacy: () => {
-        const db = getApp().locals.fixtureDb;
-        db.prepare('INSERT INTO fixture_widgets (shelf_id, title, creation_key) VALUES (?, ?, ?)')
-          .run(Number(req.params.shelfId), String(req.body.title), crypto.randomBytes(16).toString('hex'));
-        return res.status(201).json({ status: 'ok', legacy: true });
-      },
+      deliverNatively: core.deliver,
     });
   };
   router.post('/fixture/shelves/:shelfId/widgets', deliver(WIDGET_TYPE));
@@ -73,17 +68,17 @@ describe('creation-operation HTTP contract (ID-02)', () => {
   let hooks;
   let app;
 
-  function makeApp({ auth = true, connection = db } = {}) {
+  function makeApp({ auth = true, connection = db, adapterHooks = {} } = {}) {
     let built;
     const opts = {
       appDataRoot,
       authentication: installationAuthentication(auth ? PEPPER : appDataRoot),
       creationOperationNow: () => clock,
       creationOperationAdapters: [
-        createWidgetAdapter(hooks),
-        createWidgetAdapter(hooks, { operationType: GADGET_TYPE, keyEnforcement: 'required' }),
+        createWidgetAdapter(adapterHooks),
+        createWidgetAdapter({ operationType: GADGET_TYPE, keyEnforcement: 'required' }),
       ],
-      creationOperationIntegrationRouter: fixtureRouter(() => built),
+      creationOperationIntegrationRouter: fixtureRouter(() => built, createWidgetCore({ database: () => connection, now: () => clock, hooks })),
     };
     if (auth) opts.authConfig = AUTH_CONFIG;
     built = createApp({
@@ -212,7 +207,7 @@ describe('creation-operation HTTP contract (ID-02)', () => {
     expect(closeForm.body.creation.disposition).toBe('committed');
   });
 
-  it('refuses conflicting, duplicated, malformed and missing-when-required keys; optional keys keep legacy behavior', async () => {
+  it('refuses conflicting, duplicated, malformed and and missing keys', async () => {
     const { agent, csrfToken } = await authenticate(app);
     const a = (await issue(agent, csrfToken)).body.creation.ticket;
     const b = (await issue(agent, csrfToken)).body.creation.ticket;
@@ -255,14 +250,16 @@ describe('creation-operation HTTP contract (ID-02)', () => {
       await new Promise((resolve) => server.close(resolve));
     }
 
-    const legacy = await agent.post('/fixture/shelves/1/widgets').set('X-CSRF-Token', csrfToken).send({ title: 'Unkeyed' });
-    expect(legacy.status).toBe(201);
-    expect(legacy.body).toEqual({ status: 'ok', legacy: true });
+    // What a type does without a key is its own route's to decide before this.
+    for (const kind of ['widgets', 'gadgets']) {
+      // eslint-disable-next-line no-await-in-loop
+      const unkeyed = await agent.post(`/fixture/shelves/1/${kind}`).set('X-CSRF-Token', csrfToken).send({ title: 'Unkeyed' });
+      expect(unkeyed.status, kind).toBe(428);
+      expect(unkeyed.body.code).toBe('CREATION_KEY_REQUIRED');
+    }
+    expect(counts(db).widgets).toBe(0);
     expect(db.prepare('SELECT COUNT(*) FROM creation_operations WHERE state <> ?').pluck().get('issued')).toBe(0);
 
-    const required = await agent.post('/fixture/shelves/1/gadgets').set('X-CSRF-Token', csrfToken).send({ title: 'Unkeyed' });
-    expect(required.status).toBe(428);
-    expect(required.body.code).toBe('CREATION_KEY_REQUIRED');
     const gadget = (await issue(agent, csrfToken, { operationType: GADGET_TYPE })).body.creation;
     expect(gadget.keyEnforcement).toBe('required');
     const keyed = await agent.post('/fixture/shelves/1/gadgets').set('X-CSRF-Token', csrfToken).set('Idempotency-Key', gadget.ticket).send({ title: 'Keyed' });
@@ -353,7 +350,9 @@ describe('creation-operation HTTP contract (ID-02)', () => {
     expect(text).not.toContain(row(done.operationId).payload_fingerprint);
     expect(text).not.toContain(row(done.operationId).owner_key);
     expect((await agent.get(`/creation-operations?operationType=${WIDGET_TYPE}&scope=${shelfScope(1)}&limit=500`)).status).toBe(400);
-    expect((await agent.get(`/creation-operations?operationType=${WIDGET_TYPE}&scope=${shelfScope(9)}`)).status).toBe(404);
+    const nowhere = await agent.get(`/creation-operations?operationType=${WIDGET_TYPE}&scope=${shelfScope(9)}`);
+    expect([nowhere.status, nowhere.body.creation.operations]).toEqual([200, []]);
+    expect((await agent.get(`/creation-operations?operationType=${WIDGET_TYPE}&scope=fixture-shelf:09`)).status).toBe(400);
   });
 
   it('disabled-mode visitors are isolated: another visitor\'s ticket is concealed', async () => {
@@ -427,8 +426,7 @@ describe('creation-operation HTTP contract (ID-02)', () => {
       .send({ title: 'TOP-SECRET-DRAFT', parts: ['SECRET-PART'] });
     expect(failed.status).toBe(500);
     expect(failed.body).toMatchObject({ code: 'CREATION_NOT_COMMITTED', creation: { disposition: 'execution-failed', retryable: true, committed: false } });
-    const logs = JSON.stringify(db.prepare("SELECT * FROM application_logs WHERE subsystem = 'creation-operations'").all());
-    expect(logs).toContain('creation.execution.failed');
+    const logs = JSON.stringify(db.prepare('SELECT * FROM application_logs').all());
     const receipt = row(operationId);
     for (const secret of [ticket, receipt.payload_fingerprint, receipt.owner_key, 'TOP-SECRET', 'SECRET-PART']) {
       expect(logs).not.toContain(secret);
@@ -438,36 +436,44 @@ describe('creation-operation HTTP contract (ID-02)', () => {
 
   it('ID-F3: the route context reaches adapters as the narrow, owned authorization snapshot', async () => {
     const received = [];
-    hooks.afterFirstCommit = ({ context }) => {
-      let mutated;
-      try { context.auth.username = 'different-owner'; mutated = true; } catch { mutated = false; }
-      received.push({ context, mutated });
+    const { canonicalize } = createWidgetAdapter();
+    const adapterHooks = {
+      canonicalize(input, { context }) {
+        let mutated;
+        try { context.auth.username = 'different-owner'; mutated = true; } catch { mutated = false; }
+        received.push({ context, mutated });
+        return canonicalize(input);
+      },
     };
+    app = makeApp({ adapterHooks });
     const { agent, csrfToken } = await authenticate(app);
     const issued = await issue(agent, csrfToken);
     const { ticket, operationId } = issued.body.creation;
     const created = await agent.post('/fixture/shelves/1/widgets').set('X-CSRF-Token', csrfToken)
       .set('Idempotency-Key', ticket).send({ title: 'Route context' });
     expect(created.status).toBe(201);
-    expect(received).toHaveLength(1);
+    // Once for the fingerprint Core derives and once for the delivery itself.
+    expect(received).toHaveLength(2);
     // The operator's identity only: the session's CSRF secret is not captured,
     // and the snapshot cannot be changed by the hook.
-    expect(received[0].mutated).toBe(false);
-    expect(received[0].context).toEqual({ auth: { enabled: true, authenticated: true, username: TEST_USERNAME } });
+    for (const { mutated, context } of received) {
+      expect(mutated).toBe(false);
+      expect(context).toEqual({ auth: { enabled: true, authenticated: true, username: TEST_USERNAME } });
+    }
     const operatorKey = installationAuthentication(PEPPER).creationOwnerKey({ kind: 'operator', identity: TEST_USERNAME });
     expect(row(operationId)).toMatchObject({ state: 'committed', owner_key: operatorKey });
     expect(db.prepare('SELECT title, creation_key FROM fixture_widgets').all()).toEqual([{ title: 'Route context', creation_key: operationId }]);
 
     // Disabled mode: the visitor's context carries no identity secret.
-    const disabled = makeApp({ auth: false });
+    const disabled = makeApp({ auth: false, adapterHooks });
     const visitor = await getDisabledModeCsrf(disabled, appDataRoot);
     const visitorIssued = await visitor.agent.post('/creation-operations').set('X-CSRF-Token', visitor.csrfToken)
       .send({ operationType: WIDGET_TYPE, scope: shelfScope(1) });
     const visitorCreated = await visitor.agent.post('/fixture/shelves/1/widgets').set('X-CSRF-Token', visitor.csrfToken)
       .set('Idempotency-Key', visitorIssued.body.creation.ticket).send({ title: 'Visitor context' });
     expect(visitorCreated.status).toBe(201);
-    expect(received).toHaveLength(2);
-    expect(received[1].context).toEqual({ auth: { enabled: false, authenticated: false } });
+    expect(received).toHaveLength(4);
+    expect(received[3].context).toEqual({ auth: { enabled: false, authenticated: false } });
     expect(row(visitorIssued.body.creation.operationId).owner_key).not.toBe(operatorKey);
   });
 });

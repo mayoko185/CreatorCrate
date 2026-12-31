@@ -30,7 +30,7 @@ let baseURL;
 let clipWebm;
 
 // WP10A3-A F2: the real server, seen from inside. Every Rename/Move POST that
-// reaches it is recorded, and the service's renameAsset/moveAsset calls are
+// reaches it is recorded, and the client's renameAsset/moveAsset calls are
 // counted. While `upstream.gate` is set, an arriving Rename/Move POST is held
 // before Express (so before the route and the service) with its request open.
 const upstream = { gate: null, arrivals: [], renameCalls: 0, moveCalls: 0 };
@@ -123,7 +123,7 @@ test.beforeAll(async ({ browser }) => {
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
-  const service = app.locals.assetActionService;
+  const service = app.locals.assetActionClient;
   const realRename = service.renameAsset;
   const realMove = service.moveAsset;
   service.renameAsset = function countedRenameAsset(...args) {
@@ -156,7 +156,7 @@ async function createFixture({ subject = '02-subject.png' } = {}) {
   const project = app.locals.projectService.create({ title: `File Actions ${fixtureCount}`, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   const ensure = (displayName, directorySlug) => categories.listForReorder(project.id).find((c) => c.directory_slug === directorySlug)
-    || categories.add(project.id, { displayName, directorySlug });
+    || categories.addWithDirectory(project.id, { displayName, directorySlug });
   const wip = ensure('WIP', 'wip');
   const renders = ensure('Renders', 'renders');
   const directory = path.join(projectsRoot, project.project_dir);
@@ -762,13 +762,24 @@ test('F2-B3: a real recovery-required Rename holds through the read of the origi
   await openEditAsset(page);
   await openRename(page);
   await page.locator('#rename-filename').fill('02-recovery.png');
-  // The record update fails after the real file rename succeeded.
+  // The record update fails after the real file rename succeeded, and late, so
+  // that by then nothing can be renamed in the file's folder: it cannot go back.
   const trigger = `wp10a3_f2_block_${fixture.assetId}`;
-  db.exec(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON assets WHEN OLD.id = ${fixture.assetId} BEGIN SELECT RAISE(ABORT, 'blocked'); END;`);
+  const folder = path.join(fixture.directory, 'wip');
+  db.exec(`CREATE TRIGGER ${trigger} BEFORE UPDATE ON assets WHEN OLD.id = ${fixture.assetId} BEGIN SELECT CASE WHEN (
+    WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 6000000) SELECT count(*) FROM n
+  ) > 0 THEN RAISE(ABORT, 'blocked') END; END;`);
+  const closing = setInterval(() => {
+    if (!fixture.onDisk('wip/02-recovery.png')) return;
+    clearInterval(closing);
+    fs.chmodSync(folder, 0o555);
+  }, 5);
   try {
     await renameButton(page).click();
     await expect(status(page)).toContainText(RECOVERY_TAIL);
   } finally {
+    clearInterval(closing);
+    fs.chmodSync(folder, 0o755);
     db.exec(`DROP TRIGGER ${trigger}`);
   }
   await expect(status(page)).toContainText('The details shown are CreatorCrate’s records, which may not match the project folder.');

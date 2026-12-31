@@ -615,7 +615,7 @@ export function createNotesRouter({
   // Core's catalogue changes (src/native/catalogue-changes.js), which complete
   // the keyed creations.
   catalogueChanges,
-  projectService, tags, nsfwFilterSettingsService, managedMediaService, managedImageService,
+  projectService, tags, nsfwFilterSettingsService, managedMediaService, managedCovers,
   projectImageSettingsService,
   // The catalogue reads of assets by id and of the asset picker
   // (src/native/catalogue-client.js).
@@ -980,12 +980,11 @@ export function createNotesRouter({
     try {
       const cover = res.locals.bookCoverUpload;
       delete res.locals.bookCoverUpload;
-      // Only an unkeyed request with an uploaded cover runs the existing code
-      // below: the cover upload writes managed image files the creation
-      // transaction cannot hold, so it is not a durable creation yet. Every
+      // Only an unkeyed request with an uploaded cover is saved below, in one
+      // operation with its image. The keyed creation takes no file, so every
       // keyed request (valid or not) and every coverless one is delivered.
       if (!cover || extractCreationTicket(req).present) return await deliverBookCreation(req, res, { cover });
-      const book = await createBookWithUploadedCover(req, res, { bookService, managedImageService }, cover.bytes);
+      const book = await createBookWithUploadedCover(req, res, { bookService, managedCovers }, cover.bytes);
       if (!book) return;
       if (isEnhancedBookCreateRequest(req)) {
         // The New Book dialog stays on the shelf; the next open starts blank.
@@ -1034,6 +1033,9 @@ export function createNotesRouter({
         } catch (renderError) {
           return next(renderError);
         }
+      }
+      if (err instanceof CatalogueChangeError && isEnhancedBookCreateRequest(req)) {
+        return sendChapterFailure(req, res, 'book.create_failed', 'Book could not be created.', err, 'BOOK_OPERATION_FAILED');
       }
       return next(err);
     }
@@ -1272,7 +1274,7 @@ export function createNotesRouter({
       const cover = res.locals.bookCoverUpload;
       delete res.locals.bookCoverUpload;
       book = cover
-        ? await updateBookWithUploadedCover(req, res, { bookService, managedImageService }, id, cover.bytes)
+        ? await updateBookWithUploadedCover(req, res, { bookService, managedCovers }, id, cover.bytes)
         : await bookService.updateBook(id, { title: body.title });
     } catch (err) {
       if (err instanceof ManagedImageError && err.code === 'INVALID_IMAGE'

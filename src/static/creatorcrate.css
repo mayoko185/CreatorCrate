@@ -8277,6 +8277,72 @@
       :is(.project-category-management-section, .settings-category-management-section) .category-management-card:focus-within {
         border-color: var(--border-strong);
       }
+
+      /* ── Category changes that were not saved, or may not have been ──
+         The live regions of the dialog and of Settings become banners. The
+         ones that tell about more than one card stay in view while their
+         section is scrolled, so they are opaque. */
+      :is(.category-management-status, .category-reorder-live-region, .category-enabled-status).error-summary {
+        min-width: 0;
+        margin: 0;
+        padding: var(--space-sm) var(--space-md);
+        background: linear-gradient(rgba(251, 113, 133, 0.18), rgba(251, 113, 133, 0.18)) var(--surface-card);
+        font-size: 0.875rem;
+        line-height: 1.45;
+        overflow-wrap: anywhere;
+      }
+      :is(.category-management-status, .category-reorder-live-region).error-summary {
+        position: sticky;
+        z-index: 2;
+        flex: 0 0 auto;
+      }
+      .category-management-status.error-summary { top: 0; }
+      .category-reorder-live-region.error-summary {
+        bottom: 0;
+        margin-top: var(--space-sm);
+      }
+      /* The controls themselves: dashed where it is not known what was saved. */
+      .category-enabled-form[data-category-enabled-state="unconfirmed"] .form-switch-track {
+        outline: 2px dashed var(--warning);
+        outline-offset: 2px;
+      }
+      .category-enabled-form[data-category-enabled-state="error"] .form-switch-track {
+        outline: 2px solid var(--danger);
+        outline-offset: 2px;
+      }
+      .category-reorder-form[data-category-reorder-state="unconfirmed"] + .category-reorder-list {
+        outline: 2px dashed var(--warning);
+        outline-offset: 4px;
+        border-radius: var(--radius-md);
+      }
+      .category-reorder-form[data-category-reorder-state="error"] + .category-reorder-list {
+        outline: 2px solid var(--danger);
+        outline-offset: 4px;
+        border-radius: var(--radius-md);
+      }
+      form[data-category-management-state="unconfirmed"] {
+        outline: 2px dashed var(--warning);
+        outline-offset: 4px;
+        border-radius: var(--radius-sm);
+      }
+      form[data-category-management-state="error"] {
+        outline: 2px solid var(--danger);
+        outline-offset: 4px;
+        border-radius: var(--radius-sm);
+      }
+      /* Beside its fields and controls the card has no room for the message:
+         it takes a line of its own, and they keep the widths they had. */
+      @media (min-width: 768px) {
+        .category-management-card-body:has(> .category-enabled-status.error-summary) {
+          flex-wrap: wrap;
+        }
+        .category-management-card-body:has(> .category-enabled-status.error-summary) > :is(.category-management-card-fields, .category-details-form) {
+          flex-basis: 0;
+        }
+        .category-management-card-body > .category-enabled-status.error-summary {
+          flex: 1 0 100%;
+        }
+      }
       .settings-category-management-section .category-details-form {
         display: flex;
         align-items: flex-end;

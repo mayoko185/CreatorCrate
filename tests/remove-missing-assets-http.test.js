@@ -5,16 +5,19 @@ import path from 'node:path';
 import request from 'supertest';
 import sharp from 'sharp';
 import { createApp } from './helpers/app.js';
+import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 import { closeDatabase } from '../src/db.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 import { catalogueRecords } from './helpers/catalogue-records.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
 
-// WP10B: the existing Remove missing assets route answers the Project Assets
-// confirmation's enhanced submission (Accept: application/json) as JSON, with
-// the real asset action service, repositories, project lock and rules, while
-// the native form contract (redirect with counts, controlled errors) stays.
+// The Remove missing assets route answers the Project Assets confirmation's
+// enhanced submission (Accept: application/json) as JSON, and its native form
+// with a redirect with counts or a controlled error. CreatorCrate Core decides
+// and removes, as in the application.
 // Every reported count is checked against the database and the disk.
 
 describe('Remove missing assets — enhanced JSON', () => {
@@ -25,6 +28,7 @@ describe('Remove missing assets — enhanced JSON', () => {
   let agent;
   let csrfToken;
   let coordinator;
+  let rebuild;
   let fixtureCount = 0;
 
   beforeEach(async () => {
@@ -35,10 +39,13 @@ describe('Remove missing assets — enhanced JSON', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     coordinator = createProjectOperationCoordinator();
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-      authConfig: AUTH_CONFIG, projectOperationCoordinator: coordinator,
-    });
-    ({ agent, csrfToken } = await authenticate(app));
+    rebuild = async (options = {}) => {
+      app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
+        authConfig: AUTH_CONFIG, projectOperationCoordinator: coordinator, ...options,
+      });
+      ({ agent, csrfToken } = await authenticate(app));
+    };
+    await rebuild();
   });
 
   afterEach(() => {
@@ -54,7 +61,7 @@ describe('Remove missing assets — enhanced JSON', () => {
     const project = app.locals.projectService.create({ title: `Remove Missing ${fixtureCount}`, status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
     const ensure = (slug, name) => categories.listForReorder(project.id).find((c) => c.directory_slug === slug)
-      || categories.add(project.id, { displayName: name, directorySlug: slug });
+      || categories.addWithDirectory(project.id, { displayName: name, directorySlug: slug });
     const wipCategory = ensure('wip', 'WIP');
     const rendersCategory = ensure('renders', 'Renders');
     const directory = path.join(projectsRoot, project.project_dir);
@@ -107,17 +114,14 @@ describe('Remove missing assets — enhanced JSON', () => {
   };
 
   describe('H1. JSON success', () => {
-    it('removes the missing records once, answers with the service\'s own ids and counts, deletes no file', async () => {
+    it('removes the missing records once, answers with Core\'s own ids and counts, deletes no file', async () => {
       const f = await createProject({ wip: ['a.png', 'b.png', 'keep.png'], renders: ['c.png'], missing: ['wip/a.png', 'wip/b.png', 'renders/c.png'] });
       const removed = [f.id('a.png'), f.id('b.png'), f.id('c.png')].sort((x, y) => x - y);
       const keep = f.id('keep.png');
-      const service = vi.spyOn(app.locals.assetActionService, 'removeMissingAssets');
       const before = fs.readdirSync(path.join(f.directory, 'wip')).sort();
 
       const response = await postJson(f).expect(200);
 
-      expect(service).toHaveBeenCalledTimes(1);
-      expect(service).toHaveBeenCalledWith(f.projectId);
       expect({ ...response.body, removedAssetIds: [...response.body.removedAssetIds].sort((x, y) => x - y) }).toEqual({
         status: 'success',
         outcome: 'removed',
@@ -193,8 +197,8 @@ describe('Remove missing assets — enhanced JSON', () => {
       expect(dialog).toContain('data-dialog-async="true"');
       expect(dialog).toContain('data-remove-missing-assets-form');
       expect(dialog).toContain(`data-project-id="${f.projectId}"`);
-      // WP10B-F1: the scope is the records missing when the removal is
-      // processed under the project lock, not when the user confirms.
+      // The scope is the records missing when the removal is processed, not
+      // when the user confirms.
       expect(dialog).toContain(`every asset record in Remove Missing ${fixtureCount} that is marked missing when the removal is processed, including any hidden by the current filters or category.`);
       expect(dialog).toContain('A scan or another change may mark more records missing, or fewer, between now and then.');
       expect(dialog).not.toContain('when you confirm');
@@ -298,8 +302,9 @@ describe('Remove missing assets — enhanced JSON', () => {
   });
 
   describe('H6. authorization and refusals', () => {
-    it('refuses an unknown or malformed project as JSON 404 without calling the service', async () => {
-      const service = vi.spyOn(app.locals.assetActionService, 'removeMissingAssets');
+    it('refuses an unknown or malformed project as JSON 404 without asking Core to remove anything', async () => {
+      const removeMissingAssets = vi.fn();
+      await rebuild({ assetActionClient: { removeMissingAssets } });
       for (const id of ['999999', '0', 'abc']) {
         const response = await agent.post(`/projects/${id}/assets/remove-missing`).set('Accept', 'application/json')
           .type('form').send({ _csrf: csrfToken }).expect(404);
@@ -307,7 +312,7 @@ describe('Remove missing assets — enhanced JSON', () => {
           status: 'error', outcome: 'refused', code: 'PROJECT_NOT_FOUND', message: 'Project not found. Nothing was removed.',
         });
       }
-      expect(service).not.toHaveBeenCalled();
+      expect(removeMissingAssets).not.toHaveBeenCalled();
     });
 
     it('refuses an archived project with nothing removed', async () => {
@@ -340,21 +345,112 @@ describe('Remove missing assets — enhanced JSON', () => {
   });
 
   describe('H7. busy and operational failure', () => {
-    it('refuses a busy project (a real held project lock) with nothing removed', async () => {
-      const f = await createProject({ wip: ['a.png'], missing: ['wip/a.png'] });
+    const busy = 'Another project operation is already in progress. Try again.';
+    const scan = (f) => agent.post(`/projects/${f.projectId}/scan/manual`).type('form').send({ _csrf: csrfToken });
+    const apply = (f) => agent.post(`/projects/${f.projectId}/assets/processing/watermark/apply`)
+      .set('Accept', 'application/json').set('X-CSRF-Token', csrfToken).send({});
+
+    it('refuses a busy project (a real held project lock) at once with nothing removed, and a scan goes on beside it', async () => {
+      const f = await createProject({ wip: ['a.png', 'b.png'], missing: ['wip/a.png'] });
       let release;
       const held = coordinator.runAsync(f.projectId, () => new Promise((resolve) => { release = resolve; }));
       try {
         const response = await postJson(f).expect(409);
         expect(response.body).toEqual({
-          status: 'error', outcome: 'refused', code: 'PROJECT_BUSY',
-          message: 'Another project operation is already in progress. Try again. Nothing was removed.',
+          status: 'error', outcome: 'refused', code: 'PROJECT_BUSY', message: `${busy} Nothing was removed.`,
         });
+        const native = await postNative(f).expect(409);
+        expect(native.headers['content-type']).toMatch(/text\/html/);
+        expect(native.text).toContain(busy);
+        expect(missingIds(f.projectId)).toHaveLength(1);
+
+        fs.rmSync(path.join(f.directory, 'wip', 'b.png'));
+        const scanned = await scan(f).expect(302);
+        expect(scanned.headers.location).toContain('scan_result=ok');
+        expect(missingIds(f.projectId)).toHaveLength(2);
       } finally {
         release();
         await held;
       }
+      expect(removalLogs(f.projectId)).toEqual([]);
+      // Refused, not queued: the end of the other operation removes nothing.
+      expect(missingIds(f.projectId)).toHaveLength(2);
+      await postJson(f).expect(200);
+      expect(missingIds(f.projectId)).toEqual([]);
+    });
+
+    it('is not refused for the lock of another project', async () => {
+      const f = await createProject({ wip: ['a.png'], missing: ['wip/a.png'] });
+      const other = await createProject({ wip: ['b.png'], missing: ['wip/b.png'] });
+      let release;
+      const held = coordinator.runAsync(other.projectId, () => new Promise((resolve) => { release = resolve; }));
+      try {
+        const response = await postJson(f).expect(200);
+        expect(response.body).toMatchObject({ outcome: 'removed', removedCount: 1 });
+      } finally {
+        release();
+        await held;
+      }
+      expect([missingIds(f.projectId), missingIds(other.projectId).length]).toEqual([[], 1]);
+    });
+
+    it('while Core removes, refuses the application\'s own operations of that project alone, and neither a scan nor work accepted earlier', async () => {
+      let answer;
+      const removeMissingAssets = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+      // The application's own client, over its hold of the project.
+      await rebuild({ catalogueChanges: { ...catalogueChangesOf(db), removeMissingAssets } });
+      const f = await createProject({ wip: ['a.png', 'b.png'], missing: ['wip/a.png'] });
+      const other = await createProject({ wip: ['c.png'] });
+      const removal = postJson(f).then((response) => response);
+      await vi.waitFor(() => expect(removeMissingAssets).toHaveBeenCalledTimes(1));
+
+      expect((await postJson(f).expect(409)).body.code).toBe('PROJECT_BUSY');
+      expect((await apply(f).expect(409)).body).toEqual({ ok: false, error: { code: 'PROJECT_BUSY', message: busy } });
+      // Another of Core's goes on beside it, and is asked for.
+      await expect(app.locals.assetActionClient.deleteAssets(f.projectId, [f.id('b.png')])).rejects.toMatchObject({ code: 'authority_required' });
+      expect((await apply(other)).body.error.code).not.toBe('PROJECT_BUSY');
+      expect((await scan(f).expect(302)).headers.location).toContain('scan_result=ok');
+      const accepted = vi.fn();
+      const job = coordinator.runAsync(f.projectId, accepted);
+      await Promise.resolve();
+      expect(accepted).not.toHaveBeenCalled();
+
+      answer({ removed: { count: 1, ids: Buffer.from([2]).toString('base64') }, published: { count: 0, ids: '' } });
+      expect((await removal).body).toMatchObject({ outcome: 'removed', removedCount: 1 });
+      await job;
+      expect(accepted).toHaveBeenCalledTimes(1);
+      expect(removeMissingAssets).toHaveBeenCalledTimes(1);
+      expect((await apply(f)).body.error.code).not.toBe('PROJECT_BUSY');
+      expect(coordinator.isActive(f.projectId)).toBe(false);
+    });
+
+    it.each([
+      ['Core is busy', () => new CatalogueChangeError('not_performed', { busy: true }), 503, 'REMOVE_MISSING_UNAVAILABLE',
+        'CreatorCrate is busy. Nothing was removed. Try again in a moment.'],
+      ['Core cannot be asked', () => new CatalogueChangeError('not_performed'), 503, 'REMOVE_MISSING_UNAVAILABLE',
+        'Missing asset records cannot be removed right now. Nothing was removed. Try again in a moment.'],
+      ['the request lost its authority', () => new WorkerErrorResponse({ code: 'authority_stale', message: 'stale' }), 403, 'REMOVE_MISSING_NOT_AUTHORIZED',
+        'This page is no longer allowed to remove records. Reload it and try again. Nothing was removed.'],
+    ])('tells at once that nothing was removed where %s, asking once', async (_what, failure, status, code, message) => {
+      const removeMissingAssets = vi.fn(async () => { throw failure(); });
+      await rebuild({ assetActionClient: { removeMissingAssets } });
+      const f = await createProject({ wip: ['a.png'], missing: ['wip/a.png'] });
+      const response = await postJson(f).expect(status);
+      expect(response.body).toEqual({ status: 'error', outcome: 'refused', code, message });
+      expect(removeMissingAssets).toHaveBeenCalledTimes(1);
+      const native = await postNative(f).expect(status);
+      expect(native.headers['content-type']).toMatch(/text\/html/);
       expect(missingIds(f.projectId)).toHaveLength(1);
+      expect(removalLogs(f.projectId)).toEqual([]);
+    });
+
+    it('a removal Core could not confirm is "unknown", never failed', async () => {
+      await rebuild({ assetActionClient: { removeMissingAssets: async () => { throw new CatalogueChangeError('uncertain'); } } });
+      const f = await createProject({ wip: ['a.png'], missing: ['wip/a.png'] });
+      const response = await postJson(f).expect(500);
+      expect(response.body).toMatchObject({ outcome: 'unknown', code: 'REMOVE_MISSING_UNCONFIRMED' });
+      const native = await postNative(f).expect(500);
+      expect(native.text).toContain('Error 500');
     });
 
     it('a database fault part-way through rolls back every row: "failed", never partial success', async () => {
@@ -383,10 +479,8 @@ describe('Remove missing assets — enhanced JSON', () => {
     });
 
     it('an unexpected failure is "unknown": no claim either way and no detail leaked', async () => {
+      await rebuild({ assetActionClient: { removeMissingAssets: async () => { throw new TypeError(`boom at ${tmpDir}`); } } });
       const f = await createProject({ wip: ['a.png'], missing: ['wip/a.png'] });
-      vi.spyOn(app.locals.assetActionService, 'removeMissingAssets').mockImplementationOnce(() => {
-        throw new TypeError(`boom at ${tmpDir}`);
-      });
       const response = await postJson(f).expect(500);
       expect(response.body).toEqual({
         status: 'error', outcome: 'unknown', code: 'REMOVE_MISSING_UNCONFIRMED',
@@ -396,7 +490,7 @@ describe('Remove missing assets — enhanced JSON', () => {
     });
   });
 
-  describe('H8. concurrent status changes (eligibility is read under the lock)', () => {
+  describe('H8. concurrent status changes (eligibility is read in the transaction that removes)', () => {
     it('a record found again by a scan after the confirmation is no longer removed', async () => {
       const f = await createProject({ wip: ['back.png', 'gone.png'], missing: ['wip/back.png', 'wip/gone.png'] });
       await sharp({ create: { width: 8, height: 8, channels: 3, background: { r: 1, g: 2, b: 3 } } })

@@ -3,21 +3,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import {
-  createProjectPrimaryImageRepository,
-  PRIMARY_IMAGE_PROVENANCE,
-} from '../src/data/project-primary-image-repository.js';
-import {
-  createProjectPrimaryImageService,
   PRIMARY_IMAGE_ERROR_CODES,
+  PRIMARY_IMAGE_PROVENANCE,
   ProjectPrimaryImageError,
 } from '../src/services/project-primary-image-service.js';
-import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { CatalogueChangeError, CatalogueChangeRefusal } from '../src/native/catalogue-changes.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
-import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { openTestDatabase } from './helpers/database.js';
+import { primaryImagesOf, storedPrimaryImages } from './helpers/project-primary-images.js';
 
 describe('project primary-image service', () => {
   let tmpDir;
@@ -34,15 +30,8 @@ describe('project primary-image service', () => {
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
-    primaryImageRepository = createProjectPrimaryImageRepository(db);
-    service = createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
-    });
+    primaryImageRepository = storedPrimaryImages(db);
+    service = primaryImagesOf(db);
     project = createProject('Service Project');
     otherProject = createProject('Other Service Project');
   });
@@ -131,7 +120,7 @@ describe('project primary-image service', () => {
   });
 
   it.each([
-    ['unsupported extension', 'kra', 'application/x-krita'],
+    ['unsupported extension', 'krz', 'application/x-krita'],
     ['unsupported MIME', 'bin', 'image/png'],
     ['extension/MIME mismatch', 'png', 'image/jpeg'],
   ])('rejects an asset with %s', async (_label, extension, mimeType) => {
@@ -144,90 +133,45 @@ describe('project primary-image service', () => {
     expect(primaryImageRepository.findByProjectId(project.id)).toBeUndefined();
   });
 
-  it('accepts a present KRA only after the preview probe confirms merged quality', async () => {
-    const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
-    const previewProbe = vi.fn().mockResolvedValue({ quality: 'merged', entryName: 'mergedimage.png' });
-    const probedService = createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
-      previewProbe,
+  // What Core makes of the documents themselves: krita-selection-core.test.js.
+  describe('of a Krita document, which only its file decides', () => {
+    const documentsOf = (selectPrimaryImage) => primaryImagesOf(db, { documents: { selectPrimaryImage } });
+
+    it('has Core select it, once it told that its file decides', async () => {
+      const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
+      const select = vi.fn(async () => ({ changed: true, project_id: project.id }));
+      expect(await documentsOf(select).setPrimaryImage(project.id, asset.id)).toEqual({
+        project_id: project.id, asset_id: asset.id, provenance: PRIMARY_IMAGE_PROVENANCE.MANUAL,
+      });
+      expect(select).toHaveBeenCalledExactlyOnceWith(project.id, asset.id);
     });
 
-    await expect(probedService.setPrimaryImage(project.id, asset.id)).resolves.toEqual({
-      project_id: project.id,
-      asset_id: asset.id,
-      provenance: PRIMARY_IMAGE_PROVENANCE.MANUAL,
-    });
-    expect(previewProbe).toHaveBeenCalledWith(
-      expect.objectContaining({ id: project.id }),
-      expect.objectContaining({ id: asset.id, extension: 'kra' }),
-    );
-  });
-
-  it.each([
-    ['preview-only KRA', 'thumbnail'],
-    ['corrupt KRA', null],
-  ])('rejects a KRA when its probe reports %s', async (_label, quality) => {
-    const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
-    const previewProbe = vi.fn().mockResolvedValue({ quality });
-    const probedService = createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
-      previewProbe,
+    it('asks for nothing of the kind for any other asset', async () => {
+      const select = vi.fn();
+      const archive = createAsset(project.id, 'cover.krz', 'krz', 'application/x-krita');
+      await expectCode(() => documentsOf(select).setPrimaryImage(project.id, archive.id), PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED);
+      await documentsOf(select).setPrimaryImage(project.id, createAsset(project.id, 'plain.png').id);
+      const missing = createAsset(project.id, 'missing.kra', 'kra', 'application/x-krita');
+      assetRepository.markAllMissing(project.id);
+      await expectCode(() => documentsOf(select).setPrimaryImage(project.id, missing.id), PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING);
+      expect(select).not.toHaveBeenCalled();
     });
 
-    await expect(probedService.setPrimaryImage(project.id, asset.id)).rejects.toMatchObject({
-      code: PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED,
-    });
-    expect(primaryImageRepository.findByProjectId(project.id)).toBeUndefined();
-  });
-
-  it('maps an unexpected probe failure to the controlled unsupported error', async () => {
-    const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
-    const previewProbe = vi.fn().mockRejectedValue(new Error('C:\\secret\\document.kra: malformed ZIP'));
-    const probedService = createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
-      previewProbe,
+    it.each([
+      ['ASSET_UNSUPPORTED', 422], ['SOURCE_CHANGED', 409], ['ASSET_MISSING', 422], ['ASSET_NOT_FOUND', 404],
+      ['project_archived', 409], ['project_not_found', 404],
+    ])('tells its refusal %s as its own', async (code, status) => {
+      const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
+      const refusing = documentsOf(async () => { throw new CatalogueChangeRefusal('select_primary_image', code); });
+      const error = await expectCode(() => refusing.setPrimaryImage(project.id, asset.id), code.toUpperCase());
+      expect(error.status).toBe(status);
     });
 
-    const error = await probedService.setPrimaryImage(project.id, asset.id).catch((err) => err);
-    expect(error).toMatchObject({ code: PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED });
-    expect(error.message).not.toContain('secret');
-    expect(error.message).not.toContain('ZIP');
-    expect(primaryImageRepository.findByProjectId(project.id)).toBeUndefined();
-  });
-
-  it('never probes KRZ assets', async () => {
-    const asset = createAsset(project.id, 'cover.krz', 'krz', 'application/x-krita');
-    const previewProbe = vi.fn().mockResolvedValue({ quality: 'merged' });
-    const probedService = createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
-      previewProbe,
+    it.each([['not_performed', { failed: true }], ['uncertain', {}]])('keeps an answer of %s apart from a refusal', async (disposition, options) => {
+      const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
+      const unanswered = new CatalogueChangeError(disposition, options);
+      await expect(documentsOf(async () => { throw unanswered; }).setPrimaryImage(project.id, asset.id)).rejects.toBe(unanswered);
     });
-
-    await expectCode(
-      () => probedService.setPrimaryImage(project.id, asset.id),
-      PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED,
-    );
-    expect(previewProbe).not.toHaveBeenCalled();
   });
 
   it('rejects a missing asset as a new selection', async () => {
@@ -239,27 +183,6 @@ describe('project primary-image service', () => {
       PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING,
     );
     expect(primaryImageRepository.findByProjectId(project.id)).toBeUndefined();
-  });
-
-  it('rejects a missing KRA before probing its source', async () => {
-    const asset = createAsset(project.id, 'missing.kra', 'kra', 'application/x-krita');
-    assetRepository.markAllMissing(project.id);
-    const previewProbe = vi.fn();
-    const probedService = createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
-      previewProbe,
-    });
-
-    await expectCode(
-      () => probedService.setPrimaryImage(project.id, asset.id),
-      PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING,
-    );
-    expect(previewProbe).not.toHaveBeenCalled();
   });
 
   it('rejects an asset owned by another project', async () => {
@@ -386,51 +309,6 @@ describe('project primary-image service', () => {
     expect(primaryImageRepository.findByProjectId(project.id)).toEqual(selectionBefore);
   });
 
-  it('rolls back a failed selection of a KRA and hides the raw failure', async () => {
-    const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
-    const failingService = createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: {
-        ...primaryImageRepository,
-        setPrimaryImage(...args) {
-          primaryImageRepository.setPrimaryImage(...args);
-          throw new Error('forced repository failure');
-        },
-      },
-      previewProbe: async () => ({ quality: 'merged' }),
-    });
-
-    const error = await expectCode(
-      () => failingService.setPrimaryImage(project.id, asset.id),
-      PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR,
-    );
-    expect(error.message).toBe('Primary image operation failed due to a database error.');
-    expect(primaryImageRepository.findByProjectId(project.id)).toBeUndefined();
-  });
-
-  it('decides again what it probed when it selects it', async () => {
-    const asset = createAsset(project.id, 'cover.kra', 'kra', 'application/x-krita');
-    const probed = (during) => createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects,
-      changes: catalogueChangesOf(db),
-      db,
-      projectRepository,
-      assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
-      previewProbe: async () => { during(); return { quality: 'merged' }; },
-    });
-    const missing = probed(() => assetRepository.markAllMissing(project.id));
-    await expect(missing.setPrimaryImage(project.id, asset.id)).rejects.toMatchObject({ code: PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING });
-    assetRepository.restorePresent(project.id, ['cover.kra']);
-    const archived = probed(() => db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(project.id));
-    await expect(archived.setPrimaryImage(project.id, asset.id)).rejects.toMatchObject({ code: PRIMARY_IMAGE_ERROR_CODES.PROJECT_ARCHIVED });
-    expect(primaryImageRepository.findByProjectId(project.id)).toBeUndefined();
-  });
-
   it('refuses to clear for an archived or unknown project, or an asset that is not selected', async () => {
     const asset = createAsset(project.id, 'cover.png');
     primaryImageRepository.setPrimaryImage(project.id, asset.id);
@@ -451,9 +329,7 @@ describe('project primary-image service', () => {
     const asset = createAsset(project.id, 'cover.png');
     const info = vi.fn();
     const uncertain = new CatalogueChangeError('uncertain');
-    const logged = (changes) => createProjectPrimaryImageService({
-      reads: catalogueReadsOf(db).projects, changes, db, applicationLogger: { info },
-    });
+    const logged = (changes) => primaryImagesOf(db, { changes, applicationLogger: { info } });
     const changes = catalogueChangesOf(db);
     const real = logged(changes);
     await real.setPrimaryImage(project.id, asset.id);

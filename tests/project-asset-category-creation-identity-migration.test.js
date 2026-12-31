@@ -9,10 +9,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
-import {
-  createProjectAssetCategoryCreationIdentityRecorder,
-  createProjectAssetCategoryCreationResultReader,
-} from '../src/data/project-asset-category-creation-identity.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -76,13 +72,17 @@ describe('migration 056 — disabled Project category creation identity', () => 
       VALUES (?, ?, ?, 90, 0) RETURNING id`);
     const a = insertCategory.get(projectId, 'A', 'id072c-a').id;
     const b = insertCategory.get(projectId, 'B', 'id072c-b').id;
-    const recorder = createProjectAssetCategoryCreationIdentityRecorder(db);
-    const reader = createProjectAssetCategoryCreationResultReader(db);
+    const insertPair = db.prepare('INSERT INTO project_asset_category_creation_operations (category_id, operation_id) VALUES (?, ?)');
+    const recorder = { record: (...values) => insertPair.run(...values) };
+    // As Core resolves a result (persistence/category/ledger.rs).
+    const paired = db.prepare(`SELECT c.id, c.project_id, c.display_name, c.directory_slug, c.enabled FROM project_asset_categories c JOIN project_asset_category_creation_operations o ON o.category_id = c.id
+      WHERE c.id = ? AND c.project_id = ? AND o.operation_id = ?`);
+    const reader = { findCreatedCategory: (...values) => paired.get(...values) };
     recorder.record(a, OP);
     expect(() => recorder.record(b, OP)).toThrow(/UNIQUE/);
     expect(() => recorder.record(a, OP2)).toThrow(/UNIQUE|PRIMARY/);
-    expect(() => recorder.record(0, OP2)).toThrow(/invalid/);
-    expect(() => recorder.record(b, 'XYZ')).toThrow(/invalid/);
+    expect(() => recorder.record(0, OP2)).toThrow(/constraint|cannot be bound/i);
+    expect(() => recorder.record(b, 'XYZ')).toThrow(/constraint|cannot be bound/i);
     expect(() => recorder.record(999999, OP2)).toThrow(/FOREIGN KEY/);
     const insert = db.prepare('INSERT INTO project_asset_category_creation_operations (category_id, operation_id) VALUES (?, ?)');
     expect(() => insert.run(b, 'A'.repeat(32))).toThrow(/CHECK/);

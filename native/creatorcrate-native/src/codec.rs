@@ -90,6 +90,10 @@ pub enum Operation {
     /// the existing 7z encoder. It holds the whole container in memory and
     /// writes nothing until the container is complete.
     SevenZipEncode,
+    /// Tells which image a Krita document, its input itself, holds, reading
+    /// it as the application does. A document it cannot read is an answer,
+    /// not a failure.
+    KritaMergedProbe,
 }
 
 impl Operation {
@@ -103,6 +107,7 @@ impl Operation {
             Operation::ImageInspect => "image_inspect",
             Operation::ArchiveRender => "archive_render",
             Operation::SevenZipEncode => "sevenzip_encode",
+            Operation::KritaMergedProbe => "krita_merged_probe",
         }
     }
 }

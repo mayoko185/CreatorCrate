@@ -10,7 +10,9 @@ import {
   REPORT_PAGE_RESPONSE_BYTES, REPORT_READERS, RESPONSE_BYTES, RESPONSE_METADATA_BYTES, createProcessingRouter,
   createResponseLedger, jsonBound, statusResponseBytes,
 } from '../src/routes/processing.js';
+import { AssetActionError } from '../src/native/asset-action-client.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
+import { createAssetRenamePlanner } from '../src/services/asset-rename-planner.js';
 import { AssetProcessingError } from '../src/services/asset-processing-service.js';
 import { createProcessingJobService } from '../src/services/processing-job-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
@@ -23,7 +25,7 @@ import { createWatermarkDefaultService } from '../src/services/watermark-default
 import {
   WatermarkScaleMapServiceError,
 } from '../src/services/watermark-scale-map-service.js';
-import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '../src/storage/project-ownership-marker.js';
+import { createProjectOwnershipMarker, generateProjectOwnershipToken } from './helpers/project-records.js';
 import { ProjectOwnershipError } from '../src/services/project-directory-ownership.js';
 import { NativeProcessingError } from '../src/native/processing-client.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -132,7 +134,6 @@ function createHarness(overrides = {}) {
         buffer: Buffer.from('preview-bytes'), contentType: 'image/png', filename: 'source.png', eligibleCount: 2, variant: 'resized',
       })),
       planArchives: vi.fn(async (_id, scope, options) => ({ scope, options, assetIds: scope.assetIds || [9], items: [], archives: [{ status: 'ready' }] })),
-      planRename: vi.fn(async (_id, scope, options) => ({ scope, options, assetIds: scope.assetIds || [9], items: [] })),
     },
     assetProcessingService: {
       convertAssets,
@@ -140,8 +141,8 @@ function createHarness(overrides = {}) {
       watermarkAssets,
       createArchives,
     },
-    assetActionService: {
-      renameAssetBasename: vi.fn(),
+    assetRenamePlanner: {
+      planRename: vi.fn(async (_id, scope, options) => ({ scope, options, assetIds: scope.assetIds || [9], items: [] })),
     },
     alreadyCoordinatedProcessingExecutor: {
       convertAssets,
@@ -340,7 +341,7 @@ describe('processing HTTP routes', () => {
       .send(body)
       .expect(200);
     expect(planned.body).toMatchObject({ ok: true, operation: 'rename' });
-    expect(services.assetProcessingPlanner.planRename).toHaveBeenCalledWith(
+    expect(services.assetRenamePlanner.planRename).toHaveBeenCalledWith(
       1,
       body.scope,
       { renames: [{ assetId: 9, basename: 'renamed' }] },
@@ -374,6 +375,40 @@ describe('processing HTTP routes', () => {
       ok: false,
       error: { code: 'RENAME_REQUIRES_SELECTED_SCOPE', field: 'scope.type' },
     });
+  });
+
+  it('answers 409 for a queued Rename that a protected path or other work holds up, and queues nothing', async () => {
+    const body = {
+      scope: { type: 'selected', assetIds: [9] },
+      options: { renames: [{ assetId: 9, basename: 'renamed' }] },
+    };
+    const refusal = async (planRename, route) => {
+      const { app, services } = createHarness();
+      services.assetRenamePlanner.planRename.mockImplementation(planRename);
+      const response = await request(app).post(`/projects/1/assets/processing/rename/${route}`).send(body);
+      await settle();
+      expect(services.alreadyCoordinatedProcessingExecutor.renameAssets).not.toHaveBeenCalled();
+      return response;
+    };
+
+    const pending = async () => ({
+      assetIds: [9],
+      items: [{ assetId: 9, status: 'error', reasonCode: 'NATIVE_PATH_PENDING', reason: 'Not settled yet.' }],
+    });
+    const held = await refusal(pending, 'apply');
+    expect([held.status, held.body]).toEqual([409, { ok: false, error: { code: 'NATIVE_PATH_PENDING', message: 'Not settled yet.' } }]);
+
+    const busy = createAssetRenamePlanner({
+      scopeService: { resolveAssetProcessingScope: () => ({ scope: body.scope, assetIds: [9], assets: [] }) },
+      inspectRenames: async () => { throw new AssetActionError('No file was changed (PROJECT_BUSY).', { code: 'PROJECT_BUSY' }); },
+    });
+    for (const route of ['plan', 'apply']) {
+      // eslint-disable-next-line no-await-in-loop
+      const refused = await refusal((...args) => busy.planRename(...args), route);
+      expect([refused.status, refused.body]).toEqual([
+        409, { ok: false, error: { code: 'PROJECT_BUSY', message: 'Another project operation is already in progress. Try again.' } },
+      ]);
+    }
   });
 
   it('accepts global watermarkId for plan and apply and rejects mixed identities', async () => {

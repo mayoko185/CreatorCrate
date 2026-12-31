@@ -35,6 +35,7 @@
 //! itself leaves it classified as every failed commit is ([`Attempted`]).
 //! None of them stops operating-system or storage I/O already under way.
 
+pub mod assets;
 pub mod books;
 pub mod browsing;
 pub mod catalogue;
@@ -43,6 +44,7 @@ pub mod covers;
 pub mod creation;
 pub mod default_categories;
 pub mod defaults;
+pub mod documents;
 pub mod generated;
 pub(crate) mod holds;
 pub mod identity;
@@ -50,12 +52,15 @@ pub mod initialize;
 pub mod issuance;
 pub mod legacy;
 pub mod logs;
+pub mod missing;
 pub mod notes;
 pub(crate) mod notifications;
 pub mod obligations;
 pub mod options;
+pub mod ownership;
 pub mod pepper_loss;
 pub mod presets;
+pub mod projects;
 pub mod previews;
 pub mod primary_images;
 pub mod records;

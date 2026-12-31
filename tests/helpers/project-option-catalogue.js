@@ -1,5 +1,5 @@
 import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
-import { createProjectOptionCatalogueReader } from '../../src/services/project-option-catalogue-reader.js';
+import { createProjectOptionCatalogueReader } from './project-option-catalogue-reader.js';
 import { createProjectOptionCatalogueService } from '../../src/services/project-option-catalogue-service.js';
 import { catalogueReadsOf } from './catalogue-core.js';
 import { catalogueChangesOf } from './catalogue-changes-core.js';

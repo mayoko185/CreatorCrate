@@ -764,13 +764,14 @@ impl Write<'_> {
     }
 }
 
-/// Whether what the revision keeps of its connections is two lists of ids,
-/// each ascending.
+/// Whether what the revision keeps of its connections is two lists of ids, no
+/// id twice in one. Every revision is written with them ascending, but older
+/// ones hold them in the order they were connected in, which says nothing.
 fn readable_connections(conn: &Connection, revision: i64) -> rusqlite::Result<bool> {
     let readable = |kept: &str| {
         format!(
             "CASE WHEN json_valid({kept}) THEN json_type({kept}) = 'array' AND NOT EXISTS (
-               SELECT 1 FROM (SELECT type, value, LAG(value, 1, 0) OVER (ORDER BY key) AS before FROM json_each({kept}))
+               SELECT 1 FROM (SELECT type, value, LAG(value, 1, 0) OVER (ORDER BY value) AS before FROM json_each({kept}))
                WHERE type <> 'integer' OR value <= before OR value > {MAX_SAFE_INTEGER}) ELSE 0 END"
         )
     };

@@ -10,9 +10,9 @@
  *                           per request (`cursor` continues; ID-F2)
  *
  * Plus the presentation helpers domain integrations use for their own keyed
- * creation routes: `runCreationDelivery` and `sendCreationDisposition`.
- * Presentation is kept here; transactional decisions belong to the
- * orchestrator (services/creation-operation-orchestrator.js).
+ * creation routes: `runNativeCreationDelivery` and `sendCreationDisposition`.
+ * Presentation is kept here; every decision about an operation is CreatorCrate
+ * Core's (services/native-creation-operations.js).
  *
  * Every response is `Cache-Control: no-store`. Tickets are never placed in a
  * URL and never logged; owner identity is established by the native
@@ -213,61 +213,22 @@ function presentationFields(presentation, disposition) {
 }
 
 /**
- * Shared keyed-delivery flow for a domain creation route (compatibility
- * contract). The route supplies its authoritative canonical `scope`, its
- * parsed `input` (already separated from transport fields) and `legacy`, the
- * existing unkeyed behavior. Without a ticket an adapter with
- * `keyEnforcement: 'optional'` runs `legacy()` unchanged; 'required' answers
- * 428. A key is never synthesized for an unkeyed request.
+ * Shared keyed-delivery flow for a domain creation route. The route supplies
+ * its authoritative canonical `scope`, its parsed `input` (already separated
+ * from transport fields) and `deliverNatively` (`orchestrator.completeNatively`'s
+ * `deliver`), which awaits Core's two transactions. A request without a ticket
+ * is answered 428, never given one.
  *
  * ID-04 additions (both optional, presentation-side only): `presentation(d)`
  * returns extra JSON fields for the response (see sendCreationDisposition);
- * `afterDelivery(d)` runs once with the delivery's disposition after the
- * orchestrator returned (after COMMIT), before the response is written — the
- * boundary where a domain records best-effort activity for a first confirmed
- * commit (`committed` with `replayed: false`). Neither can change the
- * outcome: their failures are contained.
- */
-export function runCreationDelivery({
-  orchestrator, req, res, operationType, scope, input, native = null, legacy, context = {},
-  presentation = null, afterDelivery = null,
-}) {
-  const adapter = orchestrator.getAdapter(operationType);
-  const extracted = extractCreationTicket(req);
-  if (!extracted.present) {
-    if (adapter?.keyEnforcement === 'required') return sendCreationDisposition(req, res, { disposition: 'key-required' }, { native });
-    return legacy();
-  }
-  if (extracted.error) {
-    return sendCreationDisposition(req, res, { disposition: 'ticket-invalid', code: extracted.error }, { native });
-  }
-  if (!adapter) return sendCreationDisposition(req, res, { disposition: 'unavailable' }, { native });
-  const fullContext = { ...context, auth: res.locals.auth };
-  return (async () => {
-    const { orchestrator: scoped, ownerKey } = await nativeOperations(req).forRequest(req, {
-      tickets: [extracted.ticket], fallback: { operationType, scope },
-      deliveries: [{ operationType, scope, input, context: fullContext }],
-    });
-    if (!ownerKey) return sendCreationDisposition(req, res, { disposition: 'no-owner' }, { native });
-    const disposition = scoped.deliver({ ticket: extracted.ticket, ownerKey, operationType, scope, input, context: fullContext });
-    if (afterDelivery) {
-      try {
-        afterDelivery(disposition);
-      } catch { /* Best-effort work must never change the delivered outcome. */ }
-    }
-    return sendCreationDisposition(req, res, disposition, { native, presentation });
-  })().catch((error) => nativeFailure(req, res, error, { native }));
-}
-
-/**
- * L3-D2 — `runCreationDelivery` for a type the native worker admits and
- * completes (`completion: 'native'`). The transport, ticket, owner and
- * presentation contract are the same; between them the orchestrator only
- * verifies the delivery (no ledger transaction), and `deliverNatively`
- * (`orchestrator.completeNatively`'s `deliver`) awaits the worker's two
- * transactions. Nothing here retries: a keyed delivery whose outcome is
- * unknown is answered as such and may be replayed by its client with the
- * same ticket, which the worker's ledger decides.
+ * `afterDelivery(d)` runs once with the delivery's disposition, before the
+ * response is written — the boundary where a domain records best-effort
+ * activity for a first confirmed commit (`committed` with `replayed: false`).
+ * Neither can change the outcome: their failures are contained.
+ *
+ * Nothing here retries: a keyed delivery whose outcome is unknown is answered
+ * as such and may be replayed by its client with the same ticket, which Core's
+ * ledger decides.
  */
 export async function runNativeCreationDelivery({
   orchestrator, req, res, operationType, scope, input, deliverNatively, native = null, context = {},

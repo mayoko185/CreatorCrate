@@ -6,11 +6,15 @@ import request from 'supertest';
 import sharp from 'sharp';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { AssetActionError } from '../src/services/asset-action-service.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
+import { AssetActionError } from '../src/native/asset-action-client.js';
 import { assetReviewToken } from '../src/services/asset-delete-review.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
+import { assetActionClientOf } from './helpers/catalogue-changes-core.js';
 import { openTestDatabase } from './helpers/database.js';
 import { primaryImagesOf } from './helpers/project-primary-images.js';
+import { categoryRecords } from './helpers/category-records.js';
 
 // WP10A3-A: the existing single-asset Rename and Move routes answer the Edit
 // Asset dialog's enhanced submission (Accept: application/json) as JSON, with
@@ -48,7 +52,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
     const project = app.locals.projectService.create({ title: `File Actions ${fixtureCount}`, status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
     const ensure = (displayName, directorySlug) => categories.listForReorder(project.id).find((c) => c.directory_slug === directorySlug)
-      || categories.add(project.id, { displayName, directorySlug });
+      || categories.addWithDirectory(project.id, { displayName, directorySlug });
     const wip = ensure('WIP', 'wip');
     const renders = ensure('Renders', 'renders');
     const directory = path.join(projectsRoot, project.project_dir);
@@ -100,8 +104,8 @@ describe('asset Rename and Move — enhanced JSON', () => {
   describe('Rename', () => {
     it('1-3. renames with one service call, keeps the complete filename and answers with the saved record', async () => {
       const f = await createProject();
-      const rename = vi.spyOn(app.locals.assetActionService, 'renameAsset');
-      const basename = vi.spyOn(app.locals.assetActionService, 'renameAssetBasename');
+      const rename = vi.spyOn(app.locals.assetActionClient, 'renameAsset');
+      const basename = vi.spyOn(app.locals.assetActionClient, 'renameAssetBasename');
       const tagsBefore = tagRows();
 
       const response = await postJson(renameRoute(f), {
@@ -199,7 +203,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
 
     it('9-10. reports failed, recovery-required and unknown outcomes without leaking detail', async () => {
       const f = await createProject();
-      const spy = vi.spyOn(app.locals.assetActionService, 'renameAsset');
+      const spy = vi.spyOn(app.locals.assetActionClient, 'renameAsset');
       spy.mockImplementationOnce(() => { throw new AssetActionError(`rename ${tmpDir} failed`, { code: 'FILESYSTEM_OPERATION_FAILED' }); });
       const failed = await postJson(renameRoute(f), { _csrf: csrfToken, origin: 'viewer', filename: 'x.png' }).expect(500);
       expect(failed.body).toEqual({
@@ -219,7 +223,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
       [failed, recovery, unknown].forEach((response) => expectNoLeak(response.body));
     });
 
-    it('10. a real post-move record failure reports recovery-required, never a clean refusal', async () => {
+    it('10. a real record failure puts the file back and reports that nothing changed', async () => {
       const f = await createProject();
       // The record update fails after the real file rename succeeded.
       db.exec("CREATE TRIGGER wp10a3_block_update BEFORE UPDATE ON assets BEGIN SELECT RAISE(ABORT, 'blocked'); END;");
@@ -227,9 +231,26 @@ describe('asset Rename and Move — enhanced JSON', () => {
       db.exec('DROP TRIGGER wp10a3_block_update');
       expect(response.status).toBe(500);
       expectNoLeak(response.body);
-      expect(response.body).toMatchObject({ outcome: 'recovery-required', code: 'RECOVERY_REQUIRED' });
-      expect(f.onDisk('wip/renamed.png')).toBe(true);
+      expect(response.body).toMatchObject({ outcome: 'failed', code: 'FILESYSTEM_OPERATION_FAILED' });
+      expect([f.onDisk('wip/renamed.png'), f.onDisk('wip/hero.png')]).toEqual([false, true]);
       expect(assetRow(f.hero).filename).toBe('hero.png');
+    });
+
+    it('10b. tells apart what Core could not be asked, may have done and was not allowed', async () => {
+      const f = await createProject();
+      const spy = vi.spyOn(app.locals.assetActionClient, 'renameAsset');
+      const fields = { _csrf: csrfToken, origin: 'viewer', filename: 'x.png' };
+      for (const [error, status, body, native] of [
+        [new CatalogueChangeError('not_performed', { busy: true }), 503, { code: 'ASSET_ACTION_UNAVAILABLE', outcome: 'failed' }, 503],
+        [new CatalogueChangeError('uncertain'), 500, { code: 'ASSET_ACTION_FAILED', outcome: 'unknown' }, 500],
+        [new WorkerErrorResponse({ code: 'csrf_invalid', message: 'no' }), 403, { code: 'ASSET_ACTION_NOT_AUTHORIZED', outcome: 'refused' }, 403],
+      ]) {
+        spy.mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+        // eslint-disable-next-line no-await-in-loop
+        expect((await postJson(renameRoute(f), fields).expect(status)).body).toMatchObject({ status: 'error', ...body });
+        // eslint-disable-next-line no-await-in-loop
+        await postNative(renameRoute(f), fields).expect(native);
+      }
     });
 
     it('11. requires CSRF and authentication', async () => {
@@ -259,7 +280,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
   describe('Move', () => {
     it('13-15. moves with one service call to the canonical destination and answers with the saved record', async () => {
       const f = await createProject();
-      const move = vi.spyOn(app.locals.assetActionService, 'moveAsset');
+      const move = vi.spyOn(app.locals.assetActionClient, 'moveAsset');
       const response = await postJson(moveRoute(f), {
         _csrf: csrfToken, destinationCategory: String(f.rendersId), category: String(f.wipId),
       }).expect(200);
@@ -285,7 +306,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
     it('16. refuses malformed, foreign, disabled and unchanged destinations', async () => {
       const f = await createProject();
       const g = await createProject();
-      app.locals.projectAssetCategoryService.setEnabled(f.projectId, f.rendersId, false);
+      categoryRecords(db).disable(f.rendersId);
       const before = assetRow(f.hero);
       const cases = [
         ['renders', 422, 'DESTINATION_CATEGORY_MALFORMED'],
@@ -327,7 +348,7 @@ describe('asset Rename and Move — enhanced JSON', () => {
 
     it('21-22. reports busy, failed and recovery-required outcomes truthfully', async () => {
       const f = await createProject();
-      const spy = vi.spyOn(app.locals.assetActionService, 'moveAsset');
+      const spy = vi.spyOn(app.locals.assetActionClient, 'moveAsset');
       spy.mockImplementationOnce(() => { throw new AssetActionError('busy', { code: 'PROJECT_BUSY' }); });
       const busy = await postJson(moveRoute(f), { _csrf: csrfToken, destinationCategory: 'uncategorized' }).expect(409);
       expect(busy.body).toMatchObject({ code: 'PROJECT_BUSY', outcome: 'refused' });
@@ -585,14 +606,14 @@ describe('asset Rename and Move — enhanced JSON', () => {
 
     it('H6. Project Assets basename Rename, bulk Move and direct service callers keep their contracts', async () => {
       const f = await createProject();
-      const basename = vi.spyOn(app.locals.assetActionService, 'renameAssetBasename');
+      const basename = vi.spyOn(app.locals.assetActionClient, 'renameAssetBasename');
       const renamed = await rawJson(renameRoute(f), { _csrf: csrfToken, origin: 'assets', filename: 'browser-name' }).expect(200);
       expect(renamed.body).toMatchObject({ origin: 'assets', asset: { filename: 'browser-name.png' } });
       expect(basename).toHaveBeenCalledExactlyOnceWith(f.projectId, f.hero, 'browser-name');
       await rawNative(renameRoute(f), { _csrf: csrfToken, origin: 'assets', filename: 'browser-native' }).expect(302);
       expect(assetRow(f.hero).relative_path).toBe('wip/browser-native.png');
 
-      const bulk = vi.spyOn(app.locals.assetActionService, 'moveAssets');
+      const bulk = vi.spyOn(app.locals.assetActionClient, 'moveAssets');
       await rawNative(`/projects/${f.projectId}/assets/move-selected`, {
         _csrf: csrfToken, selectedAssetIds: String(f.other), destinationCategory: String(f.rendersId),
       }).expect(302);
@@ -601,13 +622,13 @@ describe('asset Rename and Move — enhanced JSON', () => {
 
       // Without the option the service keeps its established contract; an
       // option that is present must be a valid token.
-      const service = app.locals.assetActionService;
-      expect(service.renameAsset(f.projectId, f.hero, 'service-name.png').relative_path).toBe('wip/service-name.png');
-      expect(service.moveAsset(f.projectId, f.hero, f.rendersId).relative_path).toBe('renders/service-name.png');
-      expect(() => service.renameAsset(f.projectId, f.hero, 'x.png', { reviewed: undefined }))
-        .toThrow(expect.objectContaining({ code: 'ASSET_REVIEW_INVALID' }));
-      expect(() => service.moveAsset(f.projectId, f.hero, f.wipId, { reviewed: 'nope' }))
-        .toThrow(expect.objectContaining({ code: 'ASSET_REVIEW_INVALID' }));
+      const service = assetActionClientOf(db, projectsRoot);
+      expect((await service.renameAsset(f.projectId, f.hero, 'service-name.png')).relative_path).toBe('wip/service-name.png');
+      expect((await service.moveAsset(f.projectId, f.hero, f.rendersId)).relative_path).toBe('renders/service-name.png');
+      await expect(service.renameAsset(f.projectId, f.hero, 'x.png', { reviewed: undefined }))
+        .rejects.toThrow(expect.objectContaining({ code: 'ASSET_REVIEW_INVALID' }));
+      await expect(service.moveAsset(f.projectId, f.hero, f.wipId, { reviewed: 'nope' }))
+        .rejects.toThrow(expect.objectContaining({ code: 'ASSET_REVIEW_INVALID' }));
       expect(assetRow(f.hero).relative_path).toBe('renders/service-name.png');
     });
 
@@ -642,24 +663,17 @@ describe('asset Rename and Move — enhanced JSON', () => {
       expect(assetRow(f.hero).relative_path).toBe('wip/new-bytes.png');
     });
 
-    it('H8. a current review keeps the failed and recovery-required classifications; a stale one is refused before any file step', async () => {
+    it('H8. a current review keeps the failed classification; a stale one is refused before any file step', async () => {
       const f = await createProject();
       const review = await renderedReview(f);
-      // A real rename failure on disk, with a current review: nothing moved.
-      const spy = vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); });
-      const failed = await rawJson(renameRoute(f), { _csrf: csrfToken, origin: 'viewer', filename: 'x.png', assetReview: review }).expect(500);
-      spy.mockRestore();
-      expect(failed.body).toMatchObject({ code: 'FILESYSTEM_OPERATION_FAILED', outcome: 'failed' });
-      expect(assetRow(f.hero).relative_path).toBe('wip/hero.png');
-
-      // A real post-move record failure, with a current review: recovery-required.
+      // A real record failure, with a current review: the file goes back.
       db.exec("CREATE TRIGGER f2b_block_update BEFORE UPDATE ON assets BEGIN SELECT RAISE(ABORT, 'blocked'); END;");
       try {
-        const recovery = await rawJson(moveRoute(f), { _csrf: csrfToken, destinationCategory: String(f.rendersId), assetReview: review });
-        expect(recovery.status).toBe(500);
-        expect(recovery.body).toMatchObject({ code: 'RECOVERY_REQUIRED', outcome: 'recovery-required', recoveryRequired: true });
-        expectNoLeak(recovery.body);
-        expect(f.onDisk('renders/hero.png')).toBe(true);
+        const failed = await rawJson(moveRoute(f), { _csrf: csrfToken, destinationCategory: String(f.rendersId), assetReview: review });
+        expect(failed.status).toBe(500);
+        expect(failed.body).toMatchObject({ code: 'FILESYSTEM_OPERATION_FAILED', outcome: 'failed' });
+        expectNoLeak(failed.body);
+        expect([f.onDisk('renders/hero.png'), f.onDisk('wip/hero.png')]).toEqual([false, true]);
         expect(assetRow(f.hero).relative_path).toBe('wip/hero.png');
 
         // The same blocked update with a stale review is never reached: the

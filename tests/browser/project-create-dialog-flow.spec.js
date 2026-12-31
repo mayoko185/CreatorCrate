@@ -207,8 +207,8 @@ test('a service failure keeps the draft without success state, and dismissal lea
     await page.goto(origin + '/');
     const navigations = trackNavigations(page);
     await markDocument(page);
-    const create = app.locals.projectService.create;
-    app.locals.projectService.create = () => { throw new Error('EACCES: permission denied'); };
+    const { create } = app.locals.projectClient;
+    app.locals.projectClient.create = () => { throw new Error('EACCES: permission denied'); };
     const { trigger, dialog } = await openNewProject(page);
 
     await dialog.locator('#title').fill('Failing Project');
@@ -221,7 +221,7 @@ test('a service failure keeps the draft without success state, and dismissal lea
     await expect(dialog.locator('#project-tags-form [data-cc-dropdown-summary-current]')).toHaveText('Alpha');
     await expect(page.locator('[data-dialog-feedback]')).toBeHidden();
     expect(countProjects(db, 'Failing Project')).toBe(0);
-    app.locals.projectService.create = create;
+    app.locals.projectClient.create = create;
 
     // Escape, then the close button: the page stays and focus returns.
     await page.keyboard.press('Escape');

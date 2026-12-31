@@ -7,12 +7,10 @@ import { buildAssetBrowserQueryString, buildCanonicalAssetBrowserQuery } from '.
 import { createWorkflowQueryService as createProductionService } from './helpers/workflow-queries.js';
 import { createSocialPrepSettingsService } from '../src/services/social-prep-settings-service.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
+import { createAssetCategoryRepository } from './helpers/category-records.js';
 import { createAssetBrowserPreferenceService } from '../src/services/asset-browser-preference-service.js';
-import {
-  createProjectPrimaryImageRepository,
-  PRIMARY_IMAGE_PROVENANCE,
-} from '../src/data/project-primary-image-repository.js';
+import { PRIMARY_IMAGE_PROVENANCE } from '../src/services/project-primary-image-service.js';
+import { storedPrimaryImages } from './helpers/project-primary-images.js';
 import { releaseRecords } from './helpers/release-records.js';
 import { socialPrepRecords } from './helpers/social-prep-records.js';
 import { buildRevisionToken } from '../src/storage/preview-cache.js';
@@ -164,7 +162,7 @@ describe('workflow query service', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wqs-'));
     const dbPath = path.join(tmpDir, 'test.db');
     db = openTestDatabase(dbPath);
-    primaryImageRepository = createProjectPrimaryImageRepository(db);
+    primaryImageRepository = storedPrimaryImages(db);
     preferenceRepository = preferencesOf(db);
     tagRepository = catalogueRecords(db);
     assetRepository = createAssetRepository(db);
@@ -173,7 +171,6 @@ describe('workflow query service', () => {
       catalogueReads: catalogueReadsOf(db),
       db,
       assetRepository,
-      projectPrimaryImageRepository: primaryImageRepository,
       assetBrowserPreferenceService: createAssetBrowserPreferenceService({
         settings: storedSettings(db),
         changes: {},
@@ -490,7 +487,6 @@ describe('workflow query service', () => {
       const pagedService = createWorkflowQueryService({
         catalogueReads: catalogueReadsOf(db),
         db,
-        projectPrimaryImageRepository: primaryImageRepository,
       });
       counter.reset();
 
@@ -566,7 +562,6 @@ describe('workflow query service', () => {
       const countedService = createWorkflowQueryService({
         catalogueReads: catalogueReadsOf(db),
         db,
-        projectPrimaryImageRepository: primaryImageRepository,
       });
 
       counter.reset();
@@ -1347,7 +1342,6 @@ describe('workflow query service', () => {
           db,
           catalogueReads: catalogueReadsOf(db),
           assetRepository,
-          projectPrimaryImageRepository: primaryImageRepository,
           projectOptionCatalogueService: catalogue,
         });
         comicA = insertProject(db, { title: 'WQS Comic A', projectType: 'comic' });
@@ -2382,7 +2376,6 @@ describe('workflow query service', () => {
           catalogueReads: catalogueReadsOf(db),
           db,
           assetRepository,
-          projectPrimaryImageRepository: primaryImageRepository,
           projectOptionCatalogueService: { getCatalogues: vi.fn(async () => ({ projectType: TYPE_CATALOGUE })) },
         });
         comic = insertProject(db, { title: 'WP13 Comic', projectType: 'comic' });
@@ -5482,7 +5475,6 @@ describe('workflow query service', () => {
         catalogueReads: catalogueReadsOf(db),
         db,
         assetWorkflowMetadataService,
-        projectPrimaryImageRepository: primaryImageRepository,
       });
       const changes = db.prepare('SELECT total_changes() AS n').get().n;
       const socialRows = db.prepare('SELECT COUNT(*) AS c FROM release_social_platforms').get().c;

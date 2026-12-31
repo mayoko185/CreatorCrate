@@ -56,45 +56,6 @@ function isPositiveSafeInteger(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function normalizePositiveId(value, field) {
-  if ((typeof value !== 'string' && typeof value !== 'number')
-    || !/^[1-9]\d*$/.test(String(value))) {
-    throw plannerError(`${field} must be a positive integer.`, 'INVALID_RENAME_MAPPING');
-  }
-  const id = Number(value);
-  if (!isPositiveSafeInteger(id)) {
-    throw plannerError(`${field} must be a positive integer.`, 'INVALID_RENAME_MAPPING');
-  }
-  return id;
-}
-
-function normalizeRenameOptions(rawOptions) {
-  if (!rawOptions || typeof rawOptions !== 'object' || Array.isArray(rawOptions)
-    || Object.keys(rawOptions).some((key) => key !== 'renames')
-    || !Array.isArray(rawOptions.renames)
-    || rawOptions.renames.length === 0) {
-    throw plannerError('Rename options must contain a non-empty renames array.', 'INVALID_RENAME_MAPPING');
-  }
-
-  const seen = new Set();
-  const renames = rawOptions.renames.map((entry, index) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)
-      || Object.keys(entry).some((key) => key !== 'assetId' && key !== 'basename')
-      || !Object.hasOwn(entry, 'assetId')
-      || !Object.hasOwn(entry, 'basename')
-      || typeof entry.basename !== 'string') {
-      throw plannerError(`renames[${index}] must contain only assetId and basename.`, 'INVALID_RENAME_MAPPING');
-    }
-    const assetId = normalizePositiveId(entry.assetId, `renames[${index}].assetId`);
-    if (seen.has(assetId)) {
-      throw plannerError(`Duplicate Rename mapping for asset ${assetId}.`, 'DUPLICATE_RENAME_MAPPING');
-    }
-    seen.add(assetId);
-    return { assetId, basename: entry.basename };
-  });
-  return { renames };
-}
-
 const ITEM_ERROR_MESSAGES = Object.freeze({
   MISSING_SOURCE: 'Source file does not exist.',
   SOURCE_PATH_UNSAFE: 'Source file cannot be safely accessed.',
@@ -114,7 +75,7 @@ function sameIdentity(left, right) {
   return Boolean(left && right && left.dev === right.dev && left.ino === right.ino);
 }
 
-function plannerError(message, code, cause) {
+export function plannerError(message, code, cause) {
   return new AssetProcessingError(message, { code, cause });
 }
 
@@ -131,7 +92,7 @@ function planningMessage(code, fallback) {
   return ITEM_ERROR_MESSAGES[code] || fallback;
 }
 
-function baseItem(asset) {
+export function baseItem(asset) {
   const relativePath = typeof asset?.relative_path === 'string'
     ? normalizeRelativePath(asset.relative_path)
     : null;
@@ -161,7 +122,7 @@ function unsupportedItem(item) {
   };
 }
 
-function itemError(item, err, fallbackCode, fallbackMessage) {
+export function itemError(item, err, fallbackCode, fallbackMessage) {
   const code = normalizePlanningErrorCode(err?.code, fallbackCode);
   return {
     ...item,
@@ -171,7 +132,7 @@ function itemError(item, err, fallbackCode, fallbackMessage) {
   };
 }
 
-function itemConflict(item, reasonCode, reason) {
+export function itemConflict(item, reasonCode, reason) {
   return {
     ...item,
     status: 'conflict',
@@ -189,7 +150,7 @@ function itemBlocked(item, reasonCode, reason) {
   };
 }
 
-function completePlan(operation, projectId, scope, assetIds, items, options) {
+export function completePlan(operation, projectId, scope, assetIds, items, options) {
   return {
     operation,
     projectId,
@@ -290,8 +251,7 @@ function hashRegularFile(absolutePath, code = 'OUTPUT_PATH_UNSAFE', label = 'Out
 
 // Every plan inspects project files, so planning verifies ownership once at
 // its boundary: early, correct ownership errors, and never a plan built from
-// a substituted root. The handle is returned for reuse by this plan's own
-// inspections only; it is not execution authority — Apply verifies again.
+// a substituted root. That is no execution authority: Apply verifies again.
 function resolveProjectContext(projectRepository, projectId, ownershipVerifier) {
   const project = projectRepository.findById(projectId);
   if (!project) throw plannerError(`Project ${projectId} not found.`, 'PROJECT_NOT_FOUND');
@@ -300,9 +260,8 @@ function resolveProjectContext(projectRepository, projectId, ownershipVerifier) 
   }
   if (!project.project_dir) throw plannerError('Project has no stored directory path.', 'PROJECT_DIRECTORY_UNSAFE');
 
-  const ownership = ownershipVerifier.beginOperation();
-  const projectDir = ownership.verifyProject(project).absPath;
-  return { project, projectDir, ownership };
+  const projectDir = ownershipVerifier.beginOperation().verifyProject(project).absPath;
+  return { project, projectDir };
 }
 
 function resolveTrustedWatermarkPath(watermarkPath, watermarkRoot) {
@@ -465,7 +424,6 @@ export function createAssetProcessingPlanner({
   watermarkService,
   scaleMapService,
   watermarkScaleMap,
-  renamePlanner,
   projectDirectoryOwnershipRepository,
   // Native Archive execution establishes replacement eligibility itself, verifying the
   // incumbent's recorded digest once where it captures it, after rendering, so its
@@ -523,86 +481,6 @@ export function createAssetProcessingPlanner({
       if (cause instanceof CatalogueReadError || refusesAuthority(cause)) throw cause;
       throw plannerError(cause?.message || 'Managed scale map is unavailable.', cause?.code || 'SCALE_MAP_INVALID', cause);
     }
-  }
-
-  async function planRename(projectId, scope, rawOptions) {
-    if (scope?.type !== 'selected') {
-      throw plannerError('Rename requires an explicit selected asset scope.', 'RENAME_REQUIRES_SELECTED_SCOPE');
-    }
-    if (!renamePlanner || typeof renamePlanner.inspectRenameAssetBasename !== 'function') {
-      throw plannerError('Queued Rename planning is unavailable.', 'RENAME_PROCESSING_UNAVAILABLE');
-    }
-
-    const submittedOptions = normalizeRenameOptions(rawOptions);
-    const resolved = resolveScope(projectId, scope);
-    const selectedIds = new Set(resolved.assetIds);
-    const submittedById = new Map(submittedOptions.renames.map((entry) => [entry.assetId, entry.basename]));
-    const missingId = resolved.assetIds.find((assetId) => !submittedById.has(assetId));
-    const extraId = submittedOptions.renames.find((entry) => !selectedIds.has(entry.assetId))?.assetId;
-    if (missingId !== undefined || extraId !== undefined || submittedById.size !== resolved.assetIds.length) {
-      throw plannerError(
-        missingId !== undefined
-          ? `Rename mapping is missing selected asset ${missingId}.`
-          : `Rename mapping contains out-of-scope asset ${extraId}.`,
-        'RENAME_MAPPING_SCOPE_MISMATCH',
-      );
-    }
-
-    const options = {
-      renames: resolved.assetIds.map((assetId) => ({ assetId, basename: submittedById.get(assetId) })),
-    };
-    const items = [];
-    const destinations = new Map();
-
-    for (const asset of resolved.assets) {
-      const basename = submittedById.get(asset.id);
-      const item = {
-        ...baseItem(asset),
-        proposedBasename: basename,
-        eligible: true,
-        operationEligibility: 'supported',
-      };
-      try {
-        const inspected = renamePlanner.inspectRenameAssetBasename(projectId, asset.id, basename, resolved.ownership);
-        const ready = {
-          ...item,
-          status: 'ready',
-          reasonCode: null,
-          reason: null,
-          changed: true,
-          plannedDestination: {
-            relativePath: inspected.relativePath,
-            filename: inspected.filename,
-            extension: inspected.extension,
-            action: 'rename-in-place',
-          },
-        };
-        items.push(ready);
-        const key = inspected.relativePath.normalize('NFC').toLowerCase();
-        const matchingIndexes = destinations.get(key) || [];
-        matchingIndexes.push(items.length - 1);
-        destinations.set(key, matchingIndexes);
-      } catch (err) {
-        if (err?.code === 'DESTINATION_CONFLICT') {
-          items.push(itemConflict(item, err.code, err.message));
-        } else {
-          items.push(itemError(item, err, err?.code || 'RENAME_PRECHECK_FAILED', err?.message));
-        }
-      }
-    }
-
-    for (const indexes of destinations.values()) {
-      if (indexes.length < 2) continue;
-      for (const index of indexes) {
-        items[index] = itemConflict(
-          items[index],
-          'INTRA_BATCH_DESTINATION_CONFLICT',
-          'Two or more selected assets would have the same Rename destination.',
-        );
-      }
-    }
-
-    return completePlan('rename', projectId, resolved.scope, resolved.assetIds, items, options);
   }
 
   function resolveWatermarkInput(rawOptions) {
@@ -1499,5 +1377,5 @@ export function createAssetProcessingPlanner({
     };
   }
 
-  return { planConvert, planWorkflowPromptEdit, planWatermark, renderWatermarkPreview, planArchives, planRename };
+  return { planConvert, planWorkflowPromptEdit, planWatermark, renderWatermarkPreview, planArchives };
 }

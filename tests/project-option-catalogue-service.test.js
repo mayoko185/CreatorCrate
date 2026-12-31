@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { PROJECT_STATUS_CATALOGUE_KEY } from '../src/services/project-option-catalogue-reader.js';
+import { PROJECT_STATUS_CATALOGUE_KEY } from './helpers/project-option-catalogue-reader.js';
 import {
   createProjectOptionCatalogueService,
   ProjectOptionCatalogueConflictError,

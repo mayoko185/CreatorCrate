@@ -62,7 +62,7 @@ async function createProject(title, files) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'final')) {
-    categories.add(project.id, { displayName: 'FINAL', directorySlug: 'final' });
+    categories.addWithDirectory(project.id, { displayName: 'FINAL', directorySlug: 'final' });
   }
   const fileOf = (file) => path.join(projectsRoot, project.project_dir, 'final', file.name);
   for (const [index, file] of files.entries()) {

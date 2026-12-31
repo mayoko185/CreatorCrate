@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import {
   createPageDefaultsService as createService,
   PageDefaultsGenerationConflictError,

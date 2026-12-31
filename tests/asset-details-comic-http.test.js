@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { openTestDatabase } from './helpers/database.js';
 

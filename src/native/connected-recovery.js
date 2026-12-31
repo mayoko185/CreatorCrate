@@ -9,9 +9,10 @@
  * Building them sends the worker nothing, so a candidate graph that is never
  * published has asked nothing of recovery.
  *
- * It offers recovery only. Native processing and category work stay with a
- * composition that supplies `createProcessing` (src/app.js), which no
- * deployment does.
+ * It offers recovery only. Native processing stays with a composition that
+ * supplies `createProcessing` (src/app.js), which no deployment does. The
+ * categories of a project, their directories included, need neither
+ * (category-catalogue-client.js, category-directory-client.js).
  */
 import { createProjectDirectoryOwnershipVerifier } from '../services/project-directory-ownership.js';
 import { createNativePendingPaths } from './pending-paths.js';

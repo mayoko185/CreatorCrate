@@ -173,6 +173,11 @@ fn stored(conn: &Connection, catalogue: Catalogue) -> Result<Decided<Vec<OptionE
     Ok(Ok(entries))
 }
 
+/// The values of `catalogue`, in its order.
+pub(super) fn values(conn: &Connection, catalogue: Catalogue) -> Result<Vec<String>, PersistenceError> {
+    Ok(entries(conn, catalogue)?.into_iter().map(|entry| entry.value).collect())
+}
+
 /// The option `value` of `catalogue`, if it is listed. A document that cannot
 /// be read is a [`PersistenceError::Conflict`].
 pub(super) fn entry(conn: &Connection, catalogue: Catalogue, value: &str) -> Result<Option<OptionEntry>, PersistenceError> {

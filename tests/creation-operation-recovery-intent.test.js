@@ -11,10 +11,10 @@ import express from 'express';
 import request from 'supertest';
 import { closeDatabase } from '../src/db.js';
 import { createApp } from './helpers/app.js';
-import { prepareNativeCreationForm, runCreationDelivery } from '../src/routes/creation-operations.js';
+import { prepareNativeCreationForm, runNativeCreationDelivery } from '../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../src/middleware/creation-operation-transport.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
-import { addShelf, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
+import { addShelf, createWidgetAdapter, createWidgetCore, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
 import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -23,17 +23,17 @@ const T0 = 1_800_000_000_000;
 const A = { title: 'Original A', parts: ['part A', ''] };
 const B = { title: 'Changed B', parts: ['part B', ''] };
 
-function fixtureRouter(getApp, barrier) {
+function fixtureRouter(getApp, barrier, core) {
   const router = express.Router();
   router.post('/fixture/shelves/1/widgets', async (req, res) => {
     // The barrier holds a chosen request *before* admission, inside the server.
     await barrier.before?.(req);
     const native = req.is('application/x-www-form-urlencoded') === 'application/x-www-form-urlencoded' && !req.get('Idempotency-Key');
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator: getApp().locals.creationOperationOrchestrator, req, res, operationType: WIDGET_TYPE, scope: shelfScope(1),
       input: separateCreationTransport(req.body),
       native: native ? { fallbackLocation: '/fixture/shelves/1' } : null,
-      legacy: () => res.status(400).json({ status: 'error', legacy: true }),
+      deliverNatively: core.deliver,
     });
   });
   // Core issues a prepared form's ticket only to a CSRF-verified request, so a
@@ -72,7 +72,7 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
     barrier = {};
     failures = { remaining: 0 };
     let built;
-    const adapter = createWidgetAdapter({ failures }, {
+    const adapter = createWidgetAdapter({
       label: 'Fixture widget',
       nativeFormLocation: ({ operationId }) => `/fixture/shelves/1/widgets/new?resumeOperation=${operationId}`,
     });
@@ -82,7 +82,7 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
       authentication: installationAuthentication(PEPPER),
       creationOperationNow: () => T0,
       creationOperationAdapters: [adapter],
-      creationOperationIntegrationRouter: fixtureRouter(() => built, barrier),
+      creationOperationIntegrationRouter: fixtureRouter(() => built, barrier, createWidgetCore({ database: () => db, now: () => T0, hooks: { failures } })),
     });
     app = built;
   });
@@ -238,12 +238,12 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
     expect(widgets()).toHaveLength(1);
   });
 
-  it('the admitted fingerprint stays immutable under the execution transaction while a verification races it', () => {
+  it('the admitted fingerprint stays immutable under the execution transaction while a verification races it', async () => {
     const { orchestrator, service } = graphCreation(app, { database: db, installation: PEPPER, now: () => T0 });
     const ownerKey = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'race-owner' } });
     const k = orchestrator.issue({ ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1) });
-    const admitted = orchestrator.admit({ ticket: k.ticket, ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1), input: A });
-    expect(admitted.disposition).toBe('admitted');
+    const original = { ticket: k.ticket, ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1), input: A };
+    expect(await orchestrator.admit(original)).toEqual({ disposition: 'admitted' });
     const bound = rows()[0].payload_fingerprint;
     const row = db.prepare('SELECT * FROM creation_operations WHERE operation_id = ?').get(k.operationId);
     const recoveryTicket = service.recoveryTicket({
@@ -251,10 +251,9 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
       operationType: row.operation_type, targetScope: row.target_scope, admissionDeadline: row.admission_deadline,
     });
     // Between A's admission and its completion, a verification of B arrives.
-    expect(orchestrator.deliver({ ticket: recoveryTicket, ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1), input: B }).disposition)
-      .toBe('payload-mismatch');
+    expect((await orchestrator.deliver({ ...original, ticket: recoveryTicket, input: B })).disposition).toBe('payload-mismatch');
     expect(rows()[0]).toMatchObject({ state: 'accepted', payload_fingerprint: bound });
-    expect(orchestrator.complete(admitted.admission)).toMatchObject({ disposition: 'committed', replayed: false });
+    expect(await orchestrator.deliver(original)).toMatchObject({ disposition: 'committed', replayed: false });
     expect(widgets().map((w) => w.title)).toEqual([A.title]);
     // A direct rebind attempt is refused by the ledger itself.
     expect(() => db.prepare("UPDATE creation_operations SET payload_fingerprint = ? WHERE operation_id = ?").run('0'.repeat(64), k.operationId)).toThrow();
@@ -272,7 +271,7 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
     expect(widgets().map((w) => w.title)).toEqual([A.title]);
   });
 
-  it('a verification-only ticket cannot be escalated or used for first admission', () => {
+  it('a verification-only ticket cannot be escalated or used for first admission', async () => {
     const { orchestrator, service } = graphCreation(app, { database: db, installation: PEPPER, now: () => T0 });
     const ownerKey = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'escalation' } });
     const k = orchestrator.issue({ ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1) });
@@ -283,15 +282,15 @@ describe('ID-F2 F1 — recovery intent by payload availability', () => {
     };
     const recoveryTicket = service.recoveryTicket(identity);
     const claims = { ownerKey, operationType: WIDGET_TYPE, targetScope: shelfScope(1) };
-    expect(service.verifyTicket(recoveryTicket, { ...claims, purpose: 'recover' })).toMatchObject({ ok: true, claims: { capability: 'verify' } });
-    expect(service.verifyTicket(k.ticket, { ...claims, purpose: 'recover' })).toMatchObject({ ok: true, claims: { capability: 'deliver' } });
-    expect(service.verifyTicket(recoveryTicket, { ...claims, purpose: 'admit' })).toEqual({ ok: false, code: 'TICKET_VERIFY_ONLY' });
+    expect(service.verifyTicket(recoveryTicket, claims)).toMatchObject({ ok: true, claims: { capability: 'verify' } });
+    expect(service.verifyTicket(k.ticket, claims)).toMatchObject({ ok: true, claims: { capability: 'deliver' } });
+    const delivery = { ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1), input: A };
+    expect((await orchestrator.deliver({ ...delivery, ticket: recoveryTicket })).disposition).toBe('unverified');
     // Relabelling either form keeps the other form's MAC: refused as a forgery.
-    expect(service.verifyTicket(`cco1.${recoveryTicket.slice(5)}`, { ...claims, purpose: 'recover' })).toEqual({ ok: false, code: 'TICKET_INVALID' });
-    expect(service.verifyTicket(`ccr1.${k.ticket.slice(5)}`, { ...claims, purpose: 'recover' })).toEqual({ ok: false, code: 'TICKET_INVALID' });
+    expect(service.verifyTicket(`cco1.${recoveryTicket.slice(5)}`, claims)).toEqual({ ok: false, code: 'TICKET_INVALID' });
+    expect(service.verifyTicket(`ccr1.${k.ticket.slice(5)}`, claims)).toEqual({ ok: false, code: 'TICKET_INVALID' });
     expect(service.reconstructTicket(identity)).toBe(k.ticket);
-    expect(orchestrator.deliver({ ticket: `cco1.${recoveryTicket.slice(5)}`, ownerKey, operationType: WIDGET_TYPE, scope: shelfScope(1), input: A }).disposition)
-      .toBe('not-found');
+    expect((await orchestrator.deliver({ ...delivery, ticket: `cco1.${recoveryTicket.slice(5)}` })).disposition).toBe('not-found');
     expect(rows()[0]).toMatchObject({ state: 'issued', payload_fingerprint: null });
   });
 

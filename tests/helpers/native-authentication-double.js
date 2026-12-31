@@ -27,6 +27,8 @@ import { applicationLogsOf, asStored } from './application-logs.js';
 import { createCatalogueChangeCore } from './catalogue-changes-core.js';
 import { asCore, createCatalogueCore, isCatalogueRequest } from './catalogue-core.js';
 import { createCreationLedgerDouble } from './native-creation-ledger-double.js';
+import { createNativeCreationOperations } from '../../src/services/native-creation-operations.js';
+import { createWidgetCore } from './creation-fixture-domain.js';
 import { createHelperSessionDouble, isCapability } from './helper-session-double.js';
 
 export const TEST_USERNAME = 'admin';
@@ -356,6 +358,7 @@ function createInstallation(name) {
 const SCOPED_CREATIONS = new Set([
   'notes.chapter.create', 'notes.page.create', 'notes.project-note.create', 'releases.selected-assets-release.create',
   'releases.category-release.create', 'releases.social-prep.activate', 'releases.social-prep.reissue',
+  'projects.asset-category.disabled.create',
 ]);
 const HELPER_ACTIONS = new Set([HELPER_CHANGE, 'helper_read']);
 const refusal = (code) => new WorkerErrorResponse({ code, message: `the test connection does not serve this (${code})`, id: null });
@@ -376,7 +379,7 @@ export function issuingConnection(installation, {
 } = {}) {
   const jobs = new Map();
   let nextJob = 0;
-  const catalogue = createCatalogueCore(database);
+  const catalogue = createCatalogueCore(database, { projectsRoot });
   const changes = createCatalogueChangeCore(database, { projectsRoot });
   const ownedCreations = createCreationLedgerDouble({ database, now });
   const helperSessions = createHelperSessionDouble(database);
@@ -397,7 +400,11 @@ export function issuingConnection(installation, {
       const row = ledger.findOwnedOperationById({ operationId: fields.operation_id, ownerKey });
       return row ? issued(row, 'verify') : { disposition: 'not-found' };
     }
-    // Of a type whose ledger is Core's, Core alone looks for what the scope names.
+    // Core alone looks for what the scope names; a shelf is the fixture domain's.
+    if (fields.scope.startsWith('fixture-shelf:')) {
+      const shelf = db.prepare('SELECT archived FROM fixture_shelves WHERE id = ?').get(Number(fields.scope.slice('fixture-shelf:'.length)));
+      if (shelf?.archived !== 0) return { disposition: 'scope-not-found' };
+    }
     if (SCOPED_CREATIONS.has(fields.operation_type)) {
       const [, parent, id, category] = /^(book|chapter|project|release)s?[:/](\d+)(?::category:(\d+))?/.exec(fields.scope);
       const named = category === undefined ? db.prepare(`SELECT 1 FROM ${parent}s WHERE id = ?`).get(Number(id))
@@ -547,21 +554,19 @@ export function issuingConnection(installation, {
 }
 
 /**
- * The synchronous creation service of any number of owners, for tests that
- * drive the orchestrator directly. The admission and ledger rules are
- * production's (`createNativeRequestCreationService`); owner keys, ticket
- * verifications and fingerprints come from the stand-in owner of
- * `installation` (one, or its key). `issue`, `reconstructTicket` and
- * `recoveryTicket` stand in for Core's ticket jobs.
+ * The creation service of any number of owners, for tests that drive the
+ * orchestrator directly. Its checks are production's
+ * (`createNativeRequestCreationService`); owner keys, ticket verifications and
+ * fingerprints come from the stand-in owner of `installation` (one, or its
+ * key). `issue`, `reconstructTicket` and `recoveryTicket` stand in for Core's
+ * ticket jobs.
  */
 export function createCreationServiceDouble({
   installation, repository = null, now = () => Date.now(), admissionWindowMs = ADMISSION_WINDOW_MS,
 }) {
   const owner = typeof installation === 'object' ? installation : installationAuthentication(installation);
   const boundTo = (ownerKey) => createNativeRequestCreationService({
-    repository,
     ownerKey,
-    now,
     verifications: { get: (ticket) => owner.verifyTicket(ticket, ownerKey) },
     fingerprints: {
       get(key) {
@@ -576,12 +581,10 @@ export function createCreationServiceDouble({
   const unowned = boundTo(null);
   return {
     installationId: owner.installationId,
-    now: () => unowned.now(),
+    now,
     deriveOwnerKey: (subject) => boundTo(owner.creationOwnerKey(subject)).deriveOwnerKey(subject),
     verifyTicket: (ticket, request) => boundTo(request?.ownerKey ?? null).verifyTicket(ticket, request),
-    assess: (claims) => unowned.assess(claims),
     computeFingerprint: (operationType, bytes) => unowned.computeFingerprint(operationType, bytes),
-    fingerprintMatches: (stored, operationType, bytes) => unowned.fingerprintMatches(stored, operationType, bytes),
     issue({ ownerKey, operationType, targetScope }) {
       const issuedAt = now();
       const row = {
@@ -601,30 +604,66 @@ export function createCreationServiceDouble({
 }
 
 /**
- * The production orchestrator over a service double, plus owner keys and
- * `issue` and `recover` answered as services/native-creation-operations.js
- * answers them from Core's ticket jobs, for tests without HTTP or a connection.
+ * The production orchestrator over a service double, with `issuingOver`'s
+ * additions, for tests without HTTP or a connection.
  */
-export function createIssuingOrchestrator(deps) {
-  return issuingOver(createCreationOperationOrchestrator(deps), deps);
+export function createIssuingOrchestrator({ database, repository, service, adapters }) {
+  return issuingOver(createCreationOperationOrchestrator({ service, adapters }), { database, repository, service });
 }
 
 /**
  * An application graph's own orchestrator, driven without HTTP: any owner of
  * the graph's `installation` may act, over the graph's database and adapters.
  */
-export function graphCreation(app, { database, installation, now }) {
+export function graphCreation(app, { database, installation, now = () => Date.now() }) {
   const repository = createCreationOperationRepository(database);
   const service = createCreationServiceDouble({ installation, repository, now });
   return {
     service,
-    orchestrator: issuingOver(app.locals.creationOperationOrchestrator.forRequest(service), { repository, service }),
+    orchestrator: issuingOver(app.locals.creationOperationOrchestrator.forRequest(service), { database, repository, service }),
   };
 }
 
-function issuingOver(orchestrator, { repository, service }) {
+// `orchestrator` with what Core does for it: `issue` as an issuance answers,
+// `status`, `list`, `close` and `recover` as production asks for them
+// (services/native-creation-operations.js), and for the fixture types `admit`
+// and `deliver`.
+function issuingOver(orchestrator, { database, repository, service }) {
+  const ledger = createCreationLedgerDouble({ database: () => database, now: () => service.now() });
+  const core = createWidgetCore({ database: () => database, now: () => service.now() });
+  const asOwner = (ownerKey) => createNativeCreationOperations({
+    orchestrator,
+    now: () => service.now(),
+    channel: () => ({
+      read: async (type, fields) => ledger.read(type, fields, ownerKey),
+      async issue(type, { operationType, scope, operationId }) {
+        if (type === 'creation_close') return ledger.close({ operation_type: operationType, scope, operation_id: operationId }, ownerKey);
+        const row = repository.findOwnedOperationById({ operationId, ownerKey });
+        return { disposition: 'issued', ticket: service.recoveryTicket(row), capability: 'verify' };
+      },
+    }),
+  });
+  async function delivered(request, deliver) {
+    const verified = orchestrator.verifyNativeDelivery(request);
+    return verified.disposition === 'verified' ? orchestrator.completeNatively(verified.delivery, deliver) : verified;
+  }
   return {
     ...orchestrator,
+    status: (request) => asOwner(request.ownerKey).status(orchestrator, request),
+    list: (request) => asOwner(request.ownerKey).list(orchestrator, request),
+    close: (request) => asOwner(request.ownerKey).close(orchestrator, request),
+    recover: ({ ownerKey, ...request }) => asOwner(ownerKey).recover(orchestrator, ownerKey, request),
+    deliver: (request) => delivered(request, core.deliver),
+    /** The admission alone, as of a delivery whose completion did not follow. */
+    async admit(request) {
+      let admitted = false;
+      const told = await delivered(request, async (delivery) => {
+        const settled = core.admit(delivery);
+        admitted = settled === null;
+        return settled ?? { disposition: 'not-run' };
+      });
+      return admitted ? { disposition: 'admitted' } : told;
+    },
     /** The owner key of a request identity, or null when it has no owner. */
     resolveOwnerKey(identity) {
       const subject = creationOwnerSubject(identity);
@@ -644,15 +683,6 @@ function issuingOver(orchestrator, { repository, service }) {
       return orchestrator.issuedDisposition({
         adapter: checked.adapter, operationType, scope: checked.scope, issued: service.issue(target),
       });
-    },
-    recover(request) {
-      const status = orchestrator.recoveryStatus(request);
-      if (typeof status.disposition === 'string') return status;
-      if (!status.deliverable) return status.disposition;
-      const row = repository.findOwnedOperationById({ operationId: request.operationId, ownerKey: request.ownerKey });
-      return {
-        ...status.disposition, bound: status.disposition.disposition === 'accepted', recoveryTicket: service.recoveryTicket(row),
-      };
     },
   };
 }

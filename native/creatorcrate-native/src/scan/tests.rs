@@ -291,6 +291,82 @@ fn a_project_changed_during_the_scan_is_not_reconciled() {
     }
 }
 
+/// The project's directory takes another name, and its record with it, at each
+/// point of a scan: the scan goes on with it, and no row is told missing.
+#[test]
+fn a_scan_goes_on_with_a_directory_that_was_renamed() {
+    for (id, suffix) in [(41, ""), (42, root::probe::WITHOUT_FILE_ID)] {
+        for phase in [Phase::Walk, Phase::Examine, Phase::Inspect] {
+            let fx = Fixture::new();
+            let root = fx.project(id, &format!("one{suffix}"));
+            ["a.png", "b.png"].iter().for_each(|name| write(&root.join(name), name));
+            assert_eq!(counts(&fx.told(fx.submit(asked(id), None)).1), (2, 0, 0, 2));
+            let before = fx.rows();
+            let (path, to) = (fx.db.path.clone(), format!("{id:06}-two{suffix}"));
+            let mut armed = true;
+            let job = fx.submit(
+                asked(id),
+                Some(Box::new(move |at, _| {
+                    if at == phase && std::mem::take(&mut armed) {
+                        std::fs::rename(&root, root.with_file_name(&to)).unwrap();
+                        Connection::open(&path).unwrap().execute("UPDATE projects SET project_dir = ?1 WHERE id = ?2", params![to, id]).unwrap();
+                    }
+                })),
+            );
+            assert_eq!(counts(&fx.told(job).1), (0, 0, 0, 2), "{phase:?}{suffix}");
+            assert_eq!(fx.rows(), before, "{phase:?}{suffix}");
+        }
+    }
+}
+
+/// The same once the directory was confirmed, while the transaction waits.
+#[test]
+fn a_directory_renamed_before_the_transaction_is_confirmed_again() {
+    let fx = Fixture::new();
+    fx.file("a.png", "a");
+    let (begin, begun) = mpsc::channel();
+    let (path, from) = (fx.db.path.clone(), fx.root());
+    let holder = std::thread::spawn(move || {
+        begun.recv().unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        begin_ready(&path);
+        std::thread::sleep(Duration::from_millis(300));
+        std::fs::rename(&from, from.with_file_name("000020-renamed")).unwrap();
+        conn.execute_batch("UPDATE projects SET project_dir = '000020-renamed' WHERE id = 20; COMMIT").unwrap();
+    });
+    let locked = fx.db.path.with_extension("locked");
+    let told = fx.scan_during(vec![(
+        Phase::Inspect,
+        Box::new(move || {
+            begin.send(()).unwrap();
+            while !locked.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }),
+    )]);
+    holder.join().unwrap();
+    assert_eq!(counts(&told), (1, 0, 0, 1));
+}
+
+/// Tells the scan that the database is locked against it.
+fn begin_ready(path: &Path) {
+    std::fs::write(path.with_extension("locked"), "").unwrap();
+}
+
+/// A move nobody carries on any more is not waited for.
+#[test]
+fn a_scan_does_not_wait_for_an_interrupted_move() {
+    let fx = Fixture::new();
+    std::fs::rename(fx.root(), fx.root().with_file_name("000020-other")).unwrap();
+    fx.sql(
+        "INSERT INTO native_operations (operation_id, generation, label, project_id, root_label, private_dir, phase, outcome, created_at, updated_at, origin, legacy)
+         VALUES (printf('%032x', 7), (SELECT value FROM app_meta WHERE key = 'creation_operation_generation'), 'Project move', 20, 'project-directories', 'x', 'executing', NULL, 1, 1, 'native', NULL)",
+    );
+    assert_eq!(fx.scan()["code"], "PROJECT_DIRECTORY_MISSING");
+    fx.idle();
+}
+
 // ─── What is indexed ────────────────────────────────────────────────────
 
 #[test]
@@ -768,6 +844,75 @@ fn a_native_hold_within_the_scan_protects_its_paths() {
             assert_eq!(fx.rows(), before, "{held} until {until:?}");
             assert_eq!(counts(&fx.scan()), (0, 0, 0, 5));
         }
+    }
+}
+
+/// An asset is renamed, or moved into a category, while the project is read, at
+/// whichever step: its row stays the same one, present under its new name, and
+/// neither name leaves another.
+#[test]
+fn a_file_changed_by_the_application_within_a_scan_stays_one_asset() {
+    use crate::assets::tests::{change, into, rename};
+    for at in [Phase::Walk, Phase::Examine, Phase::Verify, Phase::Inspect] {
+        for renamed in [true, false] {
+            let fx = movable();
+            fx.sql("INSERT INTO project_asset_categories (id, project_id, display_name, directory_slug, display_order, enabled) VALUES (3, 20, 'A', 'art2', 1, 1)");
+            fx.scan();
+            // Something for every step to do.
+            std::fs::remove_file(fx.root().join("Art/Sub/twin.png")).unwrap();
+            let asset = fx.db.number("SELECT id FROM assets WHERE relative_path = 'top.png'");
+            let changed = Arc::new(AtomicBool::new(false));
+            let done = Arc::clone(&changed);
+            let engine = Engine::new(Limits { execution_threads: 2, waiting_jobs: 8, ..Limits::qualification_of_projects() }).unwrap();
+            engine.start_writer_with(Store::open_expecting(&fx.db.path, GENERATION).unwrap()).unwrap();
+            let composition = Arc::clone(&fx.composition);
+            let told = fx.scan_during(vec![(
+                at,
+                Box::new(move || {
+                    let told = change(&engine, &composition, 1, &if renamed { rename(asset, "new.png") } else { into(asset, Some(3)) });
+                    assert_eq!(told["outcome"], "done", "{told}");
+                    done.store(true, Ordering::Release);
+                }),
+            )]);
+            assert!(changed.load(Ordering::Acquire), "{at:?}");
+            assert_eq!(counts(&told), (0, 0, 1, 5), "{at:?} {renamed}: {told}");
+            let path = if renamed { "new.png" } else { "art2/top.png" };
+            let row = format!("SELECT count(*) FROM assets WHERE id = {asset} AND relative_path = '{path}' AND is_present = 1");
+            assert_eq!((fx.db.number(&row), fx.rows().len()), (1, 5), "{at:?} {renamed}: {:?}", fx.rows());
+            assert_eq!(counts(&fx.scan()), (0, 0, 0, 5), "{at:?} {renamed}: the next scan has nothing to add");
+        }
+    }
+}
+
+/// The records of missing assets are removed while the project is read, at
+/// whichever step: neither waits for or refuses the other. A file that came
+/// back is there after the scan, once, and one still gone has no record.
+#[test]
+fn missing_records_are_removed_within_a_scan() {
+    for at in [Phase::Walk, Phase::Examine, Phase::Inspect, Phase::Verify] {
+        let fx = movable();
+        for path in ["top.png", "art2/free.png"] {
+            std::fs::remove_file(fx.root().join(path)).unwrap();
+        }
+        // The total counts what is recorded, missing or not.
+        assert_eq!(counts(&fx.scan()), (0, 0, 2, 5));
+        fx.file("top.png", "back");
+        let path = fx.db.path.clone();
+        let told = fx.scan_during(vec![(
+            at,
+            Box::new(move || {
+                let mut store = Store::open(&path).unwrap();
+                let measured = store.write(|w| w.missing_bytes(PROJECT, "projects")).unwrap();
+                let done = store.write(|w| w.remove_missing(PROJECT, "projects", measured)).unwrap();
+                let crate::persistence::notes::undo::Attempt::Decided(Ok(done)) = done else { panic!("{done:?}") };
+                assert_eq!((done.removed.count, done.published.count), (2, 0));
+            }),
+        )]);
+        assert_eq!(told["total"], json!(4), "{at:?}: {told}");
+        let rows = fx.rows();
+        assert_eq!(rows.iter().filter(|row| row.starts_with("top.png|") && row.contains("|4|")).count(), 1, "{at:?}: {rows:?}");
+        assert!(rows.len() == 4 && !rows.iter().any(|row| row.starts_with("art2/")), "{at:?}: {rows:?}");
+        assert_eq!(counts(&fx.scan()), (0, 0, 0, 4), "{at:?}");
     }
 }
 

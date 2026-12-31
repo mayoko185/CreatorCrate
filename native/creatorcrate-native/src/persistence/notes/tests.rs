@@ -166,6 +166,53 @@ fn as_many_revisions_are_kept_as_the_setting_says() {
     assert_eq!(db.number("SELECT COUNT(*) FROM note_revisions"), 3);
 }
 
+/// Revision 500 of the Page 22, which keeps `projects` and `assets`.
+fn kept(db: &Db, projects: &str, assets: &str) {
+    db.conn()
+        .execute(
+            "INSERT OR REPLACE INTO note_revisions (id, note_id, title, content, project_ids_json, asset_ids_json, source_updated_at)
+             VALUES (500, 22, 'Kept', 'kept', ?1, ?2, 'before')",
+            [projects, assets],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_revision_that_keeps_its_ids_in_no_order_is_read_and_restored() {
+    let mut db = pages();
+    db.conn().execute_batch("INSERT INTO projects (id, title, slug, status, project_type) VALUES (3, 'c', 'c', 'tbd', 'images');").unwrap();
+    kept(&db, "[9, 3, 7]", "[90]");
+    let readable = |db: &Db| readable_connections(&db.conn(), 500).unwrap();
+    assert!(readable(&db));
+    assert!(db.write(|w| w.restore_revision(22, 500)).unwrap().1);
+    assert_eq!(connections(&db, 22), "3,7,9 90");
+    assert_eq!(db.text("SELECT project_ids_json FROM note_revisions WHERE id = 500").unwrap(), "[9, 3, 7]", "what is kept is not rewritten");
+    // What the next save keeps of it is in order.
+    db.write(|w| w.update_page(22, &Change { content: one("later"), ..unchanged() })).unwrap();
+    assert_eq!(db.text("SELECT project_ids_json FROM note_revisions ORDER BY id DESC LIMIT 1").unwrap(), "[3,7,9]");
+}
+
+#[test]
+fn what_is_no_list_of_distinct_ids_is_malformed_in_any_order() {
+    let mut db = pages();
+    for whole in ["[]", "[1]", "[5, 2, 9]", "[9007199254740991, 1]"] {
+        kept(&db, whole, whole);
+        assert!(readable_connections(&db.conn(), 500).unwrap(), "{whole}");
+    }
+    let malformed = [
+        "[9, 7, 9]", "[7, 7]", "[9, 0]", "[9, -7]", "[9007199254740992, 1]", "[1, 9223372036854775807]", "[1, 9223372036854775808]", "[9, 7.0]",
+        "[9, 7.5]", "[9, \"7\"]", "[9, null]", "[9, true]", "[9, [7]]", "[9, {}]", "[9,", "", "9", "\"9\"", "null", "{\"0\":9}",
+    ];
+    for broken in malformed {
+        for (projects, assets) in [(broken, "[]"), ("[]", broken)] {
+            kept(&db, projects, assets);
+            assert!(!readable_connections(&db.conn(), 500).unwrap(), "{projects} {assets}");
+            assert_eq!(told(db.write(|w| w.restore_revision(22, 500))).0, REVISION_MALFORMED);
+        }
+    }
+    assert_eq!(connections(&db, 22), "7 90");
+}
+
 #[test]
 fn a_revision_is_restored_as_one_save_or_not_at_all() {
     let mut db = pages();
@@ -195,7 +242,7 @@ fn a_revision_is_restored_as_one_save_or_not_at_all() {
     // It can be looked at, with what is gone.
     let told_of = read(&db, |store, out| store.browse_revision(out, 22, kept));
     assert_eq!(told_of.last().unwrap(), &json!([tag::NOTE_ASSET, 90, 0]));
-    for malformed in ["title = ' Two'", "title = ''", "project_ids_json = 'no'", "project_ids_json = '{}'", "project_ids_json = '[2,1]'", "asset_ids_json = '[1,\"2\"]'", "asset_ids_json = '[0]'"] {
+    for malformed in ["title = ' Two'", "title = ''", "project_ids_json = 'no'", "project_ids_json = '{}'", "project_ids_json = '[2,1,2]'", "asset_ids_json = '[1,\"2\"]'", "asset_ids_json = '[0]'"] {
         db.conn().execute_batch(&format!("UPDATE note_revisions SET {malformed}")).unwrap();
         assert_eq!(told(db.write(|w| w.restore_revision(22, kept))).0, REVISION_MALFORMED, "{malformed}");
         db.conn().execute_batch("UPDATE note_revisions SET title = 'Two', project_ids_json = '[7]', asset_ids_json = '[90]'").unwrap();

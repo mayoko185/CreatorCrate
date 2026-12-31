@@ -7,8 +7,8 @@
  * directory creation/removal, asset rename/move/copy/delete, processing
  * execution, Auto Rename) or reads project-root content and then changes
  * CreatorCrate SQLite authority from those bytes (asset scan, source
- * animation/generation reconciliation, Krita-merged primary-image
- * eligibility). Pure read-only source serving is deliberately not gated.
+ * animation/generation reconciliation). Pure read-only source serving is
+ * deliberately not gated.
  *
  *   - the project's `project_directory_ownership` row exists and is `bound`;
  *   - the stored `project_dir` resolves safely (direct child of
@@ -125,7 +125,7 @@ export function isKnownDirectoryIdentity(identity) {
  *
  * On its own this proves nothing when the identity is unknown (see
  * {@link isKnownDirectoryIdentity}); callers relying on continuity must pair
- * it with a marker check, or use the verifier's `assertContinuity`.
+ * it with a marker check.
  *
  * @throws {ProjectOwnershipError} code IDENTITY_CHANGED
  */
@@ -257,32 +257,6 @@ export function createProjectDirectoryOwnershipVerifier({ ownershipRepository, p
         token: binding.token,
         identity: { dev: stats.dev, ino: stats.ino },
       };
-    },
-
-    /**
-     * Prove, after work done since {@link verifier.verifyProject} (e.g. a
-     * scan's traversal), that the project root is still the verified one.
-     * A trustworthy operation-local identity is compared directly. An
-     * unknown identity (SMB without file IDs) proves nothing, so ownership
-     * is re-established with the canonical verifier instead: same binding
-     * token, same stored path, bound row, matching marker. One extra marker
-     * read per operation, never per file.
-     *
-     * @param {{ id: number, project_dir: string|null }} project - current DB row
-     * @param {ReturnType<typeof verifier.verifyProject>} verified - earlier result
-     * @throws {ProjectOwnershipError}
-     */
-    assertContinuity(project, verified) {
-      if (isKnownDirectoryIdentity(verified.identity)) {
-        assertSameDirectory(verified.absPath, verified.identity);
-        return;
-      }
-      const current = verifier.verifyProject(project);
-      if (current.relPath !== verified.relPath
-        || current.absPath !== verified.absPath
-        || current.token !== verified.token) {
-        throw new ProjectOwnershipError('IDENTITY_CHANGED');
-      }
     },
   };
   return verifier;

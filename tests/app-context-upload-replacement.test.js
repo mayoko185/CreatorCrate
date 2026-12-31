@@ -13,8 +13,7 @@ import { parseBookCoverMultipart } from '../src/services/book-cover-multipart.js
 import { parseBookImportUpload } from '../src/middleware/book-import-multipart.js';
 import { createBookExportService } from '../src/services/book-export-service.js';
 import { createBookImportOrchestrationService } from '../src/services/book-import-orchestration-service.js';
-import { createManagedImageService } from '../src/services/managed-image-service.js';
-import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
+import { managedMediaOf, selectManagedImage, storeManagedImage } from './helpers/managed-cover-double.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 import { catalogueReadsOf } from './helpers/catalogue-core.js';
@@ -103,37 +102,25 @@ describe('WP7D3B2 replacement and restore ownership', () => {
       const bytes = await sharp({
         create: { width: 12, height: 12, channels: 3, background: index ? 'blue' : 'red' },
       }).png().toBuffer();
-      const { record } = await sourceApp.locals.managedImageService.createCommittedImage({
-        bytes, namespace: 'book-covers',
-      });
-      sourceApp.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
+      selectManagedImage(sourceDb, book.id, (await storeManagedImage(sourceDb, path.join(sourceRoot, 'assets'), bytes)).id);
       ids.push(book.id);
     }
     const exported = await createBookExportService({
-      reads: catalogueReadsOf(sourceDb).books, managedMediaService: sourceApp.locals.managedMediaService,
+      reads: catalogueReadsOf(sourceDb).books, managedMediaService: managedMediaOf(sourceDb, sourceRoot),
     }).createExport(ids);
     try { return fs.readFileSync(exported.filePath); }
     finally { exported.cleanup(); }
   }
 
-  function authenticatedImportContext(wrapImages) {
+  // `before` is awaited ahead of each request about covers.
+  function authenticatedImportContext(before) {
     context = createApplicationContext({ appName: 'CreatorCrate', appOpts: {
       appDataRoot: tmp, databasePath: db.name, migrationsDir, backupService: backup, hostedDatabase: backup.hostedDatabase,
       authConfig: AUTH_CONFIG,
     } }, db, (deps, opts) => {
-      const images = createManagedImageService({
-        managedAssetRoot: path.join(tmp, 'assets'),
-        managedAssetRepository: createManagedAssetRepository(deps.db),
-      });
-      return createApp(deps, {
-        ...opts,
-        bookImportOrchestrationService: createBookImportOrchestrationService({
-          db: deps.db,
-          changes: catalogueChangesOf(deps.db),
-          managedImageService: wrapImages(images),
-          applicationLogger: opts.applicationLogger,
-        }),
-      });
+      const app = createApp(deps, opts);
+      app.locals.managedCovers.core.before = before;
+      return app;
     });
   }
 
@@ -146,14 +133,11 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     const archive = await coverArchive(1);
     const saved = await backup.createBackup(db);
     const entered = deferred(), gate = deferred();
-    authenticatedImportContext((images) => ({
-      ...images,
-      async createCommittedImage(input) {
-        entered.resolve();
-        await gate.promise;
-        return images.createCommittedImage(input);
-      },
-    }));
+    authenticatedImportContext(async (operation) => {
+      if (operation !== 'stage') return;
+      entered.resolve();
+      await gate.promise;
+    });
     const { agent, csrfToken } = await authenticate(context.handleRequest);
     const originalParser = parseBookImportUpload.getMockImplementation();
     let importRequest;
@@ -187,38 +171,25 @@ describe('WP7D3B2 replacement and restore ownership', () => {
     expect(context.db.prepare('SELECT count(*) AS n FROM books').get().n).toBe(0);
   });
 
-  it('retains import ownership through synchronous graph-dependent cover compensation', async () => {
+  it('retains import ownership until what a failed import staged is given up', async () => {
     const archive = await coverArchive(2);
     const saved = await backup.createBackup(db);
     const entered = deferred(), gate = deferred();
     let preparations = 0;
-    let rollbackObserved = false;
-    let compensationObserved = false;
-    authenticatedImportContext((images) => ({
-      ...images,
-      async createCommittedImage(input) {
-        preparations++;
-        if (preparations === 2) {
-          entered.resolve();
-          await gate.promise;
-          throw new Error('Injected second cover preparation failure');
-        }
-        return images.createCommittedImage(input);
-      },
-      rollbackCommitted(token) {
-        expect(db.open).toBe(true);
-        expect(db.prepare('SELECT count(*) AS n FROM managed_assets').get().n).toBe(1);
-        expect(() => context.beginReplacement()).toThrow();
-        rollbackObserved = true;
-        return images.rollbackCommitted(token);
-      },
-      compensate(token) {
-        expect(db.open).toBe(true);
-        expect(() => context.beginReplacement()).toThrow();
-        compensationObserved = true;
-        return images.compensate(token);
-      },
-    }));
+    const givenUp = vi.fn();
+    authenticatedImportContext(async (operation) => {
+      if (operation === 'stage') {
+        preparations += 1;
+        if (preparations < 2) return;
+        entered.resolve();
+        await gate.promise;
+        throw new Error('Injected second cover preparation failure');
+      }
+      expect(operation).toBe('discard');
+      expect(db.open).toBe(true);
+      expect(() => context.beginReplacement()).toThrow();
+      givenUp();
+    });
     const { agent, csrfToken } = await authenticate(context.handleRequest);
     const pending = importArchive(agent, csrfToken, archive).then((response) => response);
     await entered.promise;
@@ -230,8 +201,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
       expect(db.open).toBe(true);
     } finally { gate.resolve(); }
     expect((await pending).status).toBe(500);
-    expect(rollbackObserved).toBe(true);
-    expect(compensationObserved).toBe(true);
+    expect(givenUp).toHaveBeenCalledOnce();
     expect(db.prepare('SELECT count(*) AS n FROM managed_assets').get().n).toBe(0);
     expect(db.prepare('SELECT count(*) AS n FROM books').get().n).toBe(0);
     const coverRoot = path.join(tmp, 'assets', 'book-covers');

@@ -1,7 +1,13 @@
 import crypto from 'node:crypto';
 import sharp from 'sharp';
 import { sharpRuntime } from './sharp-runtime.js';
-import { createManagedAssetStorage } from '../storage/managed-asset-storage.js';
+
+/**
+ * What an image must be to be kept as a cover: decoded here with Sharp before
+ * CreatorCrate Core stores it (managed-cover-client.js), and again whenever its
+ * file is read. Core checks the bytes against what is told of them and decodes
+ * nothing. No file or record is written here.
+ */
 
 export const MANAGED_IMAGE_LIMITS = Object.freeze({
   bytes: 10 * 1024 * 1024,
@@ -15,10 +21,8 @@ const FORMATS = Object.freeze({ png: ['png', 'image/png'], jpeg: ['jpg', 'image/
 export class ManagedImageError extends Error {
   constructor(code) {
     super({ INVALID_IMAGE: 'A valid PNG, JPEG or WebP image, including bounded animated WebP, within the managed image limits is required.',
-      STORAGE_ERROR: 'Managed image storage failed.', COLLISION: 'Managed image storage already exists.',
-      DATABASE_ERROR: 'Managed image persistence failed.', RECOVERY_REQUIRED: 'Managed image cleanup requires recovery.',
-      COMMITTED_ASSET: 'Committed managed images cannot be compensated.', INVALID_TOKEN: 'Managed image ownership token is invalid.',
-      ROLLBACK_REFUSED: 'Managed image database rollback was refused.' }[code]);
+      STORAGE_ERROR: 'Managed image storage failed.',
+      DATABASE_ERROR: 'Managed image persistence failed.', RECOVERY_REQUIRED: 'Managed image cleanup requires recovery.' }[code]);
     this.name = 'ManagedImageError';
     this.code = code;
   }
@@ -410,73 +414,4 @@ export async function validateManagedImageBuffer(bytes) {
     if (isRecognizedSharpInvalidImage(error)) throw invalidImage();
     throw error;
   }
-}
-
-/** Buffer-only ingestion; transport limits and active-upload coordination belong to later packages. */
-export function createManagedImageService({ managedAssetRoot, managedAssetRepository,
-  storage = createManagedAssetStorage({ managedAssetRoot }), generateId = crypto.randomUUID }) {
-  const tokens = new WeakMap();
-  return Object.freeze({
-    async createCommittedImage(input = {}) {
-      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ManagedImageError('INVALID_IMAGE');
-      const { bytes, namespace = 'book-covers' } = input;
-      if (namespace !== 'book-covers' || !Buffer.isBuffer(bytes) || bytes.length === 0
-        || bytes.length > MANAGED_IMAGE_LIMITS.bytes) throw new ManagedImageError('INVALID_IMAGE');
-      const ownedBytes = Buffer.from(bytes);
-      let operation;
-      let record;
-      try {
-        operation = storage.stage(ownedBytes, generateId());
-        const metadata = await validateManagedImageBuffer(ownedBytes);
-        const storageKey = storage.publish(operation, metadata.extension, metadata.sha256);
-        try {
-          record = managedAssetRepository.insertCommitted({ id: operation.id, storageKey, namespace, ...metadata });
-        } catch { throw new ManagedImageError('DATABASE_ERROR'); }
-        if (!storage.cleanStaging(operation)) throw new ManagedImageError('RECOVERY_REQUIRED');
-        const ownershipToken = Object.freeze({});
-        tokens.set(ownershipToken, { operation, record });
-        return { record, ownershipToken };
-      } catch (error) {
-        let clean = true;
-        if (operation) {
-          // An uncertain insert outcome must not delete a persisted source.
-          try {
-            if (!record && (!operation.published || !managedAssetRepository.findById(operation.id))) clean = storage.compensate(operation);
-            else if (!record) clean = false;
-          } catch { clean = false; }
-          clean = storage.cleanStaging(operation) && clean;
-        }
-        if (!clean) throw new ManagedImageError('RECOVERY_REQUIRED');
-        if (error instanceof ManagedImageError) throw error;
-        throw new ManagedImageError(error?.code === 'RECOVERY_REQUIRED' ? 'RECOVERY_REQUIRED'
-          : error?.code === 'EEXIST' ? 'COLLISION' : 'STORAGE_ERROR');
-      }
-    },
-    // Explicit DB-only rollback for a failed later compound operation.
-    rollbackCommitted(ownershipToken) {
-      const creation = tokens.get(ownershipToken);
-      if (!creation) throw new ManagedImageError('INVALID_TOKEN');
-      try {
-        if (!managedAssetRepository.rollbackCommitted(creation.record)) throw new ManagedImageError('ROLLBACK_REFUSED');
-      } catch (error) {
-        if (error instanceof ManagedImageError) throw error;
-        throw new ManagedImageError('DATABASE_ERROR');
-      }
-    },
-    // Only after explicit DB rollback has removed the inserted row.
-    // This is not asset deletion or garbage collection; tokens are instance-local.
-    compensate(ownershipToken) {
-      const creation = tokens.get(ownershipToken);
-      if (!creation) throw new ManagedImageError('INVALID_TOKEN');
-      const { operation } = creation;
-      try {
-        if (managedAssetRepository.findById(operation.id)) throw new ManagedImageError('COMMITTED_ASSET');
-        if (!storage.compensate(operation)) throw new ManagedImageError('RECOVERY_REQUIRED');
-        tokens.delete(ownershipToken);
-      } catch (error) {
-        if (error instanceof ManagedImageError) throw error;
-        throw new ManagedImageError('RECOVERY_REQUIRED');
-      }
-    },
-  });
 }

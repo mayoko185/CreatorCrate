@@ -14,8 +14,8 @@
 //! may be unavailable.
 //!
 //! **Parity.** The decisions, their order and their field messages are the
-//! outgoing application's (`src/services/asset-category-validation.js`,
-//! `project-asset-category-service.js`, `asset-browser-preference-service.js`
+//! application's (`src/services/asset-category-validation.js`,
+//! `asset-browser-preference-service.js`
 //! and the category management route's order of checks), so the web layer
 //! can present a native refusal exactly as it presents its own. A display
 //! name is trimmed as JavaScript's `String.prototype.trim` trims ([`js_trim`])
@@ -333,6 +333,8 @@ impl Direction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Moved {
     pub changed: bool,
+    /// The categories of the project, whose order was rewritten.
+    pub count: usize,
 }
 
 /// The stored project preference, as the application normalizes it.
@@ -658,19 +660,20 @@ impl Write<'_> {
             ),
         }
         .optional()?;
-        self.rewrite_order(project_id, neighbor.map(|neighbor| (id, neighbor)))?;
+        let count = self.rewrite_order(project_id, neighbor.map(|neighbor| (id, neighbor)))?;
         Ok(Ok(Moved {
             changed: neighbor.is_some(),
+            count,
         }))
     }
 
     /// Rewrites every position of `project_id` contiguously from 0 in the
     /// current order, with the two categories of `exchange` (adjacent in it)
-    /// changing places. One statement: the ranks are computed before any row
-    /// changes.
-    fn rewrite_order(&self, project_id: i64, exchange: Option<(i64, i64)>) -> Result<(), PersistenceError> {
+    /// changing places; how many there are. One statement: the ranks are
+    /// computed before any row changes.
+    fn rewrite_order(&self, project_id: i64, exchange: Option<(i64, i64)>) -> Result<usize, PersistenceError> {
         let (a, b) = exchange.unwrap_or((0, 0));
-        self.conn.execute(
+        Ok(self.conn.execute(
             "WITH keyed AS MATERIALIZED (
                  SELECT id, display_order AS o FROM project_asset_categories WHERE project_id = ?1
              ),
@@ -687,8 +690,7 @@ impl Write<'_> {
              UPDATE project_asset_categories SET display_order = ranked.position
              FROM ranked WHERE project_asset_categories.id = ranked.id AND project_asset_categories.project_id = ?1",
             params![project_id, a, b],
-        )?;
-        Ok(())
+        )?)
     }
 
     /// Stores the project preference `value` (already parsed, or its field

@@ -8,10 +8,8 @@ import { decode as decodeBmp, encode as encodeBmp } from '@nktkas/bmp';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
-import { createProjectService } from '../src/services/project-service.js';
+import { createProjectRepository, createProjectService } from './helpers/project-records.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
@@ -159,10 +157,8 @@ describe('asset processing service', () => {
     assetRepository = createAssetRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);
     assetCategoryService = createAssetCategoryService(assetCategoryRepository);
-    const assetBrowserPreferenceRepository = createAssetBrowserPreferenceRepository(db);
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository,
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create(validProjectInput());
@@ -2801,16 +2797,7 @@ describe('asset processing service', () => {
     const unsupported = writeIndexedImage('Final/not-an-image.png');
     const unsupportedPath = path.join(projectDir, 'Final', 'not-an-image.png');
     fs.renameSync(unsupportedPath, path.join(projectDir, 'Final', 'not-an-image.txt'));
-    assetRepository.updateAssetLocation(project.id, unsupported.id, 'Final/not-an-image.png', {
-      relativePath: 'Final/not-an-image.txt',
-      filename: 'not-an-image.txt',
-      extension: 'txt',
-      mimeType: 'text/plain',
-      categoryId: finalCategory.id,
-      nestedPath: '',
-      sizeBytes: 1,
-      modifiedAt: null,
-    });
+    assetRepository.relocate(unsupported.id, 'Final/not-an-image.txt', { categoryId: finalCategory.id });
 
     await expect(processingService.convertAssets(project.id, [unsupported.id], {
       format: 'webp', quality: 85, originalHandling: 'keep',

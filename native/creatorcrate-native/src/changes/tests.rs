@@ -1025,6 +1025,7 @@ fn page_creations_are_fingerprinted_as_the_application_did() {
         (creation::PAGE_CREATE, "books"),
         (creation::PROJECT_NOTE_CREATE, "project:7:x"),
         (creation::PROJECT_NOTE_CREATE, "book:7"),
+        ("projects.asset-category.disabled.create", "project:7"),
     ] {
         assert_eq!(Kind::of(operation_type, scope), None, "{operation_type} {scope}");
     }
@@ -1120,6 +1121,96 @@ fn a_projects_primary_image_is_changed_one_decision_at_a_time() {
     assert_eq!(fx.db.text(stored), None);
 }
 
+/// A project with a missing asset of its own, one a published release has and
+/// one whose path native work protects.
+fn missing_from(db: &Db) {
+    db.conn()
+        .execute_batch(&format!(
+            "INSERT INTO assets (id, project_id, relative_path, filename, is_present, missing_since)
+                 VALUES (70, 7, 'gone.png', 'gone.png', 0, '2026-01-01'), (71, 7, 'out.png', 'out.png', 0, '2026-01-01'),
+                        (72, 7, 'Held/x.png', 'x.png', 0, '2026-01-01'), (73, 7, 'there.png', 'there.png', 1, NULL),
+                        (91, 9, 'gone.png', 'gone.png', 0, '2026-01-01');
+             INSERT INTO releases (id, project_id, title, published_date) VALUES (5, 7, 'r', '2026-01-01');
+             INSERT INTO release_assets (release_id, asset_id) VALUES (5, 71);
+             INSERT INTO native_operations (operation_id, label, project_id, root_label, private_dir, generation, phase, created_at, updated_at)
+                 VALUES ('{0}', 'test', 7, 'projects', 'd', '{GENERATION}', 'executing', 1, 1);
+             INSERT INTO native_operation_items (operation_id, ordinal, effect, path, state, pending) VALUES ('{0}', 0, 'capture', 'held', 'planned', 1);",
+            "c".repeat(32)
+        ))
+        .unwrap();
+}
+
+const RECORDS: &str = "SELECT group_concat(id) FROM (SELECT id FROM assets ORDER BY id)";
+
+/// The removal is one decision, told with exactly which records it was of;
+/// what that takes stays reserved only as long as the job's record.
+#[test]
+fn missing_records_are_removed_in_one_decision_told_by_id() {
+    let fx = Fixture::new(&[]);
+    missing_from(&fx.db);
+    let remove = |project: i64| fx.run(&json!({ "operation": "remove_missing_assets", "project": project }));
+    assert_eq!(told(&remove(8)), ("refused", Some("project_archived")));
+    assert_eq!(told(&remove(6)), ("refused", Some("project_not_found")));
+    let done = remove(7);
+    let list = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    // 70 and 71, each twice, seven bits to a byte.
+    let expected = json!({ "removed": { "count": 1, "ids": list(&[0x8c, 1]) }, "published": { "count": 1, "ids": list(&[0x8e, 1]) } });
+    assert_eq!((told(&done), &done["applied"]), (("committed", None), &expected), "{done}");
+    assert_eq!(fx.db.text(RECORDS).as_deref(), Some("71,72,73,90,91"));
+    let again = remove(7);
+    assert_eq!(again["applied"]["removed"], json!({ "count": 0, "ids": "" }), "{again}");
+    let told_bytes = |ids: [&str; 2]| {
+        let list = |ids: &str| missing::Listed { count: 0, ids: Some(ids.to_owned()) };
+        missing::Removed { removed: list(ids[0]), published: list(ids[1]) }.told_bytes()
+    };
+    fx.finish_telling(told_bytes(["1234", "1234"]) + told_bytes(["", "1234"]));
+}
+
+/// What an interrupted or refused transaction left is told as it is, and
+/// nothing is removed twice or in part.
+#[test]
+fn a_removal_that_fails_removed_nothing_and_one_unconfirmed_says_so() {
+    let fx = Fixture::new(&[]);
+    missing_from(&fx.db);
+    fx.db.conn().execute_batch("CREATE TRIGGER kept BEFORE DELETE ON assets BEGIN SELECT RAISE(ABORT, 'injected'); END").unwrap();
+    let failed = fx.run(&json!({ "operation": "remove_missing_assets", "project": 7 }));
+    assert_eq!((told(&failed), &failed["applied"]), (("failed", None), &Value::Null), "{failed}");
+    assert_eq!(fx.db.text(RECORDS).as_deref(), Some("70,71,72,73,90,91"));
+    fx.finish();
+
+    // The first transaction only measures.
+    let fx = Fixture::new(&[false, true]);
+    missing_from(&fx.db);
+    let uncertain = fx.run(&json!({ "operation": "remove_missing_assets", "project": 7 }));
+    assert_eq!((told(&uncertain), &uncertain["applied"]), (("uncertain", None), &Value::Null), "{uncertain}");
+    assert_eq!(fx.db.text(RECORDS).as_deref(), Some("71,72,73,90,91"));
+    fx.finish();
+}
+
+/// It waits for another writer and removes what is missing then, and nothing
+/// from a database another has taken the place of.
+#[test]
+fn a_removal_decides_once_another_writer_is_done_and_for_its_own_generation() {
+    let fx = Fixture::new(&[]);
+    missing_from(&fx.db);
+    let other = fx.db.conn();
+    other.execute_batch("BEGIN IMMEDIATE; UPDATE assets SET is_present = 1 WHERE id = 70; UPDATE assets SET is_present = 0 WHERE id = 73").unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let done = fx.run(&json!({ "operation": "remove_missing_assets", "project": 7 }));
+        assert_eq!(done["applied"]["removed"]["count"], json!(1), "{done}");
+    });
+    assert_eq!(fx.db.text(RECORDS).as_deref(), Some("70,71,72,90,91"));
+
+    fx.db.conn().execute("UPDATE app_meta SET value = ?1 WHERE value = ?2", ["b".repeat(32), GENERATION.to_owned()]).unwrap();
+    let outcome = fx.run(&json!({ "operation": "remove_missing_assets", "project": 9 }));
+    assert_eq!(told(&outcome), ("failed", None), "{outcome}");
+    assert_eq!(fx.db.text(RECORDS).as_deref(), Some("70,71,72,90,91"));
+}
+
 #[test]
 fn a_change_of_a_primary_image_names_a_project_and_an_asset() {
     for operation in ["select_primary_image", "clear_primary_image"] {
@@ -1128,6 +1219,15 @@ fn a_change_of_a_primary_image_names_a_project_and_an_asset() {
             specification["operation"] = operation.into();
             assert!(Request::parse(specification.to_string().as_bytes(), SpecificationAuthority::Unbound).is_err(), "{specification}");
         }
+    }
+}
+
+#[test]
+fn a_removal_of_missing_records_names_a_project() {
+    for members in [json!({}), json!({ "project": 0 }), json!({ "project": "7" }), json!({ "project": null })] {
+        let mut specification = members;
+        specification["operation"] = "remove_missing_assets".into();
+        assert!(Request::parse(specification.to_string().as_bytes(), SpecificationAuthority::Unbound).is_err(), "{specification}");
     }
 }
 

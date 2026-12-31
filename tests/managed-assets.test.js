@@ -5,10 +5,12 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase, openDatabase } from '../src/db.js';
-import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
-import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
 import { applyMigrations, migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
+const insert = (db, { id, storageKey, namespace, mimeType, sizeBytes, width, height, sha256 }) => db.prepare(`INSERT INTO managed_assets
+  (id, storage_key, namespace, mime_type, size_bytes, width, height, sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`)
+  .get(id, storageKey, namespace, mimeType, sizeBytes, width, height, sha256);
+const find = (db, id) => db.prepare('SELECT * FROM managed_assets WHERE id = ?').get(id);
 const isReferenced = (db, id) => db.prepare('SELECT 1 FROM book_primary_images WHERE managed_asset_id = ?').get(id) !== undefined;
 
 const migrations = fileURLToPath(new URL('../migrations', import.meta.url));
@@ -61,10 +63,8 @@ describe('managed assets foundation', () => {
     expect(db.prepare('SELECT * FROM managed_assets').all()).toEqual([]);
     expect(db.pragma('index_list(book_primary_images)').map((row) => row.name))
       .toEqual(expect.arrayContaining(['idx_book_primary_images_asset_id', 'idx_book_primary_images_managed_asset_id']));
-    const repo = createBookPrimaryImageRepository(db);
-    expect(repo.setPrimaryImage(1, 2)).toEqual({
-      book_id: 1, asset_id: 2, managed_asset_id: null, source: { kind: 'project_asset', id: 2 },
-    });
+    expect(db.prepare('UPDATE book_primary_images SET asset_id = 2 WHERE book_id = 1 RETURNING *').get())
+      .toEqual({ book_id: 1, asset_id: 2, managed_asset_id: null });
     expect(db.prepare('DELETE FROM book_primary_images WHERE book_id = 1 AND asset_id = 2').run().changes).toBe(1);
     db.exec('DELETE FROM assets WHERE id = 1; DELETE FROM books WHERE id = 3;');
     expect(db.prepare('SELECT * FROM book_primary_images').all()).toEqual([]);
@@ -91,8 +91,7 @@ describe('managed assets foundation', () => {
   it('enforces exactly one source and FKs while retaining unreferenced managed originals', () => {
     legacyDatabase();
     db = migrateDatabase(db);
-    const repo = createManagedAssetRepository(db);
-    const managed = repo.insertCommitted(record());
+    const managed = insert(db, record());
     const update = db.prepare('UPDATE book_primary_images SET asset_id = ?, managed_asset_id = ? WHERE book_id = 1');
     expect(() => update.run(null, null)).toThrow(/CHECK/);
     expect(() => update.run(1, managed.id)).toThrow(/CHECK/);
@@ -105,109 +104,22 @@ describe('managed assets foundation', () => {
     expect(() => db.prepare('INSERT INTO book_primary_images (book_id, asset_id) VALUES (1, 1)').run()).toThrow(/UNIQUE/);
     db.exec('DELETE FROM books WHERE id = 1');
     expect(isReferenced(db, managed.id)).toBe(false);
-    expect(repo.findById(managed.id)).toEqual(managed);
+    expect(find(db, managed.id)).toEqual(managed);
     expect(db.pragma('foreign_key_check')).toEqual([]);
   });
 
-  it('inserts and reads immutable metadata without any Project and supports caller rollback', () => {
-    const repo = createManagedAssetRepository(db);
+  it('records an image without any Project, each under its own identity and key', () => {
     const input = record();
-    const saved = repo.insertCommitted(input);
+    const saved = insert(db, input);
     expect(saved).toEqual({ id: input.id, storage_key: input.storageKey, namespace: input.namespace,
       mime_type: input.mimeType, size_bytes: input.sizeBytes, width: 10, height: 20,
       sha256: input.sha256, created_at: expect.any(String) });
-    expect(repo.findById(input.id)).toEqual(saved);
-    expect(repo.findById('missing')).toBeUndefined();
     expect(isReferenced(db, input.id)).toBe(false);
     expect(db.pragma('foreign_key_list(managed_assets)')).toEqual([]);
     expect(db.pragma('table_info(managed_assets)').map((row) => row.name)).not.toContain('project_id');
-    expect(() => repo.insertCommitted(record({ id: input.id }))).toThrow(/UNIQUE/);
-    expect(() => repo.insertCommitted(record({ storageKey: input.storageKey }))).toThrow(/UNIQUE/);
+    expect(() => insert(db, record({ id: input.id }))).toThrow(/UNIQUE/);
+    expect(() => insert(db, record({ storageKey: input.storageKey }))).toThrow(/UNIQUE/);
     // Equal content hashes do not imply equal identities or storage keys.
-    expect(repo.insertCommitted(record()).sha256).toBe(input.sha256);
-    const rolledBack = record();
-    expect(() => db.transaction(() => { repo.insertCommitted(rolledBack); throw new Error('rollback'); })()).toThrow('rollback');
-    expect(repo.findById(rolledBack.id)).toBeUndefined();
-    expect(Object.keys(repo).sort()).toEqual(['findById', 'insertCommitted', 'rollbackCommitted']);
-  });
-
-  it('requires the original insertion result and preserves unrelated records', () => {
-    const repo = createManagedAssetRepository(db);
-    const saved = repo.insertCommitted(record());
-    const unrelated = repo.insertCommitted(record());
-    for (const wrong of [saved.id, {}, { ...saved }, repo.findById(saved.id), { ...saved, id: unrelated.id }]) {
-      expect(repo.rollbackCommitted(wrong)).toBe(false);
-    }
-    expect(createManagedAssetRepository(db).rollbackCommitted(saved)).toBe(false);
-    expect(repo.rollbackCommitted(saved)).toBe(true);
-    expect(repo.rollbackCommitted(saved)).toBe(false);
-    expect(repo.findById(saved.id)).toBeUndefined();
-    expect(repo.findById(unrelated.id)).toEqual(unrelated);
-  });
-
-  it.each(['metadata', 'returned identity', 'identical replacement', 'restored metadata'])(
-    'refuses rollback after %s changes', (change) => {
-      const repo = createManagedAssetRepository(db);
-      const saved = repo.insertCommitted(record());
-      const original = { ...saved };
-      if (change === 'returned identity') saved.id = 'other';
-      else if (change === 'identical replacement') {
-        // Adversarial replacement, not the supported rollback path.
-        db.prepare(`INSERT OR REPLACE INTO managed_assets
-          SELECT * FROM managed_assets WHERE id = ?`).run(saved.id);
-      } else {
-        db.prepare('UPDATE managed_assets SET width = width + 1 WHERE id = ?').run(saved.id);
-        if (change === 'restored metadata') db.prepare('UPDATE managed_assets SET width = width - 1 WHERE id = ?').run(saved.id);
-      }
-      expect(repo.rollbackCommitted(saved)).toBe(false);
-      expect(repo.findById(original.id)).toBeDefined();
-    });
-
-  it('refuses referenced records even when FK enforcement is disabled', () => {
-    const repo = createManagedAssetRepository(db);
-    const saved = repo.insertCommitted(record());
-    db.exec("INSERT INTO books (id, title, sort_order) VALUES (1, 'Book', 0)");
-    db.prepare('INSERT INTO book_primary_images (book_id, managed_asset_id) VALUES (1, ?)').run(saved.id);
-    db.pragma('foreign_keys = OFF');
-    expect(repo.rollbackCommitted(saved)).toBe(false);
-    expect(repo.findById(saved.id)).toEqual(saved);
-    expect(isReferenced(db, saved.id)).toBe(true);
-  });
-
-  it('fails closed after another connection commits a replacement', () => {
-    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-managed-assets-'));
-    closeDatabase(db);
-    db = openTestDatabase(path.join(tmp, 'shared.db'));
-    const repo = createManagedAssetRepository(db);
-    const saved = repo.insertCommitted(record());
-    const other = openDatabase(path.join(tmp, 'shared.db'));
-    try {
-      other.prepare('INSERT OR REPLACE INTO managed_assets SELECT * FROM managed_assets WHERE id = ?').run(saved.id);
-      expect(repo.rollbackCommitted(saved)).toBe(false);
-      expect(repo.findById(saved.id)).toEqual(saved);
-    } finally { closeDatabase(other); }
-  });
-
-  it('does not authorize a later same-ID insertion using a rolled-back creation result', () => {
-    const repo = createManagedAssetRepository(db);
-    const input = record();
-    let abandoned;
-    expect(() => db.transaction(() => {
-      abandoned = repo.insertCommitted(input);
-      throw new Error('rollback');
-    })()).toThrow('rollback');
-    const saved = repo.insertCommitted(input);
-    expect(repo.rollbackCommitted(abandoned)).toBe(false);
-    expect(repo.findById(saved.id)).toEqual(saved);
-    expect(repo.rollbackCommitted(saved)).toBe(true);
-  });
-
-  it.each([
-    { storageKey: '../escape' }, { storageKey: '/absolute' }, { storageKey: 'C:/absolute' },
-    { storageKey: 'book-covers\\file' }, { storageKey: 'book-covers/./file' },
-    { namespace: 'project-assets' }, { sizeBytes: -1 }, { width: 0 }, { height: 1.5 },
-    { sha256: 'invalid' }, { mimeType: '' }, { id: '' },
-  ])('rejects invalid durable metadata %j', (invalid) => {
-    expect(() => createManagedAssetRepository(db).insertCommitted(record(invalid))).toThrow(/CHECK/);
+    expect(insert(db, record()).sha256).toBe(input.sha256);
   });
 });

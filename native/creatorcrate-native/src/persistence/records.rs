@@ -663,6 +663,9 @@ impl<'a> Write<'a> {
         if changed == 0 {
             return Err(unrecordable(id, ordinal));
         }
+        if outcome.pending {
+            self.admitted.note(id, ordinal);
+        }
         self.touch(id)
     }
 
@@ -741,6 +744,11 @@ impl<'a> Write<'a> {
                 id.as_str()
             )));
         }
+        if outcome.pending {
+            for ordinal in range {
+                self.admitted.note(id, ordinal);
+            }
+        }
         self.touch(id)
     }
 
@@ -754,7 +762,9 @@ impl<'a> Write<'a> {
     ///
     /// It records an outcome after its physical effect, so it copies nothing
     /// out of the item's row: SQLite compares every recorded fact with the
-    /// outcome, and only the state is read, borrowed. A refusal's text is
+    /// outcome, and only the state, borrowed, and whether it is pending are
+    /// read. An item its admission made pending was published with that; only
+    /// one that becomes pending here is noted. A refusal's text is
     /// written into bounded storage obtained fallibly
     /// (`filesystem::workspace::noted`), so losing it loses only text.
     pub fn record_outcome(
@@ -777,7 +787,8 @@ impl<'a> Write<'a> {
                 "SELECT state,
                         state = ?3 AND stage_name IS ?4 AND stage_length IS ?5
                         AND retained_slot IS ?6 AND retained_kind IS ?7 AND pending = ?8
-                        AND detail IS ?9
+                        AND detail IS ?9,
+                        pending
                  FROM native_operation_items WHERE operation_id = ?1 AND ordinal = ?2",
                 params![
                     id.as_str(),
@@ -797,13 +808,13 @@ impl<'a> Write<'a> {
                         }
                         _ => None,
                     };
-                    Ok((found, row.get::<_, bool>(1)?))
+                    Ok((found, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?))
                 },
             )
             .optional()?;
         match current {
-            Some((_, true)) => Ok(Recording::AlreadyRecorded),
-            Some((Some(ItemState::Planned), false)) => {
+            Some((_, true, _)) => Ok(Recording::AlreadyRecorded),
+            Some((Some(ItemState::Planned), false, protected)) => {
                 let changed = self.conn.execute(
                     "UPDATE native_operation_items
                      SET state = ?3, stage_name = ?4, stage_length = ?5, retained_slot = ?6,
@@ -833,15 +844,18 @@ impl<'a> Write<'a> {
                         id.as_str()
                     )));
                 }
+                if outcome.pending && !protected {
+                    self.admitted.note(id, ordinal);
+                }
                 self.touch(id)?;
                 Ok(Recording::Recorded)
             }
-            Some((Some(found), false)) => Err(refused(format_args!(
+            Some((Some(found), false, _)) => Err(refused(format_args!(
                 "item {ordinal} of {} already holds the outcome {}",
                 id.as_str(),
                 found.as_str()
             ))),
-            Some((None, false)) => Err(refused(format_args!(
+            Some((None, false, _)) => Err(refused(format_args!(
                 "item {ordinal} of {} holds an unrecognized state",
                 id.as_str()
             ))),
@@ -1005,6 +1019,22 @@ impl<'a> Write<'a> {
             )));
         }
         self.admitted.note(id, ordinal);
+        self.touch(id)
+    }
+
+    /// Admits the whole plan of `id`, its `count` items, each as
+    /// [`Write::admit_item`] admits one.
+    pub fn admit_plan(&self, id: &OperationId, count: u32) -> Result<(), PersistenceError> {
+        let changed = self.conn.execute(
+            "UPDATE native_operation_items SET pending = 1 WHERE operation_id = ?1 AND state = 'planned' AND pending = 0",
+            [id.as_str()],
+        )?;
+        if changed != count as usize {
+            return Err(PersistenceError::Conflict(format!("{} is not a plan of {count} items awaiting admission", id.as_str())));
+        }
+        for ordinal in 0..count {
+            self.admitted.note(id, ordinal);
+        }
         self.touch(id)
     }
 

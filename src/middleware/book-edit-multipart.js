@@ -21,12 +21,12 @@ function expectedCover(body) {
   return source;
 }
 
-export async function updateBookWithUploadedCover(req, res, { bookService, managedImageService }, id, bytes) {
+export async function updateBookWithUploadedCover(req, res, { bookService, managedCovers }, id, bytes) {
   const input = { title: req.body.title };
-  bookService.validateUpdateBook(id, input);
+  await bookService.validateUpdateBook(id, input);
   const expectedSource = expectedCover(req.body);
   // Confirmation applies to the submitted identity. A false "none" claim cannot
-  // replace anything: WP7B compares the actual source inside the compound save.
-  return saveBookWithUploadedCover(req, res, managedImageService, bytes,
-    (managedAssetId) => bookService.updateBookWithManagedPrimaryImage(id, input, managedAssetId, { expectedSource }));
+  // replace anything: the save itself compares the actual source.
+  return saveBookWithUploadedCover(req, res, managedCovers, bytes,
+    (covers, cover) => bookService.updateBookWithCover(id, input, covers, cover, { expectedSource }));
 }

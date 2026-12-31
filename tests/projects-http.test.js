@@ -6,9 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
+import { MANIFEST_FILENAME } from './helpers/legacy-manifest.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
+import { createAssetCategoryRepository } from './helpers/category-records.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
@@ -16,10 +16,8 @@ import { projectImagePolicyFingerprint } from '../src/services/project-image-pol
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { ProjectOwnershipError } from '../src/services/project-directory-ownership.js';
-import {
-  formatProjectDirName,
-  resolveProjectDir,
-} from '../src/storage/project-storage.js';
+import { resolveProjectDir } from '../src/storage/project-storage.js';
+import { formatProjectDirName } from './helpers/project-records.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { parseProjectFilterIds } from '../src/routes/projects.js';
@@ -581,7 +579,7 @@ describe('project HTTP workflow', () => {
     ]));
     app.locals.assetScanner.scanProjectAssets(projectId);
     const asset = app.locals.assetScanner.repository.findByProjectId(projectId)[0];
-    await primaryImagesOf(db, { previewProbe: app.locals.previewService.inspectKritaPreviewSource }).setPrimaryImage(projectId, asset.id);
+    await primaryImagesOf(db, { projectsRoot }).setPrimaryImage(projectId, asset.id);
     return asset;
   }
 
@@ -2856,7 +2854,7 @@ describe('project HTTP workflow', () => {
     it('creates the project once with its tags and answers with a View Project target and fresh defaults', async () => {
       saveNewProjectDefault('status', 'ready');
       const alpha = catalogueRecords(db).createTag({ name: 'Dialog Create Alpha' });
-      const create = vi.spyOn(app.locals.projectService, 'create');
+      const create = vi.spyOn(app.locals.projectClient, 'create');
 
       try {
         const res = await postDialogCreate({
@@ -2914,7 +2912,7 @@ describe('project HTTP workflow', () => {
     });
 
     it('reports a service failure as a non-success JSON error with a safe message', async () => {
-      const create = vi.spyOn(app.locals.projectService, 'create').mockImplementation(() => {
+      const create = vi.spyOn(app.locals.projectClient, 'create').mockImplementation(() => {
         throw new Error('EACCES: permission denied, mkdir \\\\nas\\projects\\secret');
       });
 
@@ -3000,7 +2998,7 @@ describe('project HTTP workflow', () => {
       const beta = catalogueRecords(db).createTag({ name: 'Edit Save Beta' });
       const id = await createProject({ title: 'Edit Save Original' });
       const oldDir = resolveProjectDir(projectsRoot, projectRow(id).project_dir);
-      const update = vi.spyOn(app.locals.projectService, 'update');
+      const update = vi.spyOn(app.locals.projectClient, 'update');
 
       let res;
       try {
@@ -3080,7 +3078,7 @@ describe('project HTTP workflow', () => {
 
     it('reports an ownership refusal with its path-free message and status', async () => {
       const id = await createProject({ title: 'Edit Ownership Refused' });
-      const update = vi.spyOn(app.locals.projectService, 'update').mockImplementation(() => {
+      const update = vi.spyOn(app.locals.projectClient, 'update').mockImplementation(() => {
         throw new ProjectOwnershipError('MARKER_MISSING');
       });
 
@@ -3100,15 +3098,15 @@ describe('project HTTP workflow', () => {
       await postDialogEdit(id, { title: 'Edit Rollback Original', status: 'tbd', tagIds: [original.id] }).expect(200);
       const before = projectRow(id);
       const originalDir = resolveProjectDir(projectsRoot, before.project_dir);
-      const setDir = vi.spyOn(app.locals.projectService.repository, 'setProjectDir').mockImplementation(() => {
-        throw new Error(`private filesystem detail: ${projectsRoot}`);
-      });
+      // Once the folder was renamed, its new name cannot be recorded.
+      db.exec(`CREATE TRIGGER unrecorded BEFORE UPDATE OF project_dir ON projects
+        BEGIN SELECT RAISE(ABORT, 'private database detail'); END`);
 
       let res;
       try {
         res = await postDialogEdit(id, { title: 'Edit Rollback Renamed', status: 'ready', tagIds: [replacement.id] }).expect(500);
       } finally {
-        setDir.mockRestore();
+        db.exec('DROP TRIGGER unrecorded');
       }
 
       expect(res.body).toEqual({
@@ -3117,7 +3115,7 @@ describe('project HTTP workflow', () => {
         message: 'Project update failed. Please try again.',
         errors: {},
       });
-      expect(JSON.stringify(res.body)).not.toContain('private filesystem detail');
+      expect(JSON.stringify(res.body)).not.toContain('private database detail');
       expect(projectRow(id)).toEqual(before);
       expect(projectTagIds(id)).toEqual([original.id]);
       expect(fs.existsSync(originalDir)).toBe(true);
@@ -3162,7 +3160,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('rejects a malformed submitted tag ID before creating a project', async () => {
-    const create = vi.spyOn(app.locals.projectService, 'create');
+    const create = vi.spyOn(app.locals.projectClient, 'create');
     const beforeCount = db.prepare('SELECT COUNT(*) AS count FROM projects').get().count;
 
     try {
@@ -3222,12 +3220,12 @@ describe('project HTTP workflow', () => {
     const expectedId = db.prepare('SELECT COALESCE(MAX(id), 0) + 1 AS id FROM projects').get().id;
     const expectedRoot = path.join(projectsRoot, formatProjectDirName(expectedId, 'race-create-project'));
     const listTags = vi.spyOn(app.locals.tagService, 'listTags');
-    const originalCreate = app.locals.projectService.create.bind(app.locals.projectService);
-    const create = vi.spyOn(app.locals.projectService, 'create');
+    const originalCreate = app.locals.projectClient.create;
+    const create = vi.spyOn(app.locals.projectClient, 'create');
 
     create.mockImplementation((input, options) => {
       catalogueRecords(db).deleteTag(staleTag.id);
-      return originalCreate.call(app.locals.projectService, input, options);
+      return originalCreate(input, options);
     });
 
     try {
@@ -3359,7 +3357,7 @@ describe('project HTTP workflow', () => {
   });
 
   it('renders an unexpected creation failure safely without a false success', async () => {
-    vi.spyOn(app.locals.projectService, 'create').mockImplementation(() => {
+    vi.spyOn(app.locals.projectClient, 'create').mockImplementation(() => {
       throw new Error('internal filesystem detail');
     });
 
@@ -3682,7 +3680,7 @@ describe('project HTTP workflow', () => {
       .expect(302);
     const id = createRes.headers.location.replace('/projects/', '');
     const returnTo = `/projects/${id}/assets?view=list&page=3#asset-42`;
-    const update = vi.spyOn(app.locals.projectService, 'update')
+    const update = vi.spyOn(app.locals.projectClient, 'update')
       .mockImplementationOnce(() => { throw new Error('simulated update failure'); });
 
     let res;
@@ -3811,7 +3809,7 @@ describe('project HTTP workflow', () => {
     const before = db.prepare(
       'SELECT title, description, notes, status, project_type, patreon_url FROM projects WHERE id = ?',
     ).get(id);
-    const update = vi.spyOn(app.locals.projectService, 'update');
+    const update = vi.spyOn(app.locals.projectClient, 'update');
     const fields = new URLSearchParams({
       title: 'CSRF mutation attempt',
       description: 'Changed description',
@@ -3851,7 +3849,7 @@ describe('project HTTP workflow', () => {
       .expect(302);
     const id = Number(createRes.headers.location.replace('/projects/', ''));
     const before = app.locals.projectService.findById(id);
-    const update = vi.spyOn(app.locals.projectService, 'update');
+    const update = vi.spyOn(app.locals.projectClient, 'update');
 
     try {
       await agent
@@ -3963,7 +3961,7 @@ describe('project HTTP workflow', () => {
       .send('_csrf=' + encodeURIComponent(csrfToken))
       .expect(302);
     const id = Number(createRes.headers.location.replace('/projects/', ''));
-    const update = vi.spyOn(app.locals.projectService, 'update');
+    const update = vi.spyOn(app.locals.projectClient, 'update');
 
     try {
       const res = await agent
@@ -4017,8 +4015,8 @@ describe('project HTTP workflow', () => {
       .expect(302);
     const id = Number(createRes.headers.location.replace('/projects/', ''));
     const listTags = vi.spyOn(app.locals.tagService, 'listTags');
-    const originalUpdate = app.locals.projectService.update.bind(app.locals.projectService);
-    const update = vi.spyOn(app.locals.projectService, 'update');
+    const originalUpdate = app.locals.projectClient.update;
+    const update = vi.spyOn(app.locals.projectClient, 'update');
 
     update.mockImplementation((projectId, input, options) => {
       catalogueRecords(db).deleteTag(staleTag.id);
@@ -4264,7 +4262,7 @@ describe('project HTTP workflow', () => {
     ['delete', 'deleteProject', 'invalid-token'],
   ])('rejects %s without a valid CSRF token (%s) before service handoff', async (action, serviceMethod, token) => {
     const id = await createProject({ title: `CSRF ${action} project ${token || 'missing'}` });
-    const service = vi.spyOn(app.locals.projectService, serviceMethod);
+    const service = vi.spyOn(serviceMethod === 'archive' ? app.locals.projectService : app.locals.projectClient, serviceMethod);
     let request = agent.post(`/projects/${id}/${action}`).type('form');
     if (token !== undefined) request = request.send({ _csrf: token });
 
@@ -4282,7 +4280,7 @@ describe('project HTTP workflow', () => {
     ['archive', 'archive'],
     ['delete', 'deleteProject'],
   ])('rejects a malformed project ID on %s before service handoff', async (action, serviceMethod) => {
-    const service = vi.spyOn(app.locals.projectService, serviceMethod);
+    const service = vi.spyOn(serviceMethod === 'archive' ? app.locals.projectService : app.locals.projectClient, serviceMethod);
 
     try {
       await agent.post(`/projects/not-a-project/${action}`).type('form').send({ _csrf: csrfToken }).expect(404);
@@ -4296,7 +4294,7 @@ describe('project HTTP workflow', () => {
     ['archive', 'archive'],
     ['delete', 'deleteProject'],
   ])('returns 404 for an unknown project on %s after lookup handoff', async (action, serviceMethod) => {
-    const service = vi.spyOn(app.locals.projectService, serviceMethod);
+    const service = vi.spyOn(serviceMethod === 'archive' ? app.locals.projectService : app.locals.projectClient, serviceMethod);
 
     try {
       await agent.post(`/projects/999999/${action}`).type('form').send({ _csrf: csrfToken }).expect(404);
@@ -4311,7 +4309,7 @@ describe('project HTTP workflow', () => {
     ['delete', 'deleteProject'],
   ])('returns a safe failure without mutation when %s throws', async (action, serviceMethod) => {
     const id = await createProject({ title: `Failed ${action} route` });
-    const service = vi.spyOn(app.locals.projectService, serviceMethod).mockImplementationOnce(() => {
+    const service = vi.spyOn(serviceMethod === 'archive' ? app.locals.projectService : app.locals.projectClient, serviceMethod).mockImplementationOnce(() => {
       throw new Error('C:\\private\\destructive-operation-detail');
     });
 
@@ -4330,7 +4328,7 @@ describe('project HTTP workflow', () => {
 
   it('deletes an active project through the requested service handoff and PRG', async () => {
     const id = await createProject({ title: 'Delete Active Route Project' });
-    const deleteProject = vi.spyOn(app.locals.projectService, 'deleteProject');
+    const deleteProject = vi.spyOn(app.locals.projectClient, 'deleteProject');
 
     try {
       const res = await agent.post(`/projects/${id}/delete`).type('form').send({ _csrf: csrfToken }).expect(302);
@@ -4355,7 +4353,7 @@ describe('project HTTP workflow', () => {
     const id = await createProject({ title: 'Archived Direct Update Project' });
     await agent.post(`/projects/${id}/archive`).type('form').send({ _csrf: csrfToken }).expect(302);
     const before = db.prepare('SELECT title, status, archived_at FROM projects WHERE id = ?').get(id);
-    const update = vi.spyOn(app.locals.projectService, 'update');
+    const update = vi.spyOn(app.locals.projectClient, 'update');
 
     try {
       await agent
@@ -4416,10 +4414,8 @@ describe('project HTTP workflow', () => {
     it('maps a late creation failure safely and leaves no durable Project state', async () => {
       // Fail the final creation phase, after the Project root and its
       // category directories already exist on disk.
-      const setDirSpy = vi.spyOn(app.locals.projectService.repository, 'setProjectDir')
-        .mockImplementation(() => {
-          throw new Error(`private filesystem detail: ${projectsRoot}`);
-        });
+      db.exec(`CREATE TRIGGER unrecorded BEFORE INSERT ON project_directory_ownership
+        BEGIN SELECT RAISE(ABORT, 'private database detail'); END`);
 
       let res;
       try {
@@ -4432,13 +4428,13 @@ describe('project HTTP workflow', () => {
           .send('_csrf=' + encodeURIComponent(csrfToken))
           .expect(500);
       } finally {
-        setDirSpy.mockRestore();
+        db.exec('DROP TRIGGER unrecorded');
       }
 
       expect(res.headers.location).toBeUndefined();
       expect(res.text).toContain('Project creation failed. Please try again.');
       expect(res.text).not.toContain(projectsRoot);
-      expect(res.text).not.toContain('private filesystem detail');
+      expect(res.text).not.toContain('private database detail');
       expect(db.prepare('SELECT COUNT(*) AS count FROM projects').get().count).toBe(0);
       expect(db.prepare('SELECT COUNT(*) AS count FROM project_asset_categories').get().count).toBe(0);
       expect(db.prepare('SELECT COUNT(*) AS count FROM project_asset_browser_preferences').get().count).toBe(0);
@@ -4515,12 +4511,8 @@ describe('project HTTP workflow', () => {
       fs.writeFileSync(marker, 'original content');
 
       // The stored-path update fails after the Project root has moved.
-      let movedBeforeFailure = false;
-      const setDirSpy = vi.spyOn(app.locals.projectService.repository, 'setProjectDir')
-        .mockImplementation(() => {
-          movedBeforeFailure = fs.existsSync(attemptedDir) && !fs.existsSync(originalDir);
-          throw new Error(`private filesystem detail: ${projectsRoot}`);
-        });
+      db.exec(`CREATE TRIGGER unrecorded BEFORE UPDATE OF project_dir ON projects
+        BEGIN SELECT RAISE(ABORT, 'private database detail'); END`);
 
       let res;
       try {
@@ -4535,18 +4527,17 @@ describe('project HTTP workflow', () => {
           .send('_csrf=' + encodeURIComponent(csrfToken))
           .expect(500);
       } finally {
-        setDirSpy.mockRestore();
+        db.exec('DROP TRIGGER unrecorded');
       }
 
       expect(res.headers.location).toBeUndefined();
       expect(res.text).toContain('Project update failed. Please try again.');
       expect(res.text).not.toContain(projectsRoot);
-      expect(res.text).not.toContain('private filesystem detail');
+      expect(res.text).not.toContain('private database detail');
       expect(db.prepare('SELECT title, description, status, project_dir FROM projects WHERE id = ?').get(id))
         .toEqual(before);
       expect(db.prepare('SELECT tag_id FROM project_tags WHERE project_id = ? ORDER BY tag_id').all(id))
         .toEqual([{ tag_id: originalTag.id }]);
-      expect(movedBeforeFailure).toBe(true);
       expect(fs.existsSync(originalDir)).toBe(true);
       expect(fs.readFileSync(marker, 'utf8')).toBe('original content');
       expect(fs.existsSync(attemptedDir)).toBe(false);
@@ -4583,13 +4574,10 @@ describe('project HTTP workflow', () => {
       const id = await createProject({ title: 'HTTP Delete Cleanup Failure' });
       const project = db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(id);
       const projectDir = resolveProjectDir(projectsRoot, project.project_dir);
-      const originalRmSync = fs.rmSync;
-      const rmSpy = vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
-        if (String(target).includes('.cc-quarantine-')) {
-          throw new Error(`private filesystem detail: ${projectsRoot}`);
-        }
-        return originalRmSync(target, options);
-      });
+      const kept = path.join(projectDir, 'final');
+      fs.writeFileSync(path.join(kept, 'a.txt'), 'x');
+      fs.chmodSync(kept, 0o555);
+      const quarantined = () => fs.readdirSync(projectsRoot).filter((entry) => entry.startsWith('.cc-quarantine-'));
 
       let res;
       try {
@@ -4599,17 +4587,16 @@ describe('project HTTP workflow', () => {
           .send({ _csrf: csrfToken })
           .expect(500);
       } finally {
-        rmSpy.mockRestore();
+        for (const name of quarantined()) fs.chmodSync(path.join(projectsRoot, name, 'final'), 0o755);
       }
 
       expect(res.headers.location).toBeUndefined();
       expect(res.text).toContain('Something went wrong.');
       expect(res.text).not.toContain(projectsRoot);
-      expect(res.text).not.toContain('private filesystem detail');
+      expect(res.text).not.toContain('private database detail');
       expect(db.prepare('SELECT id FROM projects WHERE id = ?').get(id)).toBeUndefined();
       expect(fs.existsSync(projectDir)).toBe(false);
-      const quarantine = fs.readdirSync(projectsRoot)
-        .filter((entry) => entry.startsWith('.cc-quarantine-'));
+      const quarantine = quarantined();
       expect(quarantine).toHaveLength(1);
       expect(fs.readdirSync(path.join(projectsRoot, quarantine[0]))).toContain('final');
     });

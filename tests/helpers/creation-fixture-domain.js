@@ -5,8 +5,10 @@
 // as its stable identity discriminator (result ref `key`).
 //
 // Never used by production wiring: tests install the schema into disposable
-// databases and register the adapter through isolated app construction.
-import { CreationInputError, CreationRefusal, defineCreationAdapter } from '../../src/services/creation-operation-orchestrator.js';
+// databases, register the adapter through isolated app construction and deliver
+// to `createWidgetCore`, which stands in for Core (creation-core-double.js).
+import { CreationInputError, defineCreationAdapter } from '../../src/services/creation-operation-orchestrator.js';
+import { createCreationCoreDouble, FixtureRefusal } from './creation-core-double.js';
 
 export const WIDGET_TYPE = 'fixture.widget.create';
 export const GADGET_TYPE = 'fixture.gadget.create';
@@ -47,24 +49,15 @@ function parseShelfScope(raw) {
 const shelfIdOf = (scope) => Number(scope.slice('fixture-shelf:'.length));
 
 /**
- * @param {object} [hooks] - test behavior injected into the transaction:
- *   afterParent({ db, widgetId }), beforeReturn(), afterFirstCommit(),
- *   failures: { remaining } (throw a transient error while > 0)
+ * The adapter of widgets, with `overrides` of its hooks.
  */
-export function createWidgetAdapter(hooks = {}, overrides = {}) {
+export function createWidgetAdapter(overrides = {}) {
   return defineCreationAdapter({
     operationType: WIDGET_TYPE,
-    execution: 'database',
     keyEnforcement: 'optional',
     refusalCodes: ['WIDGET_PART_REFUSED', 'WIDGET_SHELF_UNAVAILABLE'],
     parseScope: parseShelfScope,
-    authorizeScope({ db, scope, purpose, context }) {
-      if (context?.denyScope) return false;
-      const shelf = db.prepare('SELECT archived FROM fixture_shelves WHERE id = ?').get(shelfIdOf(scope));
-      if (!shelf) return false;
-      // Recovery stays available for an archived shelf; new tickets do not.
-      return purpose === 'recover' || shelf.archived === 0;
-    },
+    authorizeScope: ({ scope }) => parseShelfScope(scope) !== null,
     canonicalize(input) {
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new CreationInputError();
       const { title } = input;
@@ -75,44 +68,41 @@ export function createWidgetAdapter(hooks = {}, overrides = {}) {
       }
       return { intent: { title, parts }, fingerprintFields: [['title', title], ['parts', { list: parts }]] };
     },
-    create({ db, intent, scope, operationId }) {
-      const shelf = db.prepare('SELECT archived FROM fixture_shelves WHERE id = ?').get(shelfIdOf(scope));
-      if (!shelf || shelf.archived) throw new CreationRefusal('WIDGET_SHELF_UNAVAILABLE', { fields: { shelf: 'The shelf is archived.' } });
-      const widgetId = Number(db.prepare('INSERT INTO fixture_widgets (shelf_id, title, creation_key) VALUES (?, ?, ?)')
-        .run(shelfIdOf(scope), intent.title, operationId).lastInsertRowid);
-      hooks.afterParent?.({ db, widgetId });
-      intent.parts.forEach((label, position) => {
-        if (label === 'REFUSE') {
-          throw new CreationRefusal('WIDGET_PART_REFUSED', { fields: { [`parts[${position}]`]: `Part "${label}" is not allowed.` } });
-        }
-        if (label === 'FAIL' || (hooks.failures && hooks.failures.remaining > 0)) {
-          if (hooks.failures) hooks.failures.remaining -= 1;
-          throw new Error('Simulated transient domain failure');
-        }
-        db.prepare('INSERT INTO fixture_widget_parts (widget_id, position, label) VALUES (?, ?, ?)').run(widgetId, position, label);
-        hooks.afterPart?.({ db, widgetId, position });
-      });
-      hooks.beforeReturn?.({ db, widgetId });
-      return hooks.resultRefs?.(widgetId, operationId) ?? { resultRefs: [{ kind: 'fixture_widget', id: widgetId, key: operationId }] };
-    },
-    resolveResult({ db, resultRefs, context }) {
-      const [ref] = resultRefs;
-      if (ref?.kind !== 'fixture_widget') return { state: 'unavailable' };
-      const row = db.prepare('SELECT id, title, creation_key FROM fixture_widgets WHERE id = ?').get(ref.id);
-      // Same numeric id but a different discriminator: the original was
-      // deleted and its id reused by an unrelated widget.
-      if (!row || row.creation_key !== ref.key) return { state: 'deleted' };
-      if (context?.denyResults) return { state: 'unauthorized' };
-      const partCount = db.prepare('SELECT COUNT(*) FROM fixture_widget_parts WHERE widget_id = ?').pluck().get(row.id);
-      return { state: 'available', result: { widgetId: row.id, title: row.title, partCount } };
-    },
+    presentNativeResult: ({ entity }) => ({ widgetId: entity.id, title: entity.title, partCount: entity.part_count }),
     resultLocation: (result) => `/fixture/widgets/${result.widgetId}`,
-    afterFirstCommit(args) {
-      hooks.afterFirstCommit?.(args);
-    },
     describeRefusal: (code) => ({
       message: code === 'WIDGET_PART_REFUSED' ? 'One of the parts was refused.' : 'The shelf is not available.',
     }),
     ...overrides,
+  });
+}
+
+/**
+ * The stand-in of Core for widgets: `deliver` is what a fixture route delivers
+ * to.
+ * @param {object} [hooks] - `failures: { remaining }`: a transient error of the
+ *   completion while above 0
+ */
+export function createWidgetCore({ database, now, hooks = {} }) {
+  return createCreationCoreDouble({
+    database,
+    now,
+    create({ db, intent, scope, operationId }) {
+      const shelf = db.prepare('SELECT archived FROM fixture_shelves WHERE id = ?').get(shelfIdOf(scope));
+      if (!shelf || shelf.archived) throw new FixtureRefusal('WIDGET_SHELF_UNAVAILABLE', { shelf: 'The shelf is archived.' });
+      const widgetId = Number(db.prepare('INSERT INTO fixture_widgets (shelf_id, title, creation_key) VALUES (?, ?, ?)')
+        .run(shelfIdOf(scope), intent.title, operationId).lastInsertRowid);
+      intent.parts.forEach((label, position) => {
+        if (label === 'REFUSE') {
+          throw new FixtureRefusal('WIDGET_PART_REFUSED', { [`parts[${position}]`]: `Part "${label}" is not allowed.` });
+        }
+        if (label === 'FAIL' || hooks.failures?.remaining > 0) {
+          if (hooks.failures) hooks.failures.remaining -= 1;
+          throw new Error('Simulated transient domain failure');
+        }
+        db.prepare('INSERT INTO fixture_widget_parts (widget_id, position, label) VALUES (?, ?, ?)').run(widgetId, position, label);
+      });
+      return [{ kind: 'fixture_widget', id: widgetId, key: operationId }];
+    },
   });
 }

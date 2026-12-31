@@ -195,10 +195,14 @@ fn accepted_only_under_its_own_authority(named: Named, intent: &Intent, submitte
         let told: Vec<&str> = listed["operations"].as_array().unwrap().iter().map(|one| one["operation_id"].as_str().unwrap()).collect();
         assert_eq!(told, [other.as_str(), operation.as_str()]);
         assert!(!listed.to_string().contains(&owner_key), "an owner key is never told");
-        // An uncompleted type is the web layer's still.
+        // Of a type whose creations a job of its own completes there are none
+        // here; of a type that no creation has nothing is listed at all.
         let mut foreign = members(json!({ "limit": 20 }));
         foreign["operation_type"] = "projects.asset-category.disabled.create".into();
         foreign["scope"] = "project:7:asset-categories".into();
+        let listed = peer.owned_read("creation_list", json!({}), foreign.clone(), read());
+        assert_eq!((&listed["operations"], &listed["counts"]), (&json!([]), &json!({ "accepted": 0, "unused": 0 })), "{listed}");
+        foreign["operation_type"] = "projects.asset-category.create".into();
         let refused = peer.owned_read("creation_list", json!({}), foreign, read());
         assert_eq!(error(&refused), "unsupported_type");
 

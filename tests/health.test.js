@@ -9,7 +9,7 @@ import { createApp } from './helpers/app.js';
 import { createHealthRouter } from '../src/routes/health.js';
 import { createHealthProbe } from '../src/native/health-client.js';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { AUTH_CONFIG } from './helpers/auth.js';
 import { installationAuthentication, issuingConnection } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -189,7 +189,6 @@ describe('HTTP routes', () => {
   });
 
   it('keeps rootless-supported routes working while omitting filesystem-backed Assets routes', async () => {
-    expect(app.locals.assetActionService).toBeNull();
 
     await request(app).get('/').expect(200);
     await request(app).get('/health').expect(200);
@@ -215,7 +214,7 @@ describe('HTTP routes', () => {
     expect(res.text).toContain('Not found');
     expect(res.text).not.toContain('Something went wrong.');
     expect(res.text).not.toContain('TypeError');
-    expect(res.text).not.toContain('assetActionService');
+    expect(res.text).not.toContain('assetActionClient');
   });
 
   it.each([
@@ -250,7 +249,7 @@ describe('HTTP routes', () => {
     expect(res.text).toContain('Not found');
     expect(res.text).not.toContain('Something went wrong.');
     expect(res.text).not.toContain('TypeError');
-    expect(res.text).not.toContain('assetActionService');
+    expect(res.text).not.toContain('assetActionClient');
   });
 
   describe('health endpoint', () => {

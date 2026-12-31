@@ -233,7 +233,7 @@ fn a_scope_names_the_book_a_chapter_is_for_in_its_one_form() {
         assert_eq!(Kind::of("notes.chapter.create", scope), None, "{scope}");
     }
     assert_eq!(Kind::of("notes.book.create", "book:1"), None);
-    assert!(Kind::completes("notes.book.create") && Kind::completes("notes.chapter.create") && !Kind::completes("projects.asset-category.disabled.create"));
+    assert!(Kind::completes("notes.book.create") && Kind::completes("notes.chapter.create") && !Kind::completes("projects.asset-category.create"));
 }
 
 #[test]

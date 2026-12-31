@@ -489,6 +489,20 @@ describe('native recovery client', () => {
       expect(restored.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
     }
 
+    // Likewise while the scan ran: it is told as a rescan that failed, for a
+    // Restore that is refused closes the connection and replaces no database.
+    for (const replaced of [() => 'e'.repeat(32), () => { throw new TypeError('The database connection is not open'); }]) {
+      const restored = requested();
+      let scanned = false;
+      const { recovery, scans } = client(restored.worker, {
+        generation: () => (scanned ? replaced() : GENERATION), scan: () => { scanned = true; return covered('r'); },
+      });
+      await expect(recovery.reconcile(7, OP)).rejects.toMatchObject({ code: 'scan_failed' });
+      expect(scans).toHaveLength(1);
+      expect(restored.sent.filter((request) => request.type === 'job_submit')).toHaveLength(1);
+      expect(restored.sent.at(-1)).toEqual({ type: 'job_release', job_id: 1 });
+    }
+
     const refused = scriptedWorker({
       job_submit: [job(1, 'queued')],
       job_query: [job(1, 'failed', { failure: 'refused: x', result: { status: 'refused', reason: 'x' } })],

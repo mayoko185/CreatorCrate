@@ -17,41 +17,39 @@ import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, createProjectService, formatProjectDirName } from './helpers/project-records.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createProjectPrimaryImageRepository, PRIMARY_IMAGE_PROVENANCE } from '../src/data/project-primary-image-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createProjectService } from '../src/services/project-service.js';
-import { createAssetActionService, UNCATEGORIZED } from '../src/services/asset-action-service.js';
+import { UNCATEGORIZED } from '../src/native/asset-action-client.js';
 import { createAssetProcessingService } from '../src/services/asset-processing-service.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
-import { createAutoRenameService, AUTO_RENAME_ERROR_CODES } from '../src/services/auto-rename-service.js';
+import { AUTO_RENAME_ERROR_CODES } from '../src/native/auto-rename-client.js';
 import { coreScansOf } from './helpers/core-scans.js';
 import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { createPreviewService } from '../src/services/preview-service.js';
 import { createMediaService } from '../src/services/media-service.js';
-import { createProjectPrimaryImageService } from '../src/services/project-primary-image-service.js';
+import { PRIMARY_IMAGE_PROVENANCE } from '../src/services/project-primary-image-service.js';
+import { primaryImagesOf, storedPrimaryImages } from './helpers/project-primary-images.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import {
+  assertSameDirectory,
   createProjectDirectoryOwnershipVerifier,
   isKnownDirectoryIdentity,
   ProjectOwnershipError,
 } from '../src/services/project-directory-ownership.js';
 import { createPngChunk, PNG_SIGNATURE } from '../src/services/workflow-prompt-editor.js';
-import { resolveProjectDir, formatProjectDirName } from '../src/storage/project-storage.js';
+import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { PROJECT_OWNERSHIP_MARKER_FILENAME } from '../src/storage/project-ownership-marker.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
-import { countMarkerOpens, snapshotTree, substituteProjectRoot } from './helpers/project-ownership.js';
+import { adoptionRecords, countMarkerOpens, snapshotTree, substituteProjectRoot } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
-import { catalogueReadsOf } from './helpers/catalogue-core.js';
-import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { assetActionClientOf, autoRenameClientOf } from './helpers/catalogue-changes-core.js';
 
 function projectInput(title) {
   return {
@@ -93,10 +91,9 @@ describe('PM-1B ownership coverage', () => {
     assetCategoryRepository = createAssetCategoryRepository(db);
     assetCategoryService = createAssetCategoryService(assetCategoryRepository);
     ownershipRepository = createProjectDirectoryOwnershipRepository(db);
-    primaryImageRepository = createProjectPrimaryImageRepository(db);
+    primaryImageRepository = storedPrimaryImages(db);
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
@@ -163,18 +160,6 @@ describe('PM-1B ownership coverage', () => {
     }
   }
 
-  function createActionService() {
-    return createAssetActionService({
-      projectRepository,
-      assetRepository,
-      assetCategoryRepository,
-      projectsRoot,
-      projectOperationCoordinator: coordinator,
-      alreadyCoordinatedCapability: capability,
-      projectDirectoryOwnershipRepository: ownershipRepository,
-    });
-  }
-
   function createProcessing(overrides = {}) {
     return createAssetProcessingService({
       projectRepository,
@@ -190,28 +175,19 @@ describe('PM-1B ownership coverage', () => {
     });
   }
 
-  function createPlanner(renamePlanner) {
+  function createPlanner() {
     return createAssetProcessingPlanner({
       scopeService: createAssetProcessingScopeService({ projectRepository, assetRepository }),
       projectRepository,
       assetRepository,
       assetCategoryService,
       projectsRoot,
-      renamePlanner,
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
   }
 
   function createAutoRename() {
-    return createAutoRenameService({
-      projectRepository,
-      assetRepository,
-      assetCategoryRepository,
-      projectsRoot,
-      projectOperationCoordinator: coordinator,
-      signingKey: Buffer.from('creatorcrate-ownership-coverage-key'),
-      projectDirectoryOwnershipRepository: ownershipRepository,
-    });
+    return autoRenameClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
   }
 
   function promptPng(value) {
@@ -226,8 +202,8 @@ describe('PM-1B ownership coverage', () => {
   // ── 1. Asset mutations ────────────────────────────────────────────────
 
   describe('asset actions', () => {
-    it('reject rename, move, copy, and delete (single and batch) under a substituted root before any mutation', () => {
-      const actions = createActionService();
+    it('reject rename, move, copy, and delete (single and batch) under a substituted root before any mutation', async () => {
+      const core = assetActionClientOf(db, projectsRoot);
       const one = index(projectA, aDir, 'one.png', pngBytes);
       const two = index(projectA, aDir, 'two.png', pngBytes);
       const three = index(projectA, aDir, 'three.png', pngBytes);
@@ -239,22 +215,24 @@ describe('PM-1B ownership coverage', () => {
       const substituted = substituteBUnderA();
 
       const attempts = [
-        () => actions.renameAsset(projectA.id, one.id, 'renamed.png'),
-        () => actions.renameAssetBasename(projectA.id, one.id, 'renamed'),
-        () => actions.moveAsset(projectA.id, one.id, finalA.id),
-        () => actions.moveAssets(projectA.id, [one.id, two.id, three.id], finalA.id),
-        () => actions.copyAssets(projectA.id, [one.id], finalA.id),
-        () => actions.copyAssets(projectA.id, [one.id, two.id, three.id], finalA.id),
-        () => actions.deleteAssets(projectA.id, [one.id]),
-        () => actions.deleteAssets(projectA.id, [one.id, two.id, three.id]),
-        () => createActionService().createAlreadyCoordinatedExecutor(capability).renameAssets(
+        () => core.moveAssets(projectA.id, [one.id, two.id, three.id], finalA.id),
+        () => core.copyAssets(projectA.id, [one.id], finalA.id),
+        () => core.copyAssets(projectA.id, [one.id, two.id, three.id], finalA.id),
+        () => core.deleteAssets(projectA.id, [one.id]),
+        () => core.deleteAssets(projectA.id, [one.id, two.id, three.id]),
+        () => core.renameAssets(
           projectA.id,
           [one.id, two.id],
           { renames: [{ assetId: one.id, basename: 'x1' }, { assetId: two.id, basename: 'x2' }] },
         ),
+        () => core.inspectRenames(projectA.id, [one.id, two.id], ['x1', 'x2']),
+        () => core.renameAsset(projectA.id, one.id, 'renamed.png'),
+        () => core.renameAssetBasename(projectA.id, one.id, 'renamed'),
+        () => core.moveAsset(projectA.id, one.id, finalA.id),
       ];
       for (const attempt of attempts) {
-        expect(attempt).toThrowError(ownershipFailure('MARKER_MISMATCH'));
+        // eslint-disable-next-line no-await-in-loop
+        await expect(attempt()).rejects.toThrowError(ownershipFailure('MARKER_MISMATCH'));
       }
 
       expect(snapshotTree(aDir)).toEqual(substituted);
@@ -263,41 +241,25 @@ describe('PM-1B ownership coverage', () => {
       expectNoStagingResidue(aDir, bDir);
     });
 
-    it('verifies ownership once per batch, not once per asset', async () => {
-      const actions = createActionService();
-      const ids = ['a.png', 'b.png', 'c.png'].map((name) => index(projectA, aDir, name, pngBytes).id);
-
-      expect(await countMarkerOpens(vi, () => actions.moveAssets(projectA.id, ids, finalA.id))).toBe(1);
-      expect(await countMarkerOpens(vi, () => actions.copyAssets(projectA.id, ids, UNCATEGORIZED))).toBe(1);
-      expect(await countMarkerOpens(vi, () => createActionService()
-        .createAlreadyCoordinatedExecutor(capability)
-        .renameAssets(projectA.id, ids, { renames: ids.map((assetId, i) => ({ assetId, basename: `r${i}` })) })))
-        .toBe(1);
-      expect(await countMarkerOpens(vi, () => actions.deleteAssets(projectA.id, ids))).toBe(1);
-    });
-
-    it('fails an unreadable marker safely and succeeds on retry once it is readable (transient share I/O)', () => {
-      const actions = createActionService();
+    it('fails an unreadable marker safely and succeeds on retry once it is readable (transient share I/O)', async () => {
+      const core = assetActionClientOf(db, projectsRoot);
       const asset = index(projectA, aDir, 'art.png', pngBytes);
-      const realOpen = fs.openSync;
-      const spy = vi.spyOn(fs, 'openSync').mockImplementation((target, ...rest) => {
-        if (typeof target === 'string' && path.basename(target) === PROJECT_OWNERSHIP_MARKER_FILENAME) {
-          throw Object.assign(new Error('EIO'), { code: 'EIO' });
-        }
-        return realOpen(target, ...rest);
-      });
-
-      expect(() => actions.renameAsset(projectA.id, asset.id, 'kept.png'))
-        .toThrowError(ownershipFailure('MARKER_UNREADABLE'));
+      const marker = path.join(aDir, PROJECT_OWNERSHIP_MARKER_FILENAME);
+      fs.chmodSync(marker, 0o000);
+      try {
+        await expect(core.moveAssets(projectA.id, [asset.id], finalA.id)).rejects.toThrowError(ownershipFailure('MARKER_UNREADABLE'));
+      } finally {
+        fs.chmodSync(marker, 0o600);
+      }
       expect(fs.existsSync(path.join(aDir, 'art.png'))).toBe(true);
       expect(assetRepository.findById(asset.id).relative_path).toBe('art.png');
 
-      spy.mockRestore();
-      actions.renameAsset(projectA.id, asset.id, 'kept.png');
-      expect(fs.existsSync(path.join(aDir, 'kept.png'))).toBe(true);
+      await core.moveAssets(projectA.id, [asset.id], finalA.id);
+      expect(assetRepository.findById(asset.id).relative_path).toMatch(/\/art\.png$/);
+      expect(fs.existsSync(path.join(aDir, 'art.png'))).toBe(false);
     });
 
-    it('fails closed for an unbound legacy project', () => {
+    it('fails closed for an unbound legacy project', async () => {
       const legacy = projectRepository.create({ ...projectInput('Legacy'), slug: 'legacy', projectType: 'images' });
       const relPath = formatProjectDirName(legacy.id, legacy.slug);
       const legacyDir = path.join(projectsRoot, relPath);
@@ -305,8 +267,10 @@ describe('PM-1B ownership coverage', () => {
       projectRepository.setProjectDir(legacy.id, relPath);
       const asset = index(legacy, legacyDir, 'x.png', pngBytes);
 
-      expect(() => createActionService().renameAsset(legacy.id, asset.id, 'y.png'))
-        .toThrowError(ownershipFailure('UNBOUND'));
+      await expect(assetActionClientOf(db, projectsRoot).deleteAssets(legacy.id, [asset.id]))
+        .rejects.toThrowError(ownershipFailure('UNBOUND'));
+      await expect(assetActionClientOf(db, projectsRoot).renameAsset(legacy.id, asset.id, 'y.png'))
+        .rejects.toThrowError(ownershipFailure('UNBOUND'));
       expect(fs.existsSync(path.join(legacyDir, 'x.png'))).toBe(true);
     });
   });
@@ -367,16 +331,12 @@ describe('PM-1B ownership coverage', () => {
     });
 
     it('verifies at planning, and a valid plan is not an ownership witness for later execution', async () => {
-      const actions = createActionService();
-      const planner = createPlanner(actions.createProcessingPlanner(capability));
+      const planner = createPlanner();
       const processing = createProcessing();
       const png = index(projectA, aDir, 'final/art.png', pngBytes, { categoryId: finalA.id });
       const other = index(projectA, aDir, 'final/other.png', pngBytes, { categoryId: finalA.id });
       const scope = { type: 'selected', assetIds: [png.id, other.id] };
 
-      // One verification per plan, even for per-item Rename inspection.
-      const renameOptions = { renames: [{ assetId: png.id, basename: 'p1' }, { assetId: other.id, basename: 'p2' }] };
-      expect(await countMarkerOpens(vi, () => planner.planRename(projectA.id, scope, renameOptions))).toBe(1);
       const plan = await planner.planConvert(projectA.id, scope, { format: 'webp', quality: 85, originalHandling: 'keep' });
       expect(plan.items.every((item) => item.status === 'ready')).toBe(true);
 
@@ -403,29 +363,29 @@ describe('PM-1B ownership coverage', () => {
       return { first, second, order };
     }
 
-    it('refuses Preview under a substituted root', () => {
+    it('refuses Preview under a substituted root', async () => {
       const service = createAutoRename();
       const { order } = seed();
       substituteBUnderA();
 
-      expect(() => service.buildPlan({ projectId: projectA.id, categoryId: finalA.id, orderedAssetIds: order }))
-        .toThrowError(expect.objectContaining({
+      await expect(service.buildPlan({ projectId: projectA.id, categoryId: finalA.id, orderedAssetIds: order }))
+        .rejects.toThrowError(expect.objectContaining({
           code: AUTO_RENAME_ERROR_CODES.PROJECT_OWNERSHIP_UNAVAILABLE,
           details: { ownershipCode: 'MARKER_MISMATCH' },
           cause: expect.any(ProjectOwnershipError),
         }));
     });
 
-    it('re-verifies at Apply: a valid Preview does not authorize a substituted root', () => {
+    it('re-verifies at Apply: a valid Preview does not authorize a substituted root', async () => {
       const service = createAutoRename();
       const { order } = seed();
-      const plan = service.buildPlan({ projectId: projectA.id, categoryId: finalA.id, orderedAssetIds: order });
+      const plan = await service.buildPlan({ projectId: projectA.id, categoryId: finalA.id, orderedAssetIds: order });
       expect(plan.canApply).toBe(true);
       const rowsBefore = assetRows(projectA.id);
       const bOriginal = snapshotTree(bDir);
       const substituted = substituteBUnderA();
 
-      expect(() => service.applyPlan(projectA.id, plan.token)).toThrowError(expect.objectContaining({
+      await expect(service.applyPlan(projectA.id, plan.token)).rejects.toThrowError(expect.objectContaining({
         code: AUTO_RENAME_ERROR_CODES.PROJECT_OWNERSHIP_UNAVAILABLE,
       }));
       expect(snapshotTree(aDir)).toEqual(substituted);
@@ -433,15 +393,15 @@ describe('PM-1B ownership coverage', () => {
       expect(assetRows(projectA.id)).toEqual(rowsBefore);
     });
 
-    it('verifies Preview once and Apply once, reusing it across temporary and final phases', async () => {
+    it('leaves the proof of the folder to Core, for Preview and for Apply', async () => {
       const service = createAutoRename();
       const { order } = seed();
       let plan;
-      expect(await countMarkerOpens(vi, () => {
-        plan = service.buildPlan({ projectId: projectA.id, categoryId: finalA.id, orderedAssetIds: order });
-      })).toBe(1);
+      expect(await countMarkerOpens(vi, async () => {
+        plan = await service.buildPlan({ projectId: projectA.id, categoryId: finalA.id, orderedAssetIds: order });
+      })).toBe(0);
       let result;
-      expect(await countMarkerOpens(vi, () => { result = service.applyPlan(projectA.id, plan.token); })).toBe(1);
+      expect(await countMarkerOpens(vi, async () => { result = await service.applyPlan(projectA.id, plan.token); })).toBe(0);
       expect(result.renamed).toBe(2);
     });
   });
@@ -482,23 +442,23 @@ describe('PM-1B ownership coverage', () => {
       expect(isKnownDirectoryIdentity(null)).toBe(false);
     });
 
-    it('checks continuity by identity when known, and by the marker when not', async () => {
+    it('tells a replaced root by its identity alone, and by one marker read when it is verified again', async () => {
       const verifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository, projectsRoot });
-      const verified = verifier.verifyProject(projectA);
-      // A known identity that no longer matches fails without a marker read.
-      const known = { ...verified, identity: { dev: verified.identity.dev, ino: 1 } };
+      const { absPath, identity } = verifier.verifyProject(projectA);
+      // The verified identity still holds, and another one fails, without a marker read.
       expect(await countMarkerOpens(vi, () => {
-        expect(() => verifier.assertContinuity(projectA, known)).toThrowError(ownershipFailure('IDENTITY_CHANGED'));
+        assertSameDirectory(absPath, identity);
+        expect(() => assertSameDirectory(absPath, { dev: identity.dev, ino: 1 })).toThrowError(ownershipFailure('IDENTITY_CHANGED'));
       })).toBe(0);
-      // An unknown identity re-verifies the root: A itself passes…
-      const unknown = { ...verified, identity: { dev: 0, ino: 0 } };
-      expect(await countMarkerOpens(vi, () => verifier.assertContinuity(projectA, unknown))).toBe(1);
+      // Without a usable identity only a verification tells: A itself passes…
+      expect(await countMarkerOpens(vi, () => verifier.verifyProject(projectA))).toBe(1);
       // …a changed stored path does not…
-      expect(() => verifier.assertContinuity({ ...projectA, project_dir: projectB.project_dir }, unknown))
+      expect(() => verifier.verifyProject({ ...projectA, project_dir: projectB.project_dir }))
         .toThrowError(ownershipFailure('PROJECT_DIRECTORY_INVALID'));
-      // …and B's root at A's pathname does not.
+      // …and B's root at A's pathname fails both ways.
       substitution = substituteProjectRoot(aDir, bDir);
-      expect(() => verifier.assertContinuity(projectA, unknown)).toThrowError(ownershipFailure('MARKER_MISMATCH'));
+      expect(() => assertSameDirectory(absPath, identity)).toThrowError(ownershipFailure('IDENTITY_CHANGED'));
+      expect(() => verifier.verifyProject(projectA)).toThrowError(ownershipFailure('MARKER_MISMATCH'));
     });
 
     it('fail while the root is away or its marker unreadable, keep the snapshot and recover on retry', async () => {
@@ -571,6 +531,7 @@ describe('PM-1B ownership coverage', () => {
       writeFile(bDir, 'healthy.png', pngBytes);
       const logger = { log: vi.fn(), error: vi.fn() };
       const scheduledScans = coreScansOf(db, projectsRoot);
+      adoptionRecords(db).complete();
       const scheduler = createAutomaticProjectScanScheduler({ intervalMinutes: 60, getScanDependencies: () => ({ scheduledScans }), logger });
 
       const summary = await scheduler.runCycle();
@@ -647,20 +608,11 @@ describe('PM-1B ownership coverage', () => {
         db, projectsRoot, previewRoot: path.join(tmpDir, 'previews'),
         projectDirectoryOwnershipRepository: ownershipRepository,
       });
-      const primaryImages = createProjectPrimaryImageService({
-        reads: catalogueReadsOf(db).projects,
-        changes: catalogueChangesOf(db),
-        db,
-        projectRepository,
-        assetRepository,
-        projectPrimaryImageRepository: primaryImageRepository,
-        previewProbe: previewService.inspectKritaPreviewSource,
-      });
-      return { previewService, primaryImages };
+      return { previewService, primaryImages: primaryImagesOf(db, { projectsRoot }) };
     }
 
     it("cannot authorize A's selection from B's bytes", async () => {
-      const { previewService, primaryImages } = createServices();
+      const { primaryImages } = createServices();
       const asset = index(projectA, aDir, 'draw.kra', await kra({ merged: false }), { mimeType: 'application/x-krita' });
       writeFile(bDir, 'draw.kra', await kra({ merged: true }));
       substituteBUnderA();
@@ -669,17 +621,15 @@ describe('PM-1B ownership coverage', () => {
       db.prepare('UPDATE assets SET size_bytes = ?, modified_at = ? WHERE id = ?')
         .run(onDisk.size, onDisk.mtime.toISOString(), asset.id);
 
-      expect(await previewService.inspectKritaPreviewSource(projectA, asset)).toEqual({ quality: null });
-      await expect(Promise.resolve().then(() => primaryImages.setPrimaryImage(projectA.id, asset.id)))
-        .rejects.toMatchObject({ code: 'ASSET_UNSUPPORTED' });
+      await expect(primaryImages.setPrimaryImage(projectA.id, asset.id)).rejects.toMatchObject({ code: 'ASSET_UNSUPPORTED' });
       expect(primaryImageRepository.findByProjectId(projectA.id)).toBeFalsy();
     });
 
-    it('keeps valid owned selection unchanged and uses one verification per probe', async () => {
+    it('selects an owned document through Core, and reads no marker or document here', async () => {
       const { previewService, primaryImages } = createServices();
       const asset = index(projectA, aDir, 'draw.kra', await kra({ merged: true }), { mimeType: 'application/x-krita' });
 
-      expect(await countMarkerOpens(vi, () => primaryImages.setPrimaryImage(projectA.id, asset.id))).toBe(1);
+      expect(await countMarkerOpens(vi, () => primaryImages.setPrimaryImage(projectA.id, asset.id))).toBe(0);
       expect(primaryImageRepository.findByProjectId(projectA.id)).toMatchObject({ asset_id: asset.id });
       // The viewer's presentation hint stays a pure read.
       let hint;

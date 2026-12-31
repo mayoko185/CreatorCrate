@@ -5,7 +5,6 @@
 // tests/native-qualification/recovery-qualify.mjs.
 import { describe, expect, it, vi } from 'vitest';
 import { createScanClient } from '../src/native/scan-client.js';
-import { createStage4ScanFence } from '../src/native/stage4-scan-fence.js';
 import { nativeJobChannel } from '../src/native/job-delivery.js';
 import { runWithRequestAuthority } from '../src/native/request-authority.js';
 import { NativeWorkerError } from '../src/native/worker-supervisor.js';
@@ -69,12 +68,11 @@ function session(endings, { gated = true, refuse = null } = {}) {
     return job.ended ? reply(fields.job_id, job.ended)
       : reply(fields.job_id, { state: 'running', gate: { state: 'waiting', token: TOKEN, received: 0 } });
   }
-  const fence = createStage4ScanFence();
   return {
-    connection, fence, jobs, sent,
+    connection, jobs, sent,
     submitted: () => sent.filter(([type]) => type === 'job_submit').map(([, job]) => job),
     released: () => [...jobs.values()].map(({ released = 0 }) => released),
-    client: createScanClient({ connection, fence, pollMs: 1 }),
+    client: createScanClient({ connection, pollMs: 1 }),
   };
 }
 
@@ -163,83 +161,21 @@ describe('the project scan client', () => {
     expect(lost.sent.at(-1)).toEqual(['close']);
   });
 
-  describe('beside the file actions of this process', () => {
-    it('sends Core nothing until none of the project is under way', async () => {
-      const { client, fence, sent, connection } = session([completed({ total: 1 })]);
-      let end;
-      const action = fence.mutate(7, () => new Promise((resolve) => { end = resolve; }));
-      const scanning = client.scan(7);
-      await new Promise((resolve) => { setTimeout(resolve, 20); });
-      expect(sent).toEqual([]);
-      expect(nativeJobChannel(connection).busy()).toBe(false);
-      end();
-      await action;
-      expect(await scanning).toMatchObject({ total: 1 });
-      expect(sent.filter(([type]) => type === 'job_submit')).toHaveLength(1);
-    });
+  it('asks Core for nothing once its request ended', async () => {
+    const { client, sent, connection } = session([]);
+    await expect(client.scan(7, { signal: AbortSignal.abort() })).rejects.toMatchObject({ name: 'ScanInterruptedError', code: 'SCAN_INTERRUPTED' });
+    expect(sent).toEqual([]);
+    expect(nativeJobChannel(connection).busy()).toBe(false);
+  });
 
-    it.each([
-      ['its request', (fence, controller) => controller.abort()],
-      ['a maintenance', (fence) => fence.pauseForMaintenance()],
-      ['the shutdown', (fence) => fence.stop()],
-    ])('ends that wait with %s, having asked Core for nothing', async (_name, interrupt) => {
-      const { client, fence, sent, connection } = session([]);
-      const controller = new AbortController();
-      void fence.mutate(7, () => new Promise(() => {}));
-      const scanning = client.scan(7, { signal: controller.signal });
-      interrupt(fence, controller);
-      await expect(scanning).rejects.toMatchObject({ code: 'SCAN_INTERRUPTED' });
-      expect(sent).toEqual([]);
-      expect(nativeJobChannel(connection).busy()).toBe(false);
-    });
-
-    it('repeats a scan an action took place in once, its record released first, and never a second time', async () => {
-      const bed = session([
-        () => { bed.fence.mutate(7, () => {}); return completed({ added: 2, removed: 1, total: 5 }); },
-        () => { bed.fence.mutate(7, () => {}); return completed({ added: 1, updated: 1, total: 6 }); },
-        completed(),
-      ]);
-      expect(await bed.client.scan(7)).toMatchObject({ added: 3, updated: 1, removed: 1, total: 6 });
-      expect(bed.submitted()).toHaveLength(2);
-      expect(bed.released()).toEqual([1, 1]);
-      const order = bed.sent.map(([type, id]) => (type === 'job_release' ? `release ${id}` : type));
-      expect(order.indexOf('release 1')).toBeLessThan(order.lastIndexOf('job_submit'));
-    });
-
-    it('repeats a requested reconciliation with the same request, and returns only what the last scan established', async () => {
-      const bed = session([
-        () => { bed.fence.mutate(7, () => {}); return completed({}, { reconciliation: reconciliation(41, { coverage: 'i' }) }); },
-        completed({}, { reconciliation: reconciliation(41, { coverage: 'r', project_coverage: 'complete' }) }),
-      ]);
-      expect((await bed.client.scan(7, { requestJob: 41 })).reconciliation).toMatchObject({ coverage: 'r', projectCoverage: 'complete' });
-      expect(bed.submitted().map((job) => job.request_job)).toEqual([41, 41]);
-    });
-
-    it('repeats a scan that failed only where an action of the project can be why', async () => {
-      const disturbed = (ending) => {
-        const bed = session([() => { bed.fence.mutate(7, () => {}); return ending; }, completed({ total: 3 })]);
-        return bed;
-      };
-      const moved = disturbed(failed('IDENTITY_CHANGED'));
-      expect(await moved.client.scan(7)).toMatchObject({ added: 0, total: 3 });
-      expect(moved.released()).toEqual([1, 1]);
-      for (const code of ['SCAN_CAPACITY_EXCEEDED', 'PROJECT_NOT_FOUND', 'ARCHIVED_SCAN', 'SCAN_OUTCOME_UNKNOWN', 'RECONCILIATION_REFUSED']) {
-        const bed = disturbed(failed(code));
-        await expect(bed.client.scan(7)).rejects.toMatchObject({ code });
-        expect(bed.submitted()).toHaveLength(1);
-      }
-      // Without an action, a failure is final.
-      const alone = session([failed('IDENTITY_CHANGED'), completed()]);
-      await expect(alone.client.scan(7)).rejects.toMatchObject({ code: 'IDENTITY_CHANGED' });
-      expect(alone.submitted()).toHaveLength(1);
-    });
-
-    it('does not begin the repetition once a maintenance or the shutdown began, and says that the scan was not carried through', async () => {
-      const bed = session([() => { bed.fence.mutate(7, () => {}); bed.fence.pauseForMaintenance(); return completed(); }]);
-      await expect(bed.client.scan(7)).rejects.toMatchObject({ code: 'SCAN_INTERRUPTED' });
-      expect(bed.submitted()).toHaveLength(1);
-      expect(bed.released()).toEqual([1]);
-    });
+  it.each([true, false])('ends no scan Core accepted with the request that asked for it (gated: %s)', async (gated) => {
+    const controller = new AbortController();
+    const { client, sent, submitted, released } = session([() => { controller.abort(); return completed({ added: 1, total: 1 }); }], { gated });
+    expect(await client.scan(7, { signal: controller.signal })).toMatchObject({ added: 1, total: 1 });
+    expect(controller.signal.aborted).toBe(true);
+    expect(submitted()).toHaveLength(1);
+    expect(released()).toEqual([1]);
+    expect(sent.map(([type]) => type)).not.toContain('job_abandon');
   });
 });
 

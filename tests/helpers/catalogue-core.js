@@ -118,7 +118,7 @@ const laneOf = (db, type, { read }) => (
 );
 
 // `changing` starts the production composition, whose jobs change the copy;
-// `projectsRoot` is the application's own, for a job that reads its files.
+// `projectsRoot` is the application's own, for a job or a read of its files.
 async function startOver(db, { changing = false, projectsRoot = null } = {}) {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-test-catalogue-'));
   const entry = { directory, child: null, worker: null, file: null };
@@ -137,6 +137,8 @@ async function startOver(db, { changing = false, projectsRoot = null } = {}) {
     bytes[FORMAT_VERSION_OFFSET + 1] = 2;
     writeFileSync(file, bytes);
   }
+  // A read that looks at the projects themselves needs the application's own.
+  if (!changing && projectsRoot !== null) roots.projects = projectsRoot;
   // A database that is changed stays bound to the workspace in its projects
   // root, so one changed in place keeps that root, beside it.
   if (inPlace && changing) {
@@ -206,16 +208,21 @@ function endClosed() {
 
 // The one Core of `db`: `current()` gives the worker over the database as it
 // is now, replacing one over an earlier state once its reads are released.
-function coreOf(db) {
-  if (cores.has(db)) return cores.get(db);
+function coreOf(db, projectsRoot = null) {
+  const known = cores.get(db);
+  if (known) {
+    known.projectsRoot ??= projectsRoot;
+    return known;
+  }
   endClosed();
   const serving = { every: null, settings: null };
   const core = {
+    projectsRoot,
     current(lane) {
       const version = LANES[lane](db);
       const earlier = serving[lane];
       if (earlier?.version !== version) {
-        serving[lane] = { version, held: 0, retired: false, started: startOver(db) };
+        serving[lane] = { version, held: 0, retired: false, started: startOver(db, { projectsRoot: core.projectsRoot }) };
         if (earlier) core.retire(earlier);
       }
       return serving[lane];
@@ -246,16 +253,17 @@ function coreOf(db) {
 /**
  * Serves the catalogue requests of a stand-in connection against
  * `database()`, under read numbers and owners of its own, so reads begun
- * before and after a change never share one.
+ * before and after a change never share one. With `projectsRoot` they find the
+ * projects of the application there.
  */
-export function createCatalogueCore(database) {
+export function createCatalogueCore(database, { projectsRoot = null } = {}) {
   const reads = new Map();
   let next = 0;
   return {
     async jobRequest(type, { authority, authority_owner: _owner, ...fields }, { consume = (reply) => reply } = {}) {
       if (!RETRIEVALS.has(type)) {
         const db = database();
-        const core = coreOf(db);
+        const core = coreOf(db, projectsRoot);
         const session = core.current(laneOf(db, type, fields));
         session.held += 1;
         try {

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { createApplicationContext } from './helpers/app.js';
-import { ScanInterruptedError } from '../src/native/stage4-scan-fence.js';
+import { ScanInterruptedError } from '../src/native/scan-client.js';
 import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
 
 const AT = '2026-01-01T01:00:00.000Z';
@@ -186,17 +186,15 @@ describe('automatic project scan scheduler', () => {
   });
 
   it('defers the projects while the first ownership adoption pass is not over', async () => {
-    let complete = false;
-    const projectOwnershipAdoption = { isInitialPassComplete: () => complete, waitForIdle: vi.fn(async () => {}) };
     const scans = scansOf([1]);
-    const scheduler = schedulerOf(scans, { graph: { projectOwnershipAdoption } });
+    // Core names no project until then.
+    scans.listEligibleProjects.mockResolvedValueOnce(null);
+    const scheduler = schedulerOf(scans);
     await expect(scheduler.runCycle()).resolves.toEqual({
       scanned: 0, failed: 0, coalesced: 0, skipped: true, reason: 'ownership-adoption-pending',
     });
-    expect(projectOwnershipAdoption.waitForIdle).toHaveBeenCalledOnce();
-    expect(scans.listEligibleProjects).not.toHaveBeenCalled();
+    expect(scans.scanned()).toEqual([]);
     expect(scans.recorded()).toEqual([]);
-    complete = true;
     await scheduler.runCycle();
     expect(scans.scanned()).toEqual([1]);
   });

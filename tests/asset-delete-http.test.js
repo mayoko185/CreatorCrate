@@ -10,6 +10,7 @@ import { createProjectOperationCoordinator } from '../src/services/project-opera
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
 import { openTestDatabase } from './helpers/database.js';
+import { categoryRecords } from './helpers/category-records.js';
 import { catalogueRecords } from './helpers/catalogue-records.js';
 import { primaryImagesOf } from './helpers/project-primary-images.js';
 
@@ -57,7 +58,7 @@ describe('asset Delete — enhanced JSON', () => {
     const project = app.locals.projectService.create({ title: `Delete ${fixtureCount}`, status: 'tbd' });
     const categories = app.locals.projectAssetCategoryService;
     const wip = categories.listForReorder(project.id).find((c) => c.directory_slug === 'wip')
-      || categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+      || categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     const directory = path.join(projectsRoot, project.project_dir);
     fs.mkdirSync(path.join(directory, 'wip'), { recursive: true });
     for (const filename of ['hero.png', 'other.png']) {
@@ -120,6 +121,28 @@ describe('asset Delete — enhanced JSON', () => {
   const failAssetDeletes = () => db.exec(
     "CREATE TRIGGER wp10a3b_fail_delete BEFORE DELETE ON assets BEGIN SELECT RAISE(ABORT, 'injected'); END;",
   );
+  // Has the deletion of a row take a while, so that what `fault` does to the
+  // staging folder, once a file is in it, comes before Core goes on.
+  const slowDeletes = (then = '') => db.exec(`
+    CREATE TRIGGER slow_delete BEFORE DELETE ON assets BEGIN
+      SELECT (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000000) SELECT max(i) FROM n);
+      ${then}
+    END;`);
+  async function duringDelete(f, answered) {
+    let closed = null;
+    const watching = setInterval(() => {
+      if (closed !== null || f.stagedFiles().length === 0) return;
+      [closed] = f.stagingDirs();
+      fs.chmodSync(path.join(f.directory, closed), 0o555);
+    }, 2);
+    try {
+      return await answered;
+    } finally {
+      clearInterval(watching);
+      expect(closed).not.toBeNull();
+      fs.chmodSync(path.join(f.directory, closed), 0o755);
+    }
+  }
   const expectNoLeak = (body) => {
     const text = JSON.stringify(body);
     expect(text).not.toContain(tmpDir);
@@ -129,7 +152,7 @@ describe('asset Delete — enhanced JSON', () => {
   describe('A. JSON success', () => {
     it('deletes once, removes the record and the file, and answers with the canonical Project Assets URL', async () => {
       const f = await createProject();
-      const deleteAssets = vi.spyOn(app.locals.assetActionService, 'deleteAssets');
+      const deleteAssets = vi.spyOn(app.locals.assetActionClient, 'deleteAssets');
 
       const response = await postJson(deleteRoute(f), {
         _csrf: csrfToken, category: String(f.wipId), search: 'hero', unknown: 'strip-me',
@@ -314,11 +337,12 @@ describe('asset Delete — enhanced JSON', () => {
     });
   });
 
-  describe('E. failures and file cleanup (real service, injected faults)', () => {
+  describe('E. failures and file cleanup (real Core, real faults on disk)', () => {
     it('a staging-area failure before anything moved is "failed": nothing removed', async () => {
       const f = await createProject();
-      vi.spyOn(fs, 'mkdtempSync').mockImplementationOnce(() => { throw Object.assign(new Error(`EACCES ${tmpDir}`), { code: 'EACCES' }); });
+      fs.chmodSync(f.directory, 0o555);
       const response = await postJson(deleteRoute(f), { _csrf: csrfToken }).expect(500);
+      fs.chmodSync(f.directory, 0o755);
       expect(response.body).toEqual({
         status: 'error',
         code: 'DELETE_FILESYSTEM_OPERATION_FAILED',
@@ -331,7 +355,7 @@ describe('asset Delete — enhanced JSON', () => {
       expectNoLeak(response.body);
     });
 
-    it('a database failure the service rolls back and restores is "failed": record and file are back', async () => {
+    it('a database failure that is rolled back and restored is "failed": record and file are back', async () => {
       const f = await createProject();
       failAssetDeletes();
       const response = await postJson(deleteRoute(f), { _csrf: csrfToken }).expect(500);
@@ -349,13 +373,8 @@ describe('asset Delete — enhanced JSON', () => {
 
     it('a committed delete whose staged file cannot be removed is "deleted-cleanup-incomplete", never a clean refusal', async () => {
       const f = await createProject();
-      const realRm = fs.rmSync;
-      vi.spyOn(fs, 'rmSync').mockImplementation((target, ...rest) => {
-        if (String(target).includes(STAGING_PREFIX)) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
-        return realRm(target, ...rest);
-      });
-      const response = await postJson(deleteRoute(f), { _csrf: csrfToken, category: String(f.wipId) }).expect(500);
-      vi.mocked(fs.rmSync).mockRestore();
+      slowDeletes();
+      const response = await duringDelete(f, postJson(deleteRoute(f), { _csrf: csrfToken, category: String(f.wipId) }).expect(500));
 
       expect(response.body).toEqual({
         status: 'error',
@@ -378,23 +397,17 @@ describe('asset Delete — enhanced JSON', () => {
       expect(f.stagingDirs()).toHaveLength(1);
       expect(f.stagedFiles()).toHaveLength(1);
       expect(assetRow(f.other)).toBeDefined();
-      // The service logs no completed deletion for this outcome (unchanged).
-      expect(deletionLogs(f.projectId)).toEqual([]);
+      // The record is deleted, and its activity was recorded with that.
+      expect(deletionLogs(f.projectId)).toEqual([{ event: 'asset.deleted', context: expect.objectContaining({ assetCount: 1 }) }]);
       expectNoLeak({ ...response.body, message: '' });
       expect(response.body.message).not.toContain(tmpDir);
     });
 
     it('a rollback whose file cannot be put back is "recovery-required": the record remains', async () => {
       const f = await createProject();
-      failAssetDeletes();
-      const realRename = fs.renameSync;
-      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-        // Staging works; only the restore out of the staging area fails.
-        if (String(from).includes(STAGING_PREFIX)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
-        return realRename(from, to);
-      });
-      const response = await postJson(deleteRoute(f), { _csrf: csrfToken }).expect(500);
-      vi.mocked(fs.renameSync).mockRestore();
+      // Staging works; only the restore out of the staging area fails.
+      slowDeletes("SELECT RAISE(ABORT, 'injected');");
+      const response = await duringDelete(f, postJson(deleteRoute(f), { _csrf: csrfToken }).expect(500));
 
       expect(response.body).toEqual({
         status: 'error',
@@ -411,7 +424,7 @@ describe('asset Delete — enhanced JSON', () => {
 
     it('an unexpected failure is "unknown": no claim that nothing happened', async () => {
       const f = await createProject();
-      vi.spyOn(app.locals.assetActionService, 'deleteAssets').mockImplementationOnce(() => {
+      vi.spyOn(app.locals.assetActionClient, 'deleteAssets').mockImplementationOnce(() => {
         throw new TypeError(`boom at ${tmpDir}`);
       });
       const response = await postJson(deleteRoute(f), { _csrf: csrfToken }).expect(500);
@@ -473,9 +486,7 @@ describe('asset Delete — enhanced JSON', () => {
       return matches[0][1];
     };
     const addRenders = (f) => {
-      const renders = app.locals.projectAssetCategoryService.add(f.projectId, { displayName: 'Renders', directorySlug: 'renders' });
-      fs.mkdirSync(path.join(f.directory, 'renders'), { recursive: true });
-      return renders;
+      return categoryRecords(db).add(f.projectId, { displayName: 'Renders', directorySlug: 'renders' }, path.dirname(f.directory));
     };
     const expectUntouched = (f) => {
       expect(f.stagingDirs()).toEqual([]);
@@ -497,7 +508,7 @@ describe('asset Delete — enhanced JSON', () => {
 
       await postJson(renameRoute(f), { _csrf: csrfToken, origin: 'viewer', filename: 'after-reload.png' }).expect(200);
       expect(f.onDisk('wip/after-reload.png')).toBe(true);
-      const deleteAssets = vi.spyOn(app.locals.assetActionService, 'deleteAssets');
+      const deleteAssets = vi.spyOn(app.locals.assetActionClient, 'deleteAssets');
 
       const response = await postJson(deleteRoute(f), { _csrf: csrfToken, deleteReview: review }).expect(409);
 
@@ -555,7 +566,7 @@ describe('asset Delete — enhanced JSON', () => {
       await postNative(moveRoute(f), { _csrf: csrfToken, destinationCategory: String(renders.id) }).expect(302);
       const fresh = await renderedReview(f);
       expect(fresh).not.toBe(stale);
-      const deleteAssets = vi.spyOn(app.locals.assetActionService, 'deleteAssets');
+      const deleteAssets = vi.spyOn(app.locals.assetActionClient, 'deleteAssets');
 
       const response = await postJson(deleteRoute(f), {
         _csrf: csrfToken, deleteReview: fresh, category: String(renders.id),
@@ -580,7 +591,7 @@ describe('asset Delete — enhanced JSON', () => {
       const otherAssetReview = await renderedReview(f, f.other);
       const otherProjectReview = await renderedReview(g);
       const tampered = `${review.slice(0, -1)}${review.endsWith('A') ? 'B' : 'A'}`;
-      const deleteAssets = vi.spyOn(app.locals.assetActionService, 'deleteAssets');
+      const deleteAssets = vi.spyOn(app.locals.assetActionClient, 'deleteAssets');
 
       // Refused by the route before the service runs.
       for (const body of [
@@ -646,23 +657,21 @@ describe('asset Delete — enhanced JSON', () => {
       expect(f.onDisk('wip/native.png')).toBe(false);
     });
 
-    it('H6. Project Assets bulk delete and direct service callers keep their behavior', async () => {
+    it('H6. Project Assets bulk delete needs no review, and one that is given must be whole', async () => {
       const f = await createProject();
-      const deleteAssets = vi.spyOn(app.locals.assetActionService, 'deleteAssets');
+      const deleteAssets = vi.spyOn(app.locals.assetActionClient, 'deleteAssets');
       const bulk = await agent.post(`/projects/${f.projectId}/assets/delete-selected`).type('form')
         .send({ _csrf: csrfToken, selectedAssetIds: String(f.other), category: 'all' }).expect(302);
       expect(new URL(bulk.headers.location, 'http://x').searchParams.get('assets_deleted')).toBe('1');
       expect(deleteAssets).toHaveBeenCalledExactlyOnceWith(f.projectId, [f.other]);
       expect(assetRow(f.other)).toBeUndefined();
 
-      const service = app.locals.assetActionService;
-      expect(() => service.deleteAssets(f.projectId, [f.hero], { reviewed: new Map() }))
-        .toThrow(expect.objectContaining({ code: 'DELETE_REVIEW_INVALID' }));
-      expect(() => service.deleteAssets(f.projectId, [f.hero], { reviewed: new Map([[f.hero, 42]]) }))
-        .toThrow(expect.objectContaining({ code: 'DELETE_REVIEW_INVALID' }));
+      const service = app.locals.assetActionClient;
+      await expect(service.deleteAssets(f.projectId, [f.hero], { reviewed: new Map() }))
+        .rejects.toEqual(expect.objectContaining({ code: 'DELETE_REVIEW_INVALID' }));
+      await expect(service.deleteAssets(f.projectId, [f.hero], { reviewed: new Map([[f.hero, 42]]) }))
+        .rejects.toEqual(expect.objectContaining({ code: 'DELETE_REVIEW_INVALID' }));
       expect(f.onDisk('wip/hero.png')).toBe(true);
-      expect(service.deleteAssets(f.projectId, [f.hero])).toMatchObject({ deletedCount: 1, deletedAssetIds: [f.hero] });
-      expect(f.onDisk('wip/hero.png')).toBe(false);
     });
 
     it('H7. a current review keeps the restore classification; a stale one is refused before any file step', async () => {

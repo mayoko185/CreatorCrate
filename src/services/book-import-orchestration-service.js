@@ -1,31 +1,18 @@
-import {
-  createBookImportAssociationPersistenceService,
-} from './book-import-association-persistence-service.js';
-import {
-  BookImportCoverPersistenceError,
-  createBookImportCoverPersistenceService,
-} from './book-import-cover-persistence-service.js';
 import { createBookImportDatabaseService } from './book-import-database-service.js';
-import { classifyBookPrimaryImageAssetEligibility } from './book-primary-image-service.js';
-import { createAssetRepository } from '../data/asset-repository.js';
-import { createProjectRepository } from '../data/project-repository.js';
+import { validateManagedImageBuffer } from './managed-image-service.js';
 
-function publicCoverOutcome(outcome) {
-  if (outcome.kind === 'none') return { kind: 'none' };
-  if (outcome.kind === 'project_asset') {
-    return { kind: 'project_asset', relinked: true, locator: outcome.locator };
-  }
-  if (outcome.sourceKind === 'project_asset') {
-    return {
-      kind: 'managed',
-      sourceKind: 'project_asset',
-      relinked: false,
-      locator: outcome.locator,
-      unresolvedReason: outcome.unresolvedReason,
-    };
-  }
-  return { kind: 'managed', sourceKind: 'managed' };
-}
+// Why the archive's own copy stands for an asset it links, by Core's code. What
+// only a Krita document's file could tell is not asked: the copy is used.
+const UNRESOLVED = Object.freeze({
+  ASSET_NOT_FOUND: 'asset_not_found',
+  ASSET_MISSING: 'asset_missing',
+  ASSET_UNSUPPORTED: 'asset_unsupported',
+  ASSET_NEEDS_PROBE: 'asset_unsupported',
+});
+
+const copyOf = ({ project, relativePath, filename, extension, mimeType }) => ({
+  project: { ...project }, relativePath, filename, extension, mimeType,
+});
 
 function publicAssociationReport(report) {
   return {
@@ -40,77 +27,65 @@ function publicAssociationReport(report) {
 
 /**
  * The import of a validated archive, all of its Books or none, and one
- * best-effort activity after it.
+ * best-effort activity after it. CreatorCrate Core writes them
+ * (book-import-database-service.js) in one transaction, with the covers the
+ * archive brings, which are decoded here and staged with Core one by one before
+ * it (managed-cover-client.js).
  *
- * Who writes them is decided for the archive as a whole. CreatorCrate Core
- * does when no Book needs a file: none has a cover, or each links an asset
- * that is recorded as an image. As soon as one needs a file prepared, probed
- * or replaced by the archive's own copy, all of them are written by this
- * process, in the one transaction that also attaches those files
- * (book-import-cover-persistence-service.js) and can take them back. An
- * archive is never divided between the two.
+ * @param {object} deps
+ * @param {object} deps.reads - Core's Book reads (catalogue-client.js)
+ * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
+ * @param {object} deps.managedCovers - Core's managed covers (managed-cover-client.js)
+ * @param {object} deps.applicationLogger
  */
-export function createBookImportOrchestrationService({
-  db,
-  changes,
-  projectRepository = db ? createProjectRepository(db) : undefined,
-  assetRepository = db ? createAssetRepository(db) : undefined,
-  managedImageService,
-  applicationLogger,
-  coverPersistenceService = db && managedImageService
-    ? createBookImportCoverPersistenceService({ db, managedImageService })
-    : undefined,
-  associationPersistenceService = db
-    ? createBookImportAssociationPersistenceService({ db })
-    : undefined,
-} = {}) {
-  if (!coverPersistenceService || typeof coverPersistenceService.persistValidatedPlan !== 'function') {
-    throw new TypeError('createBookImportOrchestrationService requires WP8B cover persistence.');
-  }
-  if (!associationPersistenceService
-    || typeof associationPersistenceService.persistInTransaction !== 'function') {
-    throw new TypeError('createBookImportOrchestrationService requires WP8C association persistence.');
+export function createBookImportOrchestrationService({ reads, changes, managedCovers, applicationLogger } = {}) {
+  if (typeof reads?.coverLink !== 'function' || typeof managedCovers?.operate !== 'function') {
+    throw new TypeError('createBookImportOrchestrationService requires the Core Book reads and managed covers.');
   }
   if (!applicationLogger || typeof applicationLogger.record !== 'function') {
     throw new TypeError('createBookImportOrchestrationService requires an application logger.');
   }
 
-  const databaseImport = createBookImportDatabaseService({
-    changes,
-    coverChanged: (cause) => new BookImportCoverPersistenceError(
-      'A Project cover the archive links changed before its Books were imported.',
-      { code: 'PROJECT_COVER_CHANGED', cause },
-    ),
-  });
+  const databaseImport = createBookImportDatabaseService({ changes });
 
-  // The locator of the asset each Book links as its cover, or null for none;
-  // or null altogether when any Book needs a file. Core checks what is linked
-  // again when it writes it.
-  function coversWithoutFiles({ books }) {
-    const covers = [];
-    for (const { cover } of books) {
-      if (cover.kind === 'none') {
-        covers.push(null);
-        continue;
+  // The cover of a Book as it can be decided without its image: null for none,
+  // `{ locator }` for an asset to link, which Core checks again as it links it,
+  // or, with `brings`, that the archive's own is to be staged.
+  async function decide({ cover }) {
+    if (cover.kind === 'none') return null;
+    if (cover.kind === 'managed') return { brings: true };
+    if (cover.kind !== 'project_asset') throw new TypeError('The validated plan contains an unknown cover kind.');
+    const locator = copyOf(cover.source);
+    const link = await reads.coverLink(locator.project.slug, locator.relativePath);
+    if (link && link.refusal === null) return { locator };
+    return { brings: true, locator, unresolvedReason: link ? UNRESOLVED[link.refusal] ?? 'asset_unsupported' : 'project_not_found' };
+  }
+
+  async function importWithCovers(validatedPlan) {
+    const decisions = [];
+    // One after another, so that an import never takes the reads of others.
+    // eslint-disable-next-line no-await-in-loop
+    for (const book of validatedPlan.books) decisions.push(await decide(book));
+    if (!decisions.some((decision) => decision?.brings)) return databaseImport.importPlan(validatedPlan, decisions);
+    return managedCovers.operate(async (operation) => {
+      const covers = [];
+      // One after another, as a decoded image may take a lot of memory.
+      for (const [index, decision] of decisions.entries()) {
+        if (!decision?.brings) {
+          covers.push(decision);
+          continue;
+        }
+        const { brings, ...told } = decision;
+        const { bytes } = validatedPlan.books[index].cover.media;
+        // eslint-disable-next-line no-await-in-loop
+        covers.push({ ...told, staged: await operation.stage(bytes, await validateManagedImageBuffer(bytes)) });
       }
-      if (cover.kind !== 'project_asset') return null;
-      const project = projectRepository.findBySlug(cover.source.project.slug);
-      const asset = project && assetRepository.findByProjectIdAndPath(project.id, cover.source.relativePath);
-      if (!asset || !classifyBookPrimaryImageAssetEligibility(asset).eligible) return null;
-      covers.push({ ...cover.source, project: { ...cover.source.project } });
-    }
-    return covers;
+      return databaseImport.importPlan(validatedPlan, covers, operation);
+    });
   }
 
   async function importValidatedPlan(validatedPlan) {
-    const covers = coversWithoutFiles(validatedPlan);
-    const persisted = covers
-      ? await databaseImport.importPlan(validatedPlan, covers)
-      : await coverPersistenceService.persistValidatedPlan(validatedPlan, {
-        persistAdditionalInTransaction(result) {
-          associationPersistenceService.persistInTransaction(result);
-        },
-      });
+    const persisted = await importWithCovers(validatedPlan);
 
     const associations = publicAssociationReport(persisted.associationOutcome);
     const books = persisted.books.map((book) => ({
@@ -119,7 +94,7 @@ export function createBookImportOrchestrationService({
       destinationBookId: book.destinationBookId,
       destinationTitle: book.destinationTitle,
       renamed: book.renamed,
-      coverOutcome: publicCoverOutcome(book.coverOutcome),
+      coverOutcome: book.coverOutcome,
       associations: publicAssociationReport(book.associationOutcome),
     }));
     const unresolvedAssociationCount = associations.unresolvedProjectLocators.length

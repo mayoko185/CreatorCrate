@@ -13,7 +13,7 @@ import { createOpenLocallySettingsService } from '../../src/services/open-locall
 import { createPageDefaultsService, PAGE_DEFAULT_DEFINITIONS } from '../../src/services/page-defaults-service.js';
 import { createPreviewCategorySettingsService } from '../../src/services/preview-category-settings-service.js';
 import { createProjectImageSettingsService, PROJECT_IMAGE_SETTINGS } from '../../src/services/project-image-settings-service.js';
-import { createProjectOptionCatalogueReader } from '../../src/services/project-option-catalogue-reader.js';
+import { createProjectOptionCatalogueReader } from './project-option-catalogue-reader.js';
 import { NSFW_FILTER_ENABLED_KEY } from '../../src/services/nsfw-filter-settings-service.js';
 
 /** The stored settings of `db` as a request's are read (src/native/request-settings.js), as they are at each read. */

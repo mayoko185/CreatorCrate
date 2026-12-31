@@ -19,9 +19,10 @@
 //! incompatible with any other operation's pending effect on it or beneath
 //! it, and from then on keeps every native creation beneath it out; in the
 //! catalogue, the project and its ownership must still be the bound ones, the
-//! category row must still be the planned one with no referenced asset, and
-//! no admitted, unregistered output of another operation may require the
-//! category's identity. A generated output is in turn refused at its own
+//! category row must still be the planned one with no referenced asset, no
+//! admitted, unregistered output of another operation may require the
+//! category's identity, and no active recovery evidence of an outgoing
+//! processing writer may name the directory or anything beneath it. A generated output is in turn refused at its own
 //! admission while the deletion's capture is pending
 //! (`generated::Authorization`). Either refusal is immediate and names what
 //! holds the category; nothing waits.
@@ -327,8 +328,9 @@ fn project_bound(w: &Write<'_>, project: &Project, owner: Option<&str>) -> Resul
 /// The catalogue precondition of the deletion's admission, evaluated in the
 /// admission transaction (`durable::Precondition`): the project and its
 /// ownership must still be the bound ones, the category row the planned one
-/// with no referenced asset, and no admitted, unregistered output of another
-/// operation may require the category. Its refusal is returned as its
+/// with no referenced asset, no admitted, unregistered output of another
+/// operation may require the category, and no active recovery evidence of an
+/// outgoing processing writer may name its directory. Its refusal is returned as its
 /// decision, never kept anywhere else, so only the attempt that commits it
 /// decides.
 fn eligibility(
@@ -356,6 +358,9 @@ fn eligibility(
         return Ok(Err(Refusal::InUse.reason(format_args!(
             "{outputs} admitted output(s) not yet registered require the category"
         ))));
+    }
+    if w.recovery_evidence_within(project, &deletion.slug)? {
+        return Ok(Err(Refusal::InUse.reason("unsettled processing recovery evidence names the category directory")));
     }
     Ok(Ok(()))
 }
@@ -798,7 +803,7 @@ impl Deleting {
 
     /// The capacity is held: the project's scope is opened and the
     /// operation's identifier decided.
-    fn reserved(mut self: Box<Self>, mut reservation: Reservation) -> Next {
+    fn reserved(mut self: Box<Self>, execution: &Execution<'_>, mut reservation: Reservation) -> Next {
         // The structure reserved with the capacity covers the decoded
         // deletion from here on.
         drop(self.decoded.take());
@@ -807,7 +812,7 @@ impl Deleting {
         };
         match self.composition.project_scope(&deletion.project, WORKSPACE_BYTES) {
             Ok(scope) => self.scope = Some(Arc::new(scope)),
-            Err(error) => return Next::Done(Err(error)),
+            Err(error) => return self.unbound(execution, None, error),
         }
         match reservation.split(Resource::DatabaseRequests, Need::count(1)) {
             Ok(request) => {
@@ -817,6 +822,17 @@ impl Deleting {
             }
             Err(_) => Next::Done(Err("the reservation holds no database request unit".to_owned())),
         }
+    }
+
+    /// Ends the job `failed` because its project's storage could not be
+    /// reached before anything was recorded or issued: a definite
+    /// non-application.
+    fn unbound(mut self: Box<Self>, execution: &Execution<'_>, reason: Option<FsErrorKind>, why: String) -> Next {
+        let outcome = self.outcome();
+        outcome.outcome = "failed";
+        outcome.reason = reason;
+        outcome.failure = Some(bounded(format!("the project's storage could not be reached; nothing was changed: {why}")));
+        self.end(execution)
     }
 
     /// Hands `pending` to the session's write owner with the request unit.
@@ -1086,7 +1102,8 @@ impl Deleting {
                 return self.end(execution);
             }
             Err(error) => {
-                return Next::Done(Err(format!("the project directory's ownership marker cannot be read: {error}")));
+                let error = crate::filesystem::workspace::classify("read the project directory's ownership marker", error);
+                return self.unbound(execution, Some(error.kind), error.to_string());
             }
         }
         let generation = self.composition.generation().to_owned();
@@ -1388,7 +1405,7 @@ impl Continuation for Deleting {
             Completion::Started | Completion::Resumed | Completion::Joined => {
                 Next::Done(Err("a category deletion is admitted only gated".to_owned()))
             }
-            Completion::Reserved(reservation) => self.reserved(reservation),
+            Completion::Reserved(reservation) => self.reserved(execution, reservation),
             Completion::Unreservable(exhausted) => Next::Done(Err(format!(
                 "the deletion's settlement capacity can never be reserved: {exhausted}"
             ))),
@@ -1911,6 +1928,150 @@ pub(crate) mod tests {
         }
         assert_eq!(fx.pending(), 0);
         assert!(fx.native().is_empty(), "{:?}", fx.native());
+        assert!(engine.join().settled());
+    }
+
+    /// Records an outgoing processing writer's evidence of project
+    /// `project` naming `paths` (artifact, source, destination).
+    pub(crate) fn recovery_evidence(database: &Path, id: &str, project: i64, paths: (&str, Option<&str>, Option<&str>), lifecycle: &str) {
+        let conn = connection(database);
+        conn.execute(
+            "INSERT INTO processing_recovery_mutation_groups (group_id, project_id, operation, run_id, checkpoint, checkpoint_at, created_at, updated_at)
+             VALUES (?1, ?2, 'convert', 'r', 'public-create', '2026', '2026', '2026')",
+            rusqlite::params![id, project],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO processing_recovery_evidence (evidence_id, project_id, mutation_group_id, artifact_role, retention_reason, artifact_path,
+                 source_path, destination_path, lifecycle, created_at, updated_at) VALUES (?1, ?2, ?1, 'originals-copy', 'pending', ?3, ?4, ?5, ?6, '2026', '2026')",
+            rusqlite::params![id, project, paths.0, paths.1, paths.2, lifecycle],
+        )
+        .unwrap();
+    }
+
+    /// The paths `watch` was told of.
+    pub(crate) fn told(watch: &crate::persistence::holds::Watch) -> Vec<String> {
+        let mut paths = Vec::new();
+        assert!(watch.visit(|path| {
+            paths.push(path.to_owned());
+            true
+        }));
+        paths
+    }
+
+    /// Evidence of an outgoing processing writer that is not dispensable
+    /// refuses the deletion of the directory it names, or anything beneath
+    /// it, in any of its three paths and in any case (WP3-R1-F3 (1): an
+    /// original on its way into `originals`), recording and moving nothing.
+    /// A name beside it, another project's evidence and dispensable evidence
+    /// refuse nothing.
+    #[test]
+    fn active_recovery_evidence_refuses_the_deletion_of_the_directory_it_names() {
+        let fx = Fixture::new();
+        fx.category(40, "originals", true);
+        let engine = engine_with_writer(&fx.database());
+        let conn = connection(&fx.database());
+        for (submission, (paths, lifecycle)) in (1..).zip([
+            (("originals/a.png", Some("a.png"), Some("originals/a.png")), "recovery-critical"),
+            ((".private/1", Some("Originals/deep/a.png"), None), "recovery-critical"),
+            ((".private/1", Some("a.png"), Some("ORIGINALS/A.PNG")), "intent"),
+            (("OriginalS", None, None), "intent"),
+        ]) {
+            recovery_evidence(&fx.database(), "e", 7, paths, lifecycle);
+            let watch = fx.composition.store().unwrap().watch_holds(7, "projects", 4096).unwrap();
+            let outcome = deletion(&terminal(&engine, submit_deletion(&fx.composition, &engine, submission, 40, "originals")));
+            assert_eq!((outcome["outcome"].as_str(), outcome["refusal"].as_str()), (Some("refused"), Some("in_use")), "{paths:?}: {outcome}");
+            assert!(outcome["detail"].as_str().unwrap().contains("recovery evidence"), "{outcome}");
+            assert!(fx.path("originals").is_dir() && fx.category_exists(40), "{paths:?}");
+            assert_eq!((fx.pending(), told(&watch).len()), (0, 0), "{paths:?}: nothing was ever held");
+            conn.execute_batch("DELETE FROM processing_recovery_evidence; DELETE FROM processing_recovery_mutation_groups").unwrap();
+        }
+        recovery_evidence(&fx.database(), "dispensable", 7, ("originals/a.png", Some("a.png"), Some("originals/a.png")), "dispensable");
+        recovery_evidence(&fx.database(), "beside", 7, ("originals-2/a.png", Some("wip/originals/a.png"), Some("a.png")), "recovery-critical");
+        recovery_evidence(&fx.database(), "elsewhere", 8, ("originals/a.png", None, None), "recovery-critical");
+        let outcome = deletion(&terminal(&engine, submit_deletion(&fx.composition, &engine, 9, 40, "originals")));
+        assert_eq!(outcome["outcome"], "deleted", "{outcome}");
+        assert!(!fx.path("originals").exists() && !fx.category_exists(40));
+        assert!(fx.native().is_empty(), "{:?}", fx.native());
+        assert!(engine.join().settled());
+    }
+
+    /// A deletion refused at its registration holds its directory from the
+    /// admission, of which a scan under way is told, until it is settled: a
+    /// scan beginning in between reads the protection. Afterwards nothing is
+    /// held, neither in the records nor for a scan that begins then. The same
+    /// holds for a directory that was absent.
+    #[test]
+    fn a_refused_round_tells_a_scan_under_way_and_leaves_nothing_held() {
+        for present in [true, false] {
+            let fx = Fixture::new();
+            let slug = if present { "held-back" } else { "held-absent" };
+            fx.category(40, slug, present);
+            let engine = engine_with_writer(&fx.database());
+            let store = fx.composition.store().unwrap();
+            let before = store.watch_holds(7, "projects", 4096).unwrap();
+            let during = Arc::new(Mutex::new(None));
+            let (database, seen) = (fx.database(), Arc::clone(&during));
+            at_eligibility(slug, move || {
+                let store = Store::open_expecting(&database, GENERATION).unwrap();
+                *seen.lock().unwrap() = Some((store.watch_holds(7, "projects", 4096).unwrap(), store.pending(Some(7), "projects").unwrap().len()));
+                connection(&database)
+                    .execute("INSERT INTO assets (id, project_id, relative_path, filename, category_id) VALUES (902, 7, 'late.png', 'late.png', 40)", [])
+                    .unwrap();
+            });
+            let outcome = deletion(&terminal(&engine, submit_deletion(&fx.composition, &engine, 1, 40, slug)));
+            assert_eq!((outcome["outcome"].as_str(), outcome["refusal"].as_str()), (Some("refused"), Some("has_assets")), "{outcome}");
+            assert!(told(&before).iter().all(|path| path == slug) && !told(&before).is_empty(), "the admission was told");
+            let (watch, pending) = during.lock().unwrap().take().unwrap();
+            assert_eq!(pending, 1, "a scan beginning at the round reads the protection");
+            assert!(told(&watch).iter().all(|path| path == slug), "{:?}", told(&watch));
+            let after = store.watch_holds(7, "projects", 4096).unwrap();
+            assert_eq!((fx.pending(), told(&after).len(), fx.path(slug).is_dir()), (0, 0, present));
+            assert!(engine.join().settled());
+            assert!(told(&after).is_empty(), "nothing comes to be held afterwards");
+            store.close().unwrap();
+        }
+    }
+
+    /// The restoration of a refused round's directory renews a protection its
+    /// records no longer hold, and a scan under way is told of it before the
+    /// directory is back. Settled, nothing stays held.
+    #[test]
+    fn a_restoration_that_renews_a_released_protection_is_told_to_a_scan_under_way() {
+        let fx = Fixture::new();
+        fx.category(40, "renewed-wm", true);
+        let scope = fx.scope();
+        let mut store = fx.composition.store().unwrap();
+        let id = interrupted_capture(&mut store, &scope, versioned(40, "renewed-wm"), "renewed-wm", true);
+        assert_eq!(store.write(|w| w.complete_category(&id, Eligibility::NotEmpty)).unwrap(), Completed::Closed);
+        connection(&fx.database()).execute("UPDATE native_operation_items SET pending = 0", []).unwrap();
+        assert_eq!(fx.pending(), 0);
+        let watch = store.watch_holds(7, "projects", 4096).unwrap();
+        let engine = engine_with_writer(&fx.database());
+        let delivered = settle_recovered(&engine, scope, &id, None, None);
+        assert!(delivered.end.starts_with("Settled"), "{delivered:?}");
+        assert!(!told(&watch).is_empty() && told(&watch).iter().all(|path| path == "renewed-wm"), "{:?}", told(&watch));
+        let after = store.watch_holds(7, "projects", 4096).unwrap();
+        assert!(fx.path("renewed-wm/late.png").is_file() && fx.category_exists(40));
+        assert!(engine.join().settled());
+        assert_eq!((fx.pending(), told(&after).len()), (0, 0));
+        store.close().unwrap();
+    }
+
+    /// A deletion that cannot reach its project's directory, or read its
+    /// marker, is a definite failure with nothing recorded.
+    #[test]
+    fn unreachable_project_storage_is_a_definite_failure() {
+        let fx = Fixture::new();
+        fx.category(40, "out-of-reach", true);
+        let engine = engine_with_writer(&fx.database());
+        let root = fx.scratch.path.join("projects");
+        std::fs::rename(root.join("7-p"), root.join("away")).unwrap();
+        let outcome = deletion(&terminal(&engine, submit_deletion(&fx.composition, &engine, 1, 40, "out-of-reach")));
+        std::fs::rename(root.join("away"), root.join("7-p")).unwrap();
+        assert_eq!((outcome["outcome"].as_str(), &outcome["operation_id"]), (Some("failed"), &Value::Null), "{outcome}");
+        assert!(outcome["failure"].as_str().unwrap().contains("nothing was changed"), "{outcome}");
+        assert!(fx.category_exists(40) && operations(&fx.database()).is_empty());
         assert!(engine.join().settled());
     }
 

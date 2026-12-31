@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createBookRepository } from '../src/data/book-repository.js';
 import { applicationLogsOf, loggerOver } from './helpers/application-logs.js';
 import { createBookService } from '../src/services/book-service.js';
 import { createChapterService } from '../src/services/chapter-service.js';
@@ -16,7 +15,6 @@ import { noteRecords, noteServiceOf } from './helpers/note-records.js';
 describe('Notes hierarchy activity logging', () => {
   let tmpDir;
   let db;
-  let bookRepository;
   let applicationLogs;
   let bookService;
   let chapterService;
@@ -25,13 +23,11 @@ describe('Notes hierarchy activity logging', () => {
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-notes-activity-'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    bookRepository = createBookRepository(db);
     applicationLogs = applicationLogsOf(db);
     const applicationLogger = loggerOver(db, { now: () => 1 });
     bookService = createBookService({
       reads: catalogueReadsOf(db).books,
       changes: catalogueChangesOf(db),
-      bookRepository,
       applicationLogger,
     });
     chapterService = createChapterService({
@@ -172,7 +168,6 @@ describe('Notes hierarchy activity logging', () => {
     const isolatedBookService = createBookService({
       reads: catalogueReadsOf(db).books,
       changes: catalogueChangesOf(db),
-      bookRepository,
       applicationLogger: failingLogger,
     });
     const isolatedChapterService = createChapterService({

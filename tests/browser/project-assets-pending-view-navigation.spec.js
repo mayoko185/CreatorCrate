@@ -66,7 +66,7 @@ async function createProject(title, files) {
   const categories = app.locals.projectAssetCategoryService;
   const categoryId = (slug) => {
     if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === slug)) {
-      categories.add(project.id, { displayName: slug.toUpperCase(), directorySlug: slug });
+      categories.addWithDirectory(project.id, { displayName: slug.toUpperCase(), directorySlug: slug });
     }
     return categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === slug).id;
   };

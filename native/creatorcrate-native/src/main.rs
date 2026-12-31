@@ -10,6 +10,8 @@ mod allocations;
 #[cfg(target_os = "linux")]
 mod archive;
 #[cfg(target_os = "linux")]
+mod assets;
+#[cfg(target_os = "linux")]
 mod backup;
 #[cfg(target_os = "linux")]
 #[cfg_attr(
@@ -27,6 +29,8 @@ mod changes;
 mod codec;
 #[cfg(target_os = "linux")]
 mod connected;
+#[cfg(target_os = "linux")]
+mod covers;
 #[cfg(target_os = "linux")]
 mod creations;
 #[cfg(target_os = "linux")]
@@ -57,14 +61,20 @@ mod jobs;
 #[cfg(target_os = "linux")]
 mod issuance;
 #[cfg(target_os = "linux")]
+mod krita;
+#[cfg(target_os = "linux")]
 #[allow(dead_code, reason = "borrowing through the root (`serve`) awaits its web adoption")]
 mod lifecycle;
 #[cfg(target_os = "linux")]
 mod migration;
 #[cfg(target_os = "linux")]
+mod ownership;
+#[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until native effects are recorded"))]
 mod persistence;
 mod presets;
+#[cfg(target_os = "linux")]
+mod projects;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod read_qualification;
@@ -2537,8 +2547,8 @@ fn serve_production(
 
 /// The production recovery composition over the reserved native workspace of
 /// `projects_root`, bound to the database of `store` on first use, granting
-/// the managed Backup authority and the Restore authority over it where the
-/// deployment has them, taking over legacy recovery records as
+/// the managed Backup authority, the Restore authority over it and the managed
+/// covers where the deployment has them, taking over legacy recovery records as
 /// `legacy_adoption` says, and keeping log records of the level `debug` where
 /// `debug_logs`.
 #[cfg(target_os = "linux")]
@@ -2546,7 +2556,7 @@ fn reserved_workspace(
     store: &mut persistence::Store,
     database: &Path,
     projects_root: &Path,
-    backups: Option<(backup::Managed, std::sync::Arc<restore::Authority>)>,
+    installation: Option<(backup::Managed, std::sync::Arc<restore::Authority>, std::sync::Arc<covers::storage::Covers>)>,
     legacy_adoption: recovery::legacy::adoption::LegacyAdoption,
     debug_logs: bool,
 ) -> io::Result<std::sync::Arc<recovery::job::Composition>> {
@@ -2557,8 +2567,8 @@ fn reserved_workspace(
         generated::disposition(record, item).or_else(|| category::disposition(record, item))
     });
     let composition = composition.with_legacy_adoption(legacy_adoption).with_debug_logs(debug_logs);
-    Ok(std::sync::Arc::new(match backups {
-        Some((backups, restoration)) => composition.with_backups(backups).with_restoration(restoration),
+    Ok(std::sync::Arc::new(match installation {
+        Some((backups, restoration, covers)) => composition.with_backups(backups).with_restoration(restoration).with_covers(covers),
         None => composition,
     }))
 }

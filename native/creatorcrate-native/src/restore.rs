@@ -470,7 +470,7 @@ impl Authority {
         let _ = self.engine.set(Arc::downgrade(engine));
     }
 
-    fn engine(&self) -> Option<Arc<Engine>> {
+    pub(crate) fn engine(&self) -> Option<Arc<Engine>> {
         self.engine.get()?.upgrade()
     }
 

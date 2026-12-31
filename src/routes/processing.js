@@ -1,6 +1,7 @@
 import express from 'express';
 import { CatalogueChangeError } from '../native/catalogue-changes.js';
 import { CatalogueReadError } from '../native/catalogue-client.js';
+import { refusesAuthority } from '../native/request-authority.js';
 import { AssetProcessingError } from '../services/asset-processing-service.js';
 import { AssetProcessingScopeError } from '../services/asset-processing-scope-service.js';
 import { ProjectOwnershipError } from '../services/project-directory-ownership.js';
@@ -34,6 +35,8 @@ const FORBIDDEN_PATH_KEYS = new Set(['watermarkPath', 'scaleMapPath', 'projectRo
 // existing body under a worker grant (`legacy-body`), or the native job the
 // named asset processing service method describes. An operation without it
 // is not offered while native processing owns the application's jobs.
+// CreatorCrate Core plans and carries out Rename itself: the job here only
+// queues it, keeps its project's coordination and tells what it came to.
 const OPERATION_METHODS = Object.freeze({
   [PROCESSING_PRESET_OPERATION_TYPES.CONVERT]: { plan: 'planConvert', apply: 'convertAssets', native: 'legacy-body' },
   [PROCESSING_PRESET_OPERATION_TYPES.WORKFLOW_PROMPT]: {
@@ -43,12 +46,7 @@ const OPERATION_METHODS = Object.freeze({
     plan: 'planWatermark', apply: 'watermarkAssets', native: 'watermarkCreateJob',
   },
   archive: { plan: 'planArchives', apply: 'createArchives', native: 'archiveCreateJob' },
-  rename: {
-    plan: 'planRename',
-    apply: 'renameAssets',
-    service: 'assetActionService',
-    serviceMethod: 'renameAssetBasename',
-  },
+  rename: { plan: 'planRename', apply: 'renameAssets', core: true },
 });
 const NON_APPLYABLE_ITEM_STATUSES = new Set(['unsupported', 'error', 'conflict', 'blocked']);
 
@@ -138,7 +136,7 @@ function errorStatus(error) {
   if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 600) return error.status;
   const code = error?.code || 'INVALID_REQUEST';
   if (code.endsWith('_NOT_FOUND') || code === 'PROJECT_NOT_FOUND' || code === 'ASSET_NOT_FOUND') return 404;
-  if (/(?:_IN_USE|_TAMPERED|_ARCHIVED|_CONFLICT|_STALE|_BUSY|_RECOVERY_REQUIRED|PUBLISHED_RELEASE|DELETION_WITHHELD)/.test(code)) return 409;
+  if (/(?:_IN_USE|_TAMPERED|_ARCHIVED|_CONFLICT|_STALE|_BUSY|_PENDING|_RECOVERY_REQUIRED|PUBLISHED_RELEASE|DELETION_WITHHELD)/.test(code)) return 409;
   return 400;
 }
 
@@ -183,6 +181,9 @@ function sendConfigurationError(res, error) {
 }
 
 function handleError(error, res, next) {
+  if (refusesAuthority(error)) {
+    return sendError(res, 403, 'PROCESSING_NOT_AUTHORIZED', 'This page is no longer allowed to process the project. Reload it and try again.');
+  }
   if (isNativeProcessingError(error)) return sendNativeProcessingError(res, error);
   if (error instanceof CatalogueReadError || error instanceof CatalogueChangeError) return sendConfigurationError(res, error);
   if (!isExpectedError(error)) return next(error);
@@ -507,7 +508,7 @@ function submitProcessingJob({
   });
 }
 
-function createExecutionHandler({ operation, mode, projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient = null, processingRecoveryGate, recoveryRestriction = null, alreadyCoordinatedProcessingExecutor, onWriterCompleted = null }) {
+function createExecutionHandler({ operation, mode, projectService, assetRepository, planner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient = null, processingRecoveryGate, recoveryRestriction = null, alreadyCoordinatedProcessingExecutor, onWriterCompleted = null }) {
   const methods = OPERATION_METHODS[operation];
   const jobs = nativeProcessingClient ?? processingJobService;
   return async (req, res, next) => {
@@ -528,7 +529,7 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
       });
 
       reservation = mode === 'apply' ? jobs.reserveSubmission(projectId) : null;
-      const plan = await assetProcessingPlanner[methods.plan](projectId, scope, options);
+      const plan = await planner[methods.plan](projectId, scope, options);
       // Another job may have left the project gated while the planner ran:
       // no usable plan and no new job once the gate exists.
       if (processingRecoveryGate.isRecoveryRequired(projectId)) return sendRecoveryRequired(res);
@@ -601,7 +602,8 @@ export function createProcessingRouter({
   assetProcessingScopeService,
   assetProcessingPlanner,
   assetProcessingService,
-  assetActionService,
+  // The plans of a Rename (asset-rename-planner.js).
+  assetRenamePlanner = null,
   watermarkService,
   watermarkDefaultService,
   watermarkScaleMapService,
@@ -685,21 +687,19 @@ export function createProcessingRouter({
       throw new TypeError('alreadyCoordinatedProcessingExecutor is required for processing execution routes');
     }
     for (const [operation, methods] of Object.entries(OPERATION_METHODS)) {
-      const operationService = methods.service === 'assetActionService'
-        ? assetActionService
-        : assetProcessingService;
-      if (typeof assetProcessingPlanner[methods.plan] !== 'function'
-        || typeof operationService?.[methods.serviceMethod || methods.apply] !== 'function'
+      const planner = methods.core ? assetRenamePlanner : assetProcessingPlanner;
+      if (typeof planner?.[methods.plan] !== 'function'
+        || (!methods.core && typeof assetProcessingService[methods.apply] !== 'function')
         || typeof alreadyCoordinatedProcessingExecutor[methods.apply] !== 'function') continue;
       // Under native processing an operation it cannot execute is not
       // offered, so no job runs outside the one job authority.
       if (nativeProcessingClient && !(methods.native === 'legacy-body'
         || typeof assetProcessingService[methods.native] === 'function')) continue;
       router.post(`/projects/:id/assets/processing/${operation}/plan`, asyncRoute(createExecutionHandler({
-        operation, mode: 'plan', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingRecoveryGate, recoveryRestriction,
+        operation, mode: 'plan', projectService, assetRepository, planner, assetProcessingService, processingPresetService, processingRecoveryGate, recoveryRestriction,
       })));
       router.post(`/projects/:id/assets/processing/${operation}/apply`, asyncRoute(createExecutionHandler({
-        operation, mode: 'apply', projectService, assetRepository, assetProcessingPlanner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient, processingRecoveryGate, recoveryRestriction, alreadyCoordinatedProcessingExecutor, onWriterCompleted,
+        operation, mode: 'apply', projectService, assetRepository, planner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient, processingRecoveryGate, recoveryRestriction, alreadyCoordinatedProcessingExecutor, onWriterCompleted,
       })));
     }
 

@@ -11,16 +11,15 @@ import { createApp, shelfOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { BookValidationError } from '../src/services/book-service.js';
+import { ManagedImageError } from '../src/services/managed-image-service.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { managedImageRecord, selectManagedImage, storeManagedImage } from './helpers/managed-cover-double.js';
 import { updateBookWithUploadedCover as updateBookWithUploadedCoverHandler } from '../src/middleware/book-edit-multipart.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { openTestDatabase } from './helpers/database.js';
 
-vi.mock('../src/services/managed-image-service.js', async (original) => {
-  const actual = await original();
-  return { ...actual, createManagedImageService: (...args) => ({ ...actual.createManagedImageService(...args) }) };
-});
 
 const deferred = () => {
   let resolve;
@@ -50,7 +49,6 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   it.each(['none', 'project_asset', 'managed_asset'])('raw browser placeholder updates title and preserves %s without replacement authorization', async kind => {
     const current = await makeSource(kind, 'placeholder-source');
     select(current);
-    const ingestion = vi.spyOn(app.locals.managedImageService, 'createCommittedImage');
     const before = fs.readdirSync(tmp, { recursive: true });
     const selections = db.prepare('SELECT * FROM book_primary_images').all();
     const wire = Buffer.from(`--native\r\nContent-Disposition: form-data; name="_csrf"\r\n\r\n${csrfToken}\r\n--native\r\nContent-Disposition: form-data; name="title"\r\n\r\nTitle only\r\n--native\r\nContent-Disposition: form-data; name="coverReplacementConfirmed"\r\n\r\nfalse\r\n--native\r\nContent-Disposition: form-data; name="cover"; filename=""\r\nContent-Type: application/octet-stream\r\n\r\n\r\n--native--\r\n`);
@@ -62,9 +60,11 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     expect(db.prepare('SELECT * FROM book_primary_images').all()).toEqual(selections);
     counts(1, kind === 'managed_asset' ? 1 : 0);
     if (current) retained(current);
-    expect(ingestion).not.toHaveBeenCalled();
+    expect(asked()).toEqual([]);
     expect(fs.readdirSync(tmp, { recursive: true })).toEqual(before);
   });
+  // What Core was asked for of covers.
+  const asked = () => app.locals.managedCovers.core.asked;
   function counts(books = 1, managed = 0) {
     expect(db.prepare('SELECT count(*) AS n FROM books').get().n).toBe(books);
     expect(db.prepare('SELECT count(*) AS n FROM managed_assets').get().n).toBe(managed);
@@ -86,7 +86,6 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     expect(files()).toHaveLength(0);
   });
   it('acknowledges immediate title persistence without invoking managed ingestion', async () => {
-    const ingestion = vi.spyOn(app.locals.managedImageService, 'createCommittedImage');
     const res = await agent.post(`/notes/books/${book.id}`).set('Accept', 'application/json').type('form').send({
       title: '  Immediate title  ',
       _csrf: csrfToken,
@@ -99,7 +98,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       refreshUrl: `/notes/books/${book.id}`,
     });
     expect(shelfOf(app).getBook(book.id).title).toBe('Immediate title');
-    expect(ingestion).not.toHaveBeenCalled();
+    expect(asked()).toEqual([]);
     expect(files()).toHaveLength(0);
   });
   it('returns field validation and preserves the rejected immediate title', async () => {
@@ -205,40 +204,31 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     counts();
     expect(files()).toHaveLength(0);
   });
-  it('rolls back the compound transaction and then uses supported managed rollback and compensation', async () => {
-    const rollback = vi.spyOn(app.locals.managedAssetRepository, 'rollbackCommitted');
-    // Fail selection after Book update, exercising the real compound transaction.
+  it('answers a failed save without its details and without a success log', async () => {
     db.exec("CREATE TEMP TRIGGER fail_cover BEFORE INSERT ON book_primary_images BEGIN SELECT RAISE(ABORT, 'private failure'); END");
     const res = await post().field('title', 'Valid').attach('cover', bytes, 'cover.png').expect(500);
-    expect(res.text).not.toContain('private failure');
-    expect(rollback).toHaveBeenCalledOnce();
+    expect(res.body).toEqual({ status: 'error', code: 'DATABASE_ERROR', message: 'Managed image persistence failed.' });
+    expect(asked()).toEqual(['stage', 'update_book']);
+    expect(shelfOf(app).getBook(book.id).title).toBe('Original');
+    expect(db.prepare("SELECT * FROM application_logs WHERE event = 'book.cover.update_failed'").all()).toHaveLength(1);
     expect(db.prepare("SELECT * FROM application_logs WHERE event = 'book.updated'").all()).toHaveLength(0);
     counts();
     expect(files()).toHaveLength(0);
   });
-  it.each(['record', 'file'])('preserves foreign %s on uncertain cleanup and overrides ordinary validation failure', async (foreign) => {
-    vi.spyOn(app.locals.bookService, 'updateBookWithManagedPrimaryImage').mockImplementation(() => {
-      const record = source();
-      if (foreign === 'record') db.prepare('UPDATE managed_assets SET width = width + 1 WHERE id = ?').run(record.id);
-      else {
-        const file = path.join(tmp, 'assets', record.storage_key);
-        fs.renameSync(file, path.join(tmp, 'owned.png'));
-        fs.writeFileSync(file, 'foreign data');
-      }
-      throw new BookValidationError({ title: 'Ordinary validation failure' });
-    });
-    const res = await post().field('title', 'Valid').attach('cover', bytes, 'cover.png').expect(500);
-    expect(res.body).toEqual({ status: 'error', code: 'RECOVERY_REQUIRED', message: 'Managed image cleanup requires recovery.' });
-    expect(db.prepare("SELECT * FROM application_logs WHERE event = 'book.cover.update_failed'").all()).toHaveLength(1);
-    counts(1, foreign === 'record' ? 1 : 0);
-    expect(files()).toHaveLength(1);
-    if (foreign === 'file') {
-      const file = files()[0];
-      expect(fs.readFileSync(path.join(file.parentPath, file.name), 'utf8')).toBe('foreign data');
+  it('tells a save whose end is unknown apart from one that was not made', async () => {
+    for (const [error, status, told] of [
+      [new CatalogueChangeError('uncertain'), 500, 'could not be confirmed'],
+      [new CatalogueChangeError('not_performed', { busy: true }), 503, 'Nothing was changed.'],
+      [new ManagedImageError('RECOVERY_REQUIRED'), 500, 'requires recovery'],
+    ]) {
+      vi.spyOn(app.locals.managedCovers, 'operate').mockRejectedValueOnce(error);
+      const res = await post().set('Accept', 'application/json').field('title', 'Valid').attach('cover', bytes, 'cover.png').expect(status);
+      expect(res.body.message).toContain(told);
     }
+    counts();
   });
-  it('preserves the hosted validation response after successful guarded cleanup of a later validation failure', async () => {
-    vi.spyOn(app.locals.bookService, 'updateBookWithManagedPrimaryImage').mockImplementation(() => {
+  it('preserves the hosted validation response after a later validation failure', async () => {
+    vi.spyOn(app.locals.bookService, 'updateBookWithCover').mockImplementation(async () => {
       throw new BookValidationError({ title: 'Rejected at save.' });
     });
     const res = await post().field('title', 'Preserved title').attach('cover', bytes, 'cover.png').expect(422);
@@ -265,8 +255,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   async function makeSource(kind, label) {
     if (kind === 'none') return null;
     if (kind === 'managed_asset') {
-      const { record } = await app.locals.managedImageService.createCommittedImage({ bytes, namespace: 'book-covers' });
-      return { kind, id: record.id };
+      return { kind, id: (await storeManagedImage(db, path.join(tmp, 'assets'), bytes)).id };
     }
     const project = createProjectRepository(db).create({ title: label, slug: label, projectType: 'images',
       description: '', notes: '', status: 'tbd', priority: 'normal', plannedDate: null,
@@ -278,9 +267,8 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   }
   function select(source) {
     if (!source) return;
-    const covers = app.locals.bookPrimaryImageService;
     if (source.kind === 'project_asset') shelfOf(app).selectCover(book.id, source.id);
-    else covers.setManagedPrimaryImage(book.id, source.id);
+    else selectManagedImage(db, book.id, source.id);
   }
   it.each(['none', 'project_asset', 'managed_asset'])('renders the current %s snapshot and resets authorization on retry', async (kind) => {
     const current = await makeSource(kind, 'form-source');
@@ -299,7 +287,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     for (const html of [page.text, retry.text]) {
       expect(html).not.toContain(tmp);
       if (kind === 'managed_asset') {
-        expect(html).not.toContain(app.locals.managedAssetRepository.findById(current.id).storage_key);
+        expect(html).not.toContain(managedImageRecord(db, current.id).storage_key);
       }
     }
   });
@@ -319,10 +307,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       currentBytes = bytes;
     } else if (kind === 'animated managed') {
       currentBytes = await makeAnimatedWebp(2, { width: 3, height: 2 });
-      const { record } = await app.locals.managedImageService.createCommittedImage({
-        bytes: currentBytes, namespace: 'book-covers',
-      });
-      current = { kind: 'managed_asset', id: record.id };
+      current = { kind: 'managed_asset', id: (await storeManagedImage(db, path.join(tmp, 'assets'), currentBytes)).id };
     } else if (kind === 'Project-backed') current = await makeSource('project_asset', 'project-backed');
     select(current);
 
@@ -330,13 +315,13 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     await upload(current, current ? 'true' : null, replacement).expect(302)
       .expect('Location', `/notes/books/${book.id}`);
     const selected = shelfOf(app).coverOf(book.id);
-    const record = app.locals.managedAssetRepository.findById(selected.id);
+    const record = managedImageRecord(db, selected.id);
     expect(selected).toEqual({ kind: 'managed_asset', id: record.id });
     expect(record).toMatchObject({ namespace: 'book-covers', mime_type: 'image/webp',
       size_bytes: replacement.length, width: 6, height: 4 });
     expect(fs.readFileSync(path.join(tmp, 'assets', record.storage_key))).toEqual(replacement);
     if (current?.kind === 'managed_asset') {
-      const retainedRecord = app.locals.managedAssetRepository.findById(current.id);
+      const retainedRecord = managedImageRecord(db, current.id);
       expect(retainedRecord).toBeDefined();
       expect(fs.readFileSync(path.join(tmp, 'assets', retainedRecord.storage_key))).toEqual(currentBytes);
     } else if (current?.kind === 'project_asset') {
@@ -347,7 +332,7 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
   function retained(source) {
     if (source.kind === 'project_asset') expect(createAssetRepository(db).findById(source.id)).toBeDefined();
     else {
-      const record = app.locals.managedAssetRepository.findById(source.id);
+      const record = managedImageRecord(db, source.id);
       expect(record).toBeDefined();
       expect(fs.readFileSync(path.join(tmp, 'assets', record.storage_key))).toEqual(bytes);
     }
@@ -375,7 +360,6 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     retained(current);
     expect(db.prepare('SELECT * FROM managed_assets').all()).toEqual(originalRecords);
     expect(files()).toEqual(originalFiles);
-    expect(fs.readdirSync(path.join(tmp, 'assets', '.staging'))).toEqual([]);
     await app.locals.managedUploadTracker.waitForIdle();
     expect(app.locals.managedUploadTracker.activeCount).toBe(0);
     const owner = app.locals.managedUploadTracker.tryBeginMaintenance();
@@ -410,47 +394,37 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
     ['project_asset', 'project_asset'], ['project_asset', 'managed_asset'],
     ['managed_asset', 'project_asset'], ['managed_asset', 'managed_asset'],
     ['none', 'project_asset'], ['none', 'managed_asset'],
-  ])('rejects stale %s -> %s inside the compound transaction and compensates', async (from, to) => {
+  ])('rejects stale %s -> %s as it is saved', async (from, to) => {
     const old = await makeSource(from, 'old');
     const newer = await makeSource(to, 'newer');
     select(old);
     const before = files().length;
-    const original = app.locals.bookService.updateBookWithManagedPrimaryImage;
-    vi.spyOn(app.locals.bookService, 'updateBookWithManagedPrimaryImage').mockImplementation((...args) => {
-      // Race after ingestion, immediately before the real guarded transaction.
-      select(newer);
-      return original(...args);
-    });
-    const rollback = vi.spyOn(app.locals.managedAssetRepository, 'rollbackCommitted');
+    // Another request changes it once the image is staged.
+    app.locals.managedCovers.core.after = (operation) => { if (operation === 'stage') select(newer); };
     const res = await upload(old, old ? 'true' : null).expect(409);
     expect(res.body.code).toBe('STALE_SOURCE');
     expect(shelfOf(app).coverOf(book.id)).toEqual(newer);
     expect(shelfOf(app).getBook(book.id).title).toBe('Original');
-    expect(rollback).toHaveBeenCalledOnce();
+    expect(asked()).toEqual(['stage', 'update_book']);
     expect(files()).toHaveLength(before);
     counts(1, Number(from === 'managed_asset') + Number(to === 'managed_asset'));
     if (old) retained(old);
     retained(newer);
     expect(db.prepare("SELECT * FROM application_logs WHERE event = 'book.updated'").all()).toHaveLength(0);
   });
-  it('rejects a stale animated replacement and compensates only its newly owned row and file', async () => {
+  it('rejects a stale animated replacement and leaves every earlier image', async () => {
     const currentBytes = await makeAnimatedWebp(2, { width: 3, height: 2 });
     const newerBytes = await makeAnimatedWebp(2, { width: 4, height: 3 });
-    const currentRecord = (await app.locals.managedImageService.createCommittedImage({ bytes: currentBytes })).record;
-    const newerRecord = (await app.locals.managedImageService.createCommittedImage({ bytes: newerBytes })).record;
+    const currentRecord = await storeManagedImage(db, path.join(tmp, 'assets'), currentBytes);
+    const newerRecord = await storeManagedImage(db, path.join(tmp, 'assets'), newerBytes);
     const current = { kind: 'managed_asset', id: currentRecord.id };
     const newer = { kind: 'managed_asset', id: newerRecord.id };
     select(current);
-    const original = app.locals.bookService.updateBookWithManagedPrimaryImage;
-    vi.spyOn(app.locals.bookService, 'updateBookWithManagedPrimaryImage').mockImplementation((...args) => {
-      select(newer);
-      return original(...args);
-    });
-    const rollback = vi.spyOn(app.locals.managedAssetRepository, 'rollbackCommitted');
+    app.locals.managedCovers.core.after = (operation) => { if (operation === 'stage') select(newer); };
 
     const res = await upload(current, 'true', await makeAnimatedWebp(3, { width: 5, height: 4 })).expect(409);
     expect(res.body.code).toBe('STALE_SOURCE');
-    expect(rollback).toHaveBeenCalledOnce();
+    expect(asked()).toEqual(['stage', 'update_book']);
     expect(shelfOf(app).coverOf(book.id)).toEqual(newer);
     expect(db.prepare('SELECT count(*) AS n FROM managed_assets').get().n).toBe(2);
     expect(files()).toHaveLength(2);
@@ -559,55 +533,33 @@ describe('WP7D2B Edit Book multipart HTTP', () => {
       await new Promise((resolve) => server.close(resolve));
     }
   });
-  it('cleans a disconnected request after in-flight ingestion settles, without updating the Book', async () => {
-    const entered = deferred();
-    const release = deferred();
-    const original = app.locals.managedAssetRepository.insertCommitted;
-    vi.spyOn(app.locals.managedAssetRepository, 'insertCommitted').mockImplementation((metadata) => {
-      expect(app.locals.managedUploadTracker.hasActive()).toBe(true);
-      const result = original(metadata);
-      entered.resolve();
-      return result;
-    });
-    // Deterministic adapter seam: real ingestion and guarded cleanup, response
-    // state changes at a controlled asynchronous boundary, no socket timing race.
+  const body = (title) => ({ title, expectedCoverKind: 'none' });
+  // Asked outside a request, which alone has the authority to read the Book.
+  const locals = () => ({ managedCovers: app.locals.managedCovers, bookService: { ...app.locals.bookService, validateUpdateBook: async () => {} } });
+  it('gives up what a disconnected request staged, without updating the Book', async () => {
     const res = { destroyed: false };
-    const service = {
-      ...app.locals.managedImageService,
-      async createCommittedImage(input) {
-        const created = await app.locals.managedImageService.createCommittedImage(input);
-        await release.promise;
-        return created;
-      },
+    app.locals.managedCovers.core.after = () => {
+      expect(app.locals.managedUploadTracker.hasActive()).toBe(true);
+      res.destroyed = true;
     };
-    const result = updateBookWithUploadedCover({ body: { title: 'Aborted', expectedCoverKind: 'none' }, aborted: false }, res,
-      { bookService: app.locals.bookService, managedImageService: service }, book.id, bytes);
-    await entered.promise;
-    res.destroyed = true;
-    release.resolve();
-    expect(await result).toBeNull();
+    expect(await updateBookWithUploadedCover({ body: body('Aborted'), aborted: false }, res, locals(), book.id, bytes)).toBeNull();
+    expect(asked()).toEqual(['stage', 'discard']);
     expect(shelfOf(app).getBook(book.id).title).toBe('Original');
     expect(shelfOf(app).coverOf(book.id)).toBeNull();
     counts();
     expect(files()).toHaveLength(0);
   });
-  it('skips ingestion if already aborted and never compensates after durable Book commit', async () => {
-    const service = { ...app.locals.managedImageService, createCommittedImage: vi.fn(app.locals.managedImageService.createCommittedImage), rollbackCommitted: vi.fn() };
+  it('stages nothing if already aborted and gives up nothing after durable Book commit', async () => {
     const res = { destroyed: false };
-    const req = { body: { title: 'Committed', expectedCoverKind: 'none' }, aborted: true };
-    expect(await updateBookWithUploadedCover(req, res, { bookService: app.locals.bookService, managedImageService: service }, book.id, bytes)).toBeNull();
-    expect(service.createCommittedImage).not.toHaveBeenCalled();
+    const req = { body: body('Committed'), aborted: true };
+    expect(await updateBookWithUploadedCover(req, res, locals(), book.id, bytes)).toBeNull();
+    expect(asked()).toEqual([]);
     req.aborted = false;
-    const original = app.locals.bookService.updateBookWithManagedPrimaryImage;
-    vi.spyOn(app.locals.bookService, 'updateBookWithManagedPrimaryImage').mockImplementation((...args) => {
-      const book = original(...args);
-      res.destroyed = true;
-      return book;
-    });
-    expect(await updateBookWithUploadedCover(req, res, { bookService: app.locals.bookService, managedImageService: service }, book.id, bytes)).toHaveProperty('id');
+    app.locals.managedCovers.core.after = (operation) => { if (operation === 'update_book') res.destroyed = true; };
+    expect(await updateBookWithUploadedCover(req, res, locals(), book.id, bytes)).toHaveProperty('id');
     counts(1, 1);
     expect(files()).toHaveLength(1);
-    expect(service.rollbackCommitted).not.toHaveBeenCalled();
+    expect(asked()).toEqual(['stage', 'update_book']);
   });
 });
 

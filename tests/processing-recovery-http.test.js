@@ -117,7 +117,7 @@ describe('Recovery Details HTTP API', () => {
       projectOperationCoordinator: coordinator,
       ...options,
       nativeRecoveryComposition: {
-        pendingPaths: { heldBy: () => () => false, generation: () => 'g', conflicts: () => [], atomically: (write) => write() },
+        pendingPaths: { generation: () => 'g', conflicts: () => [] },
         createRecovery: (collaborators) => { built.push(collaborators); return recovery; },
         ...(processing ? { createProcessing: (collaborators) => { built.push(collaborators); return processing; } } : {}),
         ...composition,

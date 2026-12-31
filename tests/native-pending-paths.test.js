@@ -6,16 +6,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
-import { closeDatabase, openDatabase } from '../src/db.js';
+import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, createProjectService, formatProjectDirName } from './helpers/project-records.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createProjectService } from '../src/services/project-service.js';
-import { createAssetActionService } from '../src/services/asset-action-service.js';
+import { UNCATEGORIZED } from '../src/native/asset-action-client.js';
+import { assetActionClientOf } from './helpers/catalogue-changes-core.js';
+import { coreScansOf } from './helpers/core-scans.js';
+import { readLive } from './helpers/catalogue-core.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { createPreviewService, PreviewPublicationJournalError } from '../src/services/preview-service.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
@@ -27,13 +28,12 @@ import { createProcessingJobService } from '../src/services/processing-job-servi
 import { getCacheDir, readCurrentPointer } from '../src/storage/preview-cache.js';
 import { createMediaService } from '../src/services/media-service.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
-import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { createNativePendingPaths, pathsIntersect, NativePathPendingError } from '../src/native/pending-paths.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
 
-const ROOT_LABEL = 'project';
+const ROOT_LABEL = 'projects';
 const hex = () => randomBytes(16).toString('hex');
 
 describe('pathsIntersect', () => {
@@ -100,6 +100,13 @@ describe('native pending paths through existing callers', () => {
     db.prepare("UPDATE native_operations SET phase = 'settled', outcome = 'resolved' WHERE operation_id = ?").run(operationId);
   }
 
+  // Core serves the database file itself, and binds the workspace the seeded
+  // operations then belong to before anything is held.
+  async function served() {
+    readLive(db);
+    await coreScansOf(db, projectsRoot).scanScheduledProject(project.id);
+  }
+
   function writeFile(relativePath, content = 'bytes') {
     const target = path.join(absPath, relativePath);
     fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -125,7 +132,6 @@ describe('native pending paths through existing callers', () => {
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     projectRepo = createProjectRepository(db);
@@ -167,96 +173,52 @@ describe('native pending paths through existing callers', () => {
   });
 
   describe('asset mutations', () => {
-    function actions(nativePendingPaths) {
-      return createAssetActionService({
-        projectRepository: projectRepo,
-        assetRepository,
-        assetCategoryRepository: createAssetCategoryRepository(db),
-        projectsRoot,
-        projectOperationCoordinator: coordinator,
-        projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-        nativePendingPaths,
-      });
-    }
+    const actions = () => assetActionClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
 
-    it('refuses a rename touching a pending source or destination and leaves the file in place', () => {
-      writeFile('a.png');
-      writeFile('c.png');
-      writeFile('a.png.bak');
-      const pending = indexAsset('a.png');
-      const intoSource = indexAsset('c.png');
-      const similar = indexAsset('a.png.bak');
+    it('refuses a move touching a pending source or destination and leaves the file in place', async () => {
+      await served();
+      for (const name of ['a.png', 'b.png', 'a.png.bak']) writeFile(`art/${name}`);
+      const pending = indexAsset('art/a.png');
+      const intoSource = indexAsset('art/b.png');
+      const similar = indexAsset('art/a.png.bak');
       // A native movement took b.png to out/b.png; both ends stay protected.
-      seedOperation({ items: [{ path: 'a.png' }, { effect: 'move', path: 'out/b.png', sourcePath: 'b.png' }] });
-      const service = actions(fence);
+      seedOperation({ items: [{ path: 'art/a.png' }, { effect: 'move', path: 'out/b.png', sourcePath: 'b.png' }] });
+      const service = actions();
 
-      expect(() => service.renameAsset(project.id, pending.id, 'renamed.png'))
-        .toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
-      expect(fs.existsSync(path.join(absPath, 'a.png'))).toBe(true);
-      expect(assetRepository.findById(pending.id).relative_path).toBe('a.png');
-
-      expect(() => service.renameAsset(project.id, intoSource.id, 'b.png'))
-        .toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
-      expect(fs.existsSync(path.join(absPath, 'c.png'))).toBe(true);
+      for (const asset of [pending, intoSource]) {
+        await expect(service.moveAssets(project.id, [asset.id], UNCATEGORIZED))
+          .rejects.toEqual(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
+        expect(fs.existsSync(path.join(absPath, asset.relative_path))).toBe(true);
+        expect(assetRepository.findById(asset.id).relative_path).toBe(asset.relative_path);
+      }
 
       // A similarly named neighbour is not a segment match.
-      expect(service.renameAsset(project.id, similar.id, 'a-copy.png').relative_path).toBe('a-copy.png');
-      // The same service without the fence keeps its existing behavior.
-      expect(actions(null).renameAsset(project.id, intoSource.id, 'b.png').relative_path).toBe('b.png');
+      expect((await service.moveAssets(project.id, [similar.id], UNCATEGORIZED)).movedCount).toBe(1);
     });
 
-    it('releases the restriction once the operation settles', () => {
+    it('releases the restriction once the operation settles', async () => {
+      await served();
       writeFile('a.png');
       const asset = indexAsset('a.png');
       const operationId = seedOperation({ items: [{ path: 'a.png' }] });
-      const service = actions(fence);
-      expect(() => service.deleteAssets(project.id, [asset.id])).toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
+      const service = actions();
+      await expect(service.deleteAssets(project.id, [asset.id])).rejects.toEqual(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
       settle(operationId);
-      expect(service.deleteAssets(project.id, [asset.id]).deletedCount).toBe(1);
+      expect((await service.deleteAssets(project.id, [asset.id])).deletedCount).toBe(1);
     });
 
-    it('refuses a destination that differs from a vacated pending path only in case', () => {
+    it('refuses a destination that differs from a vacated pending path only in case', async () => {
+      await served();
       // The operation holds the original elsewhere, so nothing on disk says
       // the name is taken; storage that ignores case would lose it its place.
-      writeFile('art/draft.png');
-      const draft = indexAsset('art/draft.png');
-      seedOperation({ items: [{ effect: 'capture', path: 'art/Cover.png', state: 'applied' }] });
-      expect(() => actions(fence).renameAsset(project.id, draft.id, 'cover.png'))
-        .toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
-      expect(fs.readdirSync(path.join(absPath, 'art'))).toEqual(['draft.png']);
+      writeFile('art/cover.png');
+      const draft = indexAsset('art/cover.png');
+      seedOperation({ items: [{ effect: 'capture', path: 'Cover.png', state: 'applied' }] });
+      await expect(actions().moveAssets(project.id, [draft.id], UNCATEGORIZED))
+        .rejects.toEqual(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
+      expect(fs.readdirSync(path.join(absPath, 'art'))).toEqual(['cover.png']);
     });
 
-    it('decides and removes missing rows in one write transaction no hold can begin inside', () => {
-      const missing = indexAsset('missing.png');
-      db.prepare('UPDATE assets SET is_present = 0 WHERE id = ?').run(missing.id);
-      const other = openDatabase(path.join(tmpDir, 'app.db'));
-      other.pragma('busy_timeout = 0');
-      try {
-        let refused;
-        const racing = { ...fence, heldBy: (...args) => {
-          const held = fence.heldBy(...args);
-          try {
-            other.prepare("UPDATE native_operations SET phase = phase").run();
-            other.exec('BEGIN IMMEDIATE; COMMIT');
-          } catch (err) { refused = err.code; }
-          return held;
-        } };
-        expect(actions(racing).removeMissingAssets(project.id)).toMatchObject({ removedCount: 1 });
-        expect(refused).toBe('SQLITE_BUSY');
-      } finally {
-        closeDatabase(other);
-      }
-    });
-
-    it('does not settle a protected missing row through Remove Missing', () => {
-      const retained = indexAsset('retained.png');
-      const gone = indexAsset('gone.png');
-      assetRepository.markMissingByProjectIdAndPathNotIn(project.id, []);
-      seedOperation({ items: [{ effect: 'capture', path: 'retained.png', state: 'applied' }] });
-      const result = actions(fence).removeMissingAssets(project.id);
-      expect(result.removedAssetIds).toEqual([gone.id]);
-      expect(assetRepository.findById(retained.id)).toBeTruthy();
-    });
   });
 
   it('withholds request-time catalogue writes from a protected source and keeps unrelated ones', () => {
@@ -297,28 +259,19 @@ describe('native pending paths through existing callers', () => {
 
   describe('queued Rename', () => {
     it('refuses before the first file when a later selected source or destination is pending', async () => {
+      await served();
       for (const name of ['one.png', 'two.png', 'three.png']) writeFile(name);
       const assets = ['one.png', 'two.png', 'three.png'].map((name) => indexAsset(name));
-      const capability = Object.freeze({});
-      const executor = createAssetActionService({
-        projectRepository: projectRepo,
-        assetRepository,
-        assetCategoryRepository: createAssetCategoryRepository(db),
-        projectsRoot,
-        projectOperationCoordinator: coordinator,
-        alreadyCoordinatedCapability: capability,
-        projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-        nativePendingPaths: fence,
-      }).createAlreadyCoordinatedExecutor(capability);
+      const executor = assetActionClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
       const jobs = createProcessingJobService({ projectOperationCoordinator: coordinator });
       const renames = assets.map((asset, index) => ({ assetId: asset.id, basename: `renamed-${index}` }));
       async function queuedRename() {
         let error = null;
         const jobId = jobs.enqueue({
           projectId: project.id, operation: 'rename', assetCount: renames.length,
-          execute: ({ updateProgress }) => {
+          execute: async ({ updateProgress }) => {
             try {
-              return executor.renameAssets(project.id, renames.map((entry) => entry.assetId), { renames }, updateProgress);
+              return await executor.renameAssets(project.id, renames.map((entry) => entry.assetId), { renames }, updateProgress);
             } catch (err) { error = err; throw err; }
           },
         });

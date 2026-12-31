@@ -15,9 +15,8 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
-import { MANIFEST_FILENAME } from '../src/storage/manifest.js';
+import { MANIFEST_FILENAME } from './helpers/legacy-manifest.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { ProjectAssetCategoryError } from '../src/services/project-asset-category-service.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import request from 'supertest';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
@@ -119,44 +118,25 @@ function findProjectPreference(db, projectId) {
   `).get(projectId);
 }
 
-function makeFakeProjectAssetCategoryService(seed = []) {
-  const state = { categories: seed.map((c) => ({ ...c })) };
-  let nextId = 9000;
+// What the routes ask of CreatorCrate Core of a category's record.
+function makeFakeCategoryCatalogue() {
   return {
-    list: vi.fn((projectId) => state.categories.filter((c) => c.project_id === projectId)),
-    listForReorder: vi.fn((projectId) => state.categories.filter((c) => c.project_id === projectId)),
-    add: vi.fn((projectId, input) => {
-      const row = {
-        id: nextId++,
-        project_id: projectId,
-        display_name: input.displayName,
-        directory_slug: input.directorySlug,
-        display_order: state.categories.filter((c) => c.project_id === projectId).length,
-        enabled: input.enabled === false ? 0 : 1,
-      };
-      state.categories.push(row);
-      return row;
-    }),
-    editDisplayName: vi.fn((projectId, categoryId, input) => {
-      const row = state.categories.find((c) => c.id === categoryId && c.project_id === projectId);
-      if (row) row.display_name = input.displayName;
-      return row;
-    }),
-    setEnabled: vi.fn((projectId, categoryId, enabled) => {
-      const row = state.categories.find((c) => c.id === categoryId && c.project_id === projectId);
-      if (row) row.enabled = enabled ? 1 : 0;
-      return row;
-    }),
-    reorder: vi.fn((projectId, orderedIds) => orderedIds),
-    delete: vi.fn((projectId, categoryId) => {
-      const idx = state.categories.findIndex((c) => c.id === categoryId && c.project_id === projectId);
-      if (idx === -1) return false;
-      state.categories.splice(idx, 1);
-      return true;
-    }),
-    _state: state,
+    decide: vi.fn(async (projectId, operation) => ({ operation, project_id: projectId, outcome: 'committed', changed: true })),
+    createDisabled: vi.fn(),
   };
 }
+
+// What they ask of it of a category's directory.
+function makeFakeCategoryDirectories() {
+  const settled = { operation_id: 'a'.repeat(32), refusal: null, fields: [], phase: 'settled', transition: null, compensation: null };
+  return {
+    add: vi.fn(async () => ({ ...settled, mode: 'add', category_id: 9000, outcome: 'created', directory: 'created', changed: null })),
+    enable: vi.fn(async (project, { categoryId }) => ({ ...settled, mode: 'enable', category_id: categoryId, outcome: 'enabled', directory: 'created', changed: true })),
+    remove: vi.fn(async (project, { categoryId }) => ({ ...settled, category_id: categoryId, outcome: 'deleted', directory: 'captured' })),
+  };
+}
+
+const ofProject = (id) => expect.objectContaining({ id });
 
 function lastAssetsRenderModel(renderSpy) {
   const call = [...renderSpy.mock.calls].reverse().find(([view]) => view === 'projects/assets.njk');
@@ -198,24 +178,24 @@ describe('project asset categories — HTTP', () => {
 
     it('the GET route uses the explicitly injected service, not one constructed internally', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const injected = { list: vi.fn(async () => []), rename: vi.fn() };
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { projectAssetCategoryService: injected, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'DI Probe');
 
       await getCategoryManagementPage(agent, projectId);
-      expect(fake.list).toHaveBeenCalledWith(projectId);
+      expect(injected.list).toHaveBeenCalledWith(projectId);
     });
 
-    it('a focused fake service drives add/mutation behavior end-to-end, and the real repository is never touched', async () => {
+    it('an enabled Add asks Core for the directory and the category together, and writes nothing itself', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Fake DI Mutations');
@@ -228,19 +208,17 @@ describe('project asset categories — HTTP', () => {
         .send({ displayName: 'Storyboards', directorySlug: 'storyboards', _csrf: csrfToken })
         .expect(302);
 
-      expect(fake.add).toHaveBeenCalledWith(projectId, expect.objectContaining({ displayName: 'Storyboards', directorySlug: 'storyboards' }));
-      // The router never reached the real repository — the real project's
-      // category rows (created by the real assetCategoryService at project
-      // creation time) are unaffected by the fake's own internal `add`.
+      expect(fake.add).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { displayName: 'Storyboards', slug: 'storyboards' }, expect.any(Function));
       expect(listProjectCategories(ctx.db, projectId).length).toBe(realRowCountBefore);
     });
 
     it('/reorder is registered as a static route and is not captured as a dynamic category ID', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Reorder Static');
@@ -251,10 +229,9 @@ describe('project asset categories — HTTP', () => {
         .send({ orderedCategoryIds: '1,2', _csrf: csrfToken })
         .expect(302);
 
-      expect(fake.reorder).toHaveBeenCalledWith(projectId, [1, 2]);
-      expect(fake.editDisplayName).not.toHaveBeenCalled();
-      expect(fake.setEnabled).not.toHaveBeenCalled();
-      expect(fake.delete).not.toHaveBeenCalled();
+      expect(core.decide.mock.calls).toEqual([[projectId, 'reorder', { ordered_category_ids: [1, 2] }]]);
+      expect(fake.enable).not.toHaveBeenCalled();
+      expect(fake.remove).not.toHaveBeenCalled();
     });
 
     it('every mutation route is POST-only — GET on each returns 404', async () => {
@@ -285,10 +262,11 @@ describe('project asset categories — HTTP', () => {
 
     it('GET routes never mutate state', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'GET No Mutation');
@@ -296,10 +274,9 @@ describe('project asset categories — HTTP', () => {
       await getCategoryManagementPage(agent, projectId);
 
       expect(fake.add).not.toHaveBeenCalled();
-      expect(fake.editDisplayName).not.toHaveBeenCalled();
-      expect(fake.setEnabled).not.toHaveBeenCalled();
-      expect(fake.reorder).not.toHaveBeenCalled();
-      expect(fake.delete).not.toHaveBeenCalled();
+      expect(fake.enable).not.toHaveBeenCalled();
+      expect(fake.remove).not.toHaveBeenCalled();
+      expect(core.decide).not.toHaveBeenCalled();
     });
   });
 
@@ -555,6 +532,9 @@ describe('project asset categories — HTTP', () => {
         expect(card).toContain('data-autosubmit');
         expect(card).toContain('>Delete</button>');
         expect(card).toContain('Save status');
+        // Outside the switch's form, where a message has the width of the card.
+        expect(card.match(/<div class="category-enabled-status sr-only" data-category-enabled-status[^>]*><\/div>/g)).toHaveLength(1);
+        expect(card.match(/<form[^>]*category-enabled-form[\s\S]*?<\/form>/)[0]).not.toContain('data-category-enabled-status');
       }
 
       const categoryDialog = res.text.match(/<dialog id="project-asset-category-management-dialog"[\s\S]*?<\/dialog>/)?.[0] || '';
@@ -934,10 +914,10 @@ describe('project asset categories — HTTP', () => {
     // (project-disabled-category-creation-http.test.js); unkeyed it is 428.
     it('adds an enabled category with a real boolean and refuses an unkeyed disabled one before the service', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Add Booleans');
@@ -947,7 +927,7 @@ describe('project asset categories — HTTP', () => {
       await agent.post(`/projects/${projectId}/asset-categories`).type('form')
         .send({ displayName: 'Drafts', directorySlug: 'drafts', enabled: '0', _csrf: csrfToken }).expect(428);
 
-      expect(fake.add).toHaveBeenCalledExactlyOnceWith(projectId, expect.objectContaining({ enabled: true }));
+      expect(fake.add).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { displayName: 'Raw', slug: 'raw' }, expect.any(Function));
     });
 
     it('defaults an omitted enabled field to enabled', async () => {
@@ -1144,15 +1124,15 @@ describe('project asset categories — HTTP', () => {
   describe('display-name editing', () => {
     it('does not submit or mutate the directory slug', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Name Only');
       const [category] = listProjectCategories(ctx.db, projectId);
-      fake._state.categories.push({ ...category });
 
       await agent
         .post(`/projects/${projectId}/asset-categories/${category.id}/name`)
@@ -1160,9 +1140,7 @@ describe('project asset categories — HTTP', () => {
         .send({ displayName: 'Renamed Label', directorySlug: 'attempted-hijack', _csrf: csrfToken })
         .expect(302);
 
-      expect(fake.editDisplayName).toHaveBeenCalledWith(projectId, category.id, { displayName: 'Renamed Label' });
-      const row = fake._state.categories.find((c) => c.id === category.id);
-      expect(row.directory_slug).toBe(category.directory_slug);
+      expect(core.decide.mock.calls).toEqual([[projectId, 'rename', { category: category.id, display_name: 'Renamed Label' }]]);
     });
 
     it('handles success and validation failure safely', async () => {
@@ -1253,23 +1231,25 @@ describe('project asset categories — HTTP', () => {
   describe('enable and disable', () => {
     it('unified switch route parses unchecked and hidden-plus-checked values', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Unified Switch Ops');
       const [category] = listProjectCategories(ctx.db, projectId);
-      fake._state.categories.push({ ...category });
 
       await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form')
         .send({ enabled: '0', _csrf: csrfToken }).expect(302);
-      expect(fake.setEnabled).toHaveBeenLastCalledWith(projectId, category.id, false);
+      expect(core.decide.mock.calls).toEqual([[projectId, 'disable', { category: category.id }]]);
+      expect(fake.enable).not.toHaveBeenCalled();
 
       await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form')
         .send({ enabled: ['0', '1'], _csrf: csrfToken }).expect(302);
-      expect(fake.setEnabled).toHaveBeenLastCalledWith(projectId, category.id, true);
+      expect(fake.enable).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { categoryId: category.id, slug: category.directory_slug }, expect.any(Function));
+      expect(core.decide).toHaveBeenCalledTimes(1);
     });
 
     it('rejects malformed switch values with 422 and preserves the category', async () => {
@@ -1292,21 +1272,23 @@ describe('project asset categories — HTTP', () => {
 
     it('unified switch route invokes the correct service operation for each state', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Enable Disable Ops');
       const [category] = listProjectCategories(ctx.db, projectId);
-      fake._state.categories.push({ ...category });
 
       await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form').send({ enabled: '0', _csrf: csrfToken }).expect(302);
-      expect(fake.setEnabled).toHaveBeenLastCalledWith(projectId, category.id, false);
+      expect(core.decide.mock.calls).toEqual([[projectId, 'disable', { category: category.id }]]);
+      expect(fake.enable).not.toHaveBeenCalled();
 
       await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form').send({ enabled: ['0', '1'], _csrf: csrfToken }).expect(302);
-      expect(fake.setEnabled).toHaveBeenLastCalledWith(projectId, category.id, true);
+      expect(fake.enable).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { categoryId: category.id, slug: category.directory_slug }, expect.any(Function));
+      expect(core.decide).toHaveBeenCalledTimes(1);
     });
 
     it('disabled-state copy communicates that files remain', async () => {
@@ -1340,23 +1322,38 @@ describe('project asset categories — HTTP', () => {
 
     it('renders a controlled error, with no stack trace, when enabling fails', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
-      fake.setEnabled.mockImplementationOnce(() => {
-        throw new ProjectAssetCategoryError('cannot access category directory at internal path', { code: 'DESTINATION_UNSAFE' });
-      });
+      const fake = makeFakeCategoryDirectories();
+      fake.enable.mockImplementationOnce(async () => ({
+        mode: 'enable', category_id: null, operation_id: null, outcome: 'failed', directory: null, refusal: null, phase: null, failure: 'the project directory at internal path could not be reached',
+      }));
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Enable Failure');
       const [category] = listProjectCategories(ctx.db, projectId);
-      fake._state.categories.push({ ...category });
 
       const res = await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form').send({ enabled: ['0', '1'], _csrf: csrfToken }).expect(302);
       expect(res.headers.location).toBe(`/projects/${projectId}/assets?category=all&manage_categories=1&notice=category_enable_failed`);
       const page = await agent.get(`/projects/${projectId}/assets?manage_categories=1&notice=category_enable_failed`).expect(200);
       expect(page.text).not.toContain('internal path');
+    });
+
+    it('tells a refused disablement as not saved, and nothing of a directory it does not reach for', async () => {
+      ctx = setupTmp();
+      const core = makeFakeCategoryCatalogue();
+      core.decide.mockImplementation(async () => ({ outcome: 'failed', refusal: null, phase: null, failure: 'internal' }));
+      const app = createApp(
+        { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
+        { categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
+      );
+      const { agent, csrfToken } = await authenticate(app);
+      const projectId = await createProject(agent, csrfToken, 'Disable Failure');
+      const [category] = listProjectCategories(ctx.db, projectId);
+
+      const res = await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form').send({ enabled: '0', _csrf: csrfToken }).expect(302);
+      expect(new URL(res.headers.location, 'http://localhost').searchParams.get('notice')).toBe('category_mutation_failed');
     });
   });
 
@@ -1365,17 +1362,18 @@ describe('project asset categories — HTTP', () => {
   describe('reorder and move', () => {
     it('a complete reorder passes the full ID permutation', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Reorder Full');
 
       await agent.post(`/projects/${projectId}/asset-categories/reorder`).type('form')
         .send({ orderedCategoryIds: '3,1,2', _csrf: csrfToken }).expect(302);
-      expect(fake.reorder).toHaveBeenCalledWith(projectId, [3, 1, 2]);
+      expect(core.decide.mock.calls).toEqual([[projectId, 'reorder', { ordered_category_ids: [3, 1, 2] }]]);
     });
 
     it('persists a valid arbitrary order, redirects with a controlled notice, and renders it on the following GET', async () => {
@@ -1468,13 +1466,14 @@ describe('project asset categories — HTTP', () => {
 
     it('maps an unexpected reorder failure to a controlled notice without exposing raw error text', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
-      fake.reorder.mockImplementationOnce(() => {
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
+      core.decide.mockImplementationOnce(() => {
         throw new Error('internal reorder detail at a private path');
       });
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Reorder Failure');
@@ -1504,44 +1503,38 @@ describe('project asset categories — HTTP', () => {
       expect(listProjectCategories(ctx.db, projectId)).toEqual(before);
     });
 
-    it('Move Up computes and submits the complete reordered list', async () => {
+    it('Move Up asks for the move alone: the order it is made in is Core\'s to read', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Move Up');
       const rows = listProjectCategories(ctx.db, projectId);
-      fake._state.categories = rows.map((r) => ({ ...r }));
       const second = rows[1];
 
       await agent.post(`/projects/${projectId}/asset-categories/${second.id}/move-up`).type('form').send({ _csrf: csrfToken }).expect(302);
-
-      const expectedIds = rows.map((r) => r.id);
-      [expectedIds[0], expectedIds[1]] = [expectedIds[1], expectedIds[0]];
-      expect(fake.reorder).toHaveBeenCalledWith(projectId, expectedIds);
+      expect(core.decide.mock.calls).toEqual([[projectId, 'move', { category: second.id, direction: 'up' }]]);
     });
 
-    it('Move Down computes and submits the complete reordered list', async () => {
+    it('Move Down asks for the move alone: the order it is made in is Core\'s to read', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
+      const fake = makeFakeCategoryDirectories();
+      const core = makeFakeCategoryCatalogue();
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, categoryCatalogueClient: core, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Move Down');
       const rows = listProjectCategories(ctx.db, projectId);
-      fake._state.categories = rows.map((r) => ({ ...r }));
       const first = rows[0];
 
       await agent.post(`/projects/${projectId}/asset-categories/${first.id}/move-down`).type('form').send({ _csrf: csrfToken }).expect(302);
-
-      const expectedIds = rows.map((r) => r.id);
-      [expectedIds[0], expectedIds[1]] = [expectedIds[1], expectedIds[0]];
-      expect(fake.reorder).toHaveBeenCalledWith(projectId, expectedIds);
+      expect(core.decide.mock.calls).toEqual([[projectId, 'move', { category: first.id, direction: 'down' }]]);
     });
 
     it('moving the first category up is a controlled no-op', async () => {
@@ -1681,18 +1674,17 @@ describe('project asset categories — HTTP', () => {
 
     it('an unsafe-path failure is reported safely, with no internal path or SQL detail', async () => {
       ctx = setupTmp();
-      const fake = makeFakeProjectAssetCategoryService();
-      fake.delete.mockImplementationOnce(() => {
-        throw new ProjectAssetCategoryError('category directory at C:\\internal\\path is a symbolic link', { code: 'PATH_UNSAFE' });
-      });
+      const fake = makeFakeCategoryDirectories();
+      fake.remove.mockImplementationOnce(async (project, { categoryId }) => ({
+        category_id: categoryId, operation_id: 'a'.repeat(32), outcome: 'refused', refusal: 'link', phase: 'settled', detail: 'C:\\internal\\path is a symbolic link',
+      }));
       const app = createApp(
         { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { projectAssetCategoryService: fake, authConfig: AUTH_CONFIG }
+        { categoryDirectoryClient: fake, authConfig: AUTH_CONFIG }
       );
       const { agent, csrfToken } = await authenticate(app);
       const projectId = await createProject(agent, csrfToken, 'Delete Unsafe Path');
       const [category] = listProjectCategories(ctx.db, projectId);
-      fake._state.categories.push({ ...category });
 
       const res = await agent.post(`/projects/${projectId}/asset-categories/${category.id}/delete`).type('form').send({ _csrf: csrfToken }).expect(302);
       expect(res.headers.location).toBe(`/projects/${projectId}/assets?category=all&manage_categories=1&notice=category_delete_failed`);

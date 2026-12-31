@@ -135,6 +135,70 @@ fn a_primary_image_is_read_for_its_project_and_cleared_only_with_csrf_evidence()
     fixture.finish();
 }
 
+/// The records of missing assets are removed only by a request that writes:
+/// its CSRF evidence is needed to submit the removal and to tell its project,
+/// and an authority given for another job tells nothing.
+#[test]
+fn missing_records_are_removed_only_with_csrf_evidence() {
+    let fixture = fixture(&[]);
+    fixture
+        .application()
+        .execute_batch(
+            "INSERT INTO assets (id, project_id, relative_path, filename, is_present, missing_since)
+                 VALUES (70, 7, 'gone.png', 'gone.png', 0, '2026-01-01'), (71, 7, 'there.png', 'there.png', 1, NULL);",
+        )
+        .unwrap();
+    let baseline = fixture.world.units();
+    let jobs = fixture.jobs();
+    let engine = &fixture.world.engine;
+    let records = || fixture.application().query_row("SELECT COUNT(*) FROM assets WHERE project_id = 7", [], |row| row.get::<_, i64>(0)).unwrap();
+    let (code, _, diagnostics) = session_granted(&jobs, &["jobs", "recovery", "correlated", "authentication"], |peer| {
+        let (token, csrf) = peer.operator();
+        let write = || evidence(&token, "", &csrf);
+        let mut submitting = for_submit(1);
+        submitting["target_kind"] = crate::changes::KIND.into();
+        submitting["target_project"] = crate::changes::GRANT.into();
+        for without in [evidence(&token, "", ""), evidence("", "", &csrf)] {
+            let (denied, held) = peer.authorize(submitting.clone(), without);
+            assert_ne!(denied["outcome"], "authorized", "{denied}");
+            peer.release(&held, "received");
+        }
+        let job = json!({ "type": "job_submit", "submission": 1, "job": { "kind": crate::changes::KIND, "project": crate::changes::GRANT } });
+        assert_eq!(error(&peer.call(job.clone())), "authority_required");
+        let (_, held) = peer.authorize(submitting, write());
+        let accepted = peer.call(under(job, &held));
+        peer.release(&held, "consumed");
+        let (id, owner) = (accepted["job_id"].as_u64().unwrap(), accepted["owner"].as_str().unwrap().to_owned());
+
+        let specification = json!({ "operation": "remove_missing_assets", "project": 7 }).to_string();
+        let proceed = json!({
+            "type": "job_proceed", "job_id": id, "owner": owner, "token": crate::archive::tests::waiting_token(engine, id), "offset": 0,
+            "data": specification, "specification": { "bytes": specification.len(), "paths": 0 }, "proceed": true,
+        });
+        let (denied, held) = peer.authorize(for_job("job_proceed", id), evidence(&token, "", ""));
+        assert_ne!(denied["outcome"], "authorized", "{denied}");
+        peer.release(&held, "received");
+        assert_eq!(error(&peer.call(proceed.clone())), "authority_required");
+        let (_, held) = peer.authorize(for_job("job_proceed", id + 1), write());
+        assert_eq!(error(&peer.call(under(proceed.clone(), &held))), "authority_mismatch");
+        assert_eq!(records(), 2);
+
+        let (_, held) = peer.authorize(for_job("job_proceed", id), write());
+        assert_eq!(peer.call(under(proceed, &held))["type"], "job");
+        peer.release(&held, "consumed");
+        wait_for("the change ends", || {
+            engine.status(id).is_ok_and(|job| !matches!(job.state, crate::jobs::JobState::Queued | crate::jobs::JobState::Running))
+        });
+        let ended = peer.call(json!({ "type": "job_query", "job_id": id, "owner": owner }));
+        assert_eq!(ended["result"][crate::changes::KIND]["applied"]["removed"]["count"], json!(1), "{ended}");
+        assert_eq!(records(), 1);
+        peer.call(json!({ "type": "job_release", "job_id": id, "owner": owner }));
+    });
+    assert_eq!(code, 0, "{diagnostics}");
+    wait_for("every authentication unit returned", || fixture.world.units() == baseline);
+    fixture.finish();
+}
+
 #[test]
 fn settings_are_read_without_csrf_evidence_and_changed_only_with_it() {
     let fixture = fixture(&[]);

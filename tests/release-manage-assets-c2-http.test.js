@@ -33,7 +33,7 @@ import {
 } from './helpers/catalogue-core.js';
 import { createDatabaseFile } from './helpers/database.js';
 import { closeDatabase, registerSqlFunctions } from '../src/db.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
+import { createAssetCategoryRepository } from './helpers/category-records.js';
 import { releaseServiceOf } from './helpers/release-core.js';
 import { releaseRecords } from './helpers/release-records.js';
 

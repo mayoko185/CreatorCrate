@@ -12,7 +12,7 @@ import { closeDatabase } from '../src/db.js';
 import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
-} from '../src/services/project-option-catalogue-reader.js';
+} from './helpers/project-option-catalogue-reader.js';
 import { migrateDatabase, openMigratedDatabase, openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));

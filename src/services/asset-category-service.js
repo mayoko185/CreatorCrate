@@ -1,8 +1,6 @@
 /**
- * The asset categories this process's own work reads or copies: those of a
- * project, for processing, and the defaults a new project's are copied from.
- * Settings reads and changes the defaults through CreatorCrate Core
- * (asset-category-default-service.js).
+ * The asset categories this process's own work reads: those of a project, for
+ * processing.
  */
 
 import { AssetCategoryValidationError, assertPositiveIntegerId } from './asset-category-validation.js';
@@ -22,11 +20,6 @@ export function createAssetCategoryService(repository) {
     listProjectCategories(projectId) {
       assertPositiveIntegerId(projectId, 'projectId');
       return repository.listProjectCategories(projectId);
-    },
-
-    copyDefaultsForProject(projectId) {
-      assertPositiveIntegerId(projectId, 'projectId');
-      return repository.copyEnabledDefaultsForProject(projectId);
     },
   };
 }

@@ -11,13 +11,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
 import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
-import { createProjectPrimaryImageRepository, PRIMARY_IMAGE_PROVENANCE } from '../../src/data/project-primary-image-repository.js';
 import { mimeFromExtension } from '../../src/services/asset-metadata.js';
 import { classifyAssetPath } from '../../src/services/asset-path-classification.js';
 import { createPreviewCategorySettingsService } from '../../src/services/preview-category-settings-service.js';
 import { classifyPreviewable } from '../../src/services/preview-service.js';
+import { PRIMARY_IMAGE_PROVENANCE } from '../../src/services/project-primary-image-service.js';
 import { inspectSourceAnimation } from '../../src/services/source-animation.js';
 import { resolveProjectDir } from '../../src/storage/project-storage.js';
+import { storedPrimaryImages } from './project-primary-images.js';
 import { createAssetRepository } from './stored-assets.js';
 
 const UNINDEXED_NAMES = new Set(['project.json', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
@@ -54,7 +55,7 @@ const differs = (row, file) => !row || row.is_present !== 1
 export function assetScannerOf(app, { db, projectsRoot }, opts) {
   const repository = createAssetRepository(db);
   const categories = createAssetCategoryRepository(db);
-  const primaryImages = createProjectPrimaryImageRepository(db);
+  const primaryImages = storedPrimaryImages(db);
   const previewCategory = opts.previewCategorySettingsService
     ?? createPreviewCategorySettingsService({ settings: createAppMetaRepository(db) });
 
@@ -88,7 +89,7 @@ export function assetScannerOf(app, { db, projectsRoot }, opts) {
         .map((file) => ({ ...file, ...classifyAssetPath(file.relativePath, projectCategories) }));
       const rows = new Map(repository.findByProjectId(projectId).map((row) => [row.relative_path, row]));
       const changed = files.filter((file) => differs(rows.get(file.relativePath), file));
-      repository.upsertMany(projectId, changed);
+      for (const file of changed) repository.upsert(projectId, file.relativePath, file);
       const removed = repository.markMissingByProjectIdAndPathNotIn(projectId, files.map((file) => file.relativePath));
       selectPrimaryImage(projectId, projectCategories);
       const added = changed.filter((file) => !rows.has(file.relativePath)).length;

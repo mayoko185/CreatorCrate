@@ -17,7 +17,6 @@ import {
   projectImagePresentationPolicy,
 } from './project-image-policy.js';
 import { createSourceAnimationService } from './source-animation-service.js';
-import { createProjectDirectoryOwnershipVerifier, ProjectOwnershipError } from './project-directory-ownership.js';
 import { ProjectOperationError } from './project-operation-coordinator.js';
 import { createProjectDirectoryOwnershipRepository } from '../data/project-directory-ownership-repository.js';
 import { inspectSourceAnimation } from './source-animation.js';
@@ -514,9 +513,8 @@ function metaRevision(meta) {
  *   background recovery can run; it must not recover synchronously.
  * @property {Object} [projectDirectoryOwnershipRepository] - PM-1B ownership
  *   bindings; gates only source-derived SQLite authority (source
- *   reconciliation, Krita-merged selection eligibility). Normal generated
- *   Thumbnail/Preview serving never reads the ownership marker. Defaults to
- *   one bound to `db`.
+ *   reconciliation). Normal generated Thumbnail/Preview serving never reads
+ *   the ownership marker. Defaults to one bound to `db`.
  * @property {Object} [sourceAnimationService] - the application's source
  *   reconciliation, the only catalogue writer here, under the native
  *   protection the application gave it; without one, this service makes its own.
@@ -567,7 +565,6 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
   const comicLocks = () => [...locks.values()].filter(tail => tail.comicRecord?.owner === comicLockOwner);
   const ownershipRepository = projectDirectoryOwnershipRepository
     || createProjectDirectoryOwnershipRepository(db);
-  const ownershipVerifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository, projectsRoot });
   const sourceAnimation = sourceAnimationService || createSourceAnimationService({
     assetRepository: assetRepo, projectRepository: projectRepo, projectsRoot,
     projectDirectoryOwnershipRepository: ownershipRepository, nativePendingPaths,
@@ -690,30 +687,23 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
   }
 
   /**
-   * Inspect one KRA source for primary-image eligibility without generating or
+   * Inspect which image one KRA source embeds, without generating or
    * publishing a derivative. The existing extractor remains the single ZIP
    * reader; only its bounded embedded-preview result is used here.
    *
    * @param {object} project - already-authorized project record
    * @param {object} asset - already-authorized asset record
-   * @param {object} [options]
-   * @param {boolean} [options.requireOwnership] - the result will authorize a
-   *   SQLite selection, so the project root must first be proven owned; an
-   *   unprovable root is never eligible (quality null). Presentation-only
-   *   hints skip this and stay pure reads.
-   * @param {object} [options.ownership] - the caller's operation handle, so
-   *   one selection operation verifies each project once.
    * @returns {Promise<{ quality: 'merged'|'thumbnail'|null, entryName?: string }>}
    */
-  async function inspectKritaPreviewSource(project, asset, { requireOwnership = false, ownership } = {}) {
+  async function inspectKritaPreview(project, asset) {
     const projectId = typeof project === 'object' ? project?.id : project;
     const assetId = asset?.id;
     if (!Number.isInteger(projectId) || !Number.isInteger(assetId)) {
       return { quality: null };
     }
 
-    // Re-read both records inside the per-asset lock so a POST cannot probe a
-    // stale path or project summary after a scan/rename has changed the DB.
+    // Re-read both records inside the per-asset lock so that no stale path or
+    // project summary is probed after a scan/rename has changed the DB.
     const projectRecord = projectRepo.findById(projectId);
     const currentAsset = assetRepo.findById(assetId);
     if (
@@ -734,15 +724,6 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
       || classification.extension !== 'kra'
     ) {
       return { quality: null };
-    }
-
-    if (requireOwnership) {
-      try {
-        ownershipVerifier.operationFor(ownership).verifyProject(projectRecord);
-      } catch (err) {
-        if (err instanceof ProjectOwnershipError) return { quality: null };
-        throw err;
-      }
     }
 
     const opened = openAssetFile(projectsRoot, projectRecord.project_dir, currentAsset.relative_path);
@@ -2656,31 +2637,18 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     inspectLegacyPublication,
     inspectPublicationIntent,
     removeIntentRemnants,
-    // Selection authority (project/Book primary image): KRA eligibility is
-    // derived from source bytes only under a verified project root. The
-    // optional `options.ownership` handle reuses one verification per project
-    // within one selection operation.
-    inspectKritaPreviewSource: (project, asset, options = {}) => {
-      const projectId = typeof project === 'object' ? project?.id : project;
-      const assetId = asset?.id;
-      if (!Number.isInteger(projectId) || !Number.isInteger(assetId)) {
-        return Promise.resolve({ quality: null });
-      }
-      return withLock(projectId, assetId, () => inspectKritaPreviewSource(project, asset, {
-        requireOwnership: true, ownership: options?.ownership,
-      }));
-    },
     // Viewer presentation hint only (whether to offer the primary-image
     // control). A pure read: no ownership marker is consulted, and its
-    // result never authorizes a stored selection — the selection itself goes
-    // through inspectKritaPreviewSource above.
+    // result never authorizes a stored selection — CreatorCrate Core proves
+    // the project's directory and reads the document again for that
+    // (src/native/krita-selection-client.js).
     inspectKritaPreviewPresentation: (project, asset) => {
       const projectId = typeof project === 'object' ? project?.id : project;
       const assetId = asset?.id;
       if (!Number.isInteger(projectId) || !Number.isInteger(assetId)) {
         return Promise.resolve({ quality: null });
       }
-      return withLock(projectId, assetId, () => inspectKritaPreviewSource(project, asset));
+      return withLock(projectId, assetId, () => inspectKritaPreview(project, asset));
     },
 
     // Exposed for tests / inspection. Not part of the public route contract.

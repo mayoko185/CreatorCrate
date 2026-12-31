@@ -78,6 +78,7 @@ mod store;
 mod throttle;
 
 pub(crate) use computation::{COMPUTE_FLAG, child_main as computation_main};
+pub(crate) use secrets::{fill_random, lower_hex};
 pub(crate) use credentials::{CredentialText, PasswordProblem};
 
 use std::cell::{Cell, RefCell};

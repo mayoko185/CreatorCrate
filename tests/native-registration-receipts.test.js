@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
 import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { createAssetRepository } from '../src/data/asset-repository.js';
 import {
   attemptRegistration, createRegistrationReceipts, MAX_REGISTRATION_REPLY_BYTES,

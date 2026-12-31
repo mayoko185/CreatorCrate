@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { ReleaseParentArchivedError } from '../src/services/release-service.js';
 import { catalogueReadsOf } from './helpers/catalogue-core.js';

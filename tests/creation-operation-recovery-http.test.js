@@ -13,26 +13,26 @@ import { closeDatabase } from '../src/db.js';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
-import { prepareNativeCreationForm, runCreationDelivery } from '../src/routes/creation-operations.js';
+import { prepareNativeCreationForm, runNativeCreationDelivery } from '../src/routes/creation-operations.js';
 import { separateCreationTransport } from '../src/middleware/creation-operation-transport.js';
 import { authenticate, AUTH_CONFIG, extractCsrfToken, getDisabledModeCsrf } from './helpers/auth.js';
-import { addShelf, counts, createWidgetAdapter, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
+import { addShelf, counts, createWidgetAdapter, createWidgetCore, installFixtureSchema, shelfScope, WIDGET_TYPE } from './helpers/creation-fixture-domain.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const PEPPER = 'd'.repeat(64);
 const T0 = 1_800_000_000_000;
 
-function fixtureRouter(getApp) {
+function fixtureRouter(getApp, core) {
   const router = express.Router();
   router.post('/fixture/shelves/:shelfId/widgets', (req, res) => {
     const orchestrator = getApp().locals.creationOperationOrchestrator;
     const native = req.is('application/x-www-form-urlencoded') === 'application/x-www-form-urlencoded' && !req.get('Idempotency-Key');
-    return runCreationDelivery({
+    return runNativeCreationDelivery({
       orchestrator, req, res, operationType: WIDGET_TYPE, scope: shelfScope(Number(req.params.shelfId)),
       input: separateCreationTransport(req.body),
       native: native ? { fallbackLocation: `/fixture/shelves/${req.params.shelfId}` } : null,
-      legacy: () => res.status(400).json({ status: 'error', legacy: true }),
+      deliverNatively: core.deliver,
     });
   });
   // Native create form: the ticket is issued (or the original recovered)
@@ -64,7 +64,7 @@ describe('creation-operation recovery (ID-03)', () => {
 
   function makeApp({ auth = true, connection = db, hooks = {} } = {}) {
     let built;
-    const adapter = createWidgetAdapter(hooks, {
+    const adapter = createWidgetAdapter({
       label: 'Fixture widget',
       describeScope: ({ scope }) => `Shelf ${scope.split(':')[1]}`,
       nativeFormLocation: ({ scope, operationId }) => `/fixture/shelves/${scope.split(':')[1]}/widgets/new?resumeOperation=${operationId}`,
@@ -74,7 +74,7 @@ describe('creation-operation recovery (ID-03)', () => {
       authentication: installationAuthentication(auth ? PEPPER : appDataRoot),
       creationOperationNow: () => clock,
       creationOperationAdapters: [adapter],
-      creationOperationIntegrationRouter: fixtureRouter(() => built),
+      creationOperationIntegrationRouter: fixtureRouter(() => built, createWidgetCore({ database: () => connection, now: () => clock, hooks })),
     };
     if (auth) {
       opts.authConfig = AUTH_CONFIG;
@@ -276,7 +276,9 @@ describe('creation-operation recovery (ID-03)', () => {
     // A late delivery of the closed original can never create.
     expect((await deliver(session, unresolved.ticket, { title: 'Stuck', parts: ['p'] })).status).toBe(409);
     expect(counts(db).widgets).toBe(1);
-    expect((await session.agent.get(`/creation-operations/recovery?operationType=${WIDGET_TYPE}&scope=${shelfScope(9)}`)).status).toBe(404);
+    const nowhere = await session.agent.get(`/creation-operations/recovery?operationType=${WIDGET_TYPE}&scope=${shelfScope(9)}`);
+    expect(nowhere.status).toBe(200);
+    expect(nowhere.text).not.toContain('data-creation-recovery-operation=');
     expect((await session.agent.get('/creation-operations/recovery?operationType=note.create&scope=book:1')).status).toBe(400);
   });
 

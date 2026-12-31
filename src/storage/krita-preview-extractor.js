@@ -212,7 +212,9 @@ function validateCandidate(entry, limits) {
   if (ratio > limits.maxCompressionRatio) fail();
 }
 
-async function readEntryBytes(zipfile, entry, limits) {
+// Reads the whole entry and checks its size; its bytes only where they are to
+// be kept, so that asking about an image never holds it.
+async function readEntry(zipfile, entry, limits, keep) {
   let stream;
   try {
     // Omit decodeFileData: yauzl's installed API uses the default decode path
@@ -234,7 +236,7 @@ async function readEntryBytes(zipfile, entry, limits) {
         callback(new Error('embedded preview output exceeds limit'));
         return;
       }
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
+      if (keep) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, encoding));
       callback();
     },
   });
@@ -247,21 +249,13 @@ async function readEntryBytes(zipfile, entry, limits) {
     if (!stream.destroyed) stream.destroy();
   }
 
-  let bytes;
+  if (actualSize !== entry.uncompressedSize) fail();
+  if (!keep) return null;
   try {
-    bytes = Buffer.concat(chunks, actualSize);
+    return Buffer.concat(chunks, actualSize);
   } catch {
-    fail();
+    return fail();
   }
-
-  if (
-    bytes.length !== entry.uncompressedSize ||
-    bytes.length > limits.maxUncompressedBytes
-  ) {
-    fail();
-  }
-
-  return bytes;
 }
 
 async function scanCandidates(zipfile, extension, limits) {
@@ -292,17 +286,7 @@ async function scanCandidates(zipfile, extension, limits) {
   return selected;
 }
 
-/**
- * Extract the preferred embedded PNG from an already-opened Krita archive.
- *
- * The caller retains ownership of `openFile` and MUST close it after this
- * promise settles. This function never reopens or closes the descriptor.
- *
- * @param {{ handle: number, stat: { size: number } }} openFile
- * @param {{ extension: 'kra'|'krz', limits?: Partial<typeof KRITA_PREVIEW_LIMITS> }} options
- * @returns {Promise<{ bytes: Buffer, entryName: 'mergedimage.png'|'preview.png', quality: 'merged'|'thumbnail' }>}
- */
-export async function extractKritaPreview(openFile, { extension, limits: limitOverrides } = {}) {
+async function readPreview(openFile, { extension, limits: limitOverrides } = {}, keep) {
   assertOpenDescriptor(openFile);
   const normalizedExtension = String(extension || '').toLowerCase();
   if (normalizedExtension !== KRA_EXTENSION && normalizedExtension !== KRZ_EXTENSION) {
@@ -331,7 +315,7 @@ export async function extractKritaPreview(openFile, { extension, limits: limitOv
     }
 
     const entry = await scanCandidates(zipfile, normalizedExtension, limits);
-    const bytes = await readEntryBytes(zipfile, entry, limits);
+    const bytes = await readEntry(zipfile, entry, limits, keep);
     const quality = entry.fileName === CANDIDATE_NAMES.merged ? 'merged' : 'thumbnail';
 
     return {
@@ -357,4 +341,31 @@ export async function extractKritaPreview(openFile, { extension, limits: limitOv
       }
     }
   }
+}
+
+/**
+ * Extract the preferred embedded PNG from an already-opened Krita archive.
+ *
+ * The caller retains ownership of `openFile` and MUST close it after this
+ * promise settles. This function never reopens or closes the descriptor.
+ *
+ * @param {{ handle: number, stat: { size: number } }} openFile
+ * @param {{ extension: 'kra'|'krz', limits?: Partial<typeof KRITA_PREVIEW_LIMITS> }} options
+ * @returns {Promise<{ bytes: Buffer, entryName: 'mergedimage.png'|'preview.png', quality: 'merged'|'thumbnail' }>}
+ */
+export function extractKritaPreview(openFile, options) {
+  return readPreview(openFile, options, true);
+}
+
+/**
+ * Which PNG {@link extractKritaPreview} would extract, refused for exactly
+ * what it refuses: the entry is read whole, and not kept.
+ *
+ * @param {{ handle: number, stat: { size: number } }} openFile
+ * @param {{ extension: 'kra'|'krz', limits?: Partial<typeof KRITA_PREVIEW_LIMITS> }} options
+ * @returns {Promise<{ entryName: 'mergedimage.png'|'preview.png', quality: 'merged'|'thumbnail' }>}
+ */
+export async function probeKritaPreview(openFile, options) {
+  const { entryName, quality } = await readPreview(openFile, options, false);
+  return { entryName, quality };
 }

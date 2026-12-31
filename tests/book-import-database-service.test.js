@@ -1,20 +1,19 @@
 /**
- * Who imports an archive, and that it makes no difference: CreatorCrate Core
- * writes one none of whose Books needs a file, this process any other, always
- * the whole archive, and both store and report the same.
+ * What an import stores and reports, and that covers of its own make no
+ * difference to that: CreatorCrate Core writes every archive as a whole, asked
+ * once.
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
 import { closeDatabase } from '../src/db.js';
 import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
-import { createBookImportCoverPersistenceService } from '../src/services/book-import-cover-persistence-service.js';
 import { createBookImportOrchestrationService } from '../src/services/book-import-orchestration-service.js';
-import { createManagedImageService } from '../src/services/managed-image-service.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { managedCoversOf } from './helpers/managed-cover-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const THEN = '2020-01-02 03:04:05';
@@ -82,7 +81,7 @@ const TABLES = {
   book_primary_images: 'book_id, asset_id, managed_asset_id',
 };
 
-describe('import of an archive that needs no file', () => {
+describe('import of an archive', () => {
   let root;
   let databases;
   let logs;
@@ -107,50 +106,43 @@ describe('import of an archive that needs no file', () => {
       INSERT INTO assets (id, project_id, relative_path, filename, extension, mime_type, size_bytes, modified_at, is_present)
         VALUES (70, 7, 'a.png', 'a.png', 'png', 'image/png', 1, '2026-01-01', 1),
                (71, 7, 'd.kra', 'd.kra', 'kra', 'application/x-krita', 1, '2026-01-01', 1);`);
-    const managedImageService = createManagedImageService({
-      managedAssetRoot: path.join(root, `managed-${databases.length}`), managedAssetRepository: createManagedAssetRepository(db),
-    });
-    const files = createBookImportCoverPersistenceService({ db, managedImageService });
-    const persistValidatedPlan = vi.fn(files.persistValidatedPlan);
+    const managedCovers = managedCoversOf(() => db, path.join(root, `managed-${databases.length}`));
     const changes = catalogueChangesOf(db);
     const importBooks = vi.fn(changes.importBooks);
     const service = createBookImportOrchestrationService({
-      db,
-      managedImageService,
+      reads: catalogueReadsOf(db).books,
+      managedCovers,
       applicationLogger: { record: async (entry) => { logs.push(entry); return true; } },
-      coverPersistenceService: { ...files, persistValidatedPlan },
       changes: { ...changes, importBooks },
     });
     const stored = () => Object.fromEntries(Object.entries(TABLES).map(([table, columns]) => [
       table, db.prepare(`SELECT ${columns} FROM ${table} ORDER BY 1, 2`).all(),
     ]));
-    return { db, service, stored, persistValidatedPlan, importBooks, managedImageService };
+    return { db, service, stored, importBooks, asked: managedCovers.core.asked };
   }
 
   it.each([
     ['no cover', { kind: 'none' }],
     ['a cover that is a recorded image', { kind: 'project_asset', source: asset('known', 'a.png'), media: {} }],
-  ])('is by Core for %s, and stores and reports what this process does', async (_, cover) => {
+  ])('stores and reports the same with %s, whether or not another Book brings one', async (_, cover) => {
     const byCore = destination();
-    const here = destination();
+    const beside = destination();
     const told = await byCore.service.importValidatedPlan(plan(cover));
     expect(byCore.importBooks).toHaveBeenCalledOnce();
-    expect(byCore.persistValidatedPlan).not.toHaveBeenCalled();
+    expect(byCore.asked).toEqual([]);
 
-    // A Book more, with a cover this process links itself, has it write all.
-    const krita = empty('last', 'Last', { kind: 'project_asset', source: asset('known', 'd.kra'), media: {} });
-    const files = createBookImportCoverPersistenceService({
-      db: here.db, managedImageService: here.managedImageService, previewProbe: async () => ({ quality: 'merged' }),
-    });
-    here.persistValidatedPlan.mockImplementation(files.persistValidatedPlan);
-    const reference = await here.service.importValidatedPlan({ ...plan(cover), books: [...books(cover), krita] });
-    expect(here.importBooks).not.toHaveBeenCalled();
+    // A Book more, whose cover is the archive's own.
+    const bytes = await makeAnimatedWebp(2);
+    const own = empty('last', 'Last', { kind: 'managed', media: { path: 'covers/x/cover.webp', mimeType: 'image/webp', sizeBytes: bytes.length, bytes } });
+    const reference = await beside.service.importValidatedPlan({ ...plan(cover), books: [...books(cover), own] });
+    expect(beside.importBooks).not.toHaveBeenCalled();
+    expect(beside.asked).toEqual(['stage', 'import_books']);
 
     const last = reference.destinationBookIds.at(-1);
     for (const table of ['book_page_preview_settings', 'book_primary_images', 'books']) {
-      here.db.prepare(`DELETE FROM ${table} WHERE ${table === 'books' ? 'id' : 'book_id'} = ?`).run(last);
+      beside.db.prepare(`DELETE FROM ${table} WHERE ${table === 'books' ? 'id' : 'book_id'} = ?`).run(last);
     }
-    const [written, expected] = [byCore.stored(), here.stored()];
+    const [written, expected] = [byCore.stored(), beside.stored()];
     for (const table of Object.keys(TABLES)) {
       expect(JSON.stringify(written[table]), table).toBe(JSON.stringify(expected[table]));
     }
@@ -178,20 +170,20 @@ describe('import of an archive that needs no file', () => {
     ['a managed cover', (media) => ({ kind: 'managed', media })],
     ['a linked asset that is not here', (media) => ({ kind: 'project_asset', source: asset('known', 'none.png'), media })],
     ['a linked Krita document', (media) => ({ kind: 'project_asset', source: asset('known', 'd.kra'), media })],
-  ])('is by this process as a whole as soon as one Book has %s', async (_, coverOf) => {
+  ])('is one request with every Book as soon as one has %s', async (_, coverOf) => {
     const bytes = await makeAnimatedWebp(2);
     const cover = coverOf({ path: 'covers/x/cover.webp', mimeType: 'image/webp', sizeBytes: bytes.length, bytes });
-    const { db, service, importBooks, persistValidatedPlan } = destination();
+    const { db, service, importBooks, asked } = destination();
     const archive = { ...plan({ kind: 'none' }), books: [empty('first', 'First'), empty('second', 'Second', cover)] };
     const told = await service.importValidatedPlan(archive);
     expect(importBooks).not.toHaveBeenCalled();
-    expect(persistValidatedPlan).toHaveBeenCalledExactlyOnceWith(archive, expect.anything());
+    expect(asked).toEqual(['stage', 'import_books']);
     expect(told.books.map((book) => book.coverOutcome.kind)).toEqual(['none', 'managed']);
     expect(db.prepare('SELECT COUNT(*) FROM managed_assets').pluck().get()).toBe(1);
   });
 
   it('is refused as a whole when a linked asset changed before it was written', async () => {
-    const { db, service, importBooks, persistValidatedPlan } = destination();
+    const { db, service, importBooks, asked } = destination();
     const write = importBooks.getMockImplementation();
     importBooks.mockImplementation((given) => {
       db.exec('UPDATE assets SET is_present = 0 WHERE id = 70');
@@ -199,18 +191,19 @@ describe('import of an archive that needs no file', () => {
     });
     await expect(service.importValidatedPlan(plan({ kind: 'project_asset', source: asset('known', 'a.png'), media: {} })))
       .rejects.toMatchObject({ code: 'PROJECT_COVER_CHANGED', status: 500 });
-    expect(persistValidatedPlan).not.toHaveBeenCalled();
+    expect(asked).toEqual([]);
     expect(db.prepare('SELECT COUNT(*) FROM books').pluck().get()).toBe(2);
     expect(logs).toEqual([]);
   });
 
-  it('leaves nothing after a failure, and never turns to the other writer', async () => {
-    const { db, service, persistValidatedPlan } = destination();
+  it('leaves nothing after a failure, and is not asked for again', async () => {
+    const { db, service, importBooks, asked } = destination();
     db.exec("CREATE TRIGGER refuse BEFORE INSERT ON book_page_preview_pages BEGIN SELECT RAISE(ABORT, 'no'); END");
     const failed = await service.importValidatedPlan(plan({ kind: 'none' })).catch((error) => error);
     expect(failed).toBeInstanceOf(CatalogueChangeError);
     expect(failed.disposition).toBe('not_performed');
-    expect(persistValidatedPlan).not.toHaveBeenCalled();
+    expect(importBooks).toHaveBeenCalledOnce();
+    expect(asked).toEqual([]);
     expect(db.prepare('SELECT (SELECT COUNT(*) FROM books) + (SELECT COUNT(*) FROM notes)').pluck().get()).toBe(2);
     expect(logs).toEqual([]);
   });

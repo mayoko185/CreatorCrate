@@ -8,7 +8,7 @@ import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
   ProjectOptionCatalogueIntegrityError,
-} from '../src/services/project-option-catalogue-reader.js';
+} from './helpers/project-option-catalogue-reader.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { keyedSettingsPost } from './helpers/keyed-creation-post.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';

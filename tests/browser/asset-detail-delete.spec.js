@@ -10,6 +10,7 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { assetActionClientOf } from '../helpers/catalogue-changes-core.js';
 import { openTestDatabase } from '../helpers/database.js';
 import { archiveProjectRecord, catalogueRecords } from '../helpers/catalogue-records.js';
 
@@ -85,7 +86,7 @@ test.beforeAll(async () => {
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
-  const service = app.locals.assetActionService;
+  const service = app.locals.assetActionClient;
   const realDeleteAssets = service.deleteAssets;
   service.deleteAssets = function countedDeleteAssets(...args) {
     upstream.serviceCalls += 1;
@@ -106,6 +107,27 @@ test.afterAll(async () => {
   if (root) fs.rmSync(root, { recursive: true, force: true });
 });
 
+// CreatorCrate Core deletes in a process of its own, so a step of it is made to
+// fail on disk. The deletion of the row takes a while, then fails if `fails`; by
+// then nothing can be taken out of the staging folder, until `release`.
+function closeStagingOnceFilled(fixture, { fails = false } = {}) {
+  db.exec(`CREATE TRIGGER slow_asset_delete BEFORE DELETE ON assets BEGIN SELECT CASE WHEN (
+    WITH RECURSIVE n(x) AS (VALUES (1) UNION ALL SELECT x + 1 FROM n WHERE x < 6000000) SELECT count(*) FROM n
+  ) > 0 THEN ${fails ? "RAISE(ABORT, 'injected')" : '1'} END; END;`);
+  let closed = null;
+  const watching = setInterval(() => {
+    if (fixture.stagedFiles().length === 0) return;
+    clearInterval(watching);
+    closed = path.join(fixture.directory, fixture.stagingDirs()[0]);
+    fs.chmodSync(closed, 0o555);
+  }, 5);
+  return function release() {
+    clearInterval(watching);
+    if (closed !== null) fs.chmodSync(closed, 0o755);
+    db.exec('DROP TRIGGER slow_asset_delete');
+  };
+}
+
 let fixtureCount = 0;
 
 async function createFixture() {
@@ -113,7 +135,7 @@ async function createFixture() {
   const project = app.locals.projectService.create({ title: `Delete ${fixtureCount}`, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   const ensure = (displayName, directorySlug) => categories.listForReorder(project.id).find((c) => c.directory_slug === directorySlug)
-    || categories.add(project.id, { displayName, directorySlug });
+    || categories.addWithDirectory(project.id, { displayName, directorySlug });
   const wip = ensure('WIP', 'wip');
   const renders = ensure('Renders', 'renders');
   const directory = path.join(projectsRoot, project.project_dir);
@@ -401,7 +423,8 @@ test('C2: an asset deleted in another session is reported missing without naviga
   const { net, errors } = await open(page, fixture.url);
   await openEditAsset(page);
   await enterDrafts(page, fixture);
-  app.locals.assetActionService.deleteAssets(fixture.projectId, [fixture.assetId]);
+  db.prepare('DELETE FROM assets WHERE id = ?').run(fixture.assetId);
+  fs.rmSync(path.join(fixture.directory, 'wip', '02-subject.png'));
   await startDelete(page);
   await confirmButton(page).click();
   await expect(deleteStatus(page)).toHaveText('This asset no longer exists in this project. It may have been deleted elsewhere. This Delete request did not remove it.');
@@ -425,16 +448,12 @@ test('D: a committed Delete whose staged file cannot be removed is reported trut
   const { net, errors } = await open(page, fixture.url);
   await openEditAsset(page);
   await startDelete(page);
-  const realRm = fs.rmSync;
-  fs.rmSync = function failingStagedRemove(target, ...rest) {
-    if (String(target).includes(STAGING_PREFIX)) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
-    return realRm.call(this, target, ...rest);
-  };
+  const release = closeStagingOnceFilled(fixture);
   try {
     await confirmButton(page).click();
     await expect(deleteStatus(page)).toContainText('The asset was deleted from CreatorCrate, but its file could not be fully removed');
   } finally {
-    fs.rmSync = realRm;
+    release();
   }
   await expect(deleteStatus(page)).toContainText('Inspect the project folder before scanning.');
   const link = page.locator('[data-asset-delete-assets-link]');
@@ -851,20 +870,14 @@ test('J4: a lost recovery-required answer (file staged, database delete failed, 
   await enterDrafts(page, fixture);
   const callsBefore = upstream.serviceCalls;
   net.deleteMode = 'lose';
-  db.exec("CREATE TRIGGER wp10a3b_browser_fail_delete BEFORE DELETE ON assets BEGIN SELECT RAISE(ABORT, 'injected'); END;");
-  const realRename = fs.renameSync;
-  fs.renameSync = function failingRestore(from, to) {
-    // Staging works; only putting the file back from staging fails.
-    if (String(from).includes(STAGING_PREFIX)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
-    return realRename.call(this, from, to);
-  };
+  // Staging works; only putting the file back from staging fails.
+  const release = closeStagingOnceFilled(fixture, { fails: true });
   try {
     await startDelete(page);
     await confirmButton(page).click();
     await expect(deleteStatus(page)).toHaveText(STILL_LISTED);
   } finally {
-    fs.renameSync = realRename;
-    db.exec('DROP TRIGGER IF EXISTS wp10a3b_browser_fail_delete;');
+    release();
   }
   expect(upstream.serviceCalls).toBe(callsBefore + 1);
   // The database row remains; the source file is gone; the file is staged.
@@ -1108,7 +1121,7 @@ test('K5: without JavaScript a stale native Delete is refused with the current a
     await page.goto(`${baseURL}${fixture.url}&edit=1`);
     const reviewed = await page.locator('form.asset-delete-form input[name="deleteReview"]').getAttribute('value');
     // Another session moves the asset after this form was rendered.
-    app.locals.assetActionService.moveAsset(fixture.projectId, fixture.assetId, fixture.rendersId);
+    await assetActionClientOf(db, projectsRoot).moveAsset(fixture.projectId, fixture.assetId, fixture.rendersId);
     await page.locator('#asset-edit-dialog summary', { hasText: 'Delete asset' }).click();
     const [refusal] = await Promise.all([
       page.waitForResponse((response) => DELETE_POST.test(new URL(response.url()).pathname)),
@@ -1289,19 +1302,13 @@ test('F3-B3: an acknowledged recovery-required Delete keeps drafts and its hold 
   await openEditAsset(page);
   await enterAllDrafts(page, fixture, book);
   const callsBefore = upstream.serviceCalls;
-  db.exec("CREATE TRIGGER f3_browser_fail_delete BEFORE DELETE ON assets BEGIN SELECT RAISE(ABORT, 'injected'); END;");
-  const realRename = fs.renameSync;
-  fs.renameSync = function failingRestore(from, to) {
-    if (String(from).includes(STAGING_PREFIX)) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
-    return realRename.call(this, from, to);
-  };
+  const release = closeStagingOnceFilled(fixture, { fails: true });
   try {
     await startDelete(page);
     await confirmButton(page).click();
     await expect(page.locator('form.asset-delete-form')).toHaveAttribute('data-asset-delete-hold', 'recovery');
   } finally {
-    fs.renameSync = realRename;
-    db.exec('DROP TRIGGER IF EXISTS f3_browser_fail_delete;');
+    release();
   }
   expect(upstream.serviceCalls).toBe(callsBefore + 1);
   expect(fixture.row()).toBeDefined();

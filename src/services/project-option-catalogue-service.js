@@ -1,7 +1,12 @@
 import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
-import { ProjectOptionCatalogueIntegrityError } from './project-option-catalogue-reader.js';
 
-export { ProjectOptionCatalogueIntegrityError };
+export class ProjectOptionCatalogueIntegrityError extends Error {
+  constructor(message, { code, cause } = {}) {
+    super(message, { cause });
+    this.name = 'ProjectOptionCatalogueIntegrityError';
+    this.code = code;
+  }
+}
 
 const NEW_PROJECTS = Object.freeze({
   href: '/settings/defaults#defaults-new-projects',

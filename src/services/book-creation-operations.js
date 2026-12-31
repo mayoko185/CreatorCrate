@@ -26,8 +26,7 @@
  * fields (`expectedCoverKind`, `expectedCoverId`, `coverReplacementConfirmed`),
  * which the create path has always ignored.
  *
- * The Book is created by CreatorCrate Core (`completion` and `ledger`
- * 'native'): its admission and completion transactions write the Book (last
+ * The Book is created by CreatorCrate Core: its admission and completion transactions write the Book (last
  * on the shelf), its stable result identity (migration 052) and the receipt,
  * and it alone reads that ledger afterwards. The title is its decision; a
  * refusal is a definitive rejected receipt with nothing else written.
@@ -69,9 +68,6 @@ export function createBookCreationAdapters() {
   return [defineCreationAdapter({
     operationType: BOOK_CREATE_OPERATION,
     label: 'New Book',
-    execution: 'database',
-    completion: 'native',
-    ledger: 'native',
     // An unkeyed coverless POST /notes/books is answered 428. The cover-upload
     // branch and Book import share no type with this one and send no key.
     keyEnforcement: 'required',

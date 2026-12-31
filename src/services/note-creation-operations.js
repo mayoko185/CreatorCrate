@@ -29,8 +29,7 @@
  * ill-formed Unicode, non-canonical IDs, contradictory placement) is refused
  * before anything is admitted (`input-invalid`; the ticket stays unused).
  *
- * The Page is created by CreatorCrate Core (`completion` and `ledger`
- * 'native'): its admission and completion transactions write the Page, its
+ * The Page is created by CreatorCrate Core: its admission and completion transactions write the Page, its
  * place, its connections, its stable result identity (migration 050) and the
  * receipt, and it alone reads that ledger afterwards. It receives the exact
  * values the fingerprint is of. Whether the parent, the host Project and
@@ -256,9 +255,6 @@ export function createNoteCreationAdapters({ reads } = {}) {
     throw new TypeError('createNoteCreationAdapters requires the Core reads of Notes, Books and projects.');
   }
   const shared = {
-    execution: 'database',
-    completion: 'native',
-    ledger: 'native',
     keyEnforcement: 'required',
     presentNativeResult: ({ entity }) => presented(entity),
     async readNativeResults(operationIds) {

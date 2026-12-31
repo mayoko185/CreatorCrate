@@ -1,5 +1,6 @@
 import express from 'express';
-import { ProjectOwnershipRecoveryError } from '../services/project-ownership-recovery-service.js';
+import { ProjectOwnershipRecoveryError } from '../native/project-ownership-client.js';
+import { asyncRoute } from './async-route.js';
 
 /**
  * Explicit project-directory ownership recovery endpoints (PM-1C2A). The
@@ -9,11 +10,12 @@ import { ProjectOwnershipRecoveryError } from '../services/project-ownership-rec
  *   GET  /projects/:id/ownership-recovery  → current public recovery status
  *   POST /projects/:id/ownership-recovery  → recover; body `statusVersion`
  *
- * The GET changes no filesystem state. Its one write is bookkeeping: when it
- * positively verifies healthy ownership (`action: none`, bound + matching
- * marker) it retires a stale attention classification that SQLite still
- * holds — conditionally on the exact value observed — so the Project Detail
- * notice, which reads SQLite only, does not reappear on the next render.
+ * Both are CreatorCrate Core's, under the request's own authority
+ * (src/native/project-ownership-client.js). The GET changes no filesystem
+ * state. Where it positively finds healthy ownership (`action: none`, bound +
+ * matching marker), Core retires a stale attention classification that SQLite
+ * still holds — conditionally on the exact value observed — so the Project
+ * Detail notice, which reads SQLite only, does not reappear on a later render.
  *
  * Mounted behind the application-wide auth and CSRF middleware. Responses
  * never carry filesystem paths or ownership tokens. A JSON (`Accept:
@@ -35,27 +37,22 @@ function notFound() {
   return err;
 }
 
-export function createProjectOwnershipRecoveryRouter({ projectOwnershipRecoveryService }) {
-  if (!projectOwnershipRecoveryService) {
-    throw new Error('createProjectOwnershipRecoveryRouter requires projectOwnershipRecoveryService.');
+export function createProjectOwnershipRecoveryRouter({ projectOwnership }) {
+  if (!projectOwnership) {
+    throw new Error('createProjectOwnershipRecoveryRouter requires projectOwnership.');
   }
   const router = express.Router();
 
-  router.get('/:id/ownership-recovery', (req, res, next) => {
+  router.get('/:id/ownership-recovery', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) return next(notFound());
-    let recovery;
-    try {
-      recovery = projectOwnershipRecoveryService.getRecoveryStatus(id);
-    } catch (err) {
-      return next(err);
-    }
+    const recovery = await projectOwnership.getRecoveryStatus(id);
     if (!recovery) return next(notFound());
     res.set('Cache-Control', 'no-store');
-    res.json({ status: 'success', recovery });
-  });
+    return res.json({ status: 'success', recovery });
+  }));
 
-  router.post('/:id/ownership-recovery', (req, res, next) => {
+  router.post('/:id/ownership-recovery', asyncRoute(async (req, res, next) => {
     const id = parseId(req.params.id);
     if (id === null) return next(notFound());
     const enhanced = isEnhancedRequest(req);
@@ -63,33 +60,29 @@ export function createProjectOwnershipRecoveryRouter({ projectOwnershipRecoveryS
 
     let result;
     try {
-      result = projectOwnershipRecoveryService.recover(id, { statusVersion: req.body?.statusVersion });
+      result = await projectOwnership.recover(id, { statusVersion: req.body?.statusVersion });
     } catch (err) {
       if (!(err instanceof ProjectOwnershipRecoveryError)) return next(err);
       if (err.code === 'PROJECT_NOT_FOUND') return next(notFound());
       if (err.status === 503) res.set('Retry-After', '60');
       if (!enhanced) return next(err);
-      res.status(err.status).json({
+      return res.status(err.status).json({
         status: 'error',
         code: err.code,
         reason: err.reason,
         message: err.message,
         recovery: err.recovery ?? null,
       });
-      return;
     }
 
-    if (!enhanced) {
-      res.redirect(`/projects/${id}`);
-      return;
-    }
-    res.json({
+    if (!enhanced) return res.redirect(`/projects/${id}`);
+    return res.json({
       status: 'success',
       outcome: result.outcome,
       message: 'Project directory ownership recovered.',
       recovery: result.recovery,
     });
-  });
+  }));
 
   return router;
 }

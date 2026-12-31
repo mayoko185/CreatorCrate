@@ -1,24 +1,14 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../../src/db.js';
-import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../../src/data/asset-browser-preference-repository.js';
-import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
-import { createAssetCategoryService } from '../../src/services/asset-category-service.js';
-import { createPageDefaultsService } from '../../src/services/page-defaults-service.js';
-import {
-  createProjectService,
-  ProjectValidationError,
-} from '../../src/services/project-service.js';
-import { createTestProjectOptionCatalogueReader } from '../helpers/project-option-catalogue.js';
-import {
-  formatProjectDirName,
-  resolveProjectDir,
-  verifyProjectDirOwnership,
-} from '../../src/storage/project-storage.js';
-import { MANIFEST_FILENAME } from '../../src/storage/manifest.js';
+import { createProjectRepository } from '../../src/data/project-repository.js';
+import { ProjectValidationError } from '../../src/services/project-service.js';
+import { projectClientOf } from '../helpers/catalogue-changes-core.js';
+import { resolveProjectDir, verifyProjectDirOwnership } from '../../src/storage/project-storage.js';
+import { formatProjectDirName } from '../helpers/project-records.js';
+import { MANIFEST_FILENAME } from '../helpers/legacy-manifest.js';
 import { openTestDatabase } from '../helpers/database.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────
@@ -51,31 +41,22 @@ describe('project creation integration', () => {
   let tmpDir;
   let db;
   let service;
-  let assetBrowserPreferenceRepository;
   let projectsRoot;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-creation-'));
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const dbPath = path.join(tmpDir, 'test.db');
     db = openTestDatabase(dbPath);
-    const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
-    assetBrowserPreferenceRepository = createAssetBrowserPreferenceRepository(db);
-    const projectOptionCatalogueService = createTestProjectOptionCatalogueReader(db);
-    const pageDefaultsService = createPageDefaultsService({
-      settings: createAppMetaRepository(db),
-      projectOptionCatalogueService,
-    });
-    service = createProjectService(db, projectsRoot, {
-      assetCategoryService,
-      assetBrowserPreferenceRepository,
-      pageDefaultsService,
-      projectOptionCatalogueService,
-    });
+    service = {
+      ...projectClientOf(db, projectsRoot),
+      findById: (id) => createProjectRepository(db).findById(id),
+      findBySlug: (slug) => db.prepare('SELECT * FROM projects WHERE slug = ?').get(slug),
+    };
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     closeDatabase(db);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -83,8 +64,8 @@ describe('project creation integration', () => {
   // ── Success path ─────────────────────────────────────────────────────
 
   describe('successful creation', () => {
-    it('creates database record with all fields', () => {
-      const project = service.create(validInput({ title: 'Full Record', description: 'Desc' }));
+    it('creates database record with all fields', async () => {
+      const project = await service.create(validInput({ title: 'Full Record', description: 'Desc' }));
       expect(project.id).toBeGreaterThan(0);
       expect(project.title).toBe('Full Record');
       expect(project.slug).toBe('full-record');
@@ -106,9 +87,9 @@ describe('project creation integration', () => {
       `).get(project.id).count).toBe(1);
     });
 
-    it('creates the project directory as a direct child of PROJECTS_ROOT regardless of status', () => {
+    it('creates the project directory as a direct child of PROJECTS_ROOT regardless of status', async () => {
       for (const status of ['tbd', 'planned', 'in-progress', 'ready']) {
-        const project = service.create(validInput({
+        const project = await service.create(validInput({
           title: `Path Check ${status}`,
           status,
         }));
@@ -123,8 +104,8 @@ describe('project creation integration', () => {
       }
     });
 
-    it('does not create any status directory', () => {
-      service.create(validInput({ title: 'No Status Dirs', status: 'in-progress' }));
+    it('does not create any status directory', async () => {
+      await service.create(validInput({ title: 'No Status Dirs', status: 'in-progress' }));
       const entries = fs.readdirSync(projectsRoot);
       expect(entries).not.toContain('active');
       expect(entries).not.toContain('archived');
@@ -132,16 +113,16 @@ describe('project creation integration', () => {
       expect(entries).not.toContain('tbd');
     });
 
-    it('uses six-digit zero-padded ID in directory name', () => {
-      const project = service.create(validInput({ title: 'ID Prefix' }));
+    it('uses six-digit zero-padded ID in directory name', async () => {
+      const project = await service.create(validInput({ title: 'ID Prefix' }));
       const dirName = formatProjectDirName(project.id, project.slug);
       expect(dirName).toMatch(/^\d{6}-/);
       const prefix = dirName.split('-')[0];
       expect(Number(prefix)).toBe(project.id);
     });
 
-    it('creates exactly the expected category directories', () => {
-      const project = service.create(validInput({ title: 'Subdir Check' }));
+    it('creates exactly the expected category directories', async () => {
+      const project = await service.create(validInput({ title: 'Subdir Check' }));
       const absPath = projectDirPath(project, projectsRoot);
 
       const expected = ['final', 'wip', 'krz', 'wm', 'wm-lq'];
@@ -162,8 +143,8 @@ describe('project creation integration', () => {
       expect(topLevel.sort()).toEqual(['.creatorcrate-owner', ...expected].sort());
     });
 
-    it('does not create a project.json manifest; SQLite holds the project metadata', () => {
-      const project = service.create(validInput({
+    it('does not create a project.json manifest; SQLite holds the project metadata', async () => {
+      const project = await service.create(validInput({
         title: 'Manifest Free',
         description: 'Desc in SQLite',
         notes: 'Notes in SQLite',
@@ -187,8 +168,8 @@ describe('project creation integration', () => {
       });
     });
 
-    it('stores the flat relative path and returns the updated project', () => {
-      const project = service.create(validInput({ title: 'Rel Path Store' }));
+    it('stores the flat relative path and returns the updated project', async () => {
+      const project = await service.create(validInput({ title: 'Rel Path Store' }));
       expect(project.project_dir).toBeTruthy();
 
       const dirName = formatProjectDirName(project.id, project.slug);
@@ -204,260 +185,8 @@ describe('project creation integration', () => {
   // ── Failure injection and compensation ───────────────────────────────
 
   describe('compensation on failure', () => {
-    it('rolls back the project, copied categories, and preference row when preference initialization fails', () => {
-      const originalEnsure = assetBrowserPreferenceRepository.ensureProjectPreference.bind(
-        assetBrowserPreferenceRepository
-      );
-      const preferenceSpy = vi.spyOn(assetBrowserPreferenceRepository, 'ensureProjectPreference')
-        .mockImplementation((...args) => {
-          originalEnsure(...args);
-          throw new Error('preference insert failed');
-        });
-
-      try {
-        expect(() => service.create(validInput({ title: 'Preference Insert Fail' }))).toThrow(
-          'Project creation failed'
-        );
-      } finally {
-        preferenceSpy.mockRestore();
-      }
-
-      expect(service.repository.findBySlug('preference-insert-fail')).toBeUndefined();
-      expect(db.prepare('SELECT COUNT(*) AS count FROM project_asset_categories').get().count).toBe(0);
-      expect(db.prepare('SELECT COUNT(*) AS count FROM project_asset_browser_preferences').get().count).toBe(0);
-    });
-
-    it('deletes database record when mkdirSync fails', () => {
-      const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => {
-        throw new Error('disk full');
-      });
-
-      expect(() => service.create(validInput({ title: 'Mkdir Fail' }))).toThrow(
-        'Project creation failed'
-      );
-      mkdirSpy.mockRestore();
-
-      expect(service.repository.findBySlug('mkdir-fail')).toBeUndefined();
-    });
-
-    it('removes directory and database record when setProjectDir fails', () => {
-      const setDirSpy = vi.spyOn(service.repository, 'setProjectDir').mockImplementation(() => {
-        throw new Error('DB update failed');
-      });
-
-      expect(() => service.create(validInput({ title: 'Set Dir Fail' }))).toThrow(
-        'Project creation failed'
-      );
-      setDirSpy.mockRestore();
-
-      expect(service.repository.findBySlug('set-dir-fail')).toBeUndefined();
-
-      const entries = fs.readdirSync(projectsRoot);
-      expect(entries.filter((e) => e.endsWith('-set-dir-fail'))).toHaveLength(0);
-    });
-
-    it('does not delete unrelated directories during rollback', () => {
-      // Create a legitimate project first
-      const legit = service.create(validInput({ title: 'Keep Me Safe' }));
-
-      // Now create another that fails after its directory tree exists
-      const setDirSpy = vi.spyOn(service.repository, 'setProjectDir').mockImplementation(() => {
-        throw new Error('DB update failed');
-      });
-
-      expect(() => service.create(validInput({ title: 'Fail Project' }))).toThrow(
-        'Project creation failed'
-      );
-      setDirSpy.mockRestore();
-
-      const entries = fs.readdirSync(projectsRoot);
-      expect(entries.filter((e) => e.endsWith('-fail-project'))).toHaveLength(0);
-
-      // Legitimate project still exists
-      const found = service.findById(legit.id);
-      expect(found).toBeTruthy();
-      expect(found.slug).toBe('keep-me-safe');
-      expect(found.project_dir).toBeTruthy();
-
-      // Its directory still exists
-      const legitDir = projectDirPath(legit, projectsRoot);
-      expect(fs.existsSync(legitDir)).toBe(true);
-    });
-
-    it('does not delete a replacement directory swapped in before compensation runs', () => {
-      // Simulates a concurrent process renaming the newly created project
-      // root away and dropping a foreign, non-empty, non-symlink directory
-      // at the same path — all before compensation gets a chance to run.
-      // Only a filesystem-identity check (not path/basename/containment
-      // checks alone) can tell that the directory at the expected path is
-      // no longer the one this operation created.
-      let capturedAbsPath;
-      let movedAsidePath;
-      const foreignFileName = 'important-foreign-file.txt';
-      const foreignFileContent = 'do not delete me';
-
-      // The last creation phase (persisting project_dir) fails after the
-      // directory tree exists; "another process" swaps the root first.
-      const setDirSpy = vi.spyOn(service.repository, 'setProjectDir').mockImplementation((_id, relPath) => {
-        capturedAbsPath = resolveProjectDir(projectsRoot, relPath);
-        movedAsidePath = `${capturedAbsPath}-moved-aside`;
-
-        fs.renameSync(capturedAbsPath, movedAsidePath); // "another process" moves it away
-
-        // A different, non-empty, non-symlink directory now occupies the
-        // exact original expected path — same basename, same containment.
-        fs.mkdirSync(capturedAbsPath, { recursive: true });
-        fs.writeFileSync(path.join(capturedAbsPath, foreignFileName), foreignFileContent);
-
-        throw new Error('injected late creation failure');
-      });
-
-      try {
-        expect(() => service.create(validInput({ title: 'Swap Race' }))).toThrow(
-          'Project creation failed. Please try again.'
-        );
-      } finally {
-        setDirSpy.mockRestore();
-      }
-
-      // Database rows (project + copied categories) rolled back.
-      expect(service.repository.findBySlug('swap-race')).toBeUndefined();
-
-      // The foreign replacement directory and its contents are untouched.
-      expect(fs.existsSync(capturedAbsPath)).toBe(true);
-      expect(fs.statSync(capturedAbsPath).isDirectory()).toBe(true);
-      const foreignFilePath = path.join(capturedAbsPath, foreignFileName);
-      expect(fs.existsSync(foreignFilePath)).toBe(true);
-      expect(fs.readFileSync(foreignFilePath, 'utf8')).toBe(foreignFileContent);
-
-      // Clean up test-created artifacts (outside the service's own cleanup).
-      fs.rmSync(capturedAbsPath, { recursive: true, force: true });
-      if (movedAsidePath && fs.existsSync(movedAsidePath)) {
-        fs.rmSync(movedAsidePath, { recursive: true, force: true });
-      }
-    });
-
-    it('does not delete a foreign artifact swapped in after a child passes its identity check', () => {
-      // The tracked "source" category directory is quarantined (atomically
-      // renamed aside) and its identity verified there — closing the old
-      // check-then-remove race. This simulates a concurrent process
-      // dropping a foreign, non-empty directory at the child's now-vacant
-      // *original* pathname immediately after that quarantine rename
-      // succeeds — i.e. after the identity check has already moved our own
-      // artifact safely aside, and before removal from quarantine.
-      const dirName = formatProjectDirName(1, 'child-swap');
-      const absPath = resolveProjectDir(projectsRoot, dirName);
-      const childPath = path.join(absPath, 'final');
-      const foreignFileName = 'do-not-delete.txt';
-      const foreignFileContent = 'foreign artifact — must survive';
-
-      let intercepted = false;
-      const originalRenameSync = fs.renameSync;
-      const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((src, dest) => {
-        if (!intercepted && path.basename(dest).startsWith('.cc-quarantine') && src === childPath) {
-          intercepted = true;
-          originalRenameSync(src, dest); // Cleanup's own atomic quarantine rename.
-          fs.mkdirSync(src, { recursive: true });
-          fs.writeFileSync(path.join(src, foreignFileName), foreignFileContent);
-          return undefined;
-        }
-        return originalRenameSync(src, dest);
-      });
-
-      const setDirSpy = vi.spyOn(service.repository, 'setProjectDir').mockImplementation(() => {
-        throw new Error('DB update failed');
-      });
-
-      try {
-        expect(() => service.create(validInput({ title: 'Child Swap' }))).toThrow(
-          'Project creation failed. Please try again.'
-        );
-      } finally {
-        setDirSpy.mockRestore();
-        renameSpy.mockRestore();
-      }
-
-      expect(intercepted).toBe(true);
-
-      // Database rows rolled back — the original failure remains authoritative.
-      expect(service.repository.findBySlug('child-swap')).toBeUndefined();
-
-      // The foreign replacement at the child's original path is untouched.
-      expect(fs.existsSync(childPath)).toBe(true);
-      expect(fs.statSync(childPath).isDirectory()).toBe(true);
-      const foreignFilePath = path.join(childPath, foreignFileName);
-      expect(fs.existsSync(foreignFilePath)).toBe(true);
-      expect(fs.readFileSync(foreignFilePath, 'utf8')).toBe(foreignFileContent);
-
-      fs.rmSync(absPath, { recursive: true, force: true });
-    });
-
-    it('does not delete a foreign directory swapped in for the root after its identity check', () => {
-      // Same race as above, but for the project root itself: a concurrent
-      // process drops an empty foreign directory at the root's now-vacant
-      // *original* pathname right after the root's own quarantine rename
-      // succeeds (all tracked children have already been quarantined and
-      // removed from the real, unswapped root by this point).
-      const dirName = formatProjectDirName(1, 'root-swap');
-      const absPath = resolveProjectDir(projectsRoot, dirName);
-
-      let intercepted = false;
-      const originalRenameSync = fs.renameSync;
-      const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation((src, dest) => {
-        if (!intercepted && path.basename(dest).startsWith('.cc-quarantine') && src === absPath) {
-          intercepted = true;
-          originalRenameSync(src, dest); // Cleanup's own atomic quarantine rename of the root.
-          fs.mkdirSync(src, { recursive: true });
-          return undefined;
-        }
-        return originalRenameSync(src, dest);
-      });
-
-      const setDirSpy = vi.spyOn(service.repository, 'setProjectDir').mockImplementation(() => {
-        throw new Error('DB update failed');
-      });
-
-      try {
-        expect(() => service.create(validInput({ title: 'Root Swap' }))).toThrow(
-          'Project creation failed. Please try again.'
-        );
-      } finally {
-        setDirSpy.mockRestore();
-        renameSpy.mockRestore();
-      }
-
-      expect(intercepted).toBe(true);
-
-      // Database rows rolled back — the original failure remains authoritative.
-      expect(service.repository.findBySlug('root-swap')).toBeUndefined();
-
-      // The foreign replacement at the root's original path is untouched.
-      expect(fs.existsSync(absPath)).toBe(true);
-      expect(fs.statSync(absPath).isDirectory()).toBe(true);
-      expect(fs.readdirSync(absPath)).toEqual([]);
-
-      fs.rmSync(absPath, { recursive: true, force: true });
-    });
-
-    it('surfaces generic user-visible error without absolute paths', () => {
-      const mkdirSpy = vi.spyOn(fs, 'mkdirSync').mockImplementation(() => {
-        throw new Error('disk full');
-      });
-
-      try {
-        service.create(validInput({ title: 'Generic Error' }));
-        expect(true).toBe(false); // Should not reach here
-      } catch (err) {
-        expect(err.message).toBe('Project creation failed. Please try again.');
-        expect(err.message).not.toMatch(/[A-Z]:\\/);
-        expect(err.message).not.toMatch(/\/\w+/);
-      }
-
-      mkdirSpy.mockRestore();
-    });
-
-    it('ownership verification correctly identifies matching and non-matching IDs', () => {
-      const project = service.create(validInput({ title: 'Ownership Check' }));
+    it('ownership verification correctly identifies matching and non-matching IDs', async () => {
+      const project = await service.create(validInput({ title: 'Ownership Check' }));
       const absPath = projectDirPath(project, projectsRoot);
 
       expect(verifyProjectDirOwnership(absPath, project.id)).toBe(true);
@@ -468,16 +197,16 @@ describe('project creation integration', () => {
   // ── Concurrent creation ──────────────────────────────────────────────
 
   describe('concurrent creation safety', () => {
-    it('rejects duplicate slugs', () => {
-      service.create(validInput({ title: 'Unique Title' }));
-      expect(() => service.create(validInput({ title: 'Unique Title' }))).toThrow(
+    it('rejects duplicate slugs', async () => {
+      await service.create(validInput({ title: 'Unique Title' }));
+      await expect(service.create(validInput({ title: 'Unique Title' }))).rejects.toThrow(
         ProjectValidationError
       );
     });
 
-    it('creates multiple projects with different slugs', () => {
-      const p1 = service.create(validInput({ title: 'Project Alpha' }));
-      const p2 = service.create(validInput({ title: 'Project Beta' }));
+    it('creates multiple projects with different slugs', async () => {
+      const p1 = await service.create(validInput({ title: 'Project Alpha' }));
+      const p2 = await service.create(validInput({ title: 'Project Beta' }));
 
       expect(p2.id).not.toBe(p1.id);
       expect(p2.slug).not.toBe(p1.slug);

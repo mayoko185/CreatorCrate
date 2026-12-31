@@ -1,22 +1,21 @@
-// L3 web integration: the existing category management routes in the native composition,
-// over a stand-in native processing client that answers the worker's retained summaries.
+// L3 web integration: the category management routes over stand-in clients that answer the
+// worker's retained summaries.
 // Response contracts of outcomes a real worker cannot be made to produce on demand (an
-// uncertain commit, a busy session, a refused creation with an unremoved folder), and the
-// absence of any fallback to the outgoing service. The connected application path against the
-// real worker is verified separately (DBF-L3-WP3 connected verification).
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+// uncertain commit, a busy session, a refused creation with an unremoved folder). The
+// connected application path against the real worker is verified separately.
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createApp } from './helpers/app.js';
-import { createNativePendingPaths } from '../src/native/pending-paths.js';
-import { NativeProcessingError } from '../src/native/processing-client.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { CATALOGUE_REQUESTS, WorkerErrorResponse } from '../src/native/worker-protocol.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
-import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { installationAuthentication, issuingConnection } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
-describe('category management routes in the native composition', () => {
+describe('category management routes', () => {
   let tmpDir;
   let db;
   let app;
@@ -25,12 +24,22 @@ describe('category management routes in the native composition', () => {
   let projectId;
   let answers;
   let delivered;
+  let lost;
+  let readsFail;
 
   const categories = () => db.prepare('SELECT id, directory_slug AS slug, display_order AS pos, enabled FROM project_asset_categories WHERE project_id = ? ORDER BY display_order, id').all(projectId);
   const next = (kind) => {
     const value = answers[kind].shift();
     if (value instanceof Error) throw value;
     return value;
+  };
+
+  const directory = (kind, operation, project, target) => {
+    delivered.push([operation, project.id, target]);
+    if (!lost) return next(kind);
+    lost = false;
+    readsFail = true;
+    throw new CatalogueChangeError('uncertain');
   };
 
   beforeEach(async () => {
@@ -41,39 +50,41 @@ describe('category management routes in the native composition', () => {
     fs.mkdirSync(projectsRoot);
     fs.mkdirSync(path.join(tmpDir, 'preview'));
     db = openTestDatabase(path.join(appDataRoot, 'creatorcrate.db'));
-    answers = { catalogue: [], create: [] };
+    answers = { catalogue: [], create: [], remove: [] };
     delivered = [];
-    const processing = {
-      async manageCategoryCatalogue(request) { delivered.push(['catalogue', request]); return next('catalogue'); },
-      async createCategoryDirectory(request) { delivered.push(['create', request]); return next('create'); },
-      async deleteCategory() { throw new Error('not used here'); },
-    };
-    // The processing routes' own surface of the client, unused here.
-    for (const name of ['submit', 'submitLegacyBody', 'getJob', 'cancel', 'reserveSubmission']) {
-      processing[name] = () => { throw new Error(`${name} is not used here`); };
-    }
-    const composition = {
-      pendingPaths: createNativePendingPaths(db, { rootLabel: 'projects' }),
-      createRecovery: () => ({ view: async () => ({ entries: [], next: null }) }),
-      createProcessing: () => processing,
+    lost = false;
+    readsFail = false;
+    const authentication = installationAuthentication('9'.repeat(64));
+    const nativeConnection = issuingConnection(authentication, { database: () => db, projectsRoot });
+    const send = nativeConnection.jobRequest;
+    nativeConnection.jobRequest = async (type, ...rest) => {
+      if (readsFail && CATALOGUE_REQUESTS.has(type)) throw new Error('the session ended');
+      return send(type, ...rest);
     };
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot: path.join(tmpDir, 'preview') }, {
-      appDataRoot, authConfig: AUTH_CONFIG, authentication: installationAuthentication('9'.repeat(64)), nativeRecoveryComposition: composition,
+      appDataRoot, authConfig: AUTH_CONFIG, authentication, nativeConnection,
+      categoryCatalogueClient: {
+        async decide(...request) {
+          delivered.push(['catalogue', ...request]);
+          if (!lost) return next('catalogue');
+          lost = false;
+          readsFail = true;
+          throw new CatalogueChangeError('uncertain');
+        },
+        async createDisabled() { throw new Error('not used here'); },
+      },
+      categoryDirectoryClient: {
+        add: async (project, target) => directory('create', 'add', project, target),
+        enable: async (project, target) => directory('create', 'enable', project, target),
+        remove: async (project, target) => directory('remove', 'remove', project, target),
+      },
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));
     const created = await agent.post('/projects').type('form').send({ title: 'Native Host', status: 'tbd', priority: 'normal', _csrf: csrf }).expect(302);
     projectId = Number(created.headers.location.replace('/projects/', ''));
-    for (const name of ['add', 'editDisplayName', 'setEnabled', 'reorder']) {
-      app.locals.projectAssetCategoryService[name] = vi.fn(() => { throw new Error(`outgoing ${name} reached`); });
-    }
-    app.locals.assetBrowserPreferenceService.setProjectPreference = vi.fn(() => { throw new Error('outgoing preference reached'); });
   });
 
   afterEach(() => {
-    for (const name of ['add', 'editDisplayName', 'setEnabled', 'reorder']) {
-      expect(app.locals.projectAssetCategoryService[name]).not.toHaveBeenCalled();
-    }
-    expect(app.locals.assetBrowserPreferenceService.setProjectPreference).not.toHaveBeenCalled();
     try { closeDatabase(db); } catch { /* closed */ }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -92,19 +103,87 @@ describe('category management routes in the native composition', () => {
     const res = await form(`/projects/${projectId}/asset-categories/${first.id}/move-down`, {});
     expect(res.status).toBe(302);
     expect(noticeOf(res)).toBe('category_outcome_unknown');
-    expect(delivered).toEqual([['catalogue', { projectId, specification: { project: projectId, operation: 'move', category: first.id, direction: 'down' } }]]);
+    expect(delivered).toEqual([['catalogue', projectId, 'move', { category: first.id, direction: 'down' }]]);
     expect(categories()).toEqual(before);
   });
 
   it('a busy session answers that nothing changed (ordinary and enhanced)', async () => {
     const [first] = categories();
-    answers.catalogue.push(new NativeProcessingError('native_busy', 'busy'), new NativeProcessingError('native_busy', 'busy'));
+    answers.catalogue.push(new CatalogueChangeError('not_performed', { busy: true }), new CatalogueChangeError('not_performed', { busy: true }));
     const page = await form(`/projects/${projectId}/asset-categories/${first.id}/name`, { displayName: 'X' });
     expect(page.status).toBe(503);
     expect(page.text).toContain('CreatorCrate is busy. Nothing was changed; try again shortly.');
     const json = await form(`/projects/${projectId}/asset-categories/${first.id}/name`, { displayName: 'X' }, { enhanced: true });
     expect(json.status).toBe(503);
     expect(json.body).toMatchObject({ status: 'error', message: 'CreatorCrate is busy. Nothing was changed; try again shortly.' });
+  });
+
+  it('an unknown outcome is told as such even where the page that would show it cannot be read', async () => {
+    const [first] = categories();
+    const at = `/projects/${projectId}/asset-categories`;
+    const requests = [
+      [`${at}/${first.id}/name`, { displayName: 'X' }], [`${at}/default`, { defaultCategory: 'all' }],
+      [`${at}/${first.id}/enabled`, { enabled: '0' }], [`${at}/${first.id}/move-down`, {}], [`${at}/reorder`, { orderedCategoryIds: String(first.id) }],
+      [at, { displayName: 'X', directorySlug: 'x' }], [`${at}/${first.id}/enabled`, { enabled: '1' }], [`${at}/${first.id}/delete`, {}],
+    ];
+    for (const [url, body] of requests) {
+      for (const enhanced of [false, true]) {
+        lost = true;
+        // eslint-disable-next-line no-await-in-loop
+        const res = await form(url, body, { enhanced });
+        expect([res.status, enhanced ? res.body.status : 'error'], url).toEqual([500, 'error']);
+        expect(enhanced ? res.body.message : res.text, url).toMatch(/could not be confirmed/i);
+        if (enhanced) expect(res.body.native, url).toEqual({ outcome: 'unknown' });
+        readsFail = false;
+      }
+    }
+  });
+
+  it('a refusal of the request\'s authority is answered 403 on every change, with nothing changed', async () => {
+    const [first] = categories();
+    const before = categories();
+    const at = `/projects/${projectId}/asset-categories`;
+    for (const [url, body] of [
+      [`${at}/${first.id}/name`, { displayName: 'X' }], [`${at}/${first.id}/enabled`, { enabled: '0' }], [`${at}/${first.id}/move-down`, {}],
+      [`${at}/reorder`, { orderedCategoryIds: before.map(({ id }) => id).reverse().join(',') }], [`${at}/default`, { defaultCategory: 'all' }],
+    ]) {
+      for (const enhanced of [false, true]) {
+        answers.catalogue.push(new WorkerErrorResponse({ code: 'authority_stale', message: 'revoked', id: null }));
+        // eslint-disable-next-line no-await-in-loop
+        const res = await form(url, body, { enhanced });
+        expect(res.status, url).toBe(403);
+        expect(enhanced ? res.body.message : res.text, url).toContain('no longer authorized');
+      }
+    }
+    for (const [url, body, kind] of [
+      [at, { displayName: 'X', directorySlug: 'x' }, 'create'], [`${at}/${first.id}/enabled`, { enabled: '1' }, 'create'], [`${at}/${first.id}/delete`, {}, 'remove'],
+    ]) {
+      for (const enhanced of [false, true]) {
+        answers[kind].push(new WorkerErrorResponse({ code: 'authority_stale', message: 'revoked', id: null }));
+        // eslint-disable-next-line no-await-in-loop
+        const res = await form(url, body, { enhanced });
+        expect(res.status, url).toBe(403);
+        expect(enhanced ? res.body.message : res.text, url).toContain('no longer authorized');
+      }
+    }
+    expect(delivered).toHaveLength(16);
+    expect(categories()).toEqual(before);
+  });
+
+  it('an unsettled deletion is unconfirmed, with its native standing, and points to Recovery Details', async () => {
+    const [first] = categories();
+    const unsettled = () => ({
+      category_id: first.id, operation_id: 'd'.repeat(32), outcome: 'unregistered', directory: 'captured', refusal: null, phase: 'registering', failure: 'x',
+    });
+    answers.remove.push(unsettled(), unsettled());
+    const json = await form(`/projects/${projectId}/asset-categories/${first.id}/delete`, {}, { enhanced: true });
+    expect([json.status, json.body.status, json.body.categoryId]).toEqual([500, 'error', first.id]);
+    expect(json.body.message).toMatch(/Whether this category was deleted could not be confirmed.*Recovery Details/);
+    expect(json.body.native).toMatchObject({ outcome: 'unregistered', operationId: 'd'.repeat(32), directory: 'captured', phase: 'registering' });
+    expect(json.body.html).toContain(`data-category-id="${first.id}"`);
+    const page = await form(`/projects/${projectId}/asset-categories/${first.id}/delete`, {});
+    expect(noticeOf(page)).toBe('category_delete_unconfirmed');
+    expect((await agent.get(page.headers.location)).text).toContain('Whether this category was deleted could not be confirmed.');
   });
 
   it('an unregistered Add is unfinished: not a success, its native standing apart', async () => {
@@ -120,7 +199,7 @@ describe('category management routes in the native composition', () => {
       outcome: 'unregistered', operationId: 'b'.repeat(32), directory: 'created', compensation: null,
       phase: 'registering', transition: 'uncertain', refusal: null,
     });
-    expect(delivered[0][1]).toEqual({ projectId, target: { mode: 'add', displayName: 'Faulty', slug: 'faulty' } });
+    expect(delivered).toEqual([['add', projectId, { displayName: 'Faulty', slug: 'faulty' }]]);
   });
 
   it('a refused enablement whose folder removal is certainly not recorded points to recovery', async () => {

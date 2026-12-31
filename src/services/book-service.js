@@ -4,14 +4,11 @@
  * Core reads and changes them and alone decides
  * (native/creatorcrate-native/src/persistence/books.rs); this service words
  * its answers and refusals as the Notes routes always have. A Book without a
- * cover upload is created by a keyed operation (book-creation-operations.js).
- *
- * A Book saved together with an uploaded cover is the exception: the managed
- * image and the record are one transaction of this process
- * (book-primary-image-service.js), so everything of that save, its checks
- * included, uses this process's own `bookRepository`.
+ * cover upload is created by a keyed operation (book-creation-operations.js);
+ * one with a cover is saved together with it (managed-cover-client.js).
  */
 import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
+import { BookPrimaryImageError } from './book-primary-image-service.js';
 
 export const BOOK_TITLE_MAX = 200;
 
@@ -121,31 +118,17 @@ function presentContents(bookId, entries) {
  * @param {object} deps
  * @param {object} deps.reads - Core's Book reads (catalogue-client.js)
  * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
- * @param {object} deps.bookRepository - for saves with an uploaded cover
- * @param {object} [deps.bookPrimaryImageService] - likewise
+ * @param {object} [deps.bookPrimaryImageService] - for the activity of a cover saved with its Book
  * @param {object} [deps.applicationLogger]
  */
 export function createBookService({
   reads,
   changes,
-  bookRepository,
   bookPrimaryImageService,
   applicationLogger = null,
 } = {}) {
   if (typeof reads?.contents !== 'function' || typeof changes?.updateBook !== 'function') {
     throw new Error('createBookService requires the Core Book reads and changes.');
-  }
-  if (!bookRepository) {
-    throw new Error('createBookService requires a bookRepository dependency.');
-  }
-
-  function requireStoredBook(id) {
-    assertPositiveIntegerId(id);
-    const book = bookRepository.findById(id);
-    if (!book) {
-      throw new BookNotFoundError(id);
-    }
-    return book;
   }
 
   function logActivity(event, context) {
@@ -170,8 +153,18 @@ export function createBookService({
       if (!(cause instanceof CatalogueChangeRefusal)) throw cause;
       if (cause.code === 'BOOK_NOT_FOUND') throw new BookNotFoundError(id);
       if (cause.code === 'BOOK_NOT_EMPTY') throw new BookNotEmptyError(id);
+      if (cause.code === 'STALE_SOURCE') {
+        throw new BookPrimaryImageError('Book cover changed since it was read.', { code: 'STALE_SOURCE', cause });
+      }
       throw new BookValidationError(cause.fields ?? { general: 'The Book was not changed.' });
     }
+  }
+
+  async function getBook(id) {
+    assertPositiveIntegerId(id);
+    const book = await reads.find(id);
+    if (!book) throw new BookNotFoundError(id);
+    return book;
   }
 
   async function getBookContents(id) {
@@ -187,12 +180,7 @@ export function createBookService({
     /** Every Book with its Chapters, one snapshot: `[{ book, chapters }]`. */
     listBooksWithChapters: () => reads.withChapters(),
 
-    async getBook(id) {
-      assertPositiveIntegerId(id);
-      const book = await reads.find(id);
-      if (!book) throw new BookNotFoundError(id);
-      return book;
-    },
+    getBook,
 
     /**
      * A Book and its contents, one snapshot: `{ book, contents, unplaced }`.
@@ -234,30 +222,30 @@ export function createBookService({
       logActivity('book.created', { bookId: book.id });
     },
 
-    createBookWithManagedPrimaryImage(input, managedAssetId) {
-      const normalized = normalizeInput(input);
-      const created = bookPrimaryImageService.saveBookWithManagedPrimaryImage(
-        () => bookRepository.create(normalized), managedAssetId, { expectedSource: null },
-      );
-      logActivity('book.created', { bookId: created.id });
-      return created;
+    /**
+     * Creates a Book together with the image `cover` that `covers`, the
+     * operation it was staged for, has (managed-cover-client.js).
+     */
+    async createBookWithCover(input, covers, cover) {
+      const { title } = normalizeInput(input);
+      const { record, managedAssetId } = await decided(null, covers.createBook(title, cover));
+      bookPrimaryImageService.recordManagedCover(record.id, managedAssetId);
+      logActivity('book.created', { bookId: record.id });
+      return record;
     },
 
-    updateBookWithManagedPrimaryImage(id, input, managedAssetId, options = {}) {
-      let changed = false;
-      const updated = bookPrimaryImageService.saveBookWithManagedPrimaryImage(() => {
-        const existing = requireStoredBook(id);
-        const saved = bookRepository.update(id, normalizeInput(input, existing.title));
-        if (!saved) throw new BookNotFoundError(id);
-        changed = saved.title !== existing.title;
-        return saved;
-      }, managedAssetId, options);
-      if (changed) logActivity('book.updated', { bookId: updated.id });
-      return updated;
+    /** Likewise saves a Book, only while its cover is `expectedSource`. */
+    async updateBookWithCover(id, input, covers, cover, { expectedSource }) {
+      assertPositiveIntegerId(id);
+      assertPlainObject(input, 'input');
+      const { record, retitled, managedAssetId } = await decided(id, covers.updateBook(id, input.title, expectedSource, cover));
+      bookPrimaryImageService.recordManagedCover(id, managedAssetId);
+      if (retitled) logActivity('book.updated', { bookId: id });
+      return record;
     },
 
-    validateUpdateBook(id, input) {
-      return normalizeInput(input, requireStoredBook(id).title);
+    async validateUpdateBook(id, input) {
+      return normalizeInput(input, (await getBook(id)).title);
     },
 
     /** The Book as it is saved; without a submitted title it keeps its own. */

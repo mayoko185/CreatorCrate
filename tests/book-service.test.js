@@ -6,7 +6,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createBookRepository } from '../src/data/book-repository.js';
 import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
 import {
   BOOK_TITLE_MAX,
@@ -38,7 +37,6 @@ describe('book service', () => {
     service = createBookService({
       reads: catalogueReadsOf(db).books,
       changes: catalogueChangesOf(db),
-      bookRepository: createBookRepository(db),
       applicationLogger: { info },
     });
   });
@@ -58,10 +56,8 @@ describe('book service', () => {
   const stored = (bookId) => db.prepare('SELECT item_type, item_id, sort_order FROM book_contents WHERE book_id = ? ORDER BY sort_order')
     .raw().all(bookId).map(([type, id, order]) => `${type}:${id}:${order}`);
 
-  it('requires the Core reads and changes, and the repository of a cover upload', () => {
+  it('requires the Core reads and changes', () => {
     expect(() => createBookService()).toThrow('requires the Core Book reads and changes');
-    expect(() => createBookService({ reads: catalogueReadsOf(db).books, changes: catalogueChangesOf(db) }))
-      .toThrow('requires a bookRepository dependency');
   });
 
   it('lists Books in the shelf order, with their Chapters in theirs, and gets one', async () => {
@@ -178,7 +174,7 @@ describe('book service', () => {
     expect(events()).toEqual([['book.content.reordered', { bookId: book.id, affectedCount: 2 }]]);
   });
 
-  it('validates a new Book’s title for its cover upload', () => {
+  it('validates a Book’s title for its cover upload', async () => {
     expect(service.validateCreateBook({ title: '  A title  ' })).toEqual({ title: 'A title' });
     const refused = (input) => {
       try { service.validateCreateBook(input); } catch (error) { return error.errors; }
@@ -189,8 +185,8 @@ describe('book service', () => {
     expect(refused({ title: ['a'] })).toEqual({ title: 'Title must be a string.' });
     expect(refused(null)).toEqual({ input: 'Input must be an object.' });
     const book = shelf.createBook({ title: 'Kept' });
-    expect(service.validateUpdateBook(book.id, {})).toEqual({ title: 'Kept' });
-    expect(() => service.validateUpdateBook(MISSING_ID, {})).toThrow(BookNotFoundError);
+    expect(await service.validateUpdateBook(book.id, {})).toEqual({ title: 'Kept' });
+    await expect(service.validateUpdateBook(MISSING_ID, {})).rejects.toThrow(BookNotFoundError);
   });
 
   it('gives a Book another title, or keeps its own, and logs only a change', async () => {
@@ -242,7 +238,7 @@ describe('book service', () => {
     const changes = Object.fromEntries(['updateBook', 'reorderBooks', 'deleteBook', 'reorderBookContents'].map((name) => [
       name, () => Promise.reject(failure),
     ]));
-    const failing = createBookService({ reads: catalogueReadsOf(db).books, changes, bookRepository: {}, applicationLogger: { info } });
+    const failing = createBookService({ reads: catalogueReadsOf(db).books, changes, applicationLogger: { info } });
     for (const call of [
       () => failing.updateBook(1, { title: 'A' }), () => failing.reorderBooks([1]), () => failing.deleteBook(1),
       () => failing.reorderBookContents(1, []),

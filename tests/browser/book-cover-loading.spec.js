@@ -7,6 +7,7 @@ import { createApp, shelfOf } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { selectManagedImage, storeManagedImage } from '../helpers/managed-cover-double.js';
 
 function deferred() {
   let resolve;
@@ -41,8 +42,8 @@ test('Book covers explain delayed preview and thumbnail requests without layout 
     const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
     const book = shelfOf(app).createBook({ title: 'Delayed cover' });
     const bytes = await makeAnimatedCover();
-    const { record } = await app.locals.managedImageService.createCommittedImage({ bytes });
-    app.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
+    const record = await storeManagedImage(db, path.join(appDataRoot, 'assets'), bytes);
+    selectManagedImage(db, book.id, record.id);
 
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));
@@ -51,6 +52,13 @@ test('Book covers explain delayed preview and thumbnail requests without layout 
     const previewRequested = deferred();
     const pageErrors = [];
     page.on('pageerror', (error) => pageErrors.push(error));
+    // Core tells of an image only under the authority of a web request, so what
+    // is served is read with one, in the session of the page.
+    const derivative = async (kind) => {
+      const response = await page.request.get(`${base}/managed-assets/${record.id}/${kind}`);
+      if (!response.ok()) throw new Error(`the ${kind} was answered with ${response.status()}`);
+      return { bytes: await response.body() };
+    };
     await page.route('**/managed-assets/*/preview*', async (route) => {
       previewRequested.resolve();
       await previewGate.promise;
@@ -82,7 +90,7 @@ test('Book covers explain delayed preview and thumbnail requests without layout 
     await expect(detailLoading).toBeHidden();
     await expect(detailCover.locator('img')).toBeVisible();
     expect(await detailCover.boundingBox()).toEqual(loadingBox);
-    const preview = await app.locals.managedMediaService.getDerivative(record.id, 'preview');
+    const preview = await derivative('preview');
     expect(await sharp(preview.bytes, { animated: true, pages: -1 }).metadata()).toMatchObject({
       pages: 3,
       pageHeight: 60,
@@ -107,7 +115,7 @@ test('Book covers explain delayed preview and thumbnail requests without layout 
     await expect(shelfCover).toHaveAttribute('data-preview-state', 'loaded');
     await expect(shelfCover.locator('[data-preview-loading]')).toBeHidden();
     await expect(shelfCover.locator('img')).toBeVisible();
-    const thumbnail = await app.locals.managedMediaService.getDerivative(record.id, 'thumbnail');
+    const thumbnail = await derivative('thumbnail');
     expect((await sharp(thumbnail.bytes, { animated: true, pages: -1 }).metadata()).pages ?? 1).toBe(1);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth && scrollX === 0)).toBe(true);
   } finally {

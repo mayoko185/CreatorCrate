@@ -5,7 +5,9 @@
  * asset categories, the processing presets, the Watermark names, default and
  * scale maps, the Books, Chapters and Pages of the Notes, their orders,
  * revisions and deletion, what a Book previews, its cover as far as no file
- * decides it, the primary image of a project likewise, the import of whole Books, the releases with their assets,
+ * decides it, the primary image of a project likewise, the removal of the records
+ * of a project's missing assets, the import of whole Books that brings no cover
+ * of its own (managed-cover-client.js), the releases with their assets,
  * platforms, schedule and publication, the release signatures, the Social
  * Preparation settings, the preferences of release notifications, the clearing
  * of the application's log, and the
@@ -50,7 +52,7 @@ export class CatalogueChangeRefusal extends Error {
  * A change without an answer. `disposition` is `not_performed` (nothing was
  * written) or `uncertain` (what it did is unknown); `status` and `message` are
  * for the page that asked: unavailable while Core could not be asked, an
- * internal error once Core (`failed`) was asked and could not write.
+ * internal error once Core was asked and could not write (`failed`).
  */
 export class CatalogueChangeError extends Error {
   constructor(disposition, { cause, busy = false, failed = false } = {}) {
@@ -62,6 +64,7 @@ export class CatalogueChangeError extends Error {
     this.name = 'CatalogueChangeError';
     this.disposition = disposition;
     this.busy = busy;
+    this.failed = failed;
     this.status = uncertain || failed ? 500 : 503;
     this.expose = true;
   }
@@ -82,7 +85,7 @@ function submitted(value) {
 const json = (value) => JSON.stringify(value) ?? 'null';
 
 // A submitted title; undefined was not submitted, and null is no text.
-const titled = (title) => {
+export const titled = (title) => {
   if (title === undefined) return {};
   return { title: typeof title === 'string' ? wellFormed(title) : null };
 };
@@ -112,7 +115,7 @@ const previewsOf = ({ mode, randomCount, selectedPageIds }) => ({
 });
 
 // What a cover is made from, as the application names it, or null.
-const sourceOf = (source) => {
+export const coverSourceOf = (source) => {
   if (source === null) return null;
   return source.kind === 'project_asset' ? { asset: source.id } : { managed: wellFormed(source.id) };
 };
@@ -272,9 +275,6 @@ export function createCatalogueChanges({ connection = null, channel: given = nul
 
     setBrowserDefault: async (value) => (await change('set_browser_default', { value: wellFormed(value) })).changed,
 
-    /** The stored preference: `{ mode, category_id }`. */
-    setProjectBrowserDefault: (project, value) => change('set_project_browser_default', { project, value: wellFormed(value) }),
-
     setPreviewCategory: async (value) => (await change('set_preview_category', { value: wellFormed(value) })).changed,
 
     /** Applied only while the category still has the details of `reviewed`. */
@@ -402,11 +402,11 @@ export function createCatalogueChanges({ connection = null, channel: given = nul
      * the Book has that cover or none.
      */
     selectBookCover: (book, asset, { expected } = {}) => change('select_cover', {
-      book, asset, ...(expected === undefined ? {} : { expected: sourceOf(expected) }),
+      book, asset, ...(expected === undefined ? {} : { expected: coverSourceOf(expected) }),
     }),
 
     /** Leaves a Book that has the cover `expected` without one; nothing of a managed image is deleted. */
-    clearBookCover: (book, expected) => change('clear_cover', { book, expected: sourceOf(expected) }),
+    clearBookCover: (book, expected) => change('clear_cover', { book, expected: coverSourceOf(expected) }),
 
     /**
      * Makes an asset recorded as an image its project's primary image,
@@ -417,6 +417,13 @@ export function createCatalogueChanges({ connection = null, channel: given = nul
 
     /** Leaves a project whose primary image is `asset` without one; the asset stays. */
     clearPrimaryImage: (project, asset) => change('clear_primary_image', { project, asset }),
+
+    /**
+     * Removes the records of the project's missing assets: `{ removed,
+     * published }`, those removed and those a published release kept, each
+     * `{ count, ids }` (asset-action-client.js).
+     */
+    removeMissingAssets: (project) => change('remove_missing_assets', { project }),
 
     /**
      * Creates every Book of a plan (book-import-database-service.js) or none:

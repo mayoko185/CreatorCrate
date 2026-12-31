@@ -20,7 +20,6 @@
       <span class="form-switch-state form-switch-state--off">Disabled</span>
       <span class="sr-only">{{ description }}</span>
     </label>
-    {% if autosubmit and autosubmit != 'fetch' %}<span class="sr-only" data-category-enabled-status aria-live="polite" aria-atomic="true"></span>{% endif %}
     {% if autosubmit and noscriptFallback and not readonly and (autosubmit != 'fetch' or noscriptLabel) %}
       <noscript><button type="submit" class="button button-small button-secondary">{{ noscriptLabel or 'Save status' }}</button></noscript>
     {% endif %}

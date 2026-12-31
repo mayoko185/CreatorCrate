@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createApp, shelfOf, logsOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
+import { createAssetCategoryRepository } from './helpers/category-records.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
@@ -17,7 +17,7 @@ import { projectImagePolicyFingerprint } from '../src/services/project-image-pol
 import { releaseRecords } from './helpers/release-records.js';
 import { ASSET_BROWSER_SORT_VALUES } from '../src/services/workflow-query-service.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
-import { AssetActionError, UNCATEGORIZED } from '../src/services/asset-action-service.js';
+import { AssetActionError, UNCATEGORIZED } from '../src/native/asset-action-client.js';
 import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
 
 // F2B: the Asset detail Rename and Move forms carry the reviewed state of the
@@ -6920,9 +6920,18 @@ describe('asset browser HTTP workflow', () => {
     function buildStubActionApp(actionServiceStub) {
       const appDataRootLocal = path.join(tmpDir, 'app');
       const authentication = installationAuthentication(appDataRootLocal);
+      const unexpected = () => { throw new Error('should not be called'); };
       return createApp(
         { appName: 'CreatorCrate', db, projectsRoot, previewRoot },
-        { appDataRoot: appDataRootLocal, authentication, assetActionService: actionServiceStub }
+        {
+          appDataRoot: appDataRootLocal,
+          authentication,
+          assetActionClient: {
+            removeMissingAssets: unexpected, renameAsset: unexpected, renameAssetBasename: unexpected, moveAsset: unexpected,
+            moveAssets: unexpected, copyAssets: unexpected, deleteAssets: unexpected, inspectRenames: unexpected, renameAssets: unexpected,
+            ...actionServiceStub,
+          },
+        }
       );
     }
 

@@ -6,7 +6,9 @@
 //! records tell what is protected now; once an item is released nothing in
 //! them says when it was, so a protection that both began and ended during
 //! an observation cannot be read back afterwards. The log therefore tells
-//! each observation of every admission committed after it began.
+//! each observation of every admission committed after it began. Every write
+//! that makes an item pending is such an admission, a protection renewed
+//! after its release like a first one.
 //!
 //! **Order.** A [`Watch`] is registered before its observation reads the
 //! records, and an admission is published only once its transaction has
@@ -78,7 +80,7 @@ impl Watch {
 
     /// Hands `each` every path protected since the watch began, until it
     /// answers false. Whether the watch was told of all of them.
-    pub(super) fn visit(&self, mut each: impl FnMut(&str) -> bool) -> bool {
+    pub(crate) fn visit(&self, mut each: impl FnMut(&str) -> bool) -> bool {
         let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
         for path in seen.paths.split(|byte| *byte == 0).filter(|path| !path.is_empty()) {
             match std::str::from_utf8(path) {

@@ -63,7 +63,7 @@ async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-    categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+    categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
@@ -248,7 +248,7 @@ test('H: a retained order returns with the matching filter after a superseded re
 test('I: each category keeps its own order through the other category', async ({ page }) => {
   const f = await createProject('Retained I');
   const categories = app.locals.projectAssetCategoryService;
-  categories.add(f.id, { displayName: 'Other', directorySlug: 'other' });
+  categories.addWithDirectory(f.id, { displayName: 'Other', directorySlug: 'other' });
   const other = categories.listForReorder(f.id).find((candidate) => candidate.directory_slug === 'other');
   const project = app.locals.projectService.getById?.(f.id) ?? db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(f.id);
   const otherDir = path.join(projectsRoot, project.project_dir, 'other');

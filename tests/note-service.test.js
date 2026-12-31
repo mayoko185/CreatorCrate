@@ -187,11 +187,23 @@ describe('Notes service', () => {
       expect(activity()).toHaveLength(1);
     });
 
+    it('are shown and restored in whatever order they keep their connections', async () => {
+      const owners = [project('One'), project('Two')];
+      const note = add('First', { projectIds: owners });
+      pages.updateNote(note.id, { title: 'Second', projectIds: [] });
+      const [{ id }] = pages.listNoteRevisions(note.id);
+      const reversed = [...owners].reverse();
+      db.prepare('UPDATE note_revisions SET project_ids_json = ?').run(JSON.stringify(reversed));
+      expect(await service.getNoteRevision(note.id, id)).toMatchObject({ title: 'First', projectIds: reversed });
+      expect(await service.restoreNoteRevision(note.id, id)).toMatchObject({ title: 'First' });
+      expect(pages.getNote(note.id).projectIds).toEqual(owners);
+    });
+
     it('are neither shown nor restored when malformed', async () => {
       const note = add('First');
       pages.updateNote(note.id, { title: 'Second' });
       const [{ id }] = pages.listNoteRevisions(note.id);
-      db.prepare("UPDATE note_revisions SET project_ids_json = '[2,1]'").run();
+      db.prepare("UPDATE note_revisions SET project_ids_json = '[2,1,2]'").run();
       const before = stored();
       await expect(service.getNoteRevision(note.id, id)).rejects.toThrow(NoteRevisionMalformedError);
       await expect(service.restoreNoteRevision(note.id, id)).rejects.toThrow(NoteRevisionMalformedError);

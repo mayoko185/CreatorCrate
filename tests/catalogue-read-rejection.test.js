@@ -191,7 +191,6 @@ describe('a catalogue read that fails while a redirect is built', () => {
   const CHANGES = [
     {
       name: 'default',
-      service: 'assetBrowserPreferenceService',
       method: 'setProjectPreference',
       request: () => ['default', { defaultCategory: 'all' }],
       changed: () => db.prepare('SELECT default_category_mode AS mode FROM project_asset_browser_preferences WHERE project_id = ?')
@@ -202,6 +201,8 @@ describe('a catalogue read that fails while a redirect is built', () => {
     {
       name: 'add',
       method: 'add',
+      // The project is read once more, for the directory it names.
+      reads: 2,
       request: () => ['', { displayName: 'Storyboards', directorySlug: 'storyboards' }],
       changed: () => categories().some(({ directory_slug: slug }) => slug === 'storyboards'),
       redirectsFailure: false,
@@ -214,58 +215,66 @@ describe('a catalogue read that fails while a redirect is built', () => {
     },
     {
       name: 'name',
-      method: 'editDisplayName',
+      method: 'rename',
       request: ([first]) => [`${first.id}/name`, { displayName: 'Renamed' }],
       changed: () => categories()[0].display_name === 'Renamed',
       redirectsFailure: false,
     },
     {
       name: 'enabled',
-      method: 'setEnabled',
+      method: 'disable',
       request: ([first]) => [`${first.id}/enabled`, { enabled: '0' }],
       changed: () => categories()[0].enabled === 0,
     },
     {
       name: 'move-down',
-      method: 'reorder',
+      method: 'move',
       request: ([first]) => [`${first.id}/move-down`],
       changed: ([first]) => categories()[1].id === first.id,
     },
     {
       name: 'move-up',
-      method: 'reorder',
+      method: 'move',
       request: ([, second]) => [`${second.id}/move-up`],
       changed: ([, second]) => categories()[0].id === second.id,
     },
     {
       name: 'delete',
       method: 'delete',
+      reads: 2,
       request: ([first]) => [`${first.id}/delete`],
       changed: ([first]) => !categories().some(({ id }) => id === first.id),
-      // Deleting a category's directory belongs to the native composition.
-      remove: ([first]) => { db.prepare('DELETE FROM project_asset_categories WHERE id = ?').run(first.id); },
     },
   ];
   const address = (route) => `/projects/${projectId}/asset-categories${route === '' ? '' : `/${route}`}`;
 
   describe('after a category change', () => {
-    it.each(CHANGES)('$name: answers the change it made with the failed read, never as a failed change', async ({ request, changed, remove }) => {
+    it.each(CHANGES)('$name: answers the change it made with the failed read, never as a failed change', async ({ request, changed, reads = 1 }) => {
       const before = categories();
-      if (remove) vi.spyOn(app.locals.projectAssetCategoryService, 'delete').mockImplementation(async () => remove(before));
       expect(changed(before)).toBe(false);
       const [route, fields] = request(before);
       // One failure only: a second read, for a notice of failure, would succeed.
-      spared = 1;
+      spared = reads;
       failures = 1;
       await expectReadFailure(await post(address(route), fields));
       expect(changed(before)).toBe(true);
     });
 
+    it.each(CHANGES.filter(({ reads }) => reads))('$name: asks for nothing where the project cannot be read, and says so', async ({ request, changed }) => {
+      const before = categories();
+      const [route, fields] = request(before);
+      spared = 1;
+      failures = Infinity;
+      const response = await post(address(route), fields);
+      expect([response.status, response.text]).toEqual([503, expect.stringContaining('Category changes are unavailable right now. Nothing was changed.')]);
+      expect(changed(before)).toBe(false);
+    });
+
     it.each(CHANGES.filter(({ redirectsFailure }) => redirectsFailure !== false))(
       '$name: answers a change that failed with the failed read once its notice cannot be shown either',
-      async ({ service = 'projectAssetCategoryService', method, request, changed }) => {
+      async ({ method, request, changed }) => {
         const before = categories();
-        const change = vi.spyOn(app.locals[service], method).mockImplementation(() => { throw new Error('EIO'); });
+        const change = vi.spyOn(app.locals.projectAssetCategoryService, method).mockImplementation(() => { throw new Error('EIO'); });
         const [route, fields] = request(before);
         spared = 1;
         failures = Infinity;

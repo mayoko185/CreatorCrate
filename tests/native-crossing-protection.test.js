@@ -8,11 +8,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createApp } from './helpers/app.js';
+import { assetActionClientOf, autoRenameClientOf } from './helpers/catalogue-changes-core.js';
+import { categoryRecords } from './helpers/category-records.js';
 import { readLive } from './helpers/catalogue-core.js';
 import { coreScansOf } from './helpers/core-scans.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { activeEvidence } from './helpers/processing-recovery-evidence.js';
 import { closeDatabase } from '../src/db.js';
 import { createNativePendingPaths } from '../src/native/pending-paths.js';
 import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
@@ -28,19 +31,11 @@ describe('native protection in the application graph', () => {
   let csrf;
   let project;
   let root;
-  let afterConflicts;
 
-  // `permanent` is the application's own composition, without the hook.
+  // `permanent` is the application's own composition.
   async function start({ permanent = false } = {}) {
-    const fence = createNativePendingPaths(db, { rootLabel: ROOT_LABEL });
     const composition = {
-      pendingPaths: { ...fence, conflicts: (...args) => {
-        const found = fence.conflicts(...args);
-        const hook = afterConflicts;
-        afterConflicts = null;
-        hook?.();
-        return found;
-      } },
+      pendingPaths: createNativePendingPaths(db, { rootLabel: ROOT_LABEL }),
       createRecovery: () => ({ view: async () => ({ entries: [], next: null }), processingRestricted: async () => false }),
     };
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview') }, {
@@ -95,7 +90,6 @@ describe('native protection in the application graph', () => {
   }
 
   beforeEach(async () => {
-    afterConflicts = null;
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-native-crossing-'));
     for (const name of ['app', 'projects', 'preview']) fs.mkdirSync(path.join(tmpDir, name));
     db = openTestDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
@@ -111,17 +105,21 @@ describe('native protection in the application graph', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  describe('category directories, without native processing', () => {
-    beforeEach(() => app.locals.projectAssetCategoryService.add(project.id, { displayName: 'Extras', directorySlug: 'extras' }));
+  describe('category directories', () => {
+    beforeEach(async () => {
+      categoryRecords(db).add(project.id, { displayName: 'Extras', directorySlug: 'extras' }, path.join(tmpDir, 'projects'));
+      await coreScan();
+    });
+    const at = (route = '') => `/projects/${project.id}/asset-categories${route}`;
 
     it('neither creates nor removes a directory native work holds, and answers as it already does', async () => {
       const extras = category('extras');
       // The operation emptied the directory it still has to restore a file to.
       const settle = hold([{ path: 'extras/cover.png' }, { path: 'planned' }]);
 
-      const removal = await post(`/projects/${project.id}/asset-categories/${extras.id}/delete`);
+      const removal = await post(at(`/${extras.id}/delete`));
       expect(noticeOf(removal)).toBe('category_delete_in_use');
-      const creation = await post(`/projects/${project.id}/asset-categories`, { displayName: 'Planned', directorySlug: 'planned' });
+      const creation = await post(at(), { displayName: 'Planned', directorySlug: 'planned' });
       expect(creation.status).toBe(409);
       expect(category('extras')).toBeTruthy();
       expect(exists('extras')).toBe(true);
@@ -129,37 +127,54 @@ describe('native protection in the application graph', () => {
       expect(exists('planned')).toBe(false);
 
       // Another category of the project is unaffected.
-      app.locals.projectAssetCategoryService.add(project.id, { displayName: 'Free', directorySlug: 'free' });
-      expect(app.locals.projectAssetCategoryService.delete(project.id, category('free').id)).toBe(true);
+      expect(noticeOf(await post(at(), { displayName: 'Free', directorySlug: 'free' }))).toBe('category_added');
+      expect(exists('free')).toBe(true);
+      expect(noticeOf(await post(at(`/${category('free').id}/delete`)))).toBe('category_deleted');
       expect(exists('free')).toBe(false);
 
       settle();
-      expect(app.locals.projectAssetCategoryService.delete(project.id, extras.id)).toBe(true);
+      expect(noticeOf(await post(at(`/${extras.id}/delete`)))).toBe('category_deleted');
       expect(exists('extras')).toBe(false);
     });
 
-    it('keeps the category, and puts its directory back, for a hold recorded after the first check', () => {
+    it('neither creates, enables nor removes a directory the recovery evidence of a processing run names, in any case of its name', async () => {
       const extras = category('extras');
-      let absent;
-      const removeDirectory = fs.rmdirSync;
-      // The hold begins once the directory is gone, before the rows are deleted.
-      afterConflicts = () => {
-        fs.rmdirSync = (target, ...rest) => {
-          fs.rmdirSync = removeDirectory;
-          removeDirectory(target, ...rest);
-          absent = !exists('extras');
-          hold([{ path: 'extras/cover.png' }]);
-        };
-      };
-      try {
-        expect(() => app.locals.projectAssetCategoryService.delete(project.id, extras.id))
-          .toThrow(expect.objectContaining({ code: 'IN_USE' }));
-      } finally {
-        fs.rmdirSync = removeDirectory;
+      const evidence = activeEvidence(db, project.id, { artifactPath: 'Extras/cover.png', sourcePath: 'cover.png', destinationPath: 'ORIGINALS/cover.png' });
+
+      expect(noticeOf(await post(at(`/${extras.id}/delete`)))).toBe('category_delete_in_use');
+      expect((await post(at(), { displayName: 'Originals', directorySlug: 'originals' })).status).toBe(409);
+      categoryRecords(db).disable(extras.id);
+      expect(noticeOf(await post(at(`/${extras.id}/enabled`), { enabled: '1' }))).toBe('category_directory_in_use');
+      const page = await agent.get(`/projects/${project.id}/assets?manage_categories=1&notice=category_directory_in_use`);
+      expect(page.text).toMatch(/folder is in use or awaiting recovery\. Open Recovery Details for this project and use Check again before trying again\./);
+      expect([exists('extras'), exists('originals'), category('originals'), category('extras').enabled]).toEqual([true, false, undefined, 0]);
+
+      evidence.dispensable();
+      expect(noticeOf(await post(at(`/${extras.id}/enabled`), { enabled: '1' }))).toBe('category_enabled');
+      expect(noticeOf(await post(at(), { displayName: 'Originals', directorySlug: 'originals' }))).toBe('category_added');
+      expect(noticeOf(await post(at(`/${extras.id}/delete`)))).toBe('category_deleted');
+    });
+
+    it('is refused at once beside this process\'s own work on the project, asking Core for nothing, and gives the project back', async () => {
+      const extras = category('extras');
+      const before = categories();
+      let end;
+      const running = coordinator.runAsync(project.id, () => new Promise((resolve) => { end = resolve; }));
+      const json = (url, body) => agent.post(url).set('Accept', 'application/json').type('form').send({ _csrf: csrf, ...body });
+      for (const [url, body] of [[at(), { displayName: 'New', directorySlug: 'new' }], [at(`/${extras.id}/delete`), {}]]) {
+        const res = await json(url, body);
+        expect([res.status, res.body.status, res.body.message]).toEqual([409, 'error', expect.stringContaining('Another project operation is already in progress. Nothing was changed')]);
+        expect(res.body).not.toHaveProperty('native');
       }
-      expect(absent).toBe(true);
-      expect(category('extras')).toEqual(extras);
-      expect(exists('extras')).toBe(true);
+      expect(noticeOf(await post(at(`/${extras.id}/enabled`), { enabled: '1' }))).toBe('category_project_busy');
+      expect([categories(), exists('extras'), exists('new')]).toEqual([before, true, false]);
+      expect(db.prepare('SELECT COUNT(*) FROM native_operations').pluck().get()).toBe(0);
+      end();
+      await running;
+      while (coordinator.isActive(project.id)) await new Promise((resolve) => { setTimeout(resolve, 1); });
+
+      expect(noticeOf(await post(at(), { displayName: 'New', directorySlug: 'new' }))).toBe('category_added');
+      expect(coordinator.isActive(project.id)).toBe(false);
     });
   });
 
@@ -168,47 +183,52 @@ describe('native protection in the application graph', () => {
     for (const name of ['held.png', 'deep.png', 'free.png', 'gone.png']) write(`${first.directory_slug}/${name}`);
     await coreScan();
     const at = (name) => asset(`${first.directory_slug}/${name}`);
-    const actions = app.locals.assetActionService;
+    const core = assetActionClientOf(db, path.join(tmpDir, 'projects'), { projectOperationCoordinator: coordinator });
     const settle = hold([
       { path: `${first.directory_slug}/held.png` },
       { path: `${first.directory_slug}/deep.png/inner` },
       { path: `${second.directory_slug}` },
     ]);
 
-    expect(() => actions.renameAsset(project.id, at('held.png').id, 'x.png')).toThrow(pendingError);
-    expect(() => actions.deleteAssets(project.id, [at('deep.png').id])).toThrow(pendingError);
-    expect(() => actions.moveAssets(project.id, [at('free.png').id], second.id)).toThrow(pendingError);
-    expect(() => actions.copyAssets(project.id, [at('free.png').id], second.id)).toThrow(pendingError);
+    await expect(core.renameAsset(project.id, at('held.png').id, 'x.png')).rejects.toThrow(pendingError);
+    await expect(core.moveAsset(project.id, at('free.png').id, second.id)).rejects.toThrow(pendingError);
+    await expect(core.deleteAssets(project.id, [at('deep.png').id])).rejects.toThrow(pendingError);
+    await expect(core.moveAssets(project.id, [at('free.png').id], second.id)).rejects.toThrow(pendingError);
+    await expect(core.copyAssets(project.id, [at('free.png').id], second.id)).rejects.toThrow(pendingError);
     expect(fs.readdirSync(path.join(root, first.directory_slug)).sort()).toEqual(['deep.png', 'free.png', 'gone.png', 'held.png']);
 
     // Disjoint work of the same project goes on beside the hold.
-    actions.renameAsset(project.id, at('free.png').id, 'renamed.png');
-    actions.deleteAssets(project.id, [at('gone.png').id]);
+    await core.renameAsset(project.id, at('free.png').id, 'renamed.png');
+    await core.deleteAssets(project.id, [at('gone.png').id]);
     write('new.png');
     await expect(coreScan()).resolves.toMatchObject({ added: 1, removed: 0 });
     expect(at('renamed.png')).toBeTruthy();
 
     settle();
-    actions.renameAsset(project.id, at('held.png').id, 'x.png');
+    await core.renameAsset(project.id, at('held.png').id, 'x.png');
     expect(exists(`${first.directory_slug}/x.png`)).toBe(true);
   });
 
-  it('refuses Auto Rename for a category with a held member, in any order, and no other category', () => {
+  it('refuses Auto Rename for a category with a held member, in any order, and no other category', async () => {
     const [first, second] = categories();
     for (const slug of [first.directory_slug, second.directory_slug]) for (const name of ['b.png', 'a.png', 'c.png']) write(`${slug}/${name}`);
-    scan();
+    await coreScan();
     const members = (slug) => ['a.png', 'b.png', 'c.png'].map((name) => asset(`${slug}/${name}`).id);
     hold([{ path: `${first.directory_slug}/b.png` }]);
-    const service = app.locals.autoRenameService;
-    const plan = (row, orderedAssetIds) => service.buildPlan({ projectId: project.id, categoryId: row.id, orderedAssetIds });
+    const client = autoRenameClientOf(db, path.join(tmpDir, 'projects'), { projectOperationCoordinator: coordinator });
+    const apply = async (row, orderedAssetIds) => {
+      const { token } = await client.buildPlan({ projectId: project.id, categoryId: row.id, orderedAssetIds });
+      return client.applyPlan(project.id, token);
+    };
     const orders = (slug) => { const [a, b, c] = members(slug); return [[a, b, c], [c, a, b], [b, c, a]]; };
 
     // The order changes which name each file gets, never whether it may.
     for (const order of orders(first.directory_slug)) {
-      expect(() => service.applyPlan(project.id, plan(first, order).token)).toThrow(pendingError);
+      // eslint-disable-next-line no-await-in-loop
+      await expect(apply(first, order)).rejects.toThrow(expect.objectContaining({ code: 'NATIVE_PATH_PENDING' }));
     }
     expect(fs.readdirSync(path.join(root, first.directory_slug)).sort()).toEqual(['a.png', 'b.png', 'c.png']);
-    service.applyPlan(project.id, plan(second, orders(second.directory_slug)[1]).token);
+    await apply(second, orders(second.directory_slug)[1]);
     expect(fs.readdirSync(path.join(root, second.directory_slug))).toHaveLength(3);
     expect(exists(`${second.directory_slug}/a.png`)).toBe(false);
   });
@@ -247,8 +267,10 @@ describe('native protection in the application graph', () => {
     await coreScan();
     hold([{ path: 'held.png' }, { path: 'planned' }]);
     await start({ permanent: true });
-    expect(() => app.locals.projectAssetCategoryService.add(project.id, { displayName: 'Planned', directorySlug: 'planned' })).toThrow();
-    expect(() => app.locals.assetActionService.renameAsset(project.id, asset('held.png').id, 'renamed.png')).toThrow(pendingError);
+    expect((await post(`/projects/${project.id}/asset-categories`, { displayName: 'Planned', directorySlug: 'planned' })).status).toBe(409);
+    expect(category('planned')).toBeUndefined();
+    expect((await post(`/projects/${project.id}/assets/${asset('held.png').id}/rename`, { origin: 'assets', filename: 'renamed' })).status).toBe(409);
+    expect((await post(`/projects/${project.id}/assets/delete-selected`, { selectedAssetIds: String(asset('held.png').id) })).status).toBe(409);
     fs.rmSync(path.join(root, 'held.png'));
     await expect(coreScan()).resolves.toMatchObject({ removed: 0 });
     expect(asset('held.png')).toMatchObject({ is_present: 1 });
@@ -260,11 +282,11 @@ describe('native protection in the application graph', () => {
     let row;
     let slug;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       slug = categories()[0].directory_slug;
       write(`${slug}/held.png`);
       write(`${slug}/free.png`);
-      scan();
+      await coreScan();
       row = asset(`${slug}/held.png`);
       hold([{ path: `${slug}/held.png` }]);
     });

@@ -25,7 +25,7 @@
 import { createSocialPrepSettingsService } from './social-prep-settings-service.js';
 import { buildReleaseSocialPrepPresentation } from './release-social-prep-presenter.js';
 import { requestSettings } from '../native/request-settings.js';
-import { PRIMARY_IMAGE_PROVENANCE } from '../data/project-primary-image-repository.js';
+import { PRIMARY_IMAGE_PROVENANCE } from './project-primary-image-service.js';
 import {
   AUTO_RENAME_UNAVAILABLE_REASONS,
   createAssetBrowserPreferenceService,
@@ -829,6 +829,7 @@ export function createWorkflowQueryService({
    * @param {Partial<typeof DEFAULT_LIMITS>} [options.limits]
    * @returns {null | {
    *   project: object,
+   *   ownershipNotice: 'attention'|'unavailable'|null, // of its directory, from the database alone
    *   releaseSummary: {
    *     active: Array,
    *     recent: Array<{ thumbnails: Array }>,
@@ -847,7 +848,7 @@ export function createWorkflowQueryService({
   async function getProjectWorkspace(projectId, options = {}) {
     const workspace = await catalogueReads.projects.workspace(projectId);
     if (!workspace) return null;
-    const { project, navigation: assetCounts, summary } = workspace;
+    const { project, ownership, navigation: assetCounts, summary } = workspace;
 
     const limits = mergeLimits(options);
     const isArchived = isProjectArchived(project);
@@ -871,6 +872,7 @@ export function createWorkflowQueryService({
       // The same presentation the project list uses, so the detail hero
       // renders identical `available`/`unavailable`/`none` states.
       project: { ...project, primaryImage: presentProjectEnrichment(projectId, summary).primaryImage },
+      ownershipNotice: ownership,
       releaseSummary: {
         active: activeReleases,
         recent: recentReleases,

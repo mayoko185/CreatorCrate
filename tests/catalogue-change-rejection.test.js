@@ -20,6 +20,8 @@ import { releaseRecords } from './helpers/release-records.js';
 
 const UNCONFIRMED = 'could not be confirmed';
 // A request left unanswered must fail its test long before the runner does.
+// The jobs that change the catalogue alone.
+const CHANGING_JOBS = ['catalogue_change', 'category_catalogue'];
 const ANSWER_MS = 10_000;
 
 describe('a catalogue change without an answer', () => {
@@ -54,15 +56,16 @@ describe('a catalogue change without an answer', () => {
       if (faults.reads && type.startsWith('catalogue_') && isCatalogueRequest(type)) throw refused();
       if (faults.settings && type === 'catalogue_settings') throw refused();
       if (faults.releases && type === 'catalogue_releases') throw refused();
-      if (faults.submissions && type === 'job_submit' && fields.job?.kind === 'catalogue_change') throw refused();
+      if (faults.submissions && type === 'job_submit' && CHANGING_JOBS.includes(fields.job?.kind)) throw refused();
       return jobRequest.call(this, type, fields, {
         ...options,
         consume(reply) {
-          const summary = reply.result?.catalogue_change;
-          if (!summary) return consume(reply);
+          const kind = CHANGING_JOBS.find((each) => reply.result?.[each]);
+          if (!kind) return consume(reply);
+          const summary = reply.result[kind];
           if (faults.readsAfterChange) faults.reads = true;
           return consume(faults.outcomes
-            ? { ...reply, result: { catalogue_change: { ...summary, outcome: 'uncertain', applied: null, failure: 'internal detail' } } }
+            ? { ...reply, result: { [kind]: { ...summary, outcome: 'uncertain', applied: null, preference: null, failure: 'internal detail' } } }
             : reply);
         },
       });

@@ -66,7 +66,7 @@ async function createRelease(title, { extraImages = [] } = {}) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-    categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+    categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const projectDir = path.join(projectsRoot, project.project_dir);
   const categoryDir = path.join(projectDir, 'wip');

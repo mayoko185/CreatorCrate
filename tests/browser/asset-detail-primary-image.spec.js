@@ -64,7 +64,7 @@ async function createFixture({ books = ['First Book', 'Second Book'] } = {}) {
   const project = app.locals.projectService.create({ title: `Primary Image ${fixtureCount}`, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-    categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+    categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const directory = path.join(projectsRoot, project.project_dir, 'wip');
   fs.mkdirSync(directory, { recursive: true });

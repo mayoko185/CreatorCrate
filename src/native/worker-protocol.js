@@ -185,7 +185,8 @@ export const READ_REQUESTS = Object.freeze(new Map([
   ['backup_list', 'backup_list'],
   ['backup_inspect', 'backup_inspect'],
   ...[...CREATION_READS].map((type) => [type, type]),
-  // Retained in pages (`readPagedResult`), but for the one that answers a flag.
+  // Retained in pages (`readPagedResult`), but for the one that answers a flag
+  // and the one that is of a project's storage (`isOwnershipRead`).
   ...[...CATALOGUE_REQUESTS].map((type) => [type, 'asset_presence']),
   [NOTIFICATION_READ, 'notification_read'],
   [HEALTH_READ, 'health'],
@@ -1296,6 +1297,25 @@ function presenceProblem(result) {
   return typeof result.present === 'boolean' ? null : ['malformed_message', 'present is not a boolean'];
 }
 
+/** The catalogue read that looks at a project directory's ownership (crate::ownership::recovery::READ). */
+export const OWNERSHIP_READ = 'ownership_recovery';
+
+/**
+ * Whether the request `type` with `fields` is that read: the one of the
+ * catalogue that waits for the projects' storage and is answered whole.
+ */
+export function isOwnershipRead(type, fields) {
+  return type === 'catalogue_projects' && fields?.read === OWNERSHIP_READ;
+}
+
+function ownershipProblem({ recovery }, request) {
+  if (recovery === null) return null;
+  const consistent = isPlainObject(recovery) && request.subject === `project:${recovery.project_id}`
+    && ['none', 'retry-later', 'blocked', 'recover'].includes(recovery.action) && typeof recovery.reason === 'string'
+    && (recovery.action === 'recover') === (typeof recovery.plan === 'string') && /^[0-9a-f]{32}$/.test(recovery.status_version);
+  return consistent ? null : ['malformed_message', 'it is not the ownership of the project asked for'];
+}
+
 // What a scan carrying out the request `requestJob` retained established of
 // it, or null where that is not what the worker answers.
 function scannedReconciliation(told, requestJob) {
@@ -1376,7 +1396,7 @@ function skippedReplyProblem(message, request) {
  * accepted for, and returns its fields without `type`.
  */
 export function readReadResult(result, request) {
-  const expected = READ_REQUESTS.get(request?.type);
+  const expected = isOwnershipRead(request?.type, request) ? OWNERSHIP_READ : READ_REQUESTS.get(request?.type);
   if (expected === undefined) {
     throw new WorkerProtocolError('malformed_message', `"${request?.type}" is not answered by a read`);
   }
@@ -1384,7 +1404,8 @@ export function readReadResult(result, request) {
     throw new WorkerProtocolError('unsupported_message', `a completed read is not a "${expected}" result`);
   }
   let problem;
-  if (CATALOGUE_REQUESTS.has(request.type)) problem = presenceProblem(result);
+  if (expected === OWNERSHIP_READ) problem = ownershipProblem(result, request);
+  else if (CATALOGUE_REQUESTS.has(request.type)) problem = presenceProblem(result);
   else if (CREATION_READS.has(request.type)) problem = creationReadProblem(result, request);
   else if (request.type === HEALTH_READ) problem = Object.keys(result).length === 1 ? null : ['malformed_message', 'it tells more than that the database answers'];
   else problem = recoveryReplyProblem(result, request);

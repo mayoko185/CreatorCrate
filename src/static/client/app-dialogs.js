@@ -6,8 +6,10 @@ import {
 import { enhanceCategoryReorder } from './category-reorder.js';
 import { enhanceCategorySlugAutofill } from './category-slug-autofill.js';
 import {
-  confirmedProjectAssetCategoryRedirect,
+  categoryChangeMessage,
+  categoryChangeOutcome,
   notifyProjectAssetCategoriesChanged,
+  tellCategoryChange,
 } from './project-asset-category-sync.js';
 import { enhanceAppConfirmationControls } from './confirm-dialog.js';
 import {
@@ -30,6 +32,7 @@ import {
 } from './size-preferences.js';
 import {
   captureFormIntent,
+  CREATION_DISCOVERY_STATES,
   creationIntentsEqual,
   creationOperationRegistry,
   renderCreationRecovery,
@@ -60,6 +63,8 @@ export function enhanceAutoSubmit(scope = globalThis.document) {
 
     const state = {
       confirmedChecked: Boolean(control.checked),
+      // A change that may have been saved: `confirmedChecked` may be outdated.
+      unconfirmed: false,
       pending: false,
       requestedChecked: Boolean(control.checked),
     };
@@ -81,9 +86,11 @@ export function enhanceAutoSubmit(scope = globalThis.document) {
       state.requestedChecked = requestedChecked;
       form.setAttribute?.('aria-busy', 'true');
       form.setAttribute?.('data-category-enabled-state', 'pending');
-      const status = form.querySelector?.('[data-category-enabled-status]');
-      if (status) status.textContent = 'Saving category status.';
+      // In the category's card, which has room for a message the form has not.
+      const status = form.closest?.('[data-category-id]')?.querySelector?.('[data-category-enabled-status]');
+      tellCategoryChange(status, 'Saving category status.');
 
+      let outcome = { state: 'refused', recovery: false, reason: '' };
       Promise.resolve().then(() => {
         if (typeof globalThis.fetch !== 'function' || typeof globalThis.FormData !== 'function'
           || typeof globalThis.URLSearchParams !== 'function') {
@@ -92,34 +99,45 @@ export function enhanceAutoSubmit(scope = globalThis.document) {
 
         const action = form.action || form.getAttribute?.('action');
         const method = String(form.method || form.getAttribute?.('method') || 'POST').toUpperCase();
+        const body = new globalThis.URLSearchParams(new globalThis.FormData(form));
+        outcome = categoryChangeOutcome(null);
         return globalThis.fetch(action, {
           method,
           // Send as application/x-www-form-urlencoded (not multipart/form-data):
           // the server only parses urlencoded/JSON bodies, so a raw FormData
           // request would arrive with an empty req.body and fail CSRF (403).
-          body: new globalThis.URLSearchParams(new globalThis.FormData(form)),
+          body,
           credentials: 'same-origin',
           redirect: 'follow',
         });
       }).then((response) => {
-        if (form.closest?.(`#${PROJECT_ASSET_CATEGORY_MANAGEMENT_DIALOG_ID}`)
-          ? !confirmedProjectAssetCategoryRedirect(response, requestedChecked ? 'category_enabled' : 'category_disabled')
-          : !response?.ok) throw new Error('Category status update failed.');
+        const managed = form.closest?.(`#${PROJECT_ASSET_CATEGORY_MANAGEMENT_DIALOG_ID}`);
+        outcome = categoryChangeOutcome(response, managed ? (requestedChecked ? 'category_enabled' : 'category_disabled') : null);
+        if (outcome.state !== 'confirmed') throw new Error('Category status update failed.');
         state.confirmedChecked = requestedChecked;
+        state.unconfirmed = false;
         state.pending = false;
         form.removeAttribute?.('aria-busy');
         form.removeAttribute?.('data-category-enabled-state');
-        if (status) status.textContent = `${requestedChecked ? 'Enabled' : 'Disabled'} status saved.`;
+        tellCategoryChange(status, `${requestedChecked ? 'Enabled' : 'Disabled'} status saved.`);
         if (form.closest?.(`#${PROJECT_ASSET_CATEGORY_MANAGEMENT_DIALOG_ID}`)) {
           notifyProjectAssetCategoriesChanged(form);
         }
       }).catch(() => {
-        control.checked = previousChecked;
-        state.confirmedChecked = previousChecked;
+        // Only a change that certainly was not saved is taken back.
+        const refused = outcome.state === 'refused';
+        const known = !state.unconfirmed;
+        if (refused) control.checked = previousChecked;
+        else state.unconfirmed = true;
         state.pending = false;
         form.removeAttribute?.('aria-busy');
-        form.setAttribute?.('data-category-enabled-state', 'error');
-        if (status) status.textContent = 'Could not save category status. The previous status was restored.';
+        form.setAttribute?.('data-category-enabled-state', refused ? 'error' : 'unconfirmed');
+        tellCategoryChange(status, categoryChangeMessage(outcome, {
+          failure: 'Could not save category status.',
+          restored: known ? 'The previous status was restored.' : '',
+          question: 'whether the category status was saved',
+          saved: 'the saved status',
+        }), { failed: true });
       });
     });
   });
@@ -770,6 +788,8 @@ function appDialogBindLiveAssetBrowserDefault(state) {
     form,
     control,
     confirmedValue: String(control.value ?? ''),
+    // A change that may have been saved: `confirmedValue` may be outdated.
+    unconfirmed: false,
     pending: false,
     controlDescribedBy: withoutErrorId(control.getAttribute?.('aria-describedby')),
     summaryDescribedBy: withoutErrorId(summary?.getAttribute?.('aria-describedby')),
@@ -789,7 +809,7 @@ function appDialogBindLiveAssetBrowserDefault(state) {
       assetBrowserDefaultSyncControl(liveState, liveState.confirmedValue);
       return;
     }
-    if (requestedValue === liveState.confirmedValue) return;
+    if (!liveState.unconfirmed && requestedValue === liveState.confirmedValue) return;
 
     let body;
     try {
@@ -822,17 +842,23 @@ function appDialogBindLiveAssetBrowserDefault(state) {
         assetBrowserDefaultSetDisabled(liveState, false);
         form.removeAttribute?.('aria-busy');
         if (response?.ok !== true || payload?.status !== 'success') {
+          if (changeIsUnconfirmed(response, payload)) {
+            assetBrowserDefaultUnconfirmed(liveState, status, payload?.message);
+            return;
+          }
           assetBrowserDefaultSyncControl(liveState, liveState.confirmedValue);
           const message = `${assetBrowserDefaultResponseMessage(
             payload,
             'Could not save the asset browser default.',
-          )} The previous setting was restored.`;
+          )} ${liveState.unconfirmed
+            ? 'Reload the categories to see the saved setting before trying again.' : 'The previous setting was restored.'}`;
           form.setAttribute?.('data-asset-browser-default-state', 'error');
           if (status) status.textContent = message;
           assetBrowserDefaultShowError(liveState, message);
           return;
         }
 
+        liveState.unconfirmed = false;
         liveState.confirmedValue = String(payload.values?.defaultCategory ?? requestedValue);
         assetBrowserDefaultSyncControl(liveState, liveState.confirmedValue);
         assetBrowserDefaultUpdatePresentation(liveState, payload);
@@ -847,13 +873,28 @@ function appDialogBindLiveAssetBrowserDefault(state) {
         liveState.pending = false;
         assetBrowserDefaultSetDisabled(liveState, false);
         form.removeAttribute?.('aria-busy');
-        assetBrowserDefaultSyncControl(liveState, liveState.confirmedValue);
-        const message = 'Could not save the asset browser default. The previous setting was restored. Check your connection and try again.';
-        form.setAttribute?.('data-asset-browser-default-state', 'error');
-        if (status) status.textContent = message;
-        assetBrowserDefaultShowError(liveState, message);
+        assetBrowserDefaultUnconfirmed(liveState, status);
       });
   });
+}
+
+// The control keeps showing what was asked for: which value is saved is not known.
+function assetBrowserDefaultUnconfirmed(state, status, told = '') {
+  const message = told
+    || 'Could not confirm whether the asset browser default was saved. Reload the categories to see the saved setting before trying again.';
+  state.unconfirmed = true;
+  state.form.setAttribute?.('data-asset-browser-default-state', 'unconfirmed');
+  if (status) status.textContent = message;
+  assetBrowserDefaultShowError(state, message);
+}
+
+// Whether a change that was not answered as saved may have been all the same:
+// the server says so by the outcome it tells (`native`), or failed without
+// telling anything.
+function changeIsUnconfirmed(response, payload) {
+  const outcome = payload?.native?.outcome;
+  if (outcome) return !['refused', 'failed', 'stopped'].includes(outcome);
+  return !payload?.message && !(response?.status >= 400 && response.status < 500);
 }
 
 async function appDialogPayload(response) {
@@ -861,6 +902,16 @@ async function appDialogPayload(response) {
     try { return await response.json(); } catch {}
   }
   return {};
+}
+
+const CATEGORY_MANAGEMENT_UNCONFIRMED = Object.freeze({
+  add: 'the category was added',
+  rename: 'the category name was saved',
+  delete: 'the category was deleted',
+});
+
+function categoryManagementUnconfirmed(kind) {
+  return `Could not confirm whether ${CATEGORY_MANAGEMENT_UNCONFIRMED[kind] || 'the category was updated'}. Reload the categories to see their saved state before trying again.`;
 }
 
 function categoryManagementMutationVerb(kind) {
@@ -871,15 +922,24 @@ function categoryManagementMutationVerb(kind) {
   }[kind] || 'update the category';
 }
 
-function categoryManagementSetStatus(state, message, error = false) {
+// `failure` is 'error', 'unconfirmed' or null. It is shown, unless the server's
+// own markup already shows it (`shown`): then it is only announced.
+function categoryManagementSetStatus(state, message, failure = null, { shown = false } = {}) {
   const status = state.dialog.querySelector?.('[data-category-management-status]');
-  if (status) {
-    status.textContent = message || '';
-    status.setAttribute?.('role', error ? 'alert' : 'status');
-    status.setAttribute?.('aria-live', error ? 'assertive' : 'polite');
+  tellCategoryChange(status, message || '', { failed: Boolean(failure) && !shown });
+  if (failure && shown) {
+    status?.setAttribute?.('role', 'alert');
+    status?.setAttribute?.('aria-live', 'assertive');
   }
-  if (message) state.dialog.setAttribute?.('data-category-management-state', error ? 'error' : 'pending');
+  if (message) state.dialog.setAttribute?.('data-category-management-state', failure || 'pending');
   else state.dialog.removeAttribute?.('data-category-management-state');
+}
+
+// The replaced body keeps its scroll position, which may be far below the
+// notice at its top that tells why nothing was saved.
+function categoryManagementRevealNotice(body) {
+  Array.from(body?.children || []).find((child) => child.classList?.contains('notice'))
+    ?.scrollIntoView?.({ block: 'nearest' });
 }
 
 function categoryManagementFocus(state, focusId, error = false) {
@@ -1013,16 +1073,21 @@ function submitCategoryManagementMutation(state, form, kind, event) {
 
       const successful = response?.ok === true && payload?.status === 'success';
       if (!successful) {
+        const failure = changeIsUnconfirmed(response, payload) ? 'unconfirmed' : 'error';
+        let shown = false;
         if (typeof payload?.html === 'string') {
           try {
-            categoryManagementReplaceBody(state, payload.html, { keepHeldAdd: true });
+            categoryManagementRevealNotice(categoryManagementReplaceBody(state, payload.html, { keepHeldAdd: true }));
+            shown = true;
           } catch {
             // Keep the existing controls available when a malformed fragment
             // cannot be applied; the server mutation still remains authoritative.
           }
         }
-        const message = payload?.message || `Could not ${categoryManagementMutationVerb(kind)}.`;
-        categoryManagementSetStatus(state, message, true);
+        const message = payload?.message || (failure === 'unconfirmed'
+          ? categoryManagementUnconfirmed(kind) : `Could not ${categoryManagementMutationVerb(kind)}.`);
+        if (!shown) form.setAttribute?.('data-category-management-state', failure);
+        categoryManagementSetStatus(state, message, failure, { shown });
         categoryManagementFocus(state, payload?.focus, true);
         return;
       }
@@ -1034,7 +1099,7 @@ function submitCategoryManagementMutation(state, form, kind, event) {
         categoryManagementSetStatus(
           state,
           `${payload.message || 'Category updated.'} Refresh the page to verify the current category state.`,
-          true,
+          'error',
         );
         categoryManagementFocus(state, null, true);
         return;
@@ -1045,11 +1110,8 @@ function submitCategoryManagementMutation(state, form, kind, event) {
     .catch(() => {
       state.categoryManagementSubmitting = false;
       categoryManagementSetPending(form, false);
-      categoryManagementSetStatus(
-        state,
-        `Could not ${categoryManagementMutationVerb(kind)}. The previous state was kept. Check your connection and try again.`,
-        true,
-      );
+      form.setAttribute?.('data-category-management-state', 'unconfirmed');
+      categoryManagementSetStatus(state, categoryManagementUnconfirmed(kind), 'unconfirmed');
       categoryManagementFocus(state, submitter?.id, true);
     });
 }
@@ -1067,8 +1129,14 @@ function submitCategoryManagementMutation(state, form, kind, event) {
 // already in use) shows the server-rendered field messages with the draft
 // kept. With the switch on, Add is the existing unkeyed submission unchanged
 // (an enabled category creates its directory), except that it is held back
-// while an earlier keyed Add here is still unresolved.
+// while an earlier keyed Add here is still unresolved, or until it is known
+// that none is.
 const DISABLED_CATEGORY_CREATION_UNRESOLVED = 'An earlier submission here is not resolved yet and may still add a category, so nothing new was sent. Your draft is still here; review the earlier submission first.';
+// Nothing earlier is known to be unresolved in these two; it is not known that nothing is.
+const CATEGORY_ADD_UNCHECKED = Object.freeze({
+  [CREATION_DISCOVERY_STATES.PENDING]: 'Earlier submissions here are still being checked, so nothing was sent. Your draft is still here; try again in a moment.',
+  [CREATION_DISCOVERY_STATES.UNAVAILABLE]: 'Earlier submissions here could not be checked, so nothing was sent. Your draft is still here; check for earlier submissions first.',
+});
 const DISABLED_CATEGORY_CREATION_UNDISPATCHED = Object.freeze({
   noTransport: 'This browser cannot send the submission from here. Nothing was sent; your draft is still here.',
   serializeFailed: 'The submission could not be prepared. Nothing was sent; your draft is still here.',
@@ -1184,17 +1252,21 @@ function bindDisabledCategoryCreation(state, form) {
       categoryManagementSetStatus(state, '');
     },
     onRejected: (outcome, payload) => {
+      let shown = false;
       if (typeof payload?.html === 'string') {
-        try { categoryManagementReplaceBody(state, payload.html); } catch { /* keep the current controls */ }
+        try {
+          categoryManagementRevealNotice(categoryManagementReplaceBody(state, payload.html));
+          shown = true;
+        } catch { /* keep the current controls */ }
       }
-      categoryManagementSetStatus(state, payload?.message || outcome?.message || 'Could not add the category.', true);
+      categoryManagementSetStatus(state, payload?.message || outcome?.message || 'Could not add the category.', 'error', { shown });
       categoryManagementFocus(state, payload?.focus, true);
     },
     onUnresolved: () => categoryManagementSetStatus(state, ''),
     onUndispatched: (reason) => categoryManagementSetStatus(
       state,
       DISABLED_CATEGORY_CREATION_UNDISPATCHED[reason] || DISABLED_CATEGORY_CREATION_UNDISPATCHED.issueFailed,
-      true,
+      'error',
     ),
     render: (view) => renderCreationRecovery(panel, view, (id) => {
       disabledCategorySubmittedForms.set(session, form);
@@ -1219,7 +1291,7 @@ async function submitDisabledCategoryCreation(state, form, session) {
     disabledCategorySubmittedForms.set(session, form);
     await session.submit();
   } catch {
-    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNDISPATCHED.issueFailed, true);
+    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNDISPATCHED.issueFailed, 'error');
   } finally {
     state.categoryManagementSubmitting = false;
     categoryManagementSetPending(form, false);
@@ -1237,7 +1309,7 @@ function interceptCategoryAdd(state, form, event) {
   if (!session) {
     if (categoryAddEnabled(form)) return false;
     event.preventDefault?.();
-    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNDISPATCHED.noTransport, true);
+    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNDISPATCHED.noTransport, 'error');
     return true;
   }
   if (!categoryAddEnabled(form)) {
@@ -1245,11 +1317,15 @@ function interceptCategoryAdd(state, form, event) {
     submitDisabledCategoryCreation(state, form, session);
     return true;
   }
-  let allowed;
-  try { allowed = session.nativeFallbackAllowed(); } catch { allowed = false; }
+  let allowed = false;
+  let held = DISABLED_CATEGORY_CREATION_UNRESOLVED;
+  try {
+    allowed = session.nativeFallbackAllowed();
+    if (!session.busy() && !session.unresolved()) held = CATEGORY_ADD_UNCHECKED[session.discoveryState()] || held;
+  } catch { /* held back as unresolved */ }
   if (!allowed) {
     event.preventDefault?.();
-    categoryManagementSetStatus(state, DISABLED_CATEGORY_CREATION_UNRESOLVED, true);
+    categoryManagementSetStatus(state, held, 'error');
     return true;
   }
   return false;

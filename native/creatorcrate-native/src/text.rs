@@ -22,6 +22,7 @@ pub mod pattern;
 mod tables;
 pub mod weblink;
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// What a character without an ASCII form is written as: it separates words
@@ -111,7 +112,7 @@ fn compose(first: char, second: char) -> Option<char> {
         .map(|at| tables::COMPOSITIONS[at].2)
 }
 
-/// `text.normalize('NFC')`.
+/// [`nfc`], one character after another.
 fn composed(text: &str) -> Vec<char> {
     let mut decomposed = Vec::with_capacity(text.len());
     for c in text.chars() {
@@ -140,6 +141,11 @@ fn composed(text: &str) -> Vec<char> {
         out.push(c);
     }
     out
+}
+
+/// `text.normalize('NFC')`.
+pub fn nfc(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() { Cow::Borrowed(text) } else { Cow::Owned(composed(text).into_iter().collect()) }
 }
 
 /// The name in ASCII, as the transliteration leaves it.

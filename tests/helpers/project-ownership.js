@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createProjectDirectoryOwnershipRepository } from '../../src/data/project-directory-ownership-repository.js';
 import {
+  createProjectDirectoryOwnershipRepository,
   createProjectOwnershipMarker,
   generateProjectOwnershipToken,
   PROJECT_OWNERSHIP_MARKER_FILENAME,
-} from '../../src/storage/project-ownership-marker.js';
+} from './project-records.js';
 
 /**
  * Bind a fixture project created directly through the project repository the
@@ -69,4 +69,35 @@ export async function countMarkerOpens(vi, fn) {
   } finally {
     spy.mockRestore();
   }
+}
+
+/**
+ * What CreatorCrate Core's adoption of older projects recorded of them, as a
+ * test sets and reads it (persistence/ownership.rs).
+ */
+export function adoptionRecords(db) {
+  const KEY = 'project_ownership.adoption.v1';
+  const put = db.prepare('INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+  const updatedAt = '2026-01-01T00:00:00.000Z';
+  const noteKey = (projectId) => `${KEY}.project.${projectId}`;
+  return {
+    /** Its one pass has looked at every project there is. */
+    complete() {
+      const upperBound = db.prepare('SELECT COALESCE(MAX(id), 0) FROM projects').pluck().get();
+      const counts = { bound: 0, adopted: 0, completed: 0, notRequired: 0, retryable: 0, recoveryRequired: 0 };
+      put.run(KEY, JSON.stringify({ version: 1, phase: 'completed', cursor: upperBound, upperBound, counts, updatedAt }));
+    },
+    /** It left the project unresolved. */
+    note(projectId, { status = 'recovery-required', reason = 'manifest-missing' } = {}) {
+      put.run(noteKey(projectId), JSON.stringify({ version: 1, status, reason, updatedAt }));
+    },
+    forget: (projectId) => db.prepare('DELETE FROM app_meta WHERE key = ?').run(noteKey(projectId)),
+    /** `{ status, reason }` of an unresolved project, or null. */
+    noted(projectId) {
+      const stored = db.prepare('SELECT value FROM app_meta WHERE key = ?').pluck().get(noteKey(projectId));
+      if (stored === undefined) return null;
+      const { status, reason } = JSON.parse(stored);
+      return { status, reason };
+    },
+  };
 }

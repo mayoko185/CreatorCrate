@@ -1,6 +1,7 @@
 /**
  * Classify a project-relative asset path using the same first-segment rules
- * as the asset scanner.
+ * as the project scan of CreatorCrate Core
+ * (native/creatorcrate-native/src/persistence/scan.rs).
  *
  * Categories include disabled rows because classification describes the
  * filesystem path, not whether the category is currently selectable.

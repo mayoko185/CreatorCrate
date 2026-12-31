@@ -1,48 +1,65 @@
 /**
- * Web-layer delivery of existing-project category management to the native
- * worker (L3-D1, L3-D2, L3-R1 to L3-R4), in the native composition only.
+ * The categories of an existing project, in the application's terms. CreatorCrate
+ * Core manages them: `directories` (native/category-directory-client.js) asks
+ * it for what creates or deletes a category's directory, an enabled Add, an
+ * enablement and a deletion, and `catalogue`
+ * (native/category-catalogue-client.js) for every change of the database alone.
  *
- * The worker owns every business decision: validation, the project and
- * category identity, slug uniqueness, ordering and adjacent movement, the
- * enabled state, the project browser preference, the category directory,
- * keyed admission and completion, and every physical outcome, registration,
- * compensation and settlement. This module builds the typed request from
- * what the route parsed, awaits the worker's retained summary through the
- * native processing client, and translates it into the error classes and
- * notices the existing routes already present. It writes nothing, opens no
- * transaction and never falls back to the outgoing Node.js category service.
+ * Core owns every business decision: validation, the project and category
+ * identity, slug uniqueness, ordering and adjacent movement, the enabled
+ * state, the preference, the directory, keyed admission and completion, and
+ * every physical outcome, registration, compensation and settlement. This
+ * module builds the typed request from what the route parsed, awaits Core's
+ * retained summary, and translates it into the error classes and notices the
+ * routes present. It writes nothing, opens no transaction and has nothing to
+ * fall back to.
  *
- * Truthfulness. A decision the worker reports committed or definitively
- * refused is presented as such. One known not to have committed (failed,
- * stopped, never run, never admitted) says nothing changed. One whose commit
- * may have applied (`uncertain`, or a delivery lost after the job was
- * authorized) says so and is never repeated here. A directory creation is
- * successful only once its category is registered: a creation whose
- * registration, recording or cleanup is not settled is presented as
- * unfinished, pointing to Recovery Details, and says what became of a folder,
- * its protection and its settlement only as far as the summary's
- * `directory`, `compensation`, `phase` and `transition` establish them.
+ * Truthfulness. A decision Core reports committed or definitively refused is
+ * presented as such. One known not to have committed (failed, stopped, never
+ * run, never admitted) says nothing changed. One whose commit may have applied
+ * (`uncertain`, or a delivery lost after the job was authorized) says so and
+ * is never repeated here. A directory creation is successful only once its
+ * category is registered: a creation whose registration, recording or cleanup
+ * is not settled is presented as unfinished, pointing to Recovery Details, and
+ * says what became of a folder, its protection and its settlement only as far
+ * as the summary's `directory`, `compensation`, `phase` and `transition`
+ * establish them. A deletion that neither registered nor settled is presented
+ * as unconfirmed, likewise pointing there.
  *
- * Presentation reads (a category's slug to name an enablement's exact
- * target, a category count for an activity) are never evidence of a commit
- * and never decide one; they may only refuse early what the worker would
- * refuse too.
+ * Presentation reads (a category's slug to name an enablement's or deletion's
+ * exact target, or a replayed creation's) are never evidence of a commit and
+ * never decide one; they may only refuse early what Core would refuse too.
  */
+import { CatalogueChangeError } from '../native/catalogue-changes.js';
 import { ProjectNotFoundError } from './project-service.js';
-import {
-  AssetCategoryNotFoundError,
-  ProjectArchivedError,
-  ProjectAssetCategoryError,
-} from './project-asset-category-service.js';
-import { AssetCategoryValidationError } from './asset-category-validation.js';
+import { AssetCategoryNotFoundError } from './asset-category-service.js';
+import { AssetCategoryValidationError, assertPositiveIntegerId } from './asset-category-validation.js';
 import { isProjectArchived } from './project-state.js';
+import { refusesAuthority } from '../native/request-authority.js';
+
+export class ProjectArchivedError extends Error {
+  constructor(projectId) {
+    super(`Project ${projectId} is archived and cannot be modified.`);
+    this.name = 'ProjectArchivedError';
+    this.status = 409;
+  }
+}
+
+/** A change Core refused, or did not make: the category and its directory are as they were. */
+export class ProjectAssetCategoryError extends Error {
+  constructor(message, { code } = {}) {
+    super(message);
+    this.name = 'ProjectAssetCategoryError';
+    this.code = code;
+  }
+}
 
 /**
  * A native category outcome that is neither a success nor one of the
  * existing refusals: nothing was changed (busy, unavailable), the outcome is
  * unknown, or physical work is unfinished. `notice` names the existing
  * notice registry entry; `outcome` is the bounded native standing an
- * enhanced response carries.
+ * enhanced response carries, null where nothing was changed.
  */
 export class NativeCategoryOutcomeError extends Error {
   constructor({ notice, status, message, outcome = null }) {
@@ -85,7 +102,7 @@ function standing(summary) {
   };
 }
 
-const unknownOutcome = (outcome = null) => new NativeCategoryOutcomeError({
+const unknownOutcome = (outcome = { outcome: 'unknown' }) => new NativeCategoryOutcomeError({
   notice: 'category_outcome_unknown',
   status: 500,
   message: 'The change could not be confirmed.',
@@ -108,20 +125,21 @@ const REJECTED_REQUESTS = new Set([
   'specification_out_of_order', 'specification_too_large', 'specification_incomplete',
 ]);
 
-// A client failure, by whether the job can have run (processing-client
-// `deliverCategoryJob`). Only typed codes decide; diagnostic text never does.
-function deliveryFailure(error) {
-  if (error?.code === 'native_busy') {
-    return new NativeCategoryOutcomeError({ notice: 'category_native_busy', status: 503, message: error.message });
-  }
-  if (error?.code === 'outcome_unknown') return unknownOutcome();
-  if (error?.code === 'not_executed' && error.cause?.code === 'project_not_found') {
-    return new ProjectNotFoundError(error.cause.message);
-  }
-  if (REJECTED_REQUESTS.has(error?.code) || (error?.code === 'not_executed' && REJECTED_REQUESTS.has(error.cause?.code))) {
+// This process itself still works on the project's files (native/project-hold.js).
+const projectBusy = () => new NativeCategoryOutcomeError({
+  notice: 'category_project_busy', status: 409, message: 'Another project operation is already in progress.',
+});
+
+// A change without an answer (native/retained-operation.js). A refusal of the
+// request's own authority stays what it is.
+function undecided(error) {
+  if (!(error instanceof CatalogueChangeError)) return error;
+  if (error.disposition === 'uncertain') return unknownOutcome();
+  if (error.busy) return new NativeCategoryOutcomeError({ notice: 'category_native_busy', status: 503, message: error.message });
+  if (REJECTED_REQUESTS.has(error.cause?.code)) {
     return new ProjectAssetCategoryError('The category change was not accepted.', { code: NOT_COMMITTED });
   }
-  return new NativeCategoryOutcomeError({ notice: 'category_native_unavailable', status: 503, message: error?.message ?? '' });
+  return new NativeCategoryOutcomeError({ notice: 'category_native_unavailable', status: 503, message: error.message });
 }
 
 // Whether a creation's physical standing is fully settled: no operation, or
@@ -184,40 +202,68 @@ function unsettledCreationFailure(summary, outcome) {
   return new NativeCategoryOutcomeError({ notice, status, message, outcome });
 }
 
-/**
- * @param {object} deps
- * @param {object} deps.processing - the native processing client
- *   (`manageCategoryCatalogue`, `createCategoryDirectory`)
- * @param {object} deps.projects - project records (`findById`), presentation only
- * @param {object} deps.categories - the category repository, presentation only
- * @param {object} [deps.applicationLogger]
- */
-export function createNativeCategoryManagement({ processing, projects, categories, applicationLogger = null } = {}) {
-  if (typeof processing?.manageCategoryCatalogue !== 'function' || typeof processing?.createCategoryDirectory !== 'function') {
-    throw new Error('createNativeCategoryManagement requires the native processing client.');
-  }
-  if (!projects || !categories) throw new Error('createNativeCategoryManagement requires its presentation readers.');
+// What of a deletion establishes that nothing of it can still happen: no
+// operation was recorded, or the one that was is settled.
+const deletionSettled = (summary) => summary.operation_id === null || summary.phase === 'settled';
 
-  function logActivity(event, projectId, context = {}) {
+// Activity logging must never alter a completed category change.
+function activityOf(applicationLogger) {
+  return (event, projectId, context = {}) => {
     try {
       applicationLogger?.info?.({
         event, kind: 'activity', subsystem: 'assets', message: 'Asset category activity completed.', projectId, context,
       });
     } catch {
-      // Activity logging must never alter a completed category mutation.
+      // See above.
     }
-  }
+  };
+}
 
-  async function catalogue(projectId, operation, members) {
+/**
+ * @param {object} deps
+ * @param {ReturnType<import('../native/category-catalogue-client.js').createCategoryCatalogueClient>} deps.catalogue
+ * @param {ReturnType<import('../native/category-directory-client.js').createCategoryDirectoryClient>} deps.directories
+ * @param {{ categories: (projectId: number) => Promise<object|null> }} deps.reads
+ *   Core's project reads (catalogue-client.js), presentation only
+ * @param {{ refresh: () => Promise<void> }} deps.settings
+ *   the request's settings (request-settings.js), read again after every
+ *   change Core was asked for, so that nothing the request shows afterwards
+ *   is from before it
+ * @param {object} [deps.applicationLogger]
+ */
+export function createNativeCategoryManagement({
+  catalogue, directories, reads, settings, applicationLogger = null,
+} = {}) {
+  if (typeof catalogue?.decide !== 'function' || typeof catalogue?.createDisabled !== 'function') {
+    throw new Error('createNativeCategoryManagement requires the category catalogue client.');
+  }
+  if (typeof directories?.add !== 'function' || typeof directories.enable !== 'function' || typeof directories.remove !== 'function') {
+    throw new Error('createNativeCategoryManagement requires the category directory client.');
+  }
+  if (typeof reads?.categories !== 'function') throw new Error('createNativeCategoryManagement requires the Core project reads.');
+  if (typeof settings?.refresh !== 'function') throw new Error('createNativeCategoryManagement requires the request settings.');
+  const logActivity = activityOf(applicationLogger);
+
+  // A change that certainly was not asked for has made nothing stale.
+  async function answered(ask) {
     let summary;
     try {
-      summary = await processing.manageCategoryCatalogue({
-        projectId, specification: { project: projectId, operation, ...members },
-      });
+      summary = await ask();
     } catch (error) {
-      throw deliveryFailure(error);
+      if (error instanceof CatalogueChangeError && error.disposition === 'uncertain') await settings.refresh();
+      throw error;
     }
-    if (!summary) throw unknownOutcome();
+    await settings.refresh();
+    return summary;
+  }
+
+  async function decide(projectId, operation, members) {
+    let summary;
+    try {
+      summary = await answered(() => catalogue.decide(projectId, operation, members));
+    } catch (error) {
+      throw undecided(error);
+    }
     switch (summary.outcome) {
       case 'committed': return summary;
       case 'refused':
@@ -234,14 +280,44 @@ export function createNativeCategoryManagement({ processing, projects, categorie
     }
   }
 
-  async function create(projectId, target) {
+  // The project as Core tells it, with its categories.
+  async function told(projectId) {
+    assertPositiveIntegerId(projectId, 'projectId');
+    const found = await reads.categories(projectId);
+    if (!found) throw new ProjectNotFoundError(projectId);
+    return found;
+  }
+
+  // The project a change of a directory is about, with its categories. Where it
+  // cannot be read, nothing was asked for.
+  async function changeable(projectId) {
+    let found;
+    try {
+      found = await told(projectId);
+    } catch (error) {
+      if (error instanceof ProjectNotFoundError || error instanceof AssetCategoryValidationError || refusesAuthority(error)) throw error;
+      throw new NativeCategoryOutcomeError({ notice: 'category_native_unavailable', status: 503, message: error?.message ?? '' });
+    }
+    if (isProjectArchived(found.project)) throw new ProjectArchivedError(projectId);
+    return found;
+  }
+
+  async function targeted(projectId, categoryId) {
+    const { project, categories } = await changeable(projectId);
+    const category = categories.find((each) => each.id === categoryId);
+    if (!category) throw new AssetCategoryNotFoundError(categoryId);
+    return { project, slug: category.directory_slug };
+  }
+
+  // Asks for one creation of a directory; resolves with its summary once its
+  // category is registered.
+  async function create(projectId, categoryId, ask) {
     let summary;
     try {
-      summary = await processing.createCategoryDirectory({ projectId, target });
+      summary = await answered(ask);
     } catch (error) {
-      throw deliveryFailure(error);
+      throw undecided(error);
     }
-    if (!summary) throw unknownOutcome();
     const outcome = standing(summary);
     if (summary.outcome === 'created' || summary.outcome === 'enabled') return summary;
     if (summary.outcome === 'uncertain') {
@@ -258,7 +334,7 @@ export function createNativeCategoryManagement({ processing, projects, categorie
       case 'invalid': throw new AssetCategoryValidationError(fieldObject(summary.fields));
       case 'archived': throw new ProjectArchivedError(projectId);
       case 'project_missing': throw new ProjectNotFoundError(projectId);
-      case 'category_missing': throw new AssetCategoryNotFoundError(target.categoryId ?? null);
+      case 'category_missing': throw new AssetCategoryNotFoundError(categoryId);
       case 'slug_taken':
         throw new ProjectAssetCategoryError('A category with this directory slug already exists.', { code: 'SLUG_CONFLICT' });
       case 'in_use':
@@ -280,126 +356,154 @@ export function createNativeCategoryManagement({ processing, projects, categorie
     }
   }
 
+  const categoriesOf = async (projectId) => {
+    try {
+      return (await reads.categories(projectId))?.categories ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  // The category a keyed creation made, as its adapter presents it. Core tells
+  // no slug: it is the delivered intent's where Core found that intent to be
+  // the one the operation was submitted with, and otherwise read.
+  async function createdCategory(projectId, { keyed, category }, intent) {
+    if (!keyed.result) return null;
+    const { state, category_id: id } = keyed.result;
+    if (state !== 'available') return { state };
+    if (category?.id !== id || category.project_id !== projectId) return { state: 'unavailable' };
+    const slug = keyed.disposition === 'committed'
+      ? intent.directorySlug
+      : (await categoriesOf(projectId))?.find((each) => each.id === id)?.directory_slug ?? null;
+    return { state, entity: { ...category, directory_slug: slug } };
+  }
+
   return {
-    /** An enabled Add: the worker creates the directory and appends the category. */
+    /** A project's categories, disabled ones included, in their order; an archived project's as well. */
+    async list(projectId) {
+      return (await told(projectId)).categories;
+    },
+
+    /** An enabled Add: Core creates the directory and appends the category. */
     async add(projectId, { displayName, directorySlug }) {
-      const summary = await create(projectId, {
-        mode: 'add', displayName: wellFormed(displayName), slug: wellFormed(directorySlug),
-      });
+      const { project } = await changeable(projectId);
+      const summary = await create(projectId, null, () => directories.add(
+        project, { displayName: wellFormed(displayName), slug: wellFormed(directorySlug) }, projectBusy,
+      ));
       logActivity('asset_category.created', projectId, { categoryId: summary.category_id, enabled: true });
       return { categoryId: summary.category_id };
     },
 
-    async rename(projectId, categoryId, displayName) {
-      const summary = await catalogue(projectId, 'rename', { category: categoryId, display_name: wellFormed(displayName) });
-      if (summary.changed === true) logActivity('asset_category.renamed', projectId, { categoryId });
-      return { changed: summary.changed === true };
-    },
-
     /**
-     * Enable (the worker accepts an existing valid directory or creates a
-     * missing one) or disable (database-only). The activity is recorded only
-     * when the worker's own committed transaction changed the state.
+     * Enables a category: Core accepts an existing valid directory or creates
+     * a missing one. The activity is recorded only when its own committed
+     * transaction changed the state.
      */
-    async setEnabled(projectId, categoryId, enabled) {
-      if (!enabled) {
-        const summary = await catalogue(projectId, 'disable', { category: categoryId });
-        if (summary.changed === true) logActivity('asset_category.disabled', projectId, { categoryId, enabled: false });
-        return { changed: summary.changed === true };
-      }
-      // The exact target identity the worker binds and revalidates.
-      const category = categories.findProjectCategoryById(projectId, categoryId);
-      if (!category) {
-        const project = projects.findById(projectId);
-        if (project && isProjectArchived(project)) throw new ProjectArchivedError(projectId);
-        throw new AssetCategoryNotFoundError(categoryId);
-      }
-      const summary = await create(projectId, { mode: 'enable', categoryId, slug: category.directory_slug });
+    async enable(projectId, categoryId) {
+      const { project, slug } = await targeted(projectId, categoryId);
+      const summary = await create(projectId, categoryId, () => directories.enable(project, { categoryId, slug }, projectBusy));
       if (summary.changed === true) logActivity('asset_category.enabled', projectId, { categoryId, enabled: true });
       return { changed: summary.changed === true };
     },
 
+    /**
+     * Deletes a category no asset refers to, with its directory if that is
+     * empty. Core removes the directory only once the deletion committed, and
+     * puts it back where that was refused.
+     */
+    async delete(projectId, categoryId) {
+      const { project, slug } = await targeted(projectId, categoryId);
+      let summary;
+      try {
+        summary = await answered(() => directories.remove(project, { categoryId, slug }, projectBusy));
+      } catch (error) {
+        throw undecided(error);
+      }
+      if (summary.outcome === 'deleted') {
+        logActivity('asset_category.deleted', projectId, { categoryId });
+        return;
+      }
+      if (summary.outcome !== 'refused') {
+        if (deletionSettled(summary)) throw new ProjectAssetCategoryError(`Category "${slug}" was not deleted.`, { code: NOT_COMMITTED });
+        throw new NativeCategoryOutcomeError({
+          notice: 'category_delete_unconfirmed', status: 500, message: 'Whether the category was deleted could not be confirmed.', outcome: standing(summary),
+        });
+      }
+      const refusal = (code, message) => new ProjectAssetCategoryError(message, { code });
+      switch (summary.refusal) {
+        case 'has_assets': throw refusal('HAS_ASSETS', `Category "${slug}" still has referenced assets. Disable it instead.`);
+        case 'not_empty': throw refusal('NOT_EMPTY', `Category directory "${slug}" is not empty. Disable it instead.`);
+        case 'in_use': throw refusal('IN_USE', `Category "${slug}" is used by work that has not settled yet.`);
+        case 'category_missing': throw new AssetCategoryNotFoundError(categoryId);
+        case 'archived': throw new ProjectArchivedError(projectId);
+        case 'changed': throw refusal('CONCURRENT_MODIFICATION', `Category directory "${slug}" changed during deletion.`);
+        // Refused as it was registered: the row stands and its directory was put back.
+        case 'not_registered': throw refusal('NOT_DELETED', `Category "${slug}" could not be deleted. Its directory was kept.`);
+        default: throw refusal('PATH_UNSAFE', `Category path "${slug}" cannot be removed.`);
+      }
+    },
+
+    async rename(projectId, categoryId, displayName) {
+      const summary = await decide(projectId, 'rename', { category: categoryId, display_name: wellFormed(displayName) });
+      if (summary.changed === true) logActivity('asset_category.renamed', projectId, { categoryId });
+      return { changed: summary.changed === true };
+    },
+
+    /** Its directory and what is in it stay as they are. */
+    async disable(projectId, categoryId) {
+      const summary = await decide(projectId, 'disable', { category: categoryId });
+      if (summary.changed === true) logActivity('asset_category.disabled', projectId, { categoryId, enabled: false });
+      return { changed: summary.changed === true };
+    },
+
     async reorder(projectId, orderedIds) {
-      const summary = await catalogue(projectId, 'reorder', { ordered_category_ids: orderedIds });
+      const summary = await decide(projectId, 'reorder', { ordered_category_ids: orderedIds });
       if (summary.changed === true) logActivity('asset_category.reordered', projectId, { categoryCount: summary.count });
       return { changed: summary.changed === true, count: summary.count };
     },
 
-    /** The worker's authoritative adjacent move, decided against the order it reads. */
+    /** One place `up` or `down`, in the order Core finds as it decides. */
     async move(projectId, categoryId, direction) {
-      const summary = await catalogue(projectId, 'move', { category: categoryId, direction });
-      if (summary.changed === true) {
-        let categoryCount = null;
-        try {
-          categoryCount = categories.listProjectCategories(projectId).length;
-        } catch {
-          categoryCount = null;
-        }
-        logActivity('asset_category.reordered', projectId, { categoryCount });
-      }
+      const summary = await decide(projectId, 'move', { category: categoryId, direction });
+      if (summary.changed === true) logActivity('asset_category.reordered', projectId, { categoryCount: summary.count });
       return { changed: summary.changed === true };
     },
 
+    /** Stores `inherit`, `all`, or `category:<id>` of an enabled category of the project. */
     async setProjectPreference(projectId, value) {
-      const summary = await catalogue(projectId, 'preference', { value: wellFormed(value) });
+      const summary = await decide(projectId, 'preference', { value: wellFormed(value) });
       return { mode: summary.preference?.mode ?? null, categoryId: summary.preference?.category_id ?? null };
+    },
+
+    /** Records a first creation once, after the delivery that itself committed it. */
+    recordCreated(projectId, { id }) {
+      logActivity('asset_category.created', projectId, { categoryId: id, enabled: false });
     },
 
     /**
      * The native delivery of a verified keyed disabled creation
-     * (`orchestrator.completeNatively`'s `deliver`): one `create_disabled`
-     * catalogue job whose admission and completion transactions the worker
-     * owns, resolved as the orchestrator's native ledger outcome. `ticket`
-     * is the request's exact original ticket: with the claims' type and scope
-     * and the canonical intent it is the creation the request's own native
-     * authority must bind when the job's specification is authorized.
+     * (`orchestrator.completeNatively`'s `deliver`), whose admission and
+     * completion transactions are Core's, as the orchestrator's ledger
+     * outcome. `ticket` is the request's exact original ticket.
      */
-    async createDisabled(projectId, { claims, fingerprint, intent }, { ticket } = {}) {
+    async createDisabled(projectId, delivered, { ticket }) {
       let summary;
       try {
-        summary = await processing.manageCategoryCatalogue({
-          projectId,
-          creation: {
-            ticket,
-            operationType: claims.operationType,
-            targetScope: claims.targetScope,
-            displayName: intent.displayName,
-            directorySlug: intent.directorySlug,
-          },
-          specification: {
-            project: projectId,
-            operation: 'create_disabled',
-            claims: {
-              operation_id: claims.operationId,
-              generation: claims.generation,
-              owner_key: claims.ownerKey,
-              operation_type: claims.operationType,
-              target_scope: claims.targetScope,
-              admission_deadline: claims.admissionDeadline,
-              capability: claims.capability,
-            },
-            fingerprint: { version: fingerprint.version, digest: fingerprint.digest },
-            intent: { display_name: intent.displayName, directory_slug: intent.directorySlug },
-          },
-        });
+        summary = await answered(() => catalogue.createDisabled(projectId, delivered, { ticket }));
       } catch (error) {
-        if (error?.code === 'native_busy') return { disposition: 'busy' };
-        if (error?.code === 'outcome_unknown') return { disposition: 'outcome-unknown' };
-        if (error?.code === 'not_executed') return { disposition: 'not-run' };
-        return { disposition: 'unavailable' };
+        if (!(error instanceof CatalogueChangeError)) return { disposition: 'not-run' };
+        if (error.disposition === 'uncertain') return { disposition: 'outcome-unknown' };
+        return { disposition: error.busy ? 'busy' : 'unavailable' };
       }
-      const keyed = summary?.keyed;
+      const { keyed } = summary;
       if (!keyed || typeof keyed.disposition !== 'string') return { disposition: 'outcome-unknown' };
-      const result = keyed.result
-        ? { state: keyed.result.state, id: keyed.result.category_id ?? null, record: summary.category ?? null }
-        : null;
       return {
         disposition: keyed.disposition,
         replayed: keyed.replayed === true,
         state: keyed.state ?? null,
         outcomeCode: keyed.outcome_code ?? null,
         fields: keyed.replayed === true ? null : fieldObject(summary.fields),
-        result,
+        result: await createdCategory(projectId, summary, delivered.intent),
       };
     },
   };

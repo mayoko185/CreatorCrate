@@ -567,6 +567,11 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                     .or_else(|| crate::notifications::summary(result))
                     .or_else(|| crate::observations::summary(result))
                     .or_else(|| crate::scan::summary(result))
+                    .or_else(|| crate::ownership::recovery::summary(result))
+                    .or_else(|| crate::projects::summary(result))
+                    .or_else(|| crate::assets::summary(result))
+                    .or_else(|| crate::covers::summary(result))
+                    .or_else(|| crate::krita::summary(result))
                     .or_else(|| crate::scan::scheduled::summary(result))
                 {
                     envelope["result"] = summary;
@@ -1184,6 +1189,75 @@ fn submitted_work(
         let grant = crate::scan::grant(asked.project);
         let work = Work::Continuation(Box::new(crate::scan::Scanning::new(Arc::clone(recovery.composition), asked)));
         return Ok((grant, work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::ownership::recovery::KIND {
+        let Some(recovery) = &jobs.recovery else {
+            return unsupported();
+        };
+        let asked = crate::ownership::recovery::parse(job)?;
+        let grant = crate::ownership::recovery::grant(asked.project);
+        let work = Work::Continuation(Box::new(crate::ownership::recovery::Recovering::new(Arc::clone(recovery.composition), asked)));
+        return Ok((grant, work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::projects::KIND {
+        // Its operation arrives at the gate, so only the production
+        // composition has it. It takes no project's grant: what it needs of a
+        // project's storage it claims itself, at once or not at all.
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        if job.get("project").and_then(Value::as_str) != Some(crate::projects::GRANT) {
+            return Err(malformed("a project's lifecycle is submitted only under its own grant"));
+        }
+        let work = Work::Continuation(Box::new(crate::projects::Living::new(Arc::clone(recovery.composition))));
+        return Ok((crate::projects::GRANT.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::assets::KIND {
+        // Likewise: it claims the two names it concerns, and nothing else of
+        // the project.
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        if job.get("project").and_then(Value::as_str) != Some(crate::assets::GRANT) {
+            return Err(malformed("a change of an asset's file is submitted only under its own grant"));
+        }
+        let work = Work::Continuation(Box::new(crate::assets::Changing::new(Arc::clone(recovery.composition))));
+        return Ok((crate::assets::GRANT.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::covers::KIND {
+        // Its operation arrives at the gate, so only the production
+        // composition has it, and only where it is given the installation the
+        // covers are in (the connected deployment). It takes no project's
+        // grant: what it changes of storage is no project's.
+        let (true, Some(recovery)) = (jobs.gated, &jobs.recovery) else {
+            return unsupported();
+        };
+        if recovery.composition.covers().is_none() {
+            return unsupported();
+        }
+        if job.get("project").and_then(Value::as_str) != Some(crate::covers::GRANT) {
+            return Err(malformed("a change of a managed cover is submitted only under its own grant"));
+        }
+        let work = Work::Continuation(Box::new(crate::covers::Covering::new(Arc::clone(recovery.composition))));
+        return Ok((crate::covers::GRANT.to_owned(), work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::krita::KIND {
+        // Its selection arrives at the gate, so only the production
+        // composition, which grants the roots and the codec, has it. It takes
+        // no project's grant: it only reads the document it selects.
+        let (true, Some(codec), Some(recovery)) = (jobs.gated, jobs.codec, &jobs.recovery) else {
+            return unsupported();
+        };
+        if job.get("project").and_then(Value::as_str) != Some(crate::krita::GRANT) {
+            return Err(malformed("the selection of a Krita document is submitted only under its own grant"));
+        }
+        let work = Work::Continuation(Box::new(crate::krita::Selecting::new(Arc::clone(recovery.composition), Arc::clone(codec))));
+        return Ok((crate::krita::GRANT.to_owned(), work));
     }
     let recovery = kind == "recovery" && granted.recovery;
     #[cfg(target_os = "linux")]
@@ -2051,7 +2125,7 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
             }
             if page.declaration.is_some_and(|d| d != Declared::default())
                 && let Some(kind) = kind
-                && (matches!(kind, "recovery" | "project_scan") || LegacyOperation::from_kind(kind).is_some())
+                && (matches!(kind, "recovery" | "project_scan" | crate::ownership::recovery::KIND) || LegacyOperation::from_kind(kind).is_some())
             {
                 return Err(fail((
                     "malformed_message",
@@ -2477,7 +2551,8 @@ fn recovery_result(
 #[cfg(target_os = "linux")]
 enum Accepted {
     Database(reads::Read),
-    Backup(reads::BackupRead),
+    /// A read of storage alone, with the code its failure is told by.
+    Storage(&'static str, reads::BackupRead),
     Catalogue(crate::catalogue::Asked),
     Creations(reads::Read),
 }
@@ -2510,7 +2585,7 @@ fn accept_read(reads: &Reads, read: Accepted, id: u64, session: &Session) -> Res
     let submitted = match read {
         Accepted::Database(read) => reads.submit(recovery::READ_FAILED, read),
         Accepted::Creations(read) => reads.submit(crate::creations::READ_FAILED, read),
-        Accepted::Backup(read) => reads.submit_backup(crate::backup::READ_FAILED, read),
+        Accepted::Storage(failure, read) => reads.submit_backup(failure, read),
         Accepted::Catalogue(crate::catalogue::Asked::Paged(read)) => reads.submit_paged(crate::catalogue::READ_FAILED, read),
         Accepted::Catalogue(crate::catalogue::Asked::Small(read)) => reads.submit(crate::catalogue::READ_FAILED, read),
     };
@@ -2916,7 +2991,7 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
                 return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
             };
             let read = crate::backup::read(Arc::clone(managed), kind, tree).map_err(failed)?;
-            return accept_read(composition.reads, Accepted::Backup(read), id, session);
+            return accept_read(composition.reads, Accepted::Storage(crate::backup::READ_FAILED, read), id, session);
         }
         if crate::catalogue::REQUESTS.contains(&kind) {
             // Its result has no way out but its owner's pages.
@@ -2926,6 +3001,10 @@ fn dispatch(object: &dyn Fields, session: &Session) -> Result<Reply, Failure> {
             let Some(tree) = object.tree() else {
                 return Err(failed(("malformed_message", format!("\"{kind}\" is decoded only whole"))));
             };
+            if let Some(project) = crate::catalogue::ownership_inspected(kind, tree).map_err(failed)? {
+                let read = crate::ownership::recovery::inspection(Arc::clone(composition.composition), project);
+                return accept_read(composition.reads, Accepted::Storage(crate::catalogue::READ_FAILED, read), id, session);
+            }
             let owner = match admitting {
                 Some(_) => crate::catalogue::DeletedPages::Of(deleted_pages),
                 None => crate::catalogue::DeletedPages::AsNamed,

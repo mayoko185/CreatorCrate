@@ -275,7 +275,7 @@ async function seedGridStyleImages({ app, db, projectsRoot }) {
     const { project_dir: projectDir } = db.prepare('SELECT project_dir FROM projects WHERE id = ?').get(project.id);
     const categories = app.locals.projectAssetCategoryService;
     if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-      categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+      categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     }
     const categoryDir = path.join(resolveProjectDir(projectsRoot, projectDir), 'wip');
     fs.mkdirSync(categoryDir, { recursive: true });

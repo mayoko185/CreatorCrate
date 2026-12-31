@@ -9,11 +9,14 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
+import { createAssetActionClient } from '../../src/native/asset-action-client.js';
+import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { catalogueChangesOf } from '../helpers/catalogue-changes-core.js';
 import { openTestDatabase } from '../helpers/database.js';
 
 // WP10B: Remove missing assets on the invoking Project Assets page in real
-// Chromium with the compiled client, the real route, templates, service,
-// project lock and an isolated SQLite database. Every test records the
+// Chromium with the compiled client, the real route, templates and Core,
+// over an isolated SQLite database. Every test records the
 // removal POSTs, the read-only GETs, the database, document identity and URL.
 // All data lives in a temporary root removed afterward.
 const WIP = ['01-draft.png', '02-ref.png', '03-draft.png', '04-ref.png', '05-draft.png', '06-ref.png'];
@@ -25,6 +28,8 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
+// Core's removal, as the application asks for it.
+let core;
 let serviceCalls = 0;
 let proxy;
 
@@ -49,18 +54,17 @@ test.beforeAll(async () => {
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
   db = openTestDatabase(path.join(root, 'test.db'));
   const authentication = installationAuthentication(appDataRoot);
+  const projectOperationCoordinator = createProjectOperationCoordinator();
+  const client = createAssetActionClient({ changes: catalogueChangesOf(db), projectOperationCoordinator });
+  // Counts how often Core is asked, whatever the browser saw: by the route as
+  // well as by a test that stands in for another tab.
+  core = { ...client, removeMissingAssets(projectId) { serviceCalls += 1; return client.removeMissingAssets(projectId); } };
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-    appDataRoot, authentication, useViteAssets: true, viteDistRoot,
+    assetActionClient: core,
+    projectOperationCoordinator, appDataRoot, authentication, useViteAssets: true, viteDistRoot,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
-  // Counts how often the real service runs, whatever the browser saw.
-  const service = app.locals.assetActionService;
-  const removeMissingAssets = service.removeMissingAssets.bind(service);
-  service.removeMissingAssets = (...args) => {
-    serviceCalls += 1;
-    return removeMissingAssets(...args);
-  };
   server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   const appPort = server.address().port;
@@ -122,7 +126,7 @@ async function createProject(title) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   const ensure = (slug, name) => categories.listForReorder(project.id).find((c) => c.directory_slug === slug)
-    || categories.add(project.id, { displayName: name, directorySlug: slug });
+    || categories.addWithDirectory(project.id, { displayName: name, directorySlug: slug });
   const wip = ensure('wip', 'WIP');
   const renders = ensure('renders', 'Renders');
   const projectDir = path.join(projectsRoot, project.project_dir);
@@ -465,7 +469,7 @@ test('E: nothing left to remove (another tab removed them) is a clear no-op in p
   const f = await createProject('Remove Missing E');
   f.markMissing('02-ref.png');
   const { control, errors } = await open(page, f.url);
-  app.locals.assetActionService.removeMissingAssets(f.id);
+  await core.removeMissingAssets(f.id);
   serviceCalls = 0;
   const rows = f.rows();
 
@@ -697,7 +701,7 @@ test('B2 (WP10B-F1): a read showing no missing rows attributes nothing and keeps
   control.post = 'pass';
   expect(serviceCalls).toBe(0);
   // Another tab removes the missing record before the read answers.
-  app.locals.assetActionService.removeMissingAssets(f.id);
+  await core.removeMissingAssets(f.id);
   expect(f.exists(a)).toBe(false);
   control.get = 'pass';
   await control.heldGets.shift().continue();

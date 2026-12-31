@@ -1,9 +1,9 @@
 /**
  * Shared file-metadata derivation — extension and MIME type from a filename.
- * Used by the asset action service (on rename/move, when the filename or its
- * extension changes). The scan of CreatorCrate Core derives the same
- * (native/creatorcrate-native/src/scan/walk.rs): a difference would make it
- * record a file anew that this process has already recorded.
+ * Used by what this process still records of files itself (processing and Auto
+ * Rename). CreatorCrate Core derives the same
+ * (native/creatorcrate-native/src/scan/walk.rs): a difference would make its
+ * scan record a file anew that this process has already recorded.
  */
 
 /**

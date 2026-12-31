@@ -26,12 +26,11 @@ import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
-import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { resolvePublishedDir, THUMBNAIL_FILENAME, PREVIEW_FILENAME } from '../src/storage/preview-cache.js';
 import {
   createMediaService,

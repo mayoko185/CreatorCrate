@@ -1,8 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   validateAssetFilename,
-  assertValidAssetFilename,
-  AssetFilenameValidationError,
   PORTABLE_FILENAME_MAX_BYTES,
 } from '../src/services/asset-filename-validation.js';
 
@@ -117,20 +115,4 @@ describe('asset filename validation', () => {
     expect(validateAssetFilename('file.png.')).toBe('Filename must not end with a dot.');
   });
 
-  describe('assertValidAssetFilename', () => {
-    it('returns the value unchanged when valid', () => {
-      expect(assertValidAssetFilename('render.png')).toBe('render.png');
-    });
-
-    it('throws AssetFilenameValidationError when invalid', () => {
-      expect(() => assertValidAssetFilename('..')).toThrow(AssetFilenameValidationError);
-      try {
-        assertValidAssetFilename('CON');
-        expect.unreachable();
-      } catch (err) {
-        expect(err).toBeInstanceOf(AssetFilenameValidationError);
-        expect(err.code).toBe('INVALID_FILENAME');
-      }
-    });
-  });
 });

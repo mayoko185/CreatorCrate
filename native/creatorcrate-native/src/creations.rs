@@ -1,4 +1,4 @@
-//! What an owner asks of its own keyed creations that the Core completes
+//! What an owner asks of its own keyed creations, all of which the Core completes
 //! (`persistence::creation::Kind`): the standing of one (`creation_status`),
 //! a page of those of one type and scope (`creation_list`) and the closing of
 //! one (`creation_close`).

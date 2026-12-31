@@ -5,7 +5,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { createApp } from '../helpers/app.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
+import { createAssetCategoryRepository } from '../helpers/category-records.js';
 import { closeDatabase } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
 import { releaseRecords } from '../helpers/release-records.js';

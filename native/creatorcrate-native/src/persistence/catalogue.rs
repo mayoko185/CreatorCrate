@@ -1,8 +1,8 @@
 //! The few application catalogue rows a generated-output or category-deletion
 //! admission reads (WP3-D1, WP3-D5): fixed, parameterized reads of `assets`,
-//! `generated_artifacts`, `watermarks` and `project_asset_categories`, and of
-//! the category references recorded in unsettled native operations, issued
-//! only inside the generation-guarded admission transaction so that the
+//! `generated_artifacts`, `watermarks` and `project_asset_categories`, of
+//! the category references recorded in unsettled native operations, and of
+//! the recovery evidence of the outgoing processing writers, issued only inside the generation-guarded admission transaction so that the
 //! decision and the admission it authorizes see the same rows. Nothing here
 //! writes the catalogue: the native registration transactions do
 //! (`super::generated`, `super::category`). What the rows authorize is
@@ -16,6 +16,7 @@ use rusqlite::{OptionalExtension, params};
 
 use super::PersistenceError;
 use super::records::{OperationId, Write};
+use crate::durable::{Names, Relation, relation};
 
 /// An `assets` row as far as generated-output authorization reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,8 +239,7 @@ impl Write<'_> {
     }
 
     /// How many `assets` rows of `project_id` reference category `id`,
-    /// present or missing: the existing category deletion's own count
-    /// (`countByCategoryId`, src/data/asset-repository.js).
+    /// present or missing.
     pub fn category_asset_count(&self, project_id: i64, id: i64) -> Result<i64, PersistenceError> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM assets WHERE project_id = ?1 AND category_id = ?2",
@@ -304,6 +304,52 @@ impl Write<'_> {
             )
             .optional()?
             .is_some())
+    }
+
+    /// Whether `meets` holds of any path the active recovery evidence of an
+    /// outgoing processing writer in `project_id` names: where its artifact
+    /// is, was taken from or is to be. Evidence that is `dispensable` belongs
+    /// to a mutation already resolved.
+    pub fn recovery_evidence_meets(&self, project_id: i64, meets: impl Fn(&str) -> bool) -> Result<bool, PersistenceError> {
+        let mut evidence = self.conn.prepare(
+            "SELECT artifact_path, source_path, destination_path FROM processing_recovery_evidence
+             WHERE project_id = ?1 AND lifecycle <> 'dispensable'",
+        )?;
+        let mut rows = evidence.query([project_id])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..3 {
+                if row.get_ref(column)?.as_str_or_null().map_err(rusqlite::Error::from)?.is_some_and(&meets) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether active recovery evidence of an outgoing processing writer in
+    /// `project_id` names the category directory `slug` or anything beneath
+    /// it, names compared folded: as the writer left it
+    /// ([`Write::recovery_evidence_meets`]), or since it was adopted, as the
+    /// pending items of the operation that took it over (`recovery::legacy`).
+    pub fn recovery_evidence_within(&self, project_id: i64, slug: &str) -> Result<bool, PersistenceError> {
+        let within = |path: &str| relation(slug, path, Names::Folded) != Relation::Unrelated;
+        if self.recovery_evidence_meets(project_id, within)? {
+            return Ok(true);
+        }
+        let mut adopted = self.conn.prepare(
+            "SELECT item.path, item.source_path FROM native_operation_items AS item
+             JOIN native_operations AS operation ON operation.operation_id = item.operation_id
+             WHERE operation.project_id = ?1 AND operation.origin = 'legacy' AND operation.phase <> 'settled' AND item.pending = 1",
+        )?;
+        let mut rows = adopted.query([project_id])?;
+        while let Some(row) = rows.next()? {
+            for column in 0..2 {
+                if row.get_ref(column)?.as_str_or_null().map_err(rusqlite::Error::from)?.is_some_and(within) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Category `id` of `project_id`, if it exists.

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   extractKritaPreview,
+  probeKritaPreview,
   KritaPreviewExtractionError,
   KRITA_PREVIEW_LIMITS,
 } from '../src/storage/krita-preview-extractor.js';
@@ -35,6 +36,8 @@ async function expectUnavailable(bytes, options = {}) {
     await expect(
       extractKritaPreview(openFile, options)
     ).rejects.toBeInstanceOf(KritaPreviewExtractionError);
+    // Asking which image there is refuses whatever extracting it refuses.
+    await expect(probeKritaPreview(openFile, options)).rejects.toBeInstanceOf(KritaPreviewExtractionError);
   });
 }
 
@@ -43,6 +46,16 @@ function entry(name, data = Buffer.from(name)) {
 }
 
 describe('extractKritaPreview', () => {
+  it.each([
+    ['kra', ['preview.png', 'mergedimage.png'], 'mergedimage.png', 'merged'],
+    ['kra', ['preview.png'], 'preview.png', 'thumbnail'],
+    ['krz', ['mergedimage.png', 'preview.png'], 'preview.png', 'thumbnail'],
+  ])('is told of beforehand without the bytes: %s with %j', async (extension, names, entryName, quality) => {
+    await withOpenArchive(makeZip(names.map((name) => entry(name))), async (openFile) => {
+      expect(await probeKritaPreview(openFile, { extension })).toEqual({ entryName, quality });
+    });
+  });
+
   it('chooses KRA mergedimage.png even when preview.png appears first', async () => {
     const archive = makeZip([
       entry('preview.png', Buffer.from('thumbnail')),

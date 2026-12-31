@@ -10,11 +10,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createProjectOwnershipAdoptionRepository } from '../src/data/project-ownership-adoption-repository.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { PROJECT_OWNERSHIP_MARKER_FILENAME } from '../src/storage/project-ownership-marker.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
-import { countMarkerOpens } from './helpers/project-ownership.js';
+import { adoptionRecords, countMarkerOpens } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
 
 describe('project detail ownership notice', () => {
@@ -32,8 +31,7 @@ describe('project detail ownership notice', () => {
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot, { recursive: true });
     const db = openTestDatabase(path.join(tmpDir, 'creatorcrate.db'));
-    const adoption = createProjectOwnershipAdoptionRepository(db);
-    adoption.initialize();
+    const adoption = adoptionRecords(db);
     adoption.complete();
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { authConfig: AUTH_CONFIG });
     const { agent, csrfToken } = await authenticate(app);
@@ -54,7 +52,7 @@ describe('project detail ownership notice', () => {
     const project = await createProject(title);
     ctx.db.prepare('DELETE FROM project_directory_ownership WHERE project_id = ?').run(project.id);
     fs.unlinkSync(project.marker);
-    if (classification) ctx.adoption.setClassification(project.id, classification);
+    if (classification) ctx.adoption.note(project.id, classification);
     return project;
   }
 
@@ -92,10 +90,12 @@ describe('project detail ownership notice', () => {
     expect(html).not.toContain(ctx.projectsRoot);
   });
 
-  it('a stale classification on healthy ownership stops showing once the detailed status verified it, without any operator POST', async () => {
+  // That Core retires the note by itself once it found ownership sound needs its
+  // serving session (native/creatorcrate-native/src/ownership/recovery/tests.rs).
+  it('a stale classification on healthy ownership stops showing once Core retired it, without any operator POST', async () => {
     await setup();
     const project = await createProject('Stale Notice');
-    ctx.adoption.setClassification(project.id, { status: 'recovery-required', reason: 'manifest-missing' });
+    ctx.adoption.note(project.id);
 
     const first = await detail(project.id);
     expect(first.markerOpens).toBe(0);
@@ -104,8 +104,8 @@ describe('project detail ownership notice', () => {
     // Opening the dialog: the detailed status reads the marker and finds it healthy.
     const status = await ctx.agent.get(`/projects/${project.id}/ownership-recovery`)
       .set('Accept', 'application/json').expect(200);
-    expect(status.body.recovery).toMatchObject({ action: 'none', reason: 'bound', marker: 'matching', classification: null });
-    expect(ctx.adoption.getClassification(project.id)).toBeNull();
+    expect(status.body.recovery).toMatchObject({ action: 'none', reason: 'bound', marker: 'matching' });
+    ctx.adoption.forget(project.id);
 
     // A full reload converges to the healthy page, again with no marker read.
     for (let reload = 0; reload < 2; reload += 1) {

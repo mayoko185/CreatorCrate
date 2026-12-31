@@ -36,7 +36,7 @@
  * preset's Watermark is runtime-only), so it is accepted with any value and
  * is not part of the intent.
  *
- * Both are created by CreatorCrate Core (`completion` and `ledger` 'native'):
+ * Both are created by CreatorCrate Core:
  * its admission and completion transactions write the presets, their stable
  * result identity (migrations 058 and 059) and the receipt, and it alone reads
  * that ledger afterwards. It receives the exact text the fingerprint is of.
@@ -205,7 +205,6 @@ function canonicalizeImport(input, { scope } = {}) {
 
 function presetAdapter({ refusals, readNativeResults, ...adapter }) {
   return defineCreationAdapter({
-    execution: 'database',
     keyEnforcement: 'required',
     refusalCodes: Object.keys(refusals),
     parseScope(raw) {
@@ -215,8 +214,6 @@ function presetAdapter({ refusals, readNativeResults, ...adapter }) {
     authorizeScope({ scope }) {
       return operationTypeOfScope(scope) !== null;
     },
-    completion: 'native',
-    ledger: 'native',
     readNativeResults,
     describeRefusal(code) {
       return refusals[code] ? { message: refusals[code] } : null;

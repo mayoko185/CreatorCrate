@@ -1,8 +1,9 @@
 /**
- * The import of a validated archive none of whose Books needs a file: every
- * Book has no cover, or one that links an asset the database alone tells to
- * be an image. CreatorCrate Core writes all of its Books in one transaction
- * or none (native/creatorcrate-native/src/persistence/transfer.rs).
+ * The import of a validated archive, whose covers were decided before: each Book
+ * has none, one that links an asset the database alone tells to be an image, or
+ * one the archive brings, staged with CreatorCrate Core
+ * (managed-cover-client.js). Core writes all of its Books in one transaction or
+ * none (native/creatorcrate-native/src/persistence/transfer.rs).
  *
  * The plan is sent once and names what is in it by position, and an
  * association only by what finds it. Core answers with the ids it made and
@@ -62,7 +63,7 @@ function planned(book, cover) {
       random_count: book.previewSettings.randomCount,
       pages: book.previewSettings.selectedPageKeys.map((key) => pageAt.get(key)),
     },
-    ...(cover ? { cover: located(cover) } : {}),
+    ...(cover ? { cover: cover.staged ? { staged: cover.staged } : located(cover.locator) } : {}),
   };
 }
 
@@ -109,28 +110,52 @@ function total(reports) {
   return sum;
 }
 
+/** An asset the archive links could not be linked any more; nothing was imported. */
+export class BookImportCoverChangedError extends Error {
+  constructor(cause) {
+    super('A Project cover the archive links changed before its Books were imported.', { cause });
+    this.name = 'BookImportCoverChangedError';
+    this.code = 'PROJECT_COVER_CHANGED';
+    this.status = 500;
+  }
+}
+
+function coverOutcome(cover) {
+  if (!cover) return { kind: 'none' };
+  if (!cover.staged) return { kind: 'project_asset', relinked: true, locator: cover.locator };
+  if (!cover.locator) return { kind: 'managed', sourceKind: 'managed' };
+  return {
+    kind: 'managed', sourceKind: 'project_asset', relinked: false, locator: cover.locator, unresolvedReason: cover.unresolvedReason,
+  };
+}
+
 /**
  * @param {object} deps
  * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
- * @param {(cause: Error) => Error} deps.coverChanged - the error for a cover that cannot be linked any more
  */
-export function createBookImportDatabaseService({ changes, coverChanged } = {}) {
+export function createBookImportDatabaseService({ changes } = {}) {
   if (typeof changes?.importBooks !== 'function') {
     throw new TypeError('createBookImportDatabaseService requires the Core catalogue changes.');
   }
 
   return Object.freeze({
     /**
-     * Imports every Book of the plan. \`covers\` has, for each, the locator of
-     * the asset to link or null. Resolves as the import with cover files
-     * does (book-import-cover-persistence-service.js).
+     * Imports every Book of the plan. `covers` has null for each without one,
+     * `{ locator }` for an asset to link, or `{ staged }` for one that `operation`
+     * staged, with the `locator` it replaces and the `unresolvedReason` where it
+     * stands for an asset. Resolves with each imported Book, its cover and what
+     * became of its associations, and those of all together.
      */
-    async importPlan({ books }, covers) {
+    async importPlan({ books }, covers, operation = null) {
+      const plan = books.map((book, index) => planned(book, covers[index]));
+      const staged = covers.filter((cover) => cover?.staged).map((cover) => cover.staged);
       let told;
       try {
-        told = await changes.importBooks(books.map((book, index) => planned(book, covers[index])));
+        // Core has one operation for each: one that changes the database alone,
+        // and one that brings images.
+        told = staged.length > 0 ? await operation.importBooks(plan, staged) : await changes.importBooks(plan);
       } catch (cause) {
-        if (cause instanceof CatalogueChangeRefusal && cause.code === 'PROJECT_COVER_CHANGED') throw coverChanged(cause);
+        if (cause instanceof CatalogueChangeRefusal && cause.code === 'PROJECT_COVER_CHANGED') throw new BookImportCoverChangedError(cause);
         throw cause;
       }
       const bits = Buffer.from(told.unresolved, 'base64');
@@ -149,7 +174,7 @@ export function createBookImportDatabaseService({ changes, coverChanged } = {}) 
           destinationBookId,
           destinationTitle,
           renamed: book.title !== destinationTitle,
-          coverOutcome: covers[index] ? { kind: 'project_asset', relinked: true, locator: covers[index] } : { kind: 'none' },
+          coverOutcome: coverOutcome(covers[index]),
           associationOutcome: reported(book, unresolved),
         };
       });

@@ -41,11 +41,13 @@ describe('creation generation across managed restore', () => {
     installation: installationSecret, repository: createCreationOperationRepository(connection), now: () => clock,
   });
   const ownerOf = (svc) => svc.deriveOwnerKey({ kind: 'operator', identity: 'admin' });
-  const verify = (svc, ticket, purpose) => svc.verifyTicket(ticket, { ownerKey: ownerOf(svc), operationType: TYPE, targetScope: SCOPE, purpose });
+  const verify = (svc, ticket) => svc.verifyTicket(ticket, { ownerKey: ownerOf(svc), operationType: TYPE, targetScope: SCOPE });
+  const receipt = (connection, { operationId, generation, ownerKey }) => (
+    createCreationOperationRepository(connection).findOwnedOperation({ operationId, generation, ownerKey }));
 
   function commitOperation(svc, connection, noteId) {
     const issued = svc.issue({ ownerKey: ownerOf(svc), operationType: TYPE, targetScope: SCOPE });
-    const { claims } = verify(svc, issued.ticket, 'admit');
+    const { claims } = verify(svc, issued.ticket);
     const fp = svc.computeFingerprint(TYPE, encodeFingerprintFields([['title', `n${noteId}`]]));
     const repo = createCreationOperationRepository(connection);
     connection.transaction(() => {
@@ -119,29 +121,25 @@ describe('creation generation across managed restore', () => {
 
     // B: included receipts survive with their original generation.
     expect(db.prepare('SELECT COUNT(*) FROM creation_operations').pluck().get()).toBe(2);
-    for (const ticket of [beforeBackup.ticket, pendingInBackup.ticket, afterBackup.ticket, issuedAfterBackup.ticket]) {
-      expect(verify(svc, ticket, 'admit').code).toBe('TICKET_GENERATION_FENCED');
-    }
-    const pendingClaims = verify(svc, pendingInBackup.ticket, 'recover').claims;
+    const pendingClaims = verify(svc, pendingInBackup.ticket).claims;
     const fp = svc.computeFingerprint(TYPE, encodeFingerprintFields([['title', 'late']]));
     expect(createCreationOperationRepository(db).bindPayload({ ...pendingClaims, ...fp, now: clock }).status).toBe('generation-fenced');
-    expect(svc.assess(pendingClaims)).toMatchObject({ status: 'historical', executable: false });
+    expect(receipt(db, pendingClaims)).toMatchObject({ state: 'issued', payloadFingerprint: null });
 
     // C: the committed receipt in the snapshot is recognizable historical evidence.
-    const historical = svc.assess(verify(svc, beforeBackup.ticket, 'recover').claims);
-    expect(historical).toMatchObject({ status: 'historical', executable: false });
-    expect(historical.operation).toMatchObject({ state: 'committed', generation: generationAtBackup, resultRefs: [{ kind: 'note', id: 11 }] });
+    expect(receipt(db, verify(svc, beforeBackup.ticket).claims))
+      .toMatchObject({ state: 'committed', generation: generationAtBackup, resultRefs: [{ kind: 'note', id: 11 }] });
     const otherOwner = svc.deriveOwnerKey({ kind: 'browser', identity: 'someone-else' });
-    expect(svc.verifyTicket(beforeBackup.ticket, { ownerKey: otherOwner, operationType: TYPE, targetScope: SCOPE, purpose: 'recover' }).ok).toBe(false);
+    expect(svc.verifyTicket(beforeBackup.ticket, { ownerKey: otherOwner, operationType: TYPE, targetScope: SCOPE }).ok).toBe(false);
 
     // D: operations from the replaced timeline are unknown here — not fresh.
     for (const ticket of [afterBackup.ticket, issuedAfterBackup.ticket]) {
-      expect(svc.assess(verify(svc, ticket, 'recover').claims)).toEqual({ status: 'replaced-timeline', executable: false, operation: null });
+      expect(receipt(db, verify(svc, ticket).claims)).toBeNull();
     }
 
     // New operations in the restored timeline work normally.
     const fresh = commitOperation(svc, db, 13);
-    expect(svc.assess(verify(svc, fresh.ticket, 'recover').claims).status).toBe('committed');
+    expect(receipt(db, verify(svc, fresh.ticket).claims)).toMatchObject({ state: 'committed', generation: restoredGeneration });
   });
 
   it('G: restores another installation’s backup but never trusts its tickets or owners', async () => {
@@ -159,8 +157,7 @@ describe('creation generation across managed restore', () => {
 
     expect(db.prepare('SELECT title FROM projects').pluck().all()).toEqual(['Foreign']);
     const svc = serviceFor(db);
-    expect(verify(svc, foreignTicket.ticket, 'recover').code).toBe('TICKET_FOREIGN_INSTALLATION');
-    expect(verify(svc, foreignTicket.ticket, 'admit').code).toBe('TICKET_FOREIGN_INSTALLATION');
+    expect(verify(svc, foreignTicket.ticket).code).toBe('TICKET_FOREIGN_INSTALLATION');
     const row = db.prepare('SELECT operation_id, generation, owner_key FROM creation_operations').get();
     expect(row.owner_key).not.toBe(ownerOf(svc));
     expect(createCreationOperationRepository(db).findOwnedOperation({
@@ -212,20 +209,17 @@ describe('creation generation across managed restore', () => {
     }
     db = context.db;
     expect(context.app).not.toBe(oldApp);
-    expect(context.app.locals.creationOperationService).not.toBe(oldApp.locals.creationOperationService);
+    expect(context.app.locals.creationOperationOrchestrator).not.toBe(oldApp.locals.creationOperationOrchestrator);
     const newService = serviceFor(context.db);
 
     // The obsolete graph's ledger is bound to the closed, replaced connection.
     expect(() => oldService.issue({ ownerKey: owner, operationType: TYPE, targetScope: SCOPE })).toThrow(/not open|closed/i);
-    const oldClaims = newService.verifyTicket(before.ticket, { ownerKey: owner, operationType: TYPE, targetScope: SCOPE, purpose: 'recover' }).claims;
-    expect(() => oldApp.locals.creationOperationService.assess(oldClaims)).toThrow(/not open|closed/i);
+    const oldClaims = newService.verifyTicket(before.ticket, { ownerKey: owner, operationType: TYPE, targetScope: SCOPE }).claims;
 
-    // The published graph reads the rotated generation and fences the old ticket.
+    // The database has another generation, which fences the old ticket.
     const newGeneration = readCreationGeneration(context.db);
     expect(newGeneration).not.toBe(oldGeneration);
-    expect(newService.verifyTicket(before.ticket, { ownerKey: owner, operationType: TYPE, targetScope: SCOPE, purpose: 'admit' }).code)
-      .toBe('TICKET_GENERATION_FENCED');
-    expect(context.app.locals.creationOperationService.assess(oldClaims)).toMatchObject({ status: 'historical', executable: false });
+    expect(oldClaims.generation).toBe(oldGeneration);
     const after = newService.issue({ ownerKey: owner, operationType: TYPE, targetScope: SCOPE });
     expect(after.generation).toBe(newGeneration);
     // Even a stale caller that still holds the old generation cannot write through the new connection.

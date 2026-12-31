@@ -1297,6 +1297,122 @@ fn c01_the_read_is_given_up_after_a_refusal_and_an_uncertain_commit() {
     quiescent(&engine);
 }
 
+/// Evidence of an outgoing processing writer that is not dispensable
+/// refuses an Add, and an enablement whose directory is missing or exists,
+/// of the directory it names or anything beneath it, in any of its paths and
+/// in any case (WP3-R1-F3 (1): an original on its way into `originals`). No
+/// row, record or directory is made and nothing is ever held. Dispensable
+/// evidence, a name beside it and another project's refuse nothing.
+#[test]
+fn active_recovery_evidence_refuses_the_directory_it_names() {
+    use crate::category::tests::{recovery_evidence, told};
+    for (slug, exists) in [("originals", false), ("wm-existing", true)] {
+        let fx = Fixture::new();
+        let conn = connection(&fx.database);
+        let engine = engine_with_writer(&fx.database);
+        fx.category(60, slug, 0, false, exists);
+        let rows = fx.rows();
+        let mixed = format!("{}/A.png", slug.to_uppercase());
+        // A free slug beside the category's, for the Add.
+        let added = format!("{slug}-new");
+        let mut submission = 0;
+        let mut ask = |target: &Target| {
+            submission += 1;
+            outcome(&terminal(&engine, submit(&fx, &engine, submission, target)))
+        };
+        for (target, named) in [(enable(60, slug), mixed.as_str()), (enable(60, slug), slug), (add("New", &added), &format!("{added}/deep/a.png"))] {
+            for (paths, lifecycle) in [
+                ((named, Some("a.png"), Some(named)), "recovery-critical"),
+                ((".private/1", Some(named), None), "intent"),
+                ((".private/1", Some("a.png"), Some(named)), "intent"),
+            ] {
+                recovery_evidence(&fx.database, "e", 7, paths, lifecycle);
+                let watch = fx.composition.store().unwrap().watch_holds(7, "projects", 4096).unwrap();
+                let refused = ask(&target);
+                assert_eq!((refused["outcome"].as_str(), refused["refusal"].as_str()), (Some("refused"), Some("in_use")), "{paths:?}: {refused}");
+                assert_eq!(told(&watch).len(), 0, "{paths:?}");
+                conn.execute_batch("DELETE FROM processing_recovery_evidence; DELETE FROM processing_recovery_mutation_groups").unwrap();
+            }
+        }
+        assert_eq!((fx.rows(), fx.pending(), fx.path(slug).exists(), fx.path(&added).exists()), (rows, 0, exists, false));
+        assert!(fx.operations().is_empty(), "refused as it was bound");
+        for named in [slug, &added] {
+            recovery_evidence(&fx.database, named, 7, (&format!("{named}/a.png"), Some("a.png"), Some(named)), "dispensable");
+        }
+        recovery_evidence(&fx.database, "beside", 7, ("originals-2/a.png", Some("wip/originals/a.png"), Some("a.png")), "recovery-critical");
+        recovery_evidence(&fx.database, "elsewhere", 8, (&format!("{slug}/a.png"), Some(&added), None), "recovery-critical");
+        assert_eq!(ask(&enable(60, slug))["outcome"], "enabled");
+        assert_eq!(ask(&add("New", &added))["outcome"], "created");
+        quiescent(&engine);
+    }
+}
+
+/// Evidence keeps its directory once an operation of its own took it over: an
+/// enablement over an existing directory is refused while such an item is
+/// pending, and not for another operation's, which takes nothing away.
+#[test]
+fn adopted_recovery_evidence_refuses_an_existing_directory_as_well() {
+    let fx = Fixture::new();
+    fx.category(60, "wm-adopted", 0, false, true);
+    let id = pending_effect(&fx, 0xe1, Effect::Publish, "wm-adopted/a.png");
+    let conn = connection(&fx.database);
+    let engine = engine_with_writer(&fx.database);
+    let origin = |origin: &str, legacy: Option<&str>| {
+        conn.execute("UPDATE native_operations SET origin = ?2, legacy = ?3 WHERE operation_id = ?1", rusqlite::params![id.as_str(), origin, legacy]).unwrap();
+    };
+    origin("legacy", Some("{}"));
+    let refused = outcome(&terminal(&engine, submit(&fx, &engine, 1, &enable(60, "wm-adopted"))));
+    assert_eq!((refused["outcome"].as_str(), refused["refusal"].as_str()), (Some("refused"), Some("in_use")), "{refused}");
+    assert!(!fx.rows()[0].3);
+    origin("native", None);
+    assert_eq!(outcome(&terminal(&engine, submit(&fx, &engine, 2, &enable(60, "wm-adopted"))))["outcome"], "enabled");
+    quiescent(&engine);
+}
+
+/// Evidence that appears between the binding and the decision that relies on
+/// it is found by that decision itself: the admission of the directory's
+/// creation, and the enablement over an existing directory.
+#[test]
+fn recovery_evidence_recorded_after_the_binding_refuses_as_well() {
+    use crate::category::tests::recovery_evidence;
+    for exists in [false, true] {
+        let fx = Fixture::new();
+        let slug = if exists { "wm-late-existing" } else { "wm-late-missing" };
+        fx.category(60, slug, 0, false, exists);
+        let engine = engine_with_writer(&fx.database);
+        let database = fx.database.clone();
+        once_observed(slug, move || {
+            recovery_evidence(&database, "e", 7, (&format!("{slug}/a.png"), Some("a.png"), None), "intent");
+        });
+        let refused = outcome(&terminal(&engine, submit(&fx, &engine, 1, &enable(60, slug))));
+        assert_eq!((refused["outcome"].as_str(), refused["refusal"].as_str()), (Some("refused"), Some("in_use")), "{refused}");
+        assert_eq!((fx.rows()[0].3, fx.path(slug).exists(), fx.pending()), (false, exists, 0));
+        assert!(fx.native().is_empty(), "{:?}", fx.native());
+        quiescent(&engine);
+    }
+}
+
+/// A creation's directory is held from its admission, of which a scan under
+/// way is told, until its refused registration compensated it. Nothing is
+/// held afterwards, neither in the records nor for a scan that begins then.
+#[test]
+fn a_refused_creation_tells_a_scan_under_way_and_leaves_nothing_held() {
+    use crate::category::tests::told;
+    let fx = Fixture::new();
+    let engine = engine_with_writer(&fx.database);
+    let store = fx.composition.store().unwrap();
+    let before = store.watch_holds(7, "projects", 4096).unwrap();
+    refuse_after_mkdir(&fx, "wm-held", false);
+    let refused = outcome(&terminal(&engine, submit(&fx, &engine, 1, &add("Held", "wm-held"))));
+    assert_eq!((refused["refusal"].as_str(), refused["directory"].as_str()), (Some("slug_taken"), Some("compensated")), "{refused}");
+    assert!(!told(&before).is_empty() && told(&before).iter().all(|path| path == "wm-held"), "{:?}", told(&before));
+    let after = store.watch_holds(7, "projects", 4096).unwrap();
+    assert_eq!((fx.pending(), fx.path("wm-held").exists()), (0, false));
+    quiescent(&engine);
+    assert!(told(&after).is_empty());
+    store.close().unwrap();
+}
+
 /// C02 (WP2-R1-F02), live and prepared, in both admission orders: an
 /// Add's admitted directory creation, held before its `mkdir`, makes the
 /// shared admission comparison refuse a creation beneath it (as a

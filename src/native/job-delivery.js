@@ -133,7 +133,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
-  ADMISSIONS, HELPER_CHANGE, ISSUANCE_REQUESTS, NOTIFICATION_PROCEED, NOTIFICATION_SUBMIT, OBSERVATIONS, READ_REQUESTS, SCAN_PROCEED, SCAN_SUBMIT,
+  ADMISSIONS, HELPER_CHANGE, ISSUANCE_REQUESTS, NOTIFICATION_PROCEED, NOTIFICATION_SUBMIT, OBSERVATIONS, READ_REQUESTS, SCAN_PROCEED, SCAN_SUBMIT, isOwnershipRead,
   WorkerErrorResponse, readPagedResult, readReadResult,
 } from './worker-protocol.js';
 import { authorityAction, authorityTarget, currentRequestAuthority } from './request-authority.js';
@@ -217,7 +217,8 @@ const ACTIVE_OWNERS = 256;
 // so the worker never refuses one for capacity; and reads waiting for a slot.
 const READS_IN_FLIGHT = 8;
 const MAX_READ_WAITERS = 64;
-// Backup reads, whose listing passes the whole Backup directory: in flight, the worker's Backup read share (BACKUP_READS in reads.rs), so the worker
+// Backup reads, whose listing passes the whole Backup directory, and the look
+// at a project directory's ownership, which waits for storage too: in flight, the worker's Backup read share (BACKUP_READS in reads.rs), so the worker
 // never refuses one for capacity either; waiting, the same share of the
 // waiting places. Ordinary reads always keep the rest of both, and a slot is
 // handed to the oldest waiter that may take it, so no ordinary read waits
@@ -811,7 +812,7 @@ function createChannel(worker) {
    */
   function read(type, fields, { pollMs = 20, consume = identity } = {}) {
     const request_ = { ...fields, type };
-    return served(BACKUP_READ_TYPES.has(type) ? 'backup' : 'ordinary', type, fields, (readId) => (
+    return served(BACKUP_READ_TYPES.has(type) || isOwnershipRead(type, fields) ? 'backup' : 'ordinary', type, fields, (readId) => (
       completion(readId, () => pollMs, (reply) => consume(readReadResult(reply.result, request_)))
     ));
   }
@@ -1219,8 +1220,9 @@ function createChannel(worker) {
   }
 
   // Follows the job until the worker reports it terminal, servicing every
-  // registration round it presents meanwhile. Takes and returns a held reply.
-  async function settle(jobId, current, { registration, pollMs }) {
+  // registration round it presents meanwhile and handing `observe` each status
+  // until then. Takes and returns a held reply.
+  async function settle(jobId, current, { registration, pollMs, observe = undefined }) {
     let latest = current;
     try {
       for (;;) {
@@ -1229,6 +1231,7 @@ function createChannel(worker) {
           latest = null;
           return terminal;
         }
+        observe?.(latest.reply);
         const { gate } = latest.reply;
         latest.release();
         latest = null;
@@ -1408,7 +1411,7 @@ function createChannel(worker) {
   // Inside the project's coordination: validates and delivers, or abandons
   // the job, runs its legacy body if it has one, then follows it to its
   // terminal state. Returns the terminal reply held.
-  async function serveJob(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs }) {
+  async function serveJob(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs, observe }) {
     let current = await hold('job_query', { job_id: jobId });
     try {
       const first = current.reply;
@@ -1463,7 +1466,7 @@ function createChannel(worker) {
           current = ending.held;
         }
       }
-      const terminal = await settle(jobId, current, { registration, pollMs });
+      const terminal = await settle(jobId, current, { registration, pollMs, observe });
       current = terminal;
       // The record's hold ends once the result was consumed with this reply;
       // a held record is never pruned, so one already gone held nothing. A
@@ -1539,6 +1542,8 @@ function createChannel(worker) {
    * @param {object} [options.proceedWith] - what each of them carries beside
    * @param {Function|null} options.registration
    * @param {number} options.pollMs
+   * @param {(reply: object) => void} [options.observe] - handed each status of
+   *   the job between its delivery and its end; it must not throw
    * @param {(reply: object) => any} [options.consume] - takes what its caller
    *   keeps of the terminal reply; the reply itself by default
    */
@@ -1553,7 +1558,7 @@ function createChannel(worker) {
   }
 
   async function followSelected(delivery, {
-    projectId, jobId, projectOperationCoordinator, prepare, proceed = 'job_proceed', proceedWith = {}, execute = null, registration, pollMs,
+    projectId, jobId, projectOperationCoordinator, prepare, proceed = 'job_proceed', proceedWith = {}, execute = null, registration, pollMs, observe,
   }) {
     let queued = null;
     try {
@@ -1590,7 +1595,7 @@ function createChannel(worker) {
     queued.release();
     const serveSelected = async () => {
       try {
-        return await serve(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs });
+        return await serve(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs, observe });
       } catch (err) {
         if (err instanceof NativeJobError) throw err;
         // Released only once the worker's exit is confirmed.

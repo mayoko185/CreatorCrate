@@ -34,20 +34,19 @@ import { openDatabase, closeDatabase } from '/app/src/db.js';
 import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
 // The outgoing Restore's rotation, from the mounted historical reference.
 import { rotateCreationGenerationForRestore } from '/app/reference/src/data/creation-operation-repository.js';
-import { createProjectRepository } from '/app/src/data/project-repository.js';
 import { createAssetRepository } from '/app/src/data/asset-repository.js';
-import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
 import { createProjectOperationCoordinator } from '/app/src/services/project-operation-coordinator.js';
+import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
 import { createProjectDirectoryOwnershipVerifier } from '/app/src/services/project-directory-ownership.js';
-import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '/app/src/storage/project-ownership-marker.js';
-import { formatProjectDirName } from '/app/src/storage/project-storage.js';
 import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
 import { createScanClient } from '/app/src/native/scan-client.js';
-import { createStage4ScanFence } from '/app/src/native/stage4-scan-fence.js';
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
 import { bundledWorkerPath, startNativeWorker } from '/app/src/native/worker-supervisor.js';
 import { initializeApplicationDatabase } from './core-database.mjs';
+import {
+  bindProject, createProjectOwnershipMarker, createProjectRepository, formatProjectDirName, generateProjectOwnershipToken,
+} from './project-records.mjs';
 
 const ROOT = '/tmp/cc-recovery-qualification';
 const DB_PATH = path.join(ROOT, 'creatorcrate.db');
@@ -105,9 +104,8 @@ async function main() {
   project = projects.setProjectDir(project.id, dirName);
   const ownership = createProjectDirectoryOwnershipRepository(db);
   const token = generateProjectOwnershipToken();
-  ownership.createPending(project.id, token);
+  bindProject(db, project.id, token);
   createProjectOwnershipMarker(projectDir, token);
-  ownership.markBound(project.id, token);
   for (const file of ['out/a-wm.png', 'shared.png']) {
     fs.mkdirSync(path.dirname(path.join(projectDir, file)), { recursive: true });
     fs.writeFileSync(path.join(projectDir, file), 'bytes');
@@ -151,9 +149,8 @@ async function main() {
   fs.mkdirSync(path.join(PROJECTS, unadmittedDir));
   unadmitted = projects.setProjectDir(unadmitted.id, unadmittedDir);
   const unadmittedToken = generateProjectOwnershipToken();
-  ownership.createPending(unadmitted.id, unadmittedToken);
+  bindProject(db, unadmitted.id, unadmittedToken);
   createProjectOwnershipMarker(path.join(PROJECTS, unadmittedDir), unadmittedToken);
-  ownership.markBound(unadmitted.id, unadmittedToken);
   adapter = effects(generation);
   await adapter.opened;
   const nativeOp = crypto.randomBytes(16).toString('hex');
@@ -200,10 +197,9 @@ async function main() {
   check('the worker grants jobs and recovery over correlated transport', granted(worker), json(worker.identity.capabilities));
   const coordinator = createProjectOperationCoordinator();
   const pendingPaths = createNativePendingPaths(db, { rootLabel: ROOT_LABEL });
-  const fence = createStage4ScanFence();
   const ownershipVerifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository: ownership, projectsRoot: PROJECTS });
   const recoveryOf = (connection) => createNativeRecovery({
-    worker: connection, generation, projects, ownershipVerifier, scanClient: createScanClient({ connection, fence }), pendingPaths,
+    worker: connection, generation, projects, ownershipVerifier, scanClient: createScanClient({ connection }), pendingPaths,
   });
   let recovery = recoveryOf(worker);
   const entry = (page, op) => page.entries.find((e) => e.operation_id === op);
@@ -257,8 +253,7 @@ async function main() {
   fs.mkdirSync(path.join(PROJECTS, foreignDir));
   foreign = projects.setProjectDir(foreign.id, foreignDir);
   const foreignToken = generateProjectOwnershipToken();
-  ownership.createPending(foreign.id, foreignToken);
-  ownership.markBound(foreign.id, foreignToken);
+  bindProject(db, foreign.id, foreignToken);
   // The directory carries another binding's marker.
   createProjectOwnershipMarker(path.join(PROJECTS, foreignDir), generateProjectOwnershipToken());
   const jobsBefore = (await worker.jobRequest('engine_query')).retained;

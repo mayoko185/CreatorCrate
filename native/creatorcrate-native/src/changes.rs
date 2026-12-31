@@ -5,8 +5,8 @@
 //! Watermark names, default and scale maps, the Books, Chapters and Pages of
 //! the Notes, their orders, revisions and deletion, what a Book previews, its
 //! cover and a project's primary image as far as the database alone decides
-//! them, the import of whole Books,
-//! the releases with their assets, platforms, schedule and publication, the
+//! them, the removal of the records of a project's missing assets, the import
+//! of whole Books that brings no cover of its own (`crate::covers`), the releases with their assets, platforms, schedule and publication, the
 //! release signatures, the settings of Social Preparation, the preferences of
 //! release notifications and the result of a test of one, the clearing of the
 //! application's log, and the keyed
@@ -16,7 +16,7 @@
 //! [`KIND`], whose specification names one business operation ([`Request`]);
 //! the decisions are those of `persistence::tagging`, `options`, `settings`,
 //! `defaults`, `default_categories`, `presets`, `watermarks`, `books`,
-//! `notes`, `previews`, `covers`, `primary_images`, `transfer`, `releases`, `signatures`,
+//! `notes`, `previews`, `covers`, `primary_images`, `missing`, `transfer`, `releases`, `signatures`,
 //! `social_prep`, `notifications`, `logs` and `creation`, each one short transaction of
 //! the session's write owner.
 //!
@@ -48,10 +48,11 @@
 //! a definitive refusal with its field messages, a failure known not to have
 //! committed and an uncertain commit apart. It holds at most one record, and
 //! nothing that has no small bound: a client reads a preset's settings, a
-//! batch's presets and a scale map's definition. Only that of an import grows
-//! with what was submitted, by one bit for each association and the ids of
-//! each Book; it fits one reply, and keeps its own part of the job's
-//! reservation for as long as the job's record does ([`Received`]).
+//! batch's presets and a scale map's definition. Only two grow: that of an
+//! import with what was submitted, by one bit for each association and the ids
+//! of each Book, and that of the removal of missing assets with their ids. Each
+//! fits one reply, and keeps its own part of the job's reservation for as long
+//! as the job's record does ([`Received`], [`Cleared`]).
 //!
 //! **Accounting.** The job reserves, before its first transaction, what its
 //! request and its transactions hold at their largest ([`FIXED_BYTES`],
@@ -61,7 +62,8 @@
 //! for that and the snapshot at once, so that two such jobs never wait for
 //! each other. One that could never be held is refused, nothing written. The
 //! release signatures and what is stored of release notifications, each a
-//! document of any length, are measured likewise.
+//! document of any length, are measured likewise, and so are the records of a
+//! project's missing assets with the paths native work protects in it.
 //!
 //! **Notifications.** A change of a release's schedule or standing, and the
 //! archiving of a project, cancels in its own transaction what is queued of
@@ -101,7 +103,7 @@ use crate::persistence::transfer::{Import, Imported};
 use crate::persistence::notifications::settings::{self as notifying, CHANNELS, Submitted as Preferences};
 use crate::persistence::notifications::schedule::{Scope as Notices, valid_zone};
 use crate::persistence::notifications::{Latest, Measured, STALE_GENERATION, Sent};
-use crate::persistence::{default_categories, defaults, now_ms, options, presets as stored, settings, signatures, tagging, watermarks};
+use crate::persistence::{default_categories, defaults, missing, now_ms, options, presets as stored, settings, signatures, tagging, watermarks};
 use crate::presets::{self, Type};
 use crate::recovery::job::Composition;
 use crate::specification::json::{self, Node};
@@ -499,6 +501,8 @@ pub enum Request {
     SelectPrimaryImage { project: i64, asset: i64 },
     /// Only while `asset` is the project's primary image.
     ClearPrimaryImage { project: i64, asset: i64 },
+    /// The records of its missing assets, whatever a page shows of them.
+    RemoveMissing { project: i64 },
     ImportBooks(Import),
     UpdateRelease { release: i64, edit: Box<Edit> },
     ArchiveRelease { release: i64 },
@@ -582,6 +586,7 @@ impl Request {
             Request::ClearCover { .. } => "clear_cover",
             Request::SelectPrimaryImage { .. } => "select_primary_image",
             Request::ClearPrimaryImage { .. } => "clear_primary_image",
+            Request::RemoveMissing { .. } => "remove_missing_assets",
             Request::ImportBooks(_) => "import_books",
             Request::UpdateRelease { .. } => "update_release",
             Request::ArchiveRelease { .. } => "archive_release",
@@ -635,6 +640,8 @@ impl Request {
             Request::ArchiveProject { .. }
             | Request::SelectPrimaryImage { .. }
             | Request::ClearPrimaryImage { .. }
+            // What it reads is measured.
+            | Request::RemoveMissing { .. }
             | Request::DeleteTag { .. }
             | Request::DeleteBook { .. }
             | Request::DeleteChapter { .. }
@@ -784,7 +791,8 @@ impl Request {
                         | Kind::CategoryRelease { .. }
                         | Kind::Signature
                         | Kind::Activation(_)
-                        | Kind::Reissue(_) => 0,
+                        | Kind::Reissue(_)
+                        | Kind::DisabledCategory(_) => 0,
                         Kind::ProjectOption(_) => options::WORKING_BYTES,
                     }
             }
@@ -811,9 +819,14 @@ impl Request {
         matches!(self, Request::SaveNotifications { .. } | Request::RecordNotificationTest { .. })
     }
 
+    /// Whether it removes the records of missing assets.
+    fn removes_missing(&self) -> bool {
+        matches!(self, Request::RemoveMissing { .. })
+    }
+
     /// Whether what it reads is measured first.
     fn is_measured(&self) -> bool {
-        self.deletion().is_some() || self.reads_signatures() || self.reads_notifications()
+        self.deletion().is_some() || self.reads_signatures() || self.reads_notifications() || self.removes_missing()
     }
 
     /// Whose queued notices what it applied may have made stale.
@@ -855,6 +868,8 @@ impl Request {
             signatures::working_bytes(bytes)
         } else if self.reads_notifications() {
             notifying::demand(bytes)
+        } else if self.removes_missing() {
+            bytes
         } else {
             undo::working_bytes(bytes)
         }
@@ -1087,7 +1102,14 @@ impl Request {
                 project: id(member("project"), "project")?,
                 asset: id(member("asset"), "asset")?,
             },
-            "import_books" => Request::ImportBooks(Import::of(bytes)?),
+            "remove_missing_assets" => Request::RemoveMissing { project: id(member("project"), "project")? },
+            "import_books" => {
+                let import = Import::of(bytes)?;
+                if import.brings_covers() {
+                    return Err("an import that brings covers is not a change of the database alone".to_owned());
+                }
+                Request::ImportBooks(import)
+            }
             "update_release" => Request::UpdateRelease {
                 release: id(member("release"), "release")?,
                 edit: Box::new(Edit {
@@ -1271,7 +1293,7 @@ fn previews_of(node: Option<Node<'_>>) -> Result<Previews, String> {
 
 /// What a cover is made from: `{ "asset": <id> }`, `{ "managed": <id> }`, or
 /// null for none.
-fn cover(node: Node<'_>) -> Result<Option<Source>, String> {
+pub(crate) fn cover(node: Node<'_>) -> Result<Option<Source>, String> {
     match node.is_object().then(|| node.fields(["asset", "managed"])) {
         Some([Some(asset), None]) => id(Some(asset), "asset").map(|asset| Some(Source::Asset(asset))),
         Some([None, Some(managed)]) => text(Some(managed), "managed").map(|managed| Some(Source::Managed(managed))),
@@ -1511,6 +1533,7 @@ fn keyed(root: &Node<'_>, admission: SpecificationAuthority) -> Result<Request, 
             reprepare: flag(member("reprepare"), "intent.reprepare")?,
         },
         Kind::Reissue(_) => Intent::Reissue { session: text(member("sessionId"), "intent.sessionId")? },
+        Kind::DisabledCategory(_) => return Err("a disabled project category is created by a job of its own".to_owned()),
     };
     let delivery = delivered(kind, delivery)?;
     if let SpecificationAuthority::Authorized(bound) = admission {
@@ -1596,6 +1619,7 @@ enum Applied {
     Deleted(undo::Deleted),
     Restored(undo::Restored),
     Cover(Selected),
+    Cleared(Cleared),
     Imported(Received),
     Release(Box<releases::Changed>),
     Published(Box<releases::Published>),
@@ -1610,6 +1634,13 @@ enum Applied {
 struct Received {
     imported: Imported,
     /// Held for its release alone, so it is the last to go.
+    coverage: Option<Box<Reservation>>,
+}
+
+/// Likewise which records of missing assets were removed.
+#[derive(Debug)]
+struct Cleared {
+    removed: missing::Removed,
     coverage: Option<Box<Reservation>>,
 }
 
@@ -1711,6 +1742,12 @@ fn applied_json(applied: &Applied) -> Value {
         }),
         Applied::Cover(selected) => json!({ "changed": selected.changed, "project_id": selected.project }),
         // Assigned, as `json!` copies whatever it is given.
+        Applied::Cleared(Cleared { removed: missing::Removed { removed, published }, .. }) => {
+            let mut told = json!({ "removed": { "count": removed.count }, "published": { "count": published.count } });
+            told["removed"]["ids"] = removed.ids.as_deref().into();
+            told["published"]["ids"] = published.ids.as_deref().into();
+            told
+        }
         Applied::Imported(Received { imported, .. }) => {
             let mut told = json!({ "books": null, "unresolved": null });
             told["books"] = imported.books.iter().map(|book| json!([book.id, book.suffix, book.chapter, book.page])).collect();
@@ -1794,7 +1831,7 @@ fn refused_preference(refused: management::Refused) -> Refusal {
 /// The command a job waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pending {
-    /// How much a deletion's snapshot, or the release signatures, take.
+    /// How much a deletion's snapshot, or what else the change reads, takes.
     Measure,
     /// An unkeyed change's one transaction.
     Apply,
@@ -1811,8 +1848,8 @@ pub struct Changing {
     unit: Option<Reservation>,
     /// The structure capacity, held until the job ends.
     held: Option<Reservation>,
-    /// The size of a deletion's snapshot, or of the release signatures, as last
-    /// measured, and how often it was.
+    /// The size of a deletion's snapshot, or of what else the change reads, as
+    /// last measured, and how often it was.
     measured: Option<u64>,
     measures: u8,
     pending: Option<Pending>,
@@ -2030,13 +2067,16 @@ impl Changing {
         self.end(execution)
     }
 
-    /// Leaves what an import did the part of the job's reservation that is for
-    /// telling it, which outlives the job.
+    /// Leaves what an import did, or which records of missing assets were
+    /// removed, the part of the job's reservation that is for telling it, which
+    /// outlives the job.
     fn received(&mut self, mut applied: Applied) -> Applied {
-        if let (Applied::Imported(received), Some(Request::ImportBooks(import)), Some(held)) =
-            (&mut applied, &self.request, &mut self.held)
-        {
-            received.coverage = held.split(Resource::Structures, Need::new(0, import.told_bytes())).ok().map(Box::new);
+        let Some(held) = &mut self.held else { return applied };
+        let mut part = |bytes| held.split(Resource::Structures, Need::new(0, bytes)).ok().map(Box::new);
+        match (&mut applied, &self.request) {
+            (Applied::Imported(received), Some(Request::ImportBooks(import))) => received.coverage = part(import.told_bytes()),
+            (Applied::Cleared(cleared), _) => cleared.coverage = part(cleared.removed.told_bytes()),
+            _ => {}
         }
         applied
     }
@@ -2166,7 +2206,7 @@ impl Changing {
             Request::SelectPrimaryImage { project, asset } => w.select_primary_image(*project, *asset)?.map(Applied::Cover),
             Request::ClearPrimaryImage { project, asset } => w.clear_primary_image(*project, *asset)?.map(Applied::Cover),
             Request::ImportBooks(import) => {
-                w.import_books(import)?.map(|imported| Applied::Imported(Received { imported, coverage: None }))
+                w.import_books(import, &[])?.map(|imported| Applied::Imported(Received { imported, coverage: None }))
             }
             Request::UpdateRelease { release, edit } => w.update_release(*release, edit)?.map(|done| Applied::Release(Box::new(done))),
             Request::ArchiveRelease { release } => w.archive_release(*release)?.map(|done| Applied::Release(Box::new(done))),
@@ -2186,17 +2226,20 @@ impl Changing {
             | Request::UndoDeletion(_)
             | Request::ChangeSignatures(_)
             | Request::SaveNotifications { .. }
-            | Request::RecordNotificationTest { .. } => {
+            | Request::RecordNotificationTest { .. }
+            | Request::RemoveMissing { .. } => {
                 return Err(PersistenceError::Conflict("what the change reads is measured first".to_owned()));
             }
             Request::Create { .. } => return Err(PersistenceError::Conflict("a keyed creation has transactions of its own".to_owned())),
         })
     }
 
-    /// The size of the snapshot of the deletion `request` makes or undoes, or
-    /// of the document it reads.
-    fn measure(request: &Request, w: &Write<'_>) -> Result<u64, PersistenceError> {
+    /// The size of the snapshot of the deletion `request` makes or undoes, of
+    /// the document it reads, or of what the removal of missing assets holds.
+    /// `root` is the label under which native work records the projects' files.
+    fn measure(request: &Request, root: &str, w: &Write<'_>) -> Result<u64, PersistenceError> {
         match request {
+            Request::RemoveMissing { project } => w.missing_bytes(*project, root),
             request if request.reads_signatures() => Ok(w.signatures_bytes()? + SIGNATURES_SLACK),
             Request::DeletePage { page, undo: Some(_) } => w.deletion_bytes(*page),
             Request::UndoDeletion(undoing) => w.restoration_bytes(undoing),
@@ -2206,9 +2249,9 @@ impl Changing {
         }
     }
 
-    /// [`Changing::apply`] for every unkeyed change, a deletion's snapshot, or
-    /// the release signatures, being of at most `measured` bytes.
-    fn attempt(request: &Request, measured: u64, w: &Write<'_>) -> Result<undo::Attempt<Decided<Applied>>, PersistenceError> {
+    /// [`Changing::apply`] for every unkeyed change, what was measured of it
+    /// being of at most `measured` bytes.
+    fn attempt(request: &Request, measured: u64, root: &str, w: &Write<'_>) -> Result<undo::Attempt<Decided<Applied>>, PersistenceError> {
         fn told<T>(attempt: undo::Attempt<Decided<T>>, applied: fn(T) -> Applied) -> undo::Attempt<Decided<Applied>> {
             match attempt {
                 undo::Attempt::Decided(decided) => undo::Attempt::Decided(decided.map(applied)),
@@ -2219,6 +2262,9 @@ impl Changing {
             Request::DeletePage { page, undo: Some(named) } => told(w.delete_page_with_undo(*page, named, measured)?, Applied::Deleted),
             Request::UndoDeletion(undoing) => told(w.restore_page(undoing, measured)?, Applied::Restored),
             Request::ChangeSignatures(change) => told(w.change_signatures(change, measured)?, |_| Applied::Done),
+            Request::RemoveMissing { project } => {
+                told(w.remove_missing(*project, root, measured)?, |removed| Applied::Cleared(Cleared { removed, coverage: None }))
+            }
             Request::SaveNotifications { preferences, ready } => {
                 let measured = Measured { document: measured, ..Measured::default() };
                 told(w.save_notifications(preferences, *ready, measured, now_ms())?, |saved| Applied::Notifications(Box::new(saved)))
@@ -2419,6 +2465,10 @@ impl Continuation for Changing {
                 self.outcome().refused(Refusal::code(undo::TOO_LARGE));
                 self.end(execution)
             }
+            Completion::Unreservable(exhausted) if self.request.as_ref().is_some_and(Request::removes_missing) => {
+                self.outcome().failure = Some(detail(&format!("the missing assets can never be held: {exhausted}")));
+                self.end(execution)
+            }
             Completion::Unreservable(exhausted) => {
                 Next::Done(Err(format!("the change's capacity can never be reserved: {exhausted}")))
             }
@@ -2434,9 +2484,9 @@ impl Continuation for Changing {
     fn write(&self, w: &Write<'_>) -> Result<Decision, PersistenceError> {
         let none = || PersistenceError::Conflict("the change has no pending command".to_owned());
         match (self.pending.ok_or_else(none)?, self.request.as_ref().ok_or_else(none)?) {
-            (Pending::Measure, request) => Changing::measure(request, w).map(Decision::new),
+            (Pending::Measure, request) => Changing::measure(request, self.composition.root_label(), w).map(Decision::new),
             (Pending::Apply, request) => {
-                let attempt = Changing::attempt(request, self.measured.unwrap_or(0), w)?;
+                let attempt = Changing::attempt(request, self.measured.unwrap_or(0), self.composition.root_label(), w)?;
                 if let undo::Attempt::Decided(Ok(applied)) = &attempt
                     && let Some(scope) = request.outdates(applied)
                 {

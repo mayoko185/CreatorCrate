@@ -31,6 +31,10 @@
 //! pairs the referenced id with the receipt's own operation. A deleted entity,
 //! or another under a reused id or name, is the original result deleted.
 //!
+//! **A disabled project category** is admitted and completed by transactions of
+//! its own (`super::category::ledger`), which write the same rows and receipts.
+//! Here it only is discovered and closed, as every other type is.
+//!
 //! **Discovery and closing** ([`Store::creation_standing`],
 //! [`Store::creation_page`], [`Write::close_creation`]) serve only the owner the
 //! authority derived from the request's own evidence; any other owner's row,
@@ -42,7 +46,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use super::books::{Book, Chapter};
-use super::category::ledger::{Capability, Fingerprint, RESULT_VERSION};
+use super::category::ledger::{self, Capability, Fingerprint, RESULT_VERSION};
 use super::category::management::MAX_SAFE_INTEGER;
 use super::default_categories::DefaultCategory;
 use super::issuance::identifier;
@@ -125,6 +129,9 @@ pub enum Kind {
     Activation(i64),
     /// `releases.social-prep.reissue`, likewise.
     Reissue(i64),
+    /// `projects.asset-category.disabled.create`, scope
+    /// `project:<id>:asset-categories`. No `catalogue_change` creates one.
+    DisabledCategory(i64),
 }
 
 pub const BOOK_CREATE: &str = "notes.book.create";
@@ -176,6 +183,7 @@ impl Kind {
             (SIGNATURE_CREATE, "release-signatures") => Some(Kind::Signature),
             (PREPARATION_ACTIVATE, scope) => prepared_release(scope).map(Kind::Activation),
             (PREPARATION_REISSUE, scope) => prepared_release(scope).map(Kind::Reissue),
+            (ledger::OPERATION_TYPE, scope) => ledger::parse_scope(scope).map(Kind::DisabledCategory),
             _ => None,
         }
     }
@@ -199,6 +207,7 @@ impl Kind {
                 | SIGNATURE_CREATE
                 | PREPARATION_ACTIVATE
                 | PREPARATION_REISSUE
+                | ledger::OPERATION_TYPE
         )
     }
 
@@ -219,6 +228,7 @@ impl Kind {
             Kind::Signature => SIGNATURE_CREATE,
             Kind::Activation(_) => PREPARATION_ACTIVATE,
             Kind::Reissue(_) => PREPARATION_REISSUE,
+            Kind::DisabledCategory(_) => ledger::OPERATION_TYPE,
         }
     }
 
@@ -237,6 +247,7 @@ impl Kind {
             Kind::CategoryRelease { project, category } => return Cow::Owned(format!("project:{project}:category:{category}")),
             Kind::Signature => "release-signatures",
             Kind::Activation(release) | Kind::Reissue(release) => return Cow::Owned(format!("releases/{release}/social-prep")),
+            Kind::DisabledCategory(project) => return Cow::Owned(ledger::scope(project)),
         })
     }
 
@@ -254,6 +265,7 @@ impl Kind {
             Kind::Release | Kind::AssetsRelease(_) | Kind::CategoryRelease { .. } => "release",
             Kind::Signature => "release_signature",
             Kind::Activation(_) | Kind::Reissue(_) => "social_prep_attempt",
+            Kind::DisabledCategory(_) => ledger::RESULT_KIND,
         }
     }
 
@@ -302,6 +314,8 @@ pub enum Entity {
     Release(Created),
     Signature(Signature),
     Attempt(Attempt),
+    /// A project's own category, which has the same details as a default one.
+    ProjectCategory { project: i64, category: DefaultCategory },
 }
 
 impl Entity {
@@ -339,6 +353,10 @@ impl Entity {
             Entity::Attempt(attempt) => json!({
                 "session_id": attempt.session, "release_id": attempt.release, "kind": attempt.kind, "state": attempt.state,
                 "platforms": attempt.platforms.split(',').collect::<Vec<_>>(),
+            }),
+            Entity::ProjectCategory { project, category } => json!({
+                "id": category.id, "project_id": project, "display_name": category.display_name,
+                "directory_slug": category.directory_slug, "enabled": category.enabled,
             }),
         }
     }
@@ -638,6 +656,21 @@ fn created_entity(conn: &rusqlite::Connection, kind: Kind, id: i64, operation_id
                 Some(attempt) if attempt.release == release => Resolved::Available(Entity::Attempt(attempt)),
                 Some(_) => Resolved::Unavailable,
             })
+        }
+        Kind::DisabledCategory(project) => {
+            let found = conn
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM project_asset_categories c
+                         JOIN project_asset_category_creation_operations o ON o.category_id = c.id
+                         WHERE c.id = ?1 AND c.project_id = ?2 AND o.operation_id = ?3",
+                        super::default_categories::COLUMNS
+                    ),
+                    params![id, project, operation_id],
+                    super::default_categories::category_row,
+                )
+                .optional()?;
+            Ok(found.map_or(Resolved::Deleted, |category| Resolved::Available(Entity::ProjectCategory { project, category })))
         }
     }
 }

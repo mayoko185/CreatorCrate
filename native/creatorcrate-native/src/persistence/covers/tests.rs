@@ -115,3 +115,65 @@ fn the_books_an_asset_covers_are_told_in_the_order_of_the_shelf() {
     assert_eq!(titles(90), [json!("Birds"), json!("Atlas")]);
     assert_eq!(titles(91), [] as [Value; 0]);
 }
+
+#[test]
+fn what_a_locator_names_is_told_with_why_it_cannot_be_a_cover() {
+    let db = books();
+    let slug = db.text("SELECT slug FROM projects WHERE id = 9").unwrap();
+    let link = |slug: &str, path: &str| told(&db, |store, out| store.browse_link(out, slug, path));
+    for (path, asset, code) in [
+        ("a.png", json!(90), Value::Null),
+        ("g.JPG", json!(96), Value::Null),
+        ("b.png", json!(91), json!(ASSET_UNSUPPORTED)),
+        ("c.png", json!(92), json!(ASSET_MISSING)),
+        ("d.kra", json!(93), json!(NEEDS_PROBE)),
+        ("none.png", Value::Null, json!(ASSET_NOT_FOUND)),
+    ] {
+        assert_eq!(link(&slug, path), [json!([tag::LINK, asset, code])], "{path}");
+    }
+    assert_eq!(link("no such project", "a.png"), [] as [Value; 0]);
+}
+
+#[test]
+fn a_managed_image_is_told_as_it_is_recorded() {
+    let db = books();
+    let of = |id: &str| told(&db, |store, out| store.browse_managed(out, id));
+    let [image] = &of("m")[..] else { panic!() };
+    assert_eq!(image.as_array().unwrap()[..9], json!([tag::MANAGED, "m", "book-covers/m.png", "book-covers", "image/png", 1, 1, 1, "0".repeat(64)]).as_array().unwrap()[..]);
+    assert_eq!((image.as_array().unwrap().len(), of("other")), (10, vec![]));
+}
+
+/// A refusal is committed as it is, so nothing may be written before it.
+#[test]
+fn a_book_is_saved_with_its_cover_or_not_at_all() {
+    let mut db = books();
+    let image = |id: &str| Managed {
+        id: id.to_owned(),
+        storage_key: format!("book-covers/{id}/source.png"),
+        media_type: "image/png",
+        size: 1,
+        width: 1,
+        height: 1,
+        sha256: "1".repeat(64),
+    };
+    let one = |title: &str| Some(Submitted::One(title.to_owned()));
+    let state = |db: &Db| (stored(db), db.text("SELECT group_concat(title || updated_at) FROM books").unwrap(), db.number("SELECT COUNT(*) FROM managed_assets"));
+    let before = state(&db);
+    for (book, title, expected, code) in [
+        (9, one(" "), None, BOOK_NOT_FOUND),
+        (1, one(" "), Some(Source::Managed("m".to_owned())), BOOK_INVALID),
+        (1, one("New"), Some(Source::Managed("m".to_owned())), STALE_SOURCE),
+        (1, one("New"), Some(Source::Asset(90)), STALE_SOURCE),
+    ] {
+        assert_eq!(db.write(|w| w.update_covered_book(book, title.as_ref(), &expected, &image("a"))).unwrap_err().code, code);
+        assert_eq!(state(&db), before, "{code}");
+    }
+    assert_eq!(db.write(|w| w.add_covered_book("", &image("a"))).unwrap_err().code, BOOK_INVALID);
+    assert_eq!(state(&db), before);
+    let saved = db.write(|w| w.update_covered_book(1, one(" New ").as_ref(), &None, &image("a"))).unwrap();
+    assert_eq!((saved.book.title.as_str(), saved.retitled), ("New", true));
+    let saved = db.write(|w| w.update_covered_book(1, None, &Some(Source::Managed("a".to_owned())), &image("b"))).unwrap();
+    assert_eq!((saved.book.title.as_str(), saved.retitled), ("New", false));
+    let added = db.write(|w| w.add_covered_book("Last", &image("c"))).unwrap();
+    assert_eq!((stored(&db), added.book.sort_order), (format!("1:b,{}:c", added.book.id), 3));
+}

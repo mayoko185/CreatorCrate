@@ -46,17 +46,16 @@ import { createApplicationContext } from '/app/src/app-context.js';
 import { createApplicationRequestHandler, loadProductionAssetManifest } from '/app/src/server.js';
 import { resolveAssetMode } from '/app/src/app.js';
 import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
-import { createProjectRepository } from '/app/src/data/project-repository.js';
-import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
 import { createProjectDirectoryOwnershipVerifier } from '/app/src/services/project-directory-ownership.js';
-import { createProjectOwnershipMarker, generateProjectOwnershipToken } from '/app/src/storage/project-ownership-marker.js';
-import { formatProjectDirName } from '/app/src/storage/project-storage.js';
 import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
 import { createNativeProcessingClient } from '/app/src/native/processing-client.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
 import { bundledWorkerPath, startNativeWorker } from '/app/src/native/worker-supervisor.js';
 import { installationAuthentication } from '/app/tests/helpers/native-authentication-double.js';
 import { initializeApplicationDatabase } from './core-database.mjs';
+import {
+  createProject as createWholeProject, createProjectOwnershipMarker, createProjectRepository, bindProject, formatProjectDirName, generateProjectOwnershipToken,
+} from './project-records.mjs';
 
 const config = createConfig();
 const DATA = path.dirname(config.appDataRoot);
@@ -98,11 +97,9 @@ function createProject(db, title, slug) {
   const dir = path.join(config.projectsRoot, dirName);
   fs.mkdirSync(dir);
   project = projects.setProjectDir(project.id, dirName);
-  const ownership = createProjectDirectoryOwnershipRepository(db);
   const token = generateProjectOwnershipToken();
-  ownership.createPending(project.id, token);
+  bindProject(db, project.id, token);
   createProjectOwnershipMarker(dir, token);
-  ownership.markBound(project.id, token);
   return { id: project.id, title, dir, dirName };
 }
 
@@ -359,11 +356,8 @@ function acceptanceComposition(db, worker, generation) {
 
 // A project of images to archive, created as the application creates one
 // (its default categories included), with a few images in its Final category folder.
-async function archiveProject(projectService) {
-  const created = projectService.create({
-    title: 'G · Archive', description: '', notes: '', status: 'tbd', priority: 'normal',
-    plannedDate: null, publishedDate: null, patreonUrl: null,
-  });
+async function archiveProject(db) {
+  const created = createWholeProject(db, config.projectsRoot, { title: 'G · Archive', slug: 'g-archive' });
   const dir = path.join(config.projectsRoot, created.project_dir);
   const colors = ['#c94f4f', '#d99a3e', '#5f9e4f', '#3f7fbf', '#7f5fbf', '#bf5f9f'];
   for (const [index, color] of colors.entries()) {
@@ -431,7 +425,7 @@ async function main() {
   }, db);
 
   if (projects) {
-    const { assetScanner, projectService } = appContext.app.locals;
+    const { assetScanner } = appContext.app.locals;
     for (const project of Object.values(projects)) assetScanner.scanProjectAssets(project.id);
     // The automatic pass an upgrade runs, where the scenarios start from its result.
     for (const project of [projects.history, projects.offline]) {
@@ -440,7 +434,7 @@ async function main() {
     }
     fs.renameSync(projects.offline.dir, path.join(OFFLINE, projects.offline.dirName));
     db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(projects.archived.id);
-    projects.archive = await archiveProject(projectService);
+    projects.archive = await archiveProject(appContext.db);
     assetScanner.scanProjectAssets(projects.archive.id);
     for (const project of Object.values(projects)) console.log(`project ${project.id}: ${project.title}`);
   }

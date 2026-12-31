@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { migrateDatabase, openTestDatabase } from './helpers/database.js';
 
 const GLOBAL_DEFAULT_KEY = 'asset_browser.default_category';

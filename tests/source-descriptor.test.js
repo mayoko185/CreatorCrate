@@ -23,10 +23,9 @@ import os from 'node:os';
 import path from 'node:path';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { openAssetFile, closeAssetFile } from '../src/storage/asset-file.js';
-import { formatProjectDirName } from '../src/storage/project-storage.js';
 import {
   createPreviewService,
   PreviewError,

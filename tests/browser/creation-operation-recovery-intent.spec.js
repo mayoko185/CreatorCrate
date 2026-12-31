@@ -300,16 +300,16 @@ test.describe('ID-F2 F4 — every unresolved operation is discoverable', () => {
       const { orchestrator } = t.creation;
       const admit = (ticket) => orchestrator.admit({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey, ticket, input: { title: 'Unresolved', parts: [] } });
       const ids = [issued.operationId];
-      expect(admit(issued.ticket).disposition).toBe('admitted');
+      expect((await admit(issued.ticket)).disposition).toBe('admitted');
       for (let n = 0; n < 100; n += 1) {
         const row = orchestrator.issue({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey });
-        expect(admit(row.ticket).disposition).toBe('admitted');
+        expect((await admit(row.ticket)).disposition).toBe('admitted');
         ids.push(row.operationId);
       }
       // A few receipts and unused tickets interleaved.
       for (let n = 0; n < 3; n += 1) {
         const done = orchestrator.issue({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey });
-        orchestrator.deliver({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey, ticket: done.ticket, input: { title: `Done ${n}`, parts: [] } });
+        await orchestrator.deliver({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey, ticket: done.ticket, input: { title: `Done ${n}`, parts: [] } });
         orchestrator.issue({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey });
       }
       const { context, native } = await t.nativeContext(browser);
@@ -387,11 +387,11 @@ test.describe('ID-F2 F4 — every unresolved operation is discoverable', () => {
       const ownerKey = t.db.prepare('SELECT owner_key FROM creation_operations WHERE operation_id = ?').pluck().get(first.operationId);
       const { orchestrator } = t.creation;
       const admit = (ticket, title) => orchestrator.admit({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey, ticket, input: { title, parts: [] } });
-      admit(first.ticket, 'Candidate 0');
+      await admit(first.ticket, 'Candidate 0');
       const tickets = new Map([[first.operationId, first.ticket]]);
       for (let n = 1; n < 24; n += 1) {
         const op = orchestrator.issue({ operationType: WIDGET_TYPE, scope: shelfScope(1), ownerKey });
-        admit(op.ticket, `Candidate ${n}`);
+        await admit(op.ticket, `Candidate ${n}`);
         tickets.set(op.operationId, op.ticket);
       }
       await page.evaluate(() => localStorage.clear());

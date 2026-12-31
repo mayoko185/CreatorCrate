@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import { managedUploadTracker, beginReplacementMaintenance } from './services/managed-upload-tracker.js';
 import { createApp } from './app.js';
 import { closeDatabase, databaseGeneration } from './db.js';
@@ -66,18 +65,11 @@ export function createApplicationContext(
   // after that candidate has already been proven to build successfully.
   let activeAppOpts = { ...appOpts };
 
-  // Phase H3: keep one opaque signing key for this mutable application
-  // context. Rebuilding the app against a replacement database must create
-  // repositories/services for that database, but it must not create a new
-  // Auto Rename signing identity during the same application lifetime.
-  const autoRenameSigningKey = activeAppOpts.autoRenameSigningKey
-    ?? crypto.randomBytes(32);
-
   // Phase: asset actions chunk 3 — constructed exactly once per application
   // context (i.e. once per process, since server.js creates exactly one
   // context) and threaded through every buildApp call below, including
   // replaceDatabase and replaceAuthentication rebuilds. This is what makes
-  // processing and the asset action service share one lock across a live
+  // processing and the actions of CreatorCrate Core share one lock across a live
   // database restore: buildApp always places it after `...opts`, so even a
   // stray same-named key in `opts` can never shadow the shared instance
   // with an independent one — exactly like onDatabaseReplaced below.
@@ -163,7 +155,6 @@ export function createApplicationContext(
         nativeSecurityTransitions,
         applicationUnavailable: () => blocked,
         blockApplication: (reason) => { blocked ??= reason; },
-        autoRenameSigningKey,
         projectOperationCoordinator,
         processingJobService,
         processingConcurrencyService,
@@ -190,17 +181,6 @@ export function createApplicationContext(
 
   const initialApp = buildApp(initialDb, activeAppOpts);
   current = { db: initialDb, app: initialApp };
-  // PM-1C1: project ownership adoption is prepared first (lifecycle record)
-  // and its background pass signalled before any other background work, so
-  // existing unbound projects start binding right after migrations. The
-  // automatic scan scheduler waits for the one-time pass (see
-  // automatic-project-scan-scheduler.js); unresolved projects never block it.
-  initialApp.locals?.projectOwnershipAdoption?.prepare();
-  initialApp.locals?.projectOwnershipAdoption?.signal();
-  // PM-2: legacy project.json cleanup waits for the adoption pass itself and
-  // only ever touches bound projects; nothing else waits for it.
-  initialApp.locals?.legacyManifestCleanup?.prepare();
-  initialApp.locals?.legacyManifestCleanup?.signal();
   // Startup order after migrations: rebuild-record recovery, then the
   // publication lifecycle's synchronous readiness step (lifecycle record,
   // unresolved-intent recovery set, durable repair admission), and only then
@@ -211,7 +191,7 @@ export function createApplicationContext(
   initialApp.locals?.generatedImagePublicationLifecycle?.signal();
 
   // Background generated-image work (rebuild runner and publication
-  // lifecycle runner), project ownership adoption of one graph, and release
+  // lifecycle runner) of one graph, and release
   // notification admission (scheduled cycles, Send Test, lane work), paused
   // together for replacement. The first notification cycle after its pause
   // settles changed destinations in the database then served.
@@ -229,15 +209,10 @@ export function createApplicationContext(
       logging,
       app.locals?.generatedImageRebuildService?.pauseForMaintenance(),
       app.locals?.generatedImagePublicationLifecycle?.pauseForMaintenance(),
-      app.locals?.projectOwnershipAdoption?.pauseForMaintenance(),
-      app.locals?.legacyManifestCleanup?.pauseForMaintenance(),
       app.locals?.comicMediaService?.pauseForMaintenance?.(),
-      // A project scan still waiting to be asked for ends at once.
-      app.locals?.stage4ScanFence?.pauseForMaintenance(),
       // The application's own cycle of scans ends with the scan Core carries
       // out for it, and none begins, nor records a time, until the release:
       // by then the graph that serves is the replacement, or this one again.
-      // Released after the fence, which what it then records needs open.
       automaticProjectScans?.pauseForMaintenance(),
       releaseNotificationRuntime.pauseForMaintenance(),
     ].filter(Boolean);
@@ -249,8 +224,6 @@ export function createApplicationContext(
   }
 
   function resumeGeneratedImageWork() {
-    current.app.locals?.projectOwnershipAdoption?.signal();
-    current.app.locals?.legacyManifestCleanup?.signal();
     current.app.locals?.generatedImageRebuildService?.signal(true);
     current.app.locals?.generatedImagePublicationLifecycle?.signal();
   }
@@ -345,11 +318,6 @@ export function createApplicationContext(
       assertNoActiveProcessingJobs();
       unbind = applicationLogger.bind?.(databaseGeneration(newDb));
       newApp = buildApp(newDb, activeAppOpts);
-      // A restored database carries its own ownership rows and adoption
-      // record; one that predates PM-1C1 starts the one-time pass, which
-      // adopts (never replaces) markers already on disk.
-      newApp.locals?.projectOwnershipAdoption?.prepare();
-      newApp.locals?.legacyManifestCleanup?.prepare();
       newApp.locals?.generatedImageRebuildService?.recover();
       // A restored database arrives with its publication index already reset
       // and marked for regeneration by the native worker, never for import.
@@ -362,13 +330,10 @@ export function createApplicationContext(
       if (!maintenanceOwner && current.db.open) owner?.release();
       throw err;
     }
-    current.app.locals?.projectOwnershipAdoption?.stop();
-    current.app.locals?.legacyManifestCleanup?.stop();
     current.app.locals?.generatedImageRebuildService?.stop();
     current.app.locals?.generatedImagePublicationLifecycle?.stop();
     // F2: the replaced graph never serves or prepares comics again.
     current.app.locals?.comicMediaService?.stop?.();
-    current.app.locals?.stage4ScanFence?.supersede();
     current = { db: newDb, app: newApp };
     if (!maintenanceOwner) owner.release();
   }
@@ -397,18 +362,13 @@ export function createApplicationContext(
     assertNoActiveProcessingJobs();
     const candidateOpts = { ...activeAppOpts, ...changes };
     const newApp = buildApp(current.db, candidateOpts);
-    newApp.locals?.projectOwnershipAdoption?.prepare();
-    newApp.locals?.legacyManifestCleanup?.prepare();
     newApp.locals?.generatedImageRebuildService?.recover({ restartAutomatic: false });
     newApp.locals?.generatedImagePublicationLifecycle?.prepare();
     activeAppOpts = candidateOpts;
-    current.app.locals?.projectOwnershipAdoption?.stop();
-    current.app.locals?.legacyManifestCleanup?.stop();
     current.app.locals?.generatedImageRebuildService?.stop();
     current.app.locals?.generatedImagePublicationLifecycle?.stop();
     // Requests authorized under the replaced authentication standing end with it.
     current.app.locals?.comicMediaService?.stop?.();
-    current.app.locals?.stage4ScanFence?.supersede();
     current = { db: current.db, app: newApp };
   }
 
@@ -430,15 +390,6 @@ export function createApplicationContext(
     },
     get generatedImagePublicationLifecycle() {
       return current.app.locals?.generatedImagePublicationLifecycle;
-    },
-    get projectOwnershipAdoption() {
-      return current.app.locals?.projectOwnershipAdoption;
-    },
-    get legacyManifestCleanup() {
-      return current.app.locals?.legacyManifestCleanup;
-    },
-    get stage4ScanFence() {
-      return current.app.locals?.stage4ScanFence;
     },
     get releaseNotificationRuntime() {
       return releaseNotificationRuntime;

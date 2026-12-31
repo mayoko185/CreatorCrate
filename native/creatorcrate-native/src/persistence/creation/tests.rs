@@ -341,3 +341,70 @@ fn an_owner_sees_and_closes_only_its_own_operations() {
     let Completion::Settled(settled) = deliver_tag(&mut db, &accepted, FP_A, "Late") else { panic!("a closed creation ran") };
     assert_eq!(settled.disposition(), "closed");
 }
+
+/// The rows and receipts of the category's own two transactions are the ones
+/// its owner is told of and closes here.
+#[test]
+fn a_disabled_project_category_is_discovered_and_closed_as_its_own_transactions_left_it() {
+    use crate::persistence::category::ledger::{Claims as CategoryClaims, CreationAdmission, CreationCompletion, Intent, OPERATION_TYPE, scope};
+
+    let mut db = Db::new();
+    let kind = Kind::DisabledCategory(7);
+    assert_eq!(Kind::of(OPERATION_TYPE, "project:7:asset-categories"), Some(kind));
+    assert_eq!((kind.operation_type(), kind.scope().as_ref()), (OPERATION_TYPE, "project:7:asset-categories"));
+    for scope in ["project:07:asset-categories", "project:7", "project:0:asset-categories", "project:9007199254740992:asset-categories"] {
+        assert_eq!(Kind::of(OPERATION_TYPE, scope), None, "{scope}");
+    }
+    let ids: Vec<String> = "01234".chars().map(operation).collect();
+    for id in &ids {
+        db.issue(id, OWNER, kind, GENERATION, DAY_MS);
+    }
+    let claims = |id: &str| {
+        CategoryClaims::new(id, GENERATION, OWNER, OPERATION_TYPE, &scope(7), now_ms() + DAY_MS, Capability::Deliver).unwrap()
+    };
+    let deliver = |db: &mut Db, id: &str, slug: &str| {
+        let (claims, fingerprint) = (claims(id), fingerprint(FP_A));
+        let intent = Intent { display_name: " Sketches ".to_owned(), directory_slug: slug.to_owned() };
+        assert_eq!(db.write(|w| w.admit_category_creation(&claims, &fingerprint)), CreationAdmission::Admitted { newly_bound: true });
+        db.write(|w| w.complete_category_creation(&claims, &fingerprint, &intent))
+    };
+    let CreationCompletion::Committed(created) = deliver(&mut db, &ids[0], "sketches") else { panic!("not committed") };
+    let long = "s".repeat(crate::persistence::default_categories::SLUG_BYTES + 1);
+    assert!(matches!(deliver(&mut db, &ids[1], &long), CreationCompletion::Committed(_)));
+    assert!(!matches!(deliver(&mut db, &ids[2], "sketches"), CreationCompletion::Committed(_)));
+    db.write(|w| w.admit_category_creation(&claims(&ids[3]), &fingerprint(FP_A)));
+
+    let owned = |id: &str| Owned { kind, owner_key: OWNER.to_owned(), operation_id: id.to_owned() };
+    let standing = |db: &Db, id: &str| db.store.creation_standing(&owned(id)).unwrap().unwrap();
+    let told = standing(&db, &ids[0]).result.unwrap().json();
+    let entity = json!({ "id": created.id, "project_id": 7, "display_name": "Sketches", "directory_slug": "sketches", "enabled": false });
+    assert_eq!(told, json!({ "state": "available", "entity": entity }));
+    // A slug too long to name a directory is stored and not told.
+    assert_eq!(standing(&db, &ids[1]).result.unwrap().json()["entity"]["directory_slug"], Value::Null);
+    let refused = standing(&db, &ids[2]);
+    assert_eq!((refused.disposition, refused.outcome_code.as_deref(), refused.result), ("rejected", Some("CATEGORY_SLUG_TAKEN"), None));
+    let page = db.store.creation_page(&Listing { kind, owner_key: OWNER.to_owned(), limit: 50, after: None }).unwrap();
+    assert_eq!((page.operations.len(), page.accepted, page.unused), (5, 1, 1));
+    let elsewhere = Listing { kind: Kind::DisabledCategory(9), owner_key: OWNER.to_owned(), limit: 50, after: None };
+    assert_eq!(db.store.creation_page(&elsewhere).unwrap().operations.len(), 0, "another project's");
+
+    // What was submitted, and what was not, is closed; the category's own
+    // transactions find that. A created one stays.
+    for id in &ids[3..] {
+        assert!(matches!(db.write(|w| w.close_creation(&owned(id))), Closing::Closed));
+        let late = db.write(|w| w.admit_category_creation(&claims(id), &fingerprint(FP_A)));
+        assert!(matches!(late, CreationAdmission::Terminal(receipt) if receipt.outcome_code.as_deref() == Some(CLOSED_BY_OWNER)));
+    }
+    assert!(matches!(db.write(|w| w.close_creation(&owned(&ids[0]))), Closing::Unchanged(Some(standing)) if standing.disposition == "committed"));
+
+    // Another category under the id is not the one the operation created.
+    db.conn().execute("DELETE FROM project_asset_categories WHERE id = ?1", [created.id]).unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO project_asset_categories (id, project_id, display_name, directory_slug, display_order, enabled)
+             VALUES (?1, 7, 'Sketches', 'sketches', 9, 0)",
+            [created.id],
+        )
+        .unwrap();
+    assert_eq!(standing(&db, &ids[0]).result, Some(Resolved::Deleted));
+}

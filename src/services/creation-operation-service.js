@@ -154,47 +154,6 @@ export function creationOwnerSubject({ auth, visitorSecret } = {}) {
 }
 
 /**
- * Classify what this database can prove about a verified ticket's operation
- * at `at` (read-only). `executable` is true only for a current-generation row
- * the caller may still admit or resume.
- *   'issued'                current generation, unadmitted, before deadline
- *   'expired'               unadmitted and past its deadline (row present
- *                           or already cleaned up): never executable again
- *   'accepted'              payload bound, no committed result yet
- *   'committed'|'rejected'|'closed'   terminal receipt (current generation)
- *   'historical'            receipt from an earlier timeline found in this
- *                           database: evidence only, never authorizes writes
- *   'replaced-timeline'     earlier-generation ticket with no receipt here:
- *                           its outcome belongs to a replaced timeline and
- *                           cannot be confirmed (and is not a fresh operation)
- *   'missing'               current-generation ticket, unexpired, no row:
- *                           an anomaly; refuse, never treat as fresh
- */
-function assessClaims(ledger, at, claims) {
-  const currentGeneration = ledger.getCurrentGeneration();
-  const operation = ledger.findOwnedOperation({
-    operationId: claims.operationId, generation: claims.generation, ownerKey: claims.ownerKey,
-  });
-  if (operation && (operation.operationType !== claims.operationType || operation.targetScope !== claims.targetScope)) {
-    return { status: 'missing', executable: false, operation: null };
-  }
-  if (claims.generation !== currentGeneration) {
-    return operation
-      ? { status: 'historical', executable: false, operation }
-      : { status: 'replaced-timeline', executable: false, operation: null };
-  }
-  if (!operation) {
-    return { status: at >= claims.admissionDeadline ? 'expired' : 'missing', executable: false, operation: null };
-  }
-  if (operation.state === 'issued') {
-    return at >= operation.admissionDeadline
-      ? { status: 'expired', executable: false, operation }
-      : { status: 'issued', executable: true, operation };
-  }
-  return { status: operation.state, executable: operation.state === 'accepted', operation };
-}
-
-/**
  * The key a native request service files a fingerprint under: the operation
  * type and the exact canonical bytes.
  */
@@ -210,29 +169,18 @@ export function nativeFingerprintKey(operationType, canonicalBytes) {
  * native authentication owner from the request's own evidence before the
  * orchestrator runs (services/native-creation-operations.js), and are given
  * here. Its synchronous surface is the orchestrator's (`deriveOwnerKey`,
- * `verifyTicket`, `assess`, `computeFingerprint`, `fingerprintMatches`, `now`),
- * so the orchestrator's transactions stay synchronous and no native request
- * runs inside one. Tickets are never signed here: issuance and recovery
- * tickets come only from native `creation_ticket` jobs.
+ * `verifyTicket`, `computeFingerprint`). Tickets are never signed here:
+ * issuance and recovery tickets come only from native `creation_ticket` jobs.
  *
  * `verifications` maps a ticket to the native owner's `recover`-purpose
  * verification of it against its own named type and scope (`{ ok, claims }`
- * or `{ ok: false, code }`); the type, scope and admission rules the
- * orchestrator asks for are applied here to those claims, in that order. `fingerprints` maps `nativeFingerprintKey` to `{ fingerprintVersion,
+ * or `{ ok: false, code }`); the type and scope the orchestrator asks for are
+ * compared here with those claims, in that order. What the operation came to
+ * is the ledger's to decide. `fingerprints` maps `nativeFingerprintKey` to `{ fingerprintVersion,
  * payloadFingerprint }`.
  */
-export function createNativeRequestCreationService({
-  repository, ownerKey = null, verifications = new Map(), fingerprints = new Map(), now = () => Date.now(),
-}) {
-  function currentTime() {
-    const value = now();
-    if (!Number.isSafeInteger(value) || value < 0) throw new CreationOperationInputError('Clock returned an invalid time.');
-    return value;
-  }
-  const service = {
-    now() {
-      return currentTime();
-    },
+export function createNativeRequestCreationService({ ownerKey = null, verifications = new Map(), fingerprints = new Map() }) {
+  return Object.freeze({
     deriveOwnerKey({ kind, identity } = {}) {
       if (!CREATION_OWNER_KINDS.includes(kind) || typeof identity !== 'string' || identity.length === 0
         || !isCreationOwnerKey(ownerKey)) {
@@ -240,12 +188,7 @@ export function createNativeRequestCreationService({
       }
       return ownerKey;
     },
-    // `purpose: 'admit'` (first admission of a payload) additionally requires
-    // a deliver-capable ticket of the current generation before its deadline.
-    // `purpose: 'recover'` (status, replay, historical evidence) accepts any
-    // generation and an expired deadline; the ledger row then decides.
-    verifyTicket(ticket, { ownerKey: candidate, operationType, targetScope, purpose } = {}) {
-      if (purpose !== 'admit' && purpose !== 'recover') throw new CreationOperationInputError('purpose is invalid.');
+    verifyTicket(ticket, { ownerKey: candidate, operationType, targetScope } = {}) {
       if (!isCreationOwnerKey(candidate)) throw new CreationOperationInputError('ownerKey is invalid.');
       if (typeof ticket !== 'string' || ticket.length === 0 || ticket.length > MAX_CREATION_TICKET_LENGTH) {
         return { ok: false, code: 'TICKET_MALFORMED' };
@@ -261,16 +204,7 @@ export function createNativeRequestCreationService({
       const { claims } = verified;
       if (claims.operationType !== operationType) return { ok: false, code: 'TICKET_TYPE_MISMATCH' };
       if (claims.targetScope !== targetScope) return { ok: false, code: 'TICKET_SCOPE_MISMATCH' };
-      const result = Object.freeze({ ...claims, ownerKey: candidate });
-      if (purpose === 'admit') {
-        if (result.capability !== 'deliver') return { ok: false, code: 'TICKET_VERIFY_ONLY' };
-        if (result.generation !== repository.getCurrentGeneration()) return { ok: false, code: 'TICKET_GENERATION_FENCED' };
-        if (currentTime() >= result.admissionDeadline) return { ok: false, code: 'TICKET_ADMISSION_EXPIRED' };
-      }
-      return { ok: true, claims: result };
-    },
-    assess(claims) {
-      return assessClaims(repository, currentTime(), claims);
+      return { ok: true, claims: Object.freeze({ ...claims, ownerKey: candidate }) };
     },
     computeFingerprint(operationType, canonicalBytes) {
       if (!isCreationOperationType(operationType)) throw new CreationOperationInputError('operationType is invalid.');
@@ -281,12 +215,5 @@ export function createNativeRequestCreationService({
       if (!fingerprint) throw new CreationOperationConfigurationError('The payload was not fingerprinted natively for this request.');
       return fingerprint;
     },
-    fingerprintMatches({ fingerprintVersion, payloadFingerprint }, operationType, canonicalBytes) {
-      if (fingerprintVersion !== CURRENT_FINGERPRINT_VERSION) throw new CreationOperationInputError('Fingerprint version is not supported.');
-      if (typeof payloadFingerprint !== 'string' || !HEX_64.test(payloadFingerprint)) return false;
-      const candidate = service.computeFingerprint(operationType, canonicalBytes);
-      return equalBytes(Buffer.from(candidate.payloadFingerprint, 'hex'), Buffer.from(payloadFingerprint, 'hex'));
-    },
-  };
-  return Object.freeze(service);
+  });
 }

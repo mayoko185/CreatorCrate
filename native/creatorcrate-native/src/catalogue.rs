@@ -280,6 +280,20 @@ fn subject_id(subject: Option<&str>, kind: &str) -> Result<i64, Refusal> {
         .ok_or_else(|| malformed(format!("this catalogue read's \"subject\" is \"{kind}:<id>\"")))
 }
 
+/// The project whose ownership the catalogue request of type `kind` asks to look
+/// at (`crate::ownership::recovery`), if it asks for that: the one read here
+/// that is of a project's storage, so it is served apart from every other.
+pub fn ownership_inspected(kind: &str, request: &Map<String, Value>) -> Result<Option<i64>, Refusal> {
+    let (name, subject) = named(request).map_err(malformed)?;
+    if (kind, name) != ("catalogue_projects", crate::ownership::recovery::READ) {
+        return Ok(None);
+    }
+    if request.get("query").is_some_and(|query| !query.as_object().is_some_and(Map::is_empty)) {
+        return Err(malformed(format!("the query of \"{name}\" is an empty object")));
+    }
+    subject_id(subject, "project").map(Some)
+}
+
 /// What the catalogue request of type `kind` asks for.
 pub fn read(kind: &str, request: &Map<String, Value>, deleted: DeletedPages) -> Result<Asked, Refusal> {
     let (name, subject) = named(request).map_err(malformed)?;
@@ -635,6 +649,19 @@ pub fn read(kind: &str, request: &Map<String, Value>, deleted: DeletedPages) -> 
             let asset = subject_id(subject, "asset")?;
             query.only(&[])?;
             Box::new(move |store, out| store.browse_covered(out, asset))
+        }
+        ("catalogue_books", "managed") => {
+            everywhere()?;
+            query.only(&["id"])?;
+            let id = query.text("id")?.filter(|id| !id.is_empty()).ok_or_else(|| query.refuse("id", "the id of a managed image as"))?;
+            Box::new(move |store, out| store.browse_managed(out, &id))
+        }
+        ("catalogue_books", "link") => {
+            everywhere()?;
+            query.only(&["slug", "path"])?;
+            let part = |name| query.text(name)?.ok_or_else(|| query.refuse(name, "a string"));
+            let (slug, path) = (part("slug")?, part("path")?);
+            Box::new(move |store, out| store.browse_link(out, &slug, &path))
         }
         ("catalogue_books", "previews") => {
             let book = subject_id(subject, "book")?;

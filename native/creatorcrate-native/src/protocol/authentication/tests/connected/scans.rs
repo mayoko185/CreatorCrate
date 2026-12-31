@@ -203,7 +203,11 @@ fn the_scanned_projects_come_in_their_order_page_by_page() {
             )
             .unwrap();
         }
-        conn.execute_batch("COMMIT").unwrap();
+        conn.execute_batch(
+            r#"COMMIT; INSERT INTO app_meta VALUES ('project_ownership.adoption.v1', '{"version":1,"phase":"completed","cursor":0,"upperBound":0,
+                "counts":{"bound":0,"adopted":0,"completed":0,"notRequired":0,"retryable":0,"recoveryRequired":0}}')"#,
+        )
+        .unwrap();
     }
     let expected: Vec<i64> = {
         let conn = fixture.application();

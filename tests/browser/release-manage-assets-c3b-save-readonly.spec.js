@@ -10,6 +10,7 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { AUTH_CONFIG, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { categoryRecords } from '../helpers/category-records.js';
 import { releaseRecords } from '../helpers/release-records.js';
 
 // Package C3b: Release Manage Assets Save recovery, read-only presentation and
@@ -96,9 +97,8 @@ async function createFixture(title, {
   const n = (number) => byName[FILE(number)];
 
   const foreign = projects.create({ title: `${FOREIGN_PROJECT} ${fixtureCount}`, status: 'tbd' });
-  targetApp.locals.projectAssetCategoryService.add(foreign.id, { displayName: FOREIGN_CATEGORY, directorySlug: 'zephyr-vault' });
+  categoryRecords(targetDb).add(foreign.id, { displayName: FOREIGN_CATEGORY, directorySlug: 'zephyr-vault' }, targetProjectsRoot);
   const foreignDir = path.join(targetProjectsRoot, foreign.project_dir, 'zephyr-vault');
-  fs.mkdirSync(foreignDir, { recursive: true });
   await sharp({ create: { width: 32, height: 20, channels: 3, background: { r: 200, g: 20, b: 90 } } })
     .png().toFile(path.join(foreignDir, FOREIGN_FILE));
   targetApp.locals.assetScanner.scanProjectAssets(foreign.id);

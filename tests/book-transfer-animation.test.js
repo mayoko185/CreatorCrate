@@ -15,6 +15,8 @@ import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { openTestDatabase } from './helpers/database.js';
+import { managedMediaOf, selectManagedImage, storeManagedImage } from './helpers/managed-cover-double.js';
+import { validateManagedImageBuffer } from '../src/services/managed-image-service.js';
 
 const ANIMATION_KEYS = ['animated', 'frameCount', 'delays', 'delay', 'loop', 'duration'];
 
@@ -125,7 +127,7 @@ describe('Book cover transfer integration', () => {
   async function exportArchive(bookId) {
     const exported = await createBookExportService({
       reads: catalogueReadsOf(db).books,
-      managedMediaService: app.locals.managedMediaService,
+      managedMediaService: managedMediaOf(db, path.join(tmpDir, 'app')),
       mediaService: app.locals.mediaService,
       tempRoot: exportTempRoot,
     }).createExport([bookId]);
@@ -305,8 +307,8 @@ describe('Book cover transfer integration', () => {
       transparent: true,
     });
     const sourceAnimation = await animationMetadata(sourceBytes);
-    const { record } = await app.locals.managedImageService.createCommittedImage({ bytes: sourceBytes });
-    const stored = await app.locals.managedMediaService.resolveSource(record.id);
+    const record = await storeManagedImage(db, path.join(tmpDir, 'app', 'assets'), sourceBytes);
+    const stored = await managedMediaOf(db, path.join(tmpDir, 'app')).resolveSource(record.id);
     expect(stored.bytes).toEqual(sourceBytes);
     expect(record).toMatchObject({
       mime_type: 'image/webp', width: 6, height: 4,
@@ -314,7 +316,7 @@ describe('Book cover transfer integration', () => {
     });
 
     const book = shelfOf(app).createBook({ title: 'Animated Managed Cover' });
-    app.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
+    selectManagedImage(db, book.id, record.id);
     const archiveBytes = await exportArchive(book.id);
     const entries = await readZipEntries(archiveBytes);
     const manifestBytes = entries.get('creatorcrate-books.json');
@@ -351,9 +353,8 @@ describe('Book cover transfer integration', () => {
 
   it('rejects an over-frame-limit animated managed source before WP6', async () => {
     const unsafe = await makeAnimatedWebp(121, { width: 1, height: 1 });
-    await expect(app.locals.managedImageService.createCommittedImage({ bytes: unsafe }))
+    await expect(validateManagedImageBuffer(unsafe))
       .rejects.toMatchObject({ code: 'INVALID_IMAGE' });
-    expect(db.prepare('SELECT COUNT(*) AS count FROM managed_assets').get().count).toBe(0);
     expect(fs.readdirSync(exportTempRoot)).toEqual([]);
   });
 });

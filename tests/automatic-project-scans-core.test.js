@@ -13,6 +13,7 @@ import { createApp, logsOf } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { archiveProjectRecord } from './helpers/catalogue-records.js';
 import { openTestDatabase } from './helpers/database.js';
+import { adoptionRecords } from './helpers/project-ownership.js';
 
 const AT = new Date(2026, 0, 2, 13, 5, 0);
 
@@ -29,6 +30,7 @@ describe('the application\'s own project scans', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    adoptionRecords(db).complete();
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot: tmpDir, startGeneratedImageRebuild: false, autoScanIntervalMinutes: 15,
     });
@@ -44,6 +46,18 @@ describe('the application\'s own project scans', () => {
     await scheduler.waitForIdle();
     closeDatabase(db);
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('scans nothing before Core looked at every older project of the database, and says why', async () => {
+    db.prepare("DELETE FROM app_meta WHERE key = 'project_ownership.adoption.v1'").run();
+    const project = create('Waiting');
+    fs.writeFileSync(path.join(project.dir, 'a.png'), 'a');
+    await expect(scheduler.runCycle()).resolves.toMatchObject({ scanned: 0, skipped: true, reason: 'ownership-adoption-pending' });
+    expect(paths(project)).toEqual([]);
+    expect(stored('auto_scan.last_completed_at')).toBeUndefined();
+    adoptionRecords(db).complete();
+    await expect(scheduler.runCycle()).resolves.toMatchObject({ scanned: 1 });
+    expect(paths(project)).toEqual([['a.png', 1]]);
   });
 
   const create = (title) => {
@@ -84,8 +98,7 @@ describe('the application\'s own project scans', () => {
     const project = create('Alone');
     fs.writeFileSync(path.join(project.dir, 'a.txt'), 'a');
     const { nativeConnection } = installationAuthentication('another').composition({ database: () => db, projectsRoot });
-    const { stage4ScanFence: fence } = app.locals;
-    const other = createScheduledScanClient({ connection: nativeConnection, generation: '0'.repeat(32), fence });
+    const other = createScheduledScanClient({ connection: nativeConnection, generation: '0'.repeat(32) });
     expect(databaseGeneration(db)).not.toBe(other.generation);
     for (const ask of [
       () => other.listEligibleProjects(), () => other.scanScheduledProject(project.id),

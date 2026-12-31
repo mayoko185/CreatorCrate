@@ -32,6 +32,7 @@ import {
 } from '../data/asset-picker-pagination.js';
 import { nativeJobChannel } from './job-delivery.js';
 import { refusesAuthority } from './request-authority.js';
+import { OWNERSHIP_READ } from './worker-protocol.js';
 
 // The kinds of record (`tag` of the persistence modules named above).
 const KIND = Object.freeze({
@@ -56,6 +57,7 @@ const KIND = Object.freeze({
   AGGREGATE: 19,
   HYDRATED: 20,
   OWNER: 21,
+  OWNERSHIP: 177,
   SUBJECT: 30,
   TAG_OF_PROJECT: 31,
   TAG_OF_ASSET: 32,
@@ -195,6 +197,7 @@ const COVER_ASSET = [
   'project_id', 'relative_path', 'filename', 'extension', 'mime_type', 'is_present', 'size_bytes', 'modified_at',
   'source_animated', 'source_generation',
 ];
+const MANAGED_IMAGE = ['id', 'storage_key', 'namespace', 'mime_type', 'size_bytes', 'width', 'height', 'sha256', 'created_at'];
 const NOTE = ['id', 'book_id', 'chapter_id', 'title', 'content', 'sort_order', 'created_at', 'updated_at'];
 const REVISION = ['id', 'created_at'];
 const REVISION_TEXT = ['id', 'note_id', 'title', 'content', 'source_updated_at', 'created_at', 'readable'];
@@ -631,25 +634,47 @@ export function createCatalogueReads({ connection = null, channel: given = null 
       });
     },
 
-    /** One project with its navigation counts and summary, or null. */
+    /**
+     * One project with its navigation counts and summary, or null.
+     * `ownership` is what the database alone tells of its directory's
+     * ownership: `attention` where an operator can establish it,
+     * `unavailable` while that is Core's to do, or null.
+     */
     workspace(projectId) {
       if (!positive(projectId)) return Promise.resolve(null);
       return paged('catalogue_projects', 'workspace', projectSubject(projectId), {}, () => {
         const navigation = [];
         const summary = summaryTaker();
         let project = null;
+        let ownership = null;
         return {
           take(kind, values) {
             if (kind === KIND.PROJECT) project = rowOf(PROJECT, values);
+            else if (kind === KIND.OWNERSHIP) [, ownership] = values;
             else if (kind === KIND.NAVIGATION) navigation.push(values);
             else return summary.take(kind, values);
             return true;
           },
           end: () => project && {
-            project, navigation: navigationCounts(navigation), summary: summary.byProjectId.get(projectId),
+            project, ownership, navigation: navigationCounts(navigation), summary: summary.byProjectId.get(projectId),
           },
         };
       });
+    },
+
+    /**
+     * How the ownership of the project's directory stands, as Core finds it in
+     * the projects' storage now (project-ownership-client.js), or null without
+     * the project.
+     */
+    async ownershipRecovery(projectId) {
+      if (!positive(projectId)) return null;
+      const fields = { read: OWNERSHIP_READ, subject: projectSubject(projectId), query: {} };
+      try {
+        return await channelOf().read('catalogue_projects', fields, { pollMs: 5, consume: ({ recovery }) => recovery });
+      } catch (err) {
+        throw presented(err);
+      }
     },
 
     /** Every active project as `{ id, title }`, then those of `selected` that are archived. */
@@ -1640,6 +1665,21 @@ export function createCatalogueReads({ connection = null, channel: given = null 
     async coveredBy(assetId) {
       if (!positive(assetId)) return [];
       return rowsOf('catalogue_books', 'covered', `asset:${assetId}`, {}, (values) => rowOf(BOOK, values));
+    },
+
+    /** A managed image as it is recorded, or null. */
+    async managedImage(id) {
+      return (await rowsOf('catalogue_books', 'managed', null, { id }, (values) => rowOf(MANAGED_IMAGE, values)))[0] ?? null;
+    },
+
+    /**
+     * What a locator of a cover names: null without its project, else `{ asset,
+     * refusal }`, the id of the asset it finds and the code of why that cannot
+     * be a cover, or null.
+     */
+    async coverLink(slug, relativePath) {
+      const asked = { slug: String(slug).toWellFormed(), path: String(relativePath).toWellFormed() };
+      return (await rowsOf('catalogue_books', 'link', null, asked, ([, asset, refusal]) => ({ asset, refusal })))[0] ?? null;
     },
 
     /** What a Book previews, its own settings or the defaults: `{ mode, randomCount, selectedPageIds }`; null without the Book. */

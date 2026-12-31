@@ -2,12 +2,12 @@ import crypto from 'node:crypto';
 import express from 'express';
 import { ProjectOwnershipError } from '../services/project-directory-ownership.js';
 import { ReleaseValidationError } from '../services/release-service.js';
-import { UNCATEGORIZED } from '../services/asset-action-service.js';
+import { UNCATEGORIZED } from '../native/asset-action-client.js';
 import { assetDeleteReviewToken, assetReviewToken, isAssetDeleteReviewToken } from '../services/asset-delete-review.js';
 import { assetTagReviewToken } from '../services/asset-tag-service.js';
 import { PRIMARY_IMAGE_ERROR_CODES } from '../services/project-primary-image-service.js';
 import { BOOK_PRIMARY_IMAGE_ERROR_CODES } from '../services/book-primary-image-service.js';
-import { AUTO_RENAME_ERROR_CODES } from '../services/auto-rename-service.js';
+import { AUTO_RENAME_ERROR_CODES } from '../native/auto-rename-client.js';
 import { retainAdmittedWork } from '../services/admitted-request-work.js';
 import {
   AssetCategoryValidationError,
@@ -113,6 +113,8 @@ const REMOVE_MISSING_ASSETS_ERROR_STATUS = Object.freeze({
   REMOVE_MISSING_DATABASE_OPERATION_FAILED: 500,
 });
 
+const REMOVE_MISSING_NOT_AUTHORIZED = 'This page is no longer allowed to remove records. Reload it and try again.';
+
 const REMOVE_MISSING_ASSETS_ERROR_MESSAGES = Object.freeze({
   PROJECT_ARCHIVED: 'This project is archived and read-only.',
   PROJECT_BUSY: 'Another project operation is already in progress. Try again.',
@@ -133,20 +135,19 @@ const AUTO_RENAME_ERROR_STATUS = Object.freeze({
   [AUTO_RENAME_ERROR_CODES.PROJECT_OWNERSHIP_UNAVAILABLE]: 409,
   [AUTO_RENAME_ERROR_CODES.DATABASE_ERROR]: 500,
   [AUTO_RENAME_ERROR_CODES.FILESYSTEM_INSPECTION_FAILED]: 500,
-  [AUTO_RENAME_ERROR_CODES.FILESYSTEM_OPERATION_FAILED]: 500,
-  [AUTO_RENAME_ERROR_CODES.SIGNING_FAILED]: 500,
-  [AUTO_RENAME_ERROR_CODES.INVALID_TOKEN]: 409,
   [AUTO_RENAME_ERROR_CODES.STALE_PLAN]: 409,
   [AUTO_RENAME_ERROR_CODES.PLAN_BLOCKED]: 409,
   [AUTO_RENAME_ERROR_CODES.NO_CHANGES]: 409,
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_FAILED]: 500,
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED]: 500,
-  NATIVE_PATH_PENDING: 409,
+  [AUTO_RENAME_ERROR_CODES.NATIVE_PATH_PENDING]: 409,
 });
 
 // Refused before anything was touched: a file the action would change is one
 // recovery still has to settle.
 const NATIVE_PATH_PENDING_MESSAGE = 'One or more affected files have pending recovery, so nothing was changed. Check Recovery Details for this project first, then try again.';
+
+const AUTO_RENAME_NOT_AUTHORIZED = 'This page is no longer allowed to rename the project\'s files. Reload it and try again. Nothing was renamed.';
 
 const AUTO_RENAME_PREVIEW_MESSAGES = Object.freeze({
   [AUTO_RENAME_ERROR_CODES.CATEGORY_REQUIRED]: 'Choose one concrete category before previewing Auto Rename.',
@@ -160,8 +161,6 @@ const AUTO_RENAME_PREVIEW_MESSAGES = Object.freeze({
   [AUTO_RENAME_ERROR_CODES.PROJECT_OWNERSHIP_UNAVAILABLE]: 'Auto Rename preview could not verify that the project folder belongs to this project.',
   [AUTO_RENAME_ERROR_CODES.DATABASE_ERROR]: 'Auto Rename preview could not be generated. Please try again.',
   [AUTO_RENAME_ERROR_CODES.FILESYSTEM_INSPECTION_FAILED]: 'Auto Rename preview could not inspect the project files. Please try again.',
-  [AUTO_RENAME_ERROR_CODES.FILESYSTEM_OPERATION_FAILED]: 'Auto Rename preview could not inspect the project files. Please try again.',
-  [AUTO_RENAME_ERROR_CODES.SIGNING_FAILED]: 'Auto Rename preview could not be generated. Please try again.',
 });
 
 const AUTO_RENAME_APPLY_MESSAGES = Object.freeze({
@@ -176,15 +175,12 @@ const AUTO_RENAME_APPLY_MESSAGES = Object.freeze({
   [AUTO_RENAME_ERROR_CODES.PROJECT_OWNERSHIP_UNAVAILABLE]: 'Auto Rename could not verify that the project folder belongs to this project. No files were renamed.',
   [AUTO_RENAME_ERROR_CODES.DATABASE_ERROR]: 'Auto Rename could not be applied. Please try again.',
   [AUTO_RENAME_ERROR_CODES.FILESYSTEM_INSPECTION_FAILED]: 'Auto Rename could not be applied. Please try again.',
-  [AUTO_RENAME_ERROR_CODES.FILESYSTEM_OPERATION_FAILED]: 'Auto Rename could not be applied. Please try again.',
-  [AUTO_RENAME_ERROR_CODES.SIGNING_FAILED]: 'Auto Rename could not be applied. Please try again.',
-  [AUTO_RENAME_ERROR_CODES.INVALID_TOKEN]: 'The rename preview is no longer current. Review the selected files again.',
   [AUTO_RENAME_ERROR_CODES.STALE_PLAN]: 'The rename preview is no longer current. Review the selected files again.',
   [AUTO_RENAME_ERROR_CODES.PLAN_BLOCKED]: 'Auto Rename could not be applied because one or more files are blocked.',
   [AUTO_RENAME_ERROR_CODES.NO_CHANGES]: 'Auto Rename has no changes to apply.',
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_FAILED]: 'Auto Rename failed. No files were renamed.',
   [AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED]: 'Auto Rename could not fully restore the project files. Review the project directory before trying again.',
-  NATIVE_PATH_PENDING: NATIVE_PATH_PENDING_MESSAGE,
+  [AUTO_RENAME_ERROR_CODES.NATIVE_PATH_PENDING]: NATIVE_PATH_PENDING_MESSAGE,
 });
 
 const AUTO_RENAME_BLOCK_REASON_MESSAGES = Object.freeze({
@@ -275,10 +271,9 @@ function describeScanFailure(err) {
  *   The project scans of CreatorCrate Core.
  * @param {import('../services/workflow-query-service.js').WorkflowQueryService} deps.workflowQueryService
  * @param {import('../services/release-service.js').ReleaseService} deps.releaseService
- * @param {ReturnType<import('../services/project-asset-category-service.js').createProjectAssetCategoryService>} deps.projectAssetCategoryService
- * @param {ReturnType<import('../services/asset-action-service.js').createAssetActionService>} [deps.assetActionService]
- *   Rename/move filesystem action service (Phase: asset actions chunk 3).
- *   Used by the single-file and batch asset-action route handlers.
+ * @param {ReturnType<import('../services/native-category-management.js').createNativeCategoryManagement>} deps.projectAssetCategoryService
+ * @param {ReturnType<import('../native/asset-action-client.js').createAssetActionClient>} deps.assetActionClient
+ *   The asset actions of CreatorCrate Core.
  * @param {ReturnType<import('../services/asset-browser-preference-service.js').createAssetBrowserPreferenceService>} deps.assetBrowserPreferenceService
  *   Application-scoped preference service used only for bare Assets-page
  *   default resolution.
@@ -287,8 +282,8 @@ function describeScanFailure(err) {
  *   mutation routes.
  * @param {import('../services/book-service.js').BookService} deps.bookService
  * @param {ReturnType<import('../services/book-primary-image-service.js').createBookPrimaryImageService>} deps.bookPrimaryImageService
- * @param {ReturnType<import('../services/auto-rename-service.js').createAutoRenameService>} deps.autoRenameService
- *   Application-scoped Auto Rename planner/executor.
+ * @param {ReturnType<import('../native/auto-rename-client.js').createAutoRenameClient>} deps.autoRenameClient
+ *   Auto Rename, as CreatorCrate Core reviews it and carries it out.
  * @param {object|null} [deps.applicationLogger]
  * @param {Function} [deps.previewProbe]
  *   Application-scoped bounded Krita preview probe used only by the viewer.
@@ -301,9 +296,9 @@ export function createAssetsRouter({
   assetWorkflowMetadataService,
   releaseService,
   projectAssetCategoryService,
-  assetActionService,
+  assetActionClient,
   assetBrowserPreferenceService,
-  autoRenameService,
+  autoRenameClient,
   projectPrimaryImageService,
   bookService,
   bookPrimaryImageService,
@@ -330,9 +325,12 @@ export function createAssetsRouter({
     || typeof bookPrimaryImageService.listBooksForAsset !== 'function') {
     throw new Error('createAssetsRouter requires a bookPrimaryImageService dependency.');
   }
-  if (!autoRenameService || typeof autoRenameService.buildPlan !== 'function'
-    || typeof autoRenameService.applyPlan !== 'function') {
-    throw new Error('createAssetsRouter requires an autoRenameService dependency.');
+  if (!autoRenameClient || typeof autoRenameClient.buildPlan !== 'function'
+    || typeof autoRenameClient.applyPlan !== 'function') {
+    throw new Error('createAssetsRouter requires an autoRenameClient dependency.');
+  }
+  if (typeof assetActionClient?.removeMissingAssets !== 'function') {
+    throw new Error('createAssetsRouter requires an assetActionClient dependency.');
   }
   // What each reviewed plan's Apply actually did, kept for this process so an
   // Apply whose answer never reached the page can be settled by a read.
@@ -395,10 +393,11 @@ export function createAssetsRouter({
   });
 
   // POST /projects/:id/assets/remove-missing — Remove only eligible missing
-  // asset records. The service owns project mutability, release protection,
-  // transactional rechecks, and all database cleanup semantics.
-  // WP10B: the Project Assets confirmation submits this same form with
-  // Accept: application/json and receives the service's own result instead of
+  // asset records. CreatorCrate Core decides project mutability, what a
+  // release, native work or processing recovery evidence protects, and the
+  // removal, in one transaction.
+  // The Project Assets confirmation submits this same form with
+  // Accept: application/json and receives Core's own result instead of
   // a redirect. The scope is always the whole project, whatever the page shows.
   router.post('/:id/assets/remove-missing', asyncRoute(async (req, res, next) => {
     try {
@@ -411,7 +410,7 @@ export function createAssetsRouter({
 
       let result;
       try {
-        result = assetActionService.removeMissingAssets(id);
+        result = await assetActionClient.removeMissingAssets(id);
       } catch (err) {
         if (enhanced) return sendRemoveMissingAssetsJsonFailure(res, err);
         return handleRemoveMissingAssetsFailure(err, next);
@@ -702,8 +701,8 @@ export function createAssetsRouter({
 
   // POST /projects/:projectId/assets/auto-rename/preview — Build a signed,
   // read-only plan for one complete concrete category. The order is supplied
-  // as one strict JSON array and the service remains authoritative for
-  // membership and category state.
+  // as one strict JSON array and Core remains authoritative for membership and
+  // category state.
   router.post('/:projectId/assets/auto-rename/preview', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
@@ -781,7 +780,7 @@ export function createAssetsRouter({
           orderedAssetIds: parsedOrder.ids,
         };
         if (parsedSelection.ids.length > 0) planInput.selectedAssetIds = parsedSelection.ids;
-        const plan = autoRenameService.buildPlan(planInput);
+        const plan = await autoRenameClient.buildPlan(planInput);
         const context = buildAutoRenameReturnContext({
           ...body,
           categoryId: String(categoryId),
@@ -851,7 +850,7 @@ export function createAssetsRouter({
   }));
 
   // POST /projects/:projectId/assets/auto-rename/apply — Apply only the
-  // server-recomputed plan represented by the opaque signed token. The route
+  // plan that Core surveys again for the opaque signed token. The route
   // deliberately extracts no destination path or proposed filename from the
   // request.
   router.post('/:projectId/assets/auto-rename/apply', asyncRoute(async (req, res, next) => {
@@ -889,11 +888,11 @@ export function createAssetsRouter({
 
       let result;
       try {
-        result = autoRenameService.applyPlan(projectId, token);
+        result = await autoRenameClient.applyPlan(projectId, token);
       } catch (err) {
         attempt.complete({
-          outcome: autoRenameApplyOutcome(err && err.code),
-          message: AUTO_RENAME_APPLY_MESSAGES[err && err.code] || 'Auto Rename could not be applied.',
+          outcome: autoRenameApplyOutcome(err),
+          message: autoRenameUndone(err)?.message ?? AUTO_RENAME_APPLY_MESSAGES[err?.code] ?? 'Auto Rename could not be applied.',
         });
         return handleAutoRenameFailure(err, {
           operation: 'apply',
@@ -1021,26 +1020,25 @@ export function createAssetsRouter({
   }));
 
   // POST /projects/:projectId/assets/:assetId/delete — Permanently delete
-  // the viewed asset from disk and the index through the existing one-lock
-  // batch service operation.
+  // the viewed asset from disk and the index: a deletion of one asset.
   router.post('/:projectId/assets/:assetId/delete', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
       // WP10A3-B: the Edit Asset dialog submits this same form with
-      // Accept: application/json; the same service call runs once.
+      // Accept: application/json; the same deletion runs once.
       const enhanced = isEnhancedAssetRequest(req);
       if (projectId === null || assetId === null) {
         return enhanced ? await sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
       }
 
-      // F2: the form carries the reviewed-state token the page rendered for
-      // the asset it showed. It is required here (no token, a malformed one or
-      // a repeated field is refused before the service runs) and the service
-      // compares it with the current row under the project lock, so a Delete
-      // confirmed against an earlier state of the asset never removes a later
-      // one. The token only ever confirms; it never locates a file.
+      // The form carries the reviewed-state token the page rendered for the
+      // asset it showed. It is required here (no token, a malformed one or a
+      // repeated field is refused before Core is asked) and Core compares it
+      // with the current row, so a Delete confirmed against an earlier state
+      // of the asset never removes a later one. The token only ever confirms;
+      // it never locates a file.
       const reviewToken = req.body?.[ASSET_DELETE_REVIEW_FIELD];
       let result;
       try {
@@ -1049,15 +1047,14 @@ export function createAssetsRouter({
             code: 'DELETE_REVIEW_INVALID',
           });
         }
-        result = assetActionService.deleteAssets(projectId, [assetId], {
+        result = await assetActionClient.deleteAssets(projectId, [assetId], {
           reviewed: new Map([[assetId, reviewToken]]),
         });
       } catch (err) {
         if (enhanced) {
-          // Read as soon as the service has thrown. It held the project's
-          // coordination only until then, so another request may have
-          // deleted the row since; the answer describes the row, and both
-          // answers ask for the project folder to be inspected.
+          // Read as soon as Core has told. Another request may have deleted
+          // the row since; the answer describes the row, and both answers ask
+          // for the project folder to be inspected.
           const record = await readAssetRecordPresence(workflowQueryService, projectId, assetId);
           return await sendAssetDeleteJsonFailure(res, err, {
             projectId,
@@ -1267,9 +1264,9 @@ export function createAssetsRouter({
     }
   }));
 
-  // POST /projects/:projectId/assets/:assetId/rename — Rename a single
-  // asset's file in place. Browser-origin forms submit a basename and use the
-  // service's extension-preserving operation; viewer-origin forms retain the
+  // POST /projects/:projectId/assets/:assetId/rename — Have CreatorCrate Core
+  // rename a single asset's file in place. Browser-origin forms submit a
+  // basename, which keeps the extension; viewer-origin forms retain the
   // complete-filename action contract.
   router.post('/:projectId/assets/:assetId/rename', asyncRoute(async (req, res, next) => {
     try {
@@ -1277,7 +1274,7 @@ export function createAssetsRouter({
       const projectId = parseId(req.params.projectId);
       const assetId = parseId(req.params.assetId);
       // WP10A3-A: the Edit Asset dialog submits this same form with
-      // Accept: application/json; the same checks and service call run.
+      // Accept: application/json; the same checks and the same request to Core run.
       const enhanced = isEnhancedAssetRequest(req);
       if (projectId === null || assetId === null) {
         return enhanced ? await sendAssetFileIdentityRefusal(res, projectService, projectId) : next(createNotFound());
@@ -1305,12 +1302,12 @@ export function createAssetsRouter({
       try {
         // F2B: a viewer-origin Rename (the Asset detail form, or a direct
         // caller of the legacy contract) always names the asset state it was
-        // made against; the service refuses a missing, malformed or repeated
-        // field (422) and, under the project lock, a state the asset no longer
-        // has (409) — before any file is touched. The token never locates a file.
+        // made against; a missing, malformed or repeated field is refused
+        // (422), and Core refuses a state the asset no longer has (409) —
+        // before any file is touched. The token never locates a file.
         renamed = origin === 'assets'
-          ? assetActionService.renameAssetBasename(projectId, assetId, filename)
-          : assetActionService.renameAsset(projectId, assetId, filename, {
+          ? await assetActionClient.renameAssetBasename(projectId, assetId, filename)
+          : await assetActionClient.renameAsset(projectId, assetId, filename, {
             reviewed: req.body?.[ASSET_REVIEW_FIELD],
           });
       } catch (err) {
@@ -1349,11 +1346,11 @@ export function createAssetsRouter({
     }
   }));
 
-  // POST /projects/:projectId/assets/:assetId/move — Move a single asset
-  // into an enabled project category's root directory, or to the project
-  // root (Uncategorized). `destinationCategory` accepts only "uncategorized"
-  // or a canonical positive-integer category ID string; anything else is
-  // rejected here (422) before assetActionService.moveAsset is ever called.
+  // POST /projects/:projectId/assets/:assetId/move — Have CreatorCrate Core
+  // move a single asset into an enabled project category's root directory, or
+  // to the project root (Uncategorized). `destinationCategory` accepts only
+  // "uncategorized" or a canonical positive-integer category ID string;
+  // anything else is rejected here (422) before Core is ever asked.
   router.post('/:projectId/assets/:assetId/move', asyncRoute(async (req, res, next) => {
     try {
       const projectId = parseId(req.params.projectId);
@@ -1379,8 +1376,8 @@ export function createAssetsRouter({
       let moved;
       try {
         // F2B: as for the viewer Rename, the reviewed asset state is required
-        // and compared with the current row under the project lock.
-        moved = assetActionService.moveAsset(projectId, assetId, parsedDestination.value, {
+        // and compared with the current row by Core.
+        moved = await assetActionClient.moveAsset(projectId, assetId, parsedDestination.value, {
           reviewed: req.body?.[ASSET_REVIEW_FIELD],
         });
       } catch (err) {
@@ -1644,9 +1641,9 @@ export function createAssetsRouter({
   }));
 
   // POST /projects/:id/assets/move-selected — Batch-move selected present
-  // assets to one category or Uncategorized. All validation (asset presence,
-  // destination validity, intra-batch conflicts) runs inside the service under
-  // one project lock. The route only extracts and type-checks form fields.
+  // assets to one category or Uncategorized. CreatorCrate Core decides
+  // everything about it (asset presence, destination validity, conflicts). The
+  // route only extracts and type-checks form fields.
   router.post('/:id/assets/move-selected', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
@@ -1709,8 +1706,9 @@ export function createAssetsRouter({
 
       let result;
       try {
-        result = assetActionService.moveAssets(id, assetIds, parsedDestination.value);
+        result = await assetActionClient.moveAssets(id, assetIds, parsedDestination.value);
       } catch (err) {
+        if (refusesAuthority(err)) return next(notAuthorized());
         const code = err && err.code;
         const status = BATCH_ASSET_ACTION_ERROR_STATUS[code];
         if (status === undefined) return next(err);
@@ -1732,8 +1730,8 @@ export function createAssetsRouter({
 
   // POST /projects/:id/assets/copy-selected — Batch-copy selected present
   // assets to one category or Uncategorized. The route mirrors Move's strict
-  // form parsing and browser-context handling; the service owns all project,
-  // filesystem, lock, and indexed-row validation.
+  // form parsing and browser-context handling; Core owns all project,
+  // filesystem and indexed-row validation.
   router.post('/:id/assets/copy-selected', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
@@ -1796,8 +1794,9 @@ export function createAssetsRouter({
 
       let result;
       try {
-        result = assetActionService.copyAssets(id, assetIds, parsedDestination.value);
+        result = await assetActionClient.copyAssets(id, assetIds, parsedDestination.value);
       } catch (err) {
+        if (refusesAuthority(err)) return next(notAuthorized());
         const code = err && err.code;
         const status = COPY_ASSET_ACTION_ERROR_STATUS[code];
         if (status === undefined) return next(err);
@@ -1818,8 +1817,8 @@ export function createAssetsRouter({
   }));
 
   // POST /projects/:id/assets/delete-selected — Permanently delete selected
-  // present assets from disk and the index. The locked service owns all
-  // validation, staging, rollback, cascade, and published-release policy.
+  // present assets from disk and the index. Core owns all validation, staging,
+  // rollback, cascade, and published-release policy.
   router.post('/:id/assets/delete-selected', asyncRoute(async (req, res, next) => {
     try {
       const pageDefaultsService = getPageDefaultsService(req);
@@ -1883,8 +1882,9 @@ export function createAssetsRouter({
 
       let result;
       try {
-        result = assetActionService.deleteAssets(id, assetIds);
+        result = await assetActionClient.deleteAssets(id, assetIds);
       } catch (err) {
+        if (refusesAuthority(err)) return next(notAuthorized());
         const code = err && err.code;
         const status = DELETE_ASSET_ACTION_ERROR_STATUS[code];
         if (status === undefined) return next(err);
@@ -1916,6 +1916,7 @@ export function createAssetsRouter({
 function handleRemoveMissingAssetsFailure(err, next) {
   const code = err && err.code;
   const status = code ? REMOVE_MISSING_ASSETS_ERROR_STATUS[code] : undefined;
+  if (refusesAuthority(err)) return next(Object.assign(new Error(REMOVE_MISSING_NOT_AUTHORIZED), { status: 403 }));
   if (status === undefined) return next(err);
   if (status === 404) return next(createNotFound());
 
@@ -1933,8 +1934,9 @@ function handleRemoveMissingAssetsFailure(err, next) {
 
 
 
-// Every count and id comes from the service's result for this request; the
-// outcome only names which of its cases occurred.
+// Every count and id comes from Core's result for this request; the outcome
+// only names which of its cases occurred. The ids are null where they are too
+// many to tell.
 function buildRemoveMissingAssetsJson(projectId, result) {
   const removedCount = result.removedCount;
   const protectedCount = result.protectedCount;
@@ -1962,20 +1964,37 @@ function buildRemoveMissingAssetsJson(projectId, result) {
     removedCount,
     protectedCount,
     totalMissingCandidates: candidates,
-    removedAssetIds: [...result.removedAssetIds],
-    protectedAssetIds: [...result.protectedAssetIds],
+    removedAssetIds: result.removedAssetIds,
+    protectedAssetIds: result.protectedAssetIds,
     message,
     refresh: removedCount > 0,
   };
 }
 
-// outcome 'refused': the service declined before changing anything.
+// outcome 'refused': nothing was changed, as the project or the request does
+// not allow it, or as Core could not be asked.
 // outcome 'failed': the removal transaction rolled back, so nothing was removed.
 // outcome 'unknown': an unexpected error, which proves nothing either way; the
 // client treats it as unconfirmed. No error detail is ever sent.
 function sendRemoveMissingAssetsJsonFailure(res, err) {
   const code = err && err.code;
-  const status = code === 'INVALID_PROJECT_ID' ? 404 : (code ? REMOVE_MISSING_ASSETS_ERROR_STATUS[code] : undefined);
+  const status = code ? REMOVE_MISSING_ASSETS_ERROR_STATUS[code] : undefined;
+  if (refusesAuthority(err)) {
+    return res.status(403).json({
+      status: 'error',
+      outcome: 'refused',
+      code: 'REMOVE_MISSING_NOT_AUTHORIZED',
+      message: `${REMOVE_MISSING_NOT_AUTHORIZED} Nothing was removed.`,
+    });
+  }
+  if (err instanceof CatalogueChangeError && err.disposition === 'not_performed') {
+    return res.status(err.status).json({
+      status: 'error',
+      outcome: 'refused',
+      code: 'REMOVE_MISSING_UNAVAILABLE',
+      message: `${err.busy ? 'CreatorCrate is busy.' : 'Missing asset records cannot be removed right now.'} Nothing was removed. Try again in a moment.`,
+    });
+  }
   if (status === undefined) {
     return res.status(500).json({
       status: 'error',
@@ -2478,10 +2497,21 @@ function refuseMissingAutoRenameProject(req, res, next) {
   return sendAutoRenameJsonError(res, 404, AUTO_RENAME_ERROR_CODES.PROJECT_NOT_FOUND, 'Project not found.', 'refused');
 }
 
-// What an Apply refusal establishes about the project. Only the service's own
+// A request that Core did not accept or could not be asked: nothing was done.
+function autoRenameUndone(err) {
+  if (refusesAuthority(err)) return { status: 403, code: 'AUTO_RENAME_NOT_AUTHORIZED', message: AUTO_RENAME_NOT_AUTHORIZED };
+  if (err instanceof CatalogueChangeError && err.disposition === 'not_performed') {
+    return { status: err.status, code: 'AUTO_RENAME_UNAVAILABLE', message: err.message };
+  }
+  return null;
+}
+
+// What an Apply refusal establishes about the project. Only Core's own
 // restoration may be reported as nothing renamed; an error without a known
 // code proves nothing either way.
-function autoRenameApplyOutcome(code) {
+function autoRenameApplyOutcome(err) {
+  if (autoRenameUndone(err)) return 'refused';
+  const code = err?.code;
   if (code === AUTO_RENAME_ERROR_CODES.AUTO_RENAME_RECOVERY_REQUIRED) return 'recovery-required';
   if (code === AUTO_RENAME_ERROR_CODES.AUTO_RENAME_FAILED) return 'restored';
   return Object.hasOwn(AUTO_RENAME_ERROR_STATUS, code) ? 'refused' : 'unknown';
@@ -2520,7 +2550,7 @@ function createAutoRenameAttempts() {
       while (attempts.size > AUTO_RENAME_ATTEMPT_LIMIT) attempts.delete(attempts.keys().next().value);
       return id;
     },
-    // Moves an issued attempt to applying before the service runs, so the
+    // Moves an issued attempt to applying before Core is asked, so the
     // same attempt can never run twice. Any refusal here ran nothing.
     claim(projectId, rawId, token) {
       if (rawId === undefined || rawId === '') {
@@ -2689,15 +2719,17 @@ function handleAutoRenameFailure(err, {
   returnContext,
 }) {
   const code = err && err.code;
-  const status = code ? AUTO_RENAME_ERROR_STATUS[code] : undefined;
+  const undone = autoRenameUndone(err);
+  const status = undone?.status ?? (code ? AUTO_RENAME_ERROR_STATUS[code] : undefined);
   if (status === 404 && !isEnhancedAssetRequest(req)) return next(createNotFound());
+  if (status === 403 && !isEnhancedAssetRequest(req)) return next(Object.assign(new Error(undone.message), { status }));
 
   const messages = operation === 'preview' ? AUTO_RENAME_PREVIEW_MESSAGES : AUTO_RENAME_APPLY_MESSAGES;
-  const message = messages[code]
+  const message = undone?.message || messages[code]
     || (operation === 'preview'
       ? 'Auto Rename preview could not be generated. Please try again.'
       : 'Auto Rename could not be applied. Please try again.');
-  const outcome = operation === 'apply' ? autoRenameApplyOutcome(code) : null;
+  const outcome = operation === 'apply' ? autoRenameApplyOutcome(err) : null;
 
   return renderAutoRenameBrowserError({
     appName,
@@ -2708,7 +2740,7 @@ function handleAutoRenameFailure(err, {
     next,
     workflowQueryService,
     pageDefaultsService,
-    code: status ? code : 'AUTO_RENAME_UNEXPECTED',
+    code: undone?.code ?? (status ? code : 'AUTO_RENAME_UNEXPECTED'),
     outcome,
     status: status || 500,
     message,
@@ -2810,14 +2842,18 @@ const PRIMARY_IMAGE_ERROR_STATUS = Object.freeze({
   [PRIMARY_IMAGE_ERROR_CODES.ASSET_NOT_FOUND]: 404,
   [PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING]: 409,
   [PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED]: 422,
+  [PRIMARY_IMAGE_ERROR_CODES.SOURCE_CHANGED]: 409,
   [PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR]: 409,
   [PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR]: 500,
 });
+
+const PRIMARY_IMAGE_SOURCE_CHANGED_MESSAGE = 'This file changed while it was being checked. Try again once it is saved.';
 
 const PRIMARY_IMAGE_ERROR_MESSAGES = Object.freeze({
   [PRIMARY_IMAGE_ERROR_CODES.PROJECT_ARCHIVED]: 'This project is archived and read-only.',
   [PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING]: 'This asset is missing from the last scan and cannot be selected as the primary image.',
   [PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED]: 'This asset type cannot be selected as the primary image.',
+  [PRIMARY_IMAGE_ERROR_CODES.SOURCE_CHANGED]: PRIMARY_IMAGE_SOURCE_CHANGED_MESSAGE,
   [PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR]: 'The primary image changed before it could be removed.',
   [PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR]: 'The primary image operation could not be completed. Please try again.',
 });
@@ -2855,6 +2891,7 @@ const PROJECT_PRIMARY_IMAGE_JSON_REFUSALS = new Set([
   PRIMARY_IMAGE_ERROR_CODES.PROJECT_ARCHIVED,
   PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING,
   PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED,
+  PRIMARY_IMAGE_ERROR_CODES.SOURCE_CHANGED,
   PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR,
 ]);
 
@@ -2881,6 +2918,7 @@ const BOOK_PRIMARY_IMAGE_JSON_REFUSALS = new Set([
   BOOK_PRIMARY_IMAGE_ERROR_CODES.INVALID_ID,
   BOOK_PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING,
   BOOK_PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED,
+  BOOK_PRIMARY_IMAGE_ERROR_CODES.SOURCE_CHANGED,
   BOOK_PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR,
 ]);
 
@@ -2992,6 +3030,7 @@ const BOOK_PRIMARY_IMAGE_ERROR_STATUS = Object.freeze({
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.ASSET_NOT_FOUND]: 404,
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING]: 422,
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED]: 422,
+  [BOOK_PRIMARY_IMAGE_ERROR_CODES.SOURCE_CHANGED]: 409,
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR]: 409,
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR]: 500,
 });
@@ -3000,6 +3039,7 @@ const BOOK_PRIMARY_IMAGE_ERROR_MESSAGES = Object.freeze({
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.INVALID_ID]: 'Choose a valid book.',
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.ASSET_MISSING]: 'This asset is missing from the last scan and cannot be selected as a book primary image.',
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.ASSET_UNSUPPORTED]: 'This asset type cannot be selected as a book primary image.',
+  [BOOK_PRIMARY_IMAGE_ERROR_CODES.SOURCE_CHANGED]: PRIMARY_IMAGE_SOURCE_CHANGED_MESSAGE,
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.STALE_CLEAR]: 'The book primary image changed before it could be removed.',
   [BOOK_PRIMARY_IMAGE_ERROR_CODES.DATABASE_ERROR]: 'The book primary image operation could not be completed. Please try again.',
 });
@@ -3098,6 +3138,7 @@ function describeBatchMoveError(err) {
 
 const COPY_ASSET_ACTION_ERROR_STATUS = {
   NATIVE_PATH_PENDING: 409,
+  INVALID_ASSET_SELECTION: 422,
   COPY_PRECHECK_FAILED: 422,
   COPY_DESTINATION_CONFLICT: 409,
   COPY_DUPLICATE_DESTINATION: 409,
@@ -3111,6 +3152,7 @@ const COPY_ASSET_ACTION_ERROR_STATUS = {
 
 const COPY_ASSET_ACTION_ERROR_MESSAGES = {
   NATIVE_PATH_PENDING: NATIVE_PATH_PENDING_MESSAGE,
+  INVALID_ASSET_SELECTION: 'Invalid asset selection.',
   COPY_PRECHECK_FAILED: 'One or more selected assets cannot be copied to that destination.',
   COPY_DESTINATION_CONFLICT: 'Destination already exists for one or more selected assets.',
   COPY_DUPLICATE_DESTINATION: 'Two or more selected assets have the same filename and would conflict at the destination.',
@@ -3211,13 +3253,12 @@ const ASSET_ACTION_ERROR_STATUS = {
   SOURCE_PATH_UNSAFE: 500,
 
   // Permanent deletion reuses the same viewer failure renderer as rename and
-  // move, but its service exposes batch-specific codes.
+  // move, but has codes of its own.
   ...DELETE_ASSET_ACTION_ERROR_STATUS,
 
-  // Asset detail Delete only (F2): the request named no valid reviewed state
-  // (422, never sent to the service), or the asset was renamed, moved or
-  // replaced after that review (409, refused under the lock before anything
-  // was touched).
+  // Asset detail Delete only: the request named no valid reviewed state (422,
+  // never sent to Core), or the asset was renamed, moved or replaced after
+  // that review (409, with everything as it was).
   DELETE_REVIEW_INVALID: 422,
   DELETE_STALE_ASSET: 409,
 
@@ -3289,7 +3330,7 @@ function describeAssetActionError(code, action) {
  * canonical positive-integer string -> that number. Everything else
  * (empty, zero, negative, decimal, mixed-numeric, arbitrary text, slugs,
  * any other sentinel-like text) is rejected here — never forwarded to
- * assetActionService.moveAsset as a raw string. Reuses the same strict
+ * assetActionClient.moveAsset as a raw string. Reuses the same strict
  * positive-integer contract as parseId (reject leading zeros, non-digit
  * characters, and any value that does not round-trip exactly).
  * @param {unknown} raw
@@ -3306,18 +3347,19 @@ function parseDestinationCategoryField(raw) {
 // ─── WP10A3-A: enhanced (Accept: application/json) Rename and Move ───────
 // The Edit Asset dialog submits the existing Rename and Move forms with
 // Accept: application/json so the Asset detail document stays mounted. The
-// same parsing, identity checks and assetActionService calls run as for the
+// same parsing, identity checks and assetActionClient calls run as for the
 // native forms; only the answer differs. Rename and Move update the same asset
 // row in place (same id, same project), so the Asset detail URL stays valid.
 //
 // `outcome` says what the server knows happened:
 //   committed          — the file and its record were updated (200).
-//   refused            — refused before any file was touched (4xx).
-//   failed             — an operational failure the service raises before the
-//                        file moved (its rename call failed, or a path check
-//                        ran first): nothing changed (500).
+//   refused            — refused, with every file where it was (4xx).
+//   failed             — an operational failure after which nothing is changed:
+//                        the file did not move, or went back (500), or Core
+//                        could not be asked now (503).
 //   recovery-required  — the file moved on disk but its record could not be
-//                        updated; the database still shows the old location (500).
+//                        updated, nor the file put back; the database still
+//                        shows the old location (500).
 //   unknown            — anything else: it may or may not have changed (500).
 // No service message, path or stack leaves the server: messages are the fixed
 // ones the native viewer renders.
@@ -3327,6 +3369,10 @@ const ASSET_FILE_FAILED_CODES = new Set([
   'PROJECT_DIRECTORY_UNSAFE',
   'SOURCE_PATH_UNSAFE',
 ]);
+
+const ASSET_ACTION_NOT_AUTHORIZED = 'This page is no longer allowed to change the asset. Reload it and try again.';
+
+const notAuthorized = () => Object.assign(new Error(ASSET_ACTION_NOT_AUTHORIZED), { status: 403 });
 
 const ASSET_FILE_JSON_MESSAGES = Object.freeze({
   projectMissing: 'This project no longer exists.',
@@ -3357,9 +3403,15 @@ async function sendAssetFileIdentityRefusal(res, projectService, projectId) {
 
 function sendAssetFileJsonFailure(res, err, action) {
   const code = err?.code;
-  // The ownership verifier fails closed before any file is touched.
+  // Core proves the project's folder its own before any file is touched.
   if (err instanceof ProjectOwnershipError) {
     return sendAssetFileJsonError(res, 409, 'PROJECT_OWNERSHIP_UNAVAILABLE', ASSET_FILE_JSON_MESSAGES.ownership, 'refused');
+  }
+  if (refusesAuthority(err)) {
+    return sendAssetFileJsonError(res, 403, 'ASSET_ACTION_NOT_AUTHORIZED', `${ASSET_ACTION_NOT_AUTHORIZED} Nothing was changed.`, 'refused');
+  }
+  if (err instanceof CatalogueChangeError && err.disposition === 'not_performed') {
+    return sendAssetFileJsonError(res, err.status, 'ASSET_ACTION_UNAVAILABLE', err.message, 'failed');
   }
   const status = typeof code === 'string' && Object.hasOwn(ASSET_ACTION_ERROR_STATUS, code)
     ? ASSET_ACTION_ERROR_STATUS[code]
@@ -3426,17 +3478,18 @@ async function buildAssetFileActionJson(action, projectId, asset, origin, workfl
 //   deleted                     — record removed and its staged file removed (200).
 //   refused                     — refused before any file was touched (4xx).
 //   failed                      — failed before anything was removed, or the
-//                                 service restored the file and rolled back the
-//                                 record: nothing changed (500).
+//                                 file was put back and its record kept:
+//                                 nothing changed (500); or Core could not be
+//                                 asked now (503).
 //   deleted-cleanup-incomplete  — the record was removed, but its file is left
 //                                 in the project's private deletion staging
 //                                 folder (500, recoveryRequired).
-//   recovery-required           — the record remains, but the service could not
-//                                 restore the file it had staged (500).
+//   recovery-required           — the record remains, but the file it had
+//                                 staged could not be put back (500).
 //   unknown                     — anything else (500).
 // DELETE_RECOVERY_REQUIRED covers both of the recovery cases; they are told
-// apart by whether the row exists, read straight after the service threw.
-// Messages are fixed: no service message, path, staging name or stack is sent.
+// apart by whether the row exists, read straight after Core told of it.
+// Messages are fixed: no internal message, path, staging name or stack is sent.
 
 const ASSET_DELETE_FAILED_CODES = new Set([
   'DELETE_FILESYSTEM_OPERATION_FAILED',
@@ -3497,6 +3550,12 @@ async function sendAssetDeleteJsonFailure(res, err, {
   if (err instanceof ProjectOwnershipError) {
     return send(409, { code: 'PROJECT_OWNERSHIP_UNAVAILABLE', outcome: 'refused', message: ASSET_FILE_JSON_MESSAGES.ownership });
   }
+  if (refusesAuthority(err)) {
+    return send(403, { code: 'ASSET_ACTION_NOT_AUTHORIZED', outcome: 'refused', message: `${ASSET_ACTION_NOT_AUTHORIZED} Nothing was changed.` });
+  }
+  if (err instanceof CatalogueChangeError && err.disposition === 'not_performed') {
+    return send(err.status, { code: 'ASSET_ACTION_UNAVAILABLE', outcome: 'failed', message: err.message });
+  }
   if (code === 'DELETE_RECOVERY_REQUIRED') {
     if (record === 'absent') {
       return send(500, {
@@ -3521,7 +3580,7 @@ async function sendAssetDeleteJsonFailure(res, err, {
   if (code === 'PROJECT_NOT_FOUND' || !projectExists) {
     return send(404, { code: 'PROJECT_NOT_FOUND', outcome: 'refused', message: ASSET_FILE_JSON_MESSAGES.projectMissing });
   }
-  // The service folds an unknown or foreign asset into its precheck refusal.
+  // An unknown or foreign asset is one that cannot be deleted.
   if (code === 'DELETE_PRECHECK_FAILED' && record === 'absent') {
     return send(404, { code: 'ASSET_NOT_FOUND', outcome: 'refused', message: ASSET_DELETE_JSON_MESSAGES.missing });
   }
@@ -3735,6 +3794,9 @@ async function handleAssetActionFailure(err, {
   const code = err && err.code;
   const status = code ? ASSET_ACTION_ERROR_STATUS[code] : undefined;
 
+  if (refusesAuthority(err)) {
+    return next(notAuthorized());
+  }
   if (status === undefined) {
     return next(err);
   }

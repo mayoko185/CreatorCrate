@@ -180,7 +180,7 @@ for (const width of [320, 360]) {
     const project = app.locals.projectService.create({ title: `Asset Viewer ${width}` });
     const categories = app.locals.projectAssetCategoryService;
     if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-      categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+      categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
     }
     const categoryDir = path.join(projectsRoot, project.project_dir, 'wip');
     fs.mkdirSync(categoryDir, { recursive: true });

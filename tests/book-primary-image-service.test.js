@@ -2,10 +2,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createBookPrimaryImageRepository } from '../src/data/book-primary-image-repository.js';
-import { createBookRepository } from '../src/data/book-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
-import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { bookRecords } from './helpers/book-records.js';
+import { createProjectRepository } from './helpers/project-records.js';
+import { CatalogueChangeError, CatalogueChangeRefusal } from '../src/native/catalogue-changes.js';
 import { CatalogueReadError } from '../src/native/catalogue-client.js';
 import { applicationLogsOf, loggerTo } from './helpers/application-logs.js';
 import {
@@ -14,7 +13,6 @@ import {
   createBookPrimaryImageService,
 } from '../src/services/book-primary-image-service.js';
 import { coverCoreOf } from './helpers/book-covers.js';
-import { bookRecords } from './helpers/book-records.js';
 import { openTestDatabase } from './helpers/database.js';
 
 const KRITA = 'application/x-krita';
@@ -22,21 +20,15 @@ const KRITA = 'application/x-krita';
 describe('book primary-image service', () => {
   let db;
   let assetRepository;
-  let bookRepository;
-  let primaryImageRepository;
   let core;
   let service;
   let project;
 
-  const serviceOf = (options = {}) => createBookPrimaryImageService({
-    ...core, db, assetRepository, bookRepository, bookPrimaryImageRepository: primaryImageRepository, ...options,
-  });
+  const serviceOf = (options = {}) => createBookPrimaryImageService({ ...core, ...options });
 
   beforeEach(() => {
     db = openTestDatabase();
     assetRepository = createAssetRepository(db);
-    bookRepository = createBookRepository(db);
-    primaryImageRepository = createBookPrimaryImageRepository(db);
     core = coverCoreOf(db);
     service = serviceOf();
     project = createProject('Book image assets');
@@ -66,7 +58,7 @@ describe('book primary-image service', () => {
     return created;
   }
 
-  const createBook = (title) => bookRepository.create({ title });
+  const createBook = (title) => bookRecords(db).createBook({ title });
   const coverOf = (book) => bookRecords(db).coverOf(book.id);
   const selected = (book, asset) => ({
     book_id: book.id, asset_id: asset.id, managed_asset_id: null, source: { kind: 'project_asset', id: asset.id },
@@ -91,12 +83,6 @@ describe('book primary-image service', () => {
 
   function loggerOver(repository, now = 1) {
     return loggerTo((record) => repository.insert(record), { now: () => now });
-  }
-
-  function createDeferred() {
-    let resolve;
-    const promise = new Promise((nextResolve) => { resolve = nextResolve; });
-    return { promise, resolve };
   }
 
   it('sets a present supported image and retrieves the selected asset', async () => {
@@ -159,6 +145,7 @@ describe('book primary-image service', () => {
     expect(coverOf(book).id).toBe(second.id);
   });
 
+  // What Core makes of the documents themselves: krita-selection-core.test.js.
   describe('of a Krita document, which only its file decides', () => {
     let book;
     let asset;
@@ -168,41 +155,39 @@ describe('book primary-image service', () => {
       asset = createAsset(project.id, 'cover.kra', 'kra', KRITA);
     });
 
-    it('selects one with a merged image, in this process', async () => {
-      const previewProbe = vi.fn().mockResolvedValue({ quality: 'merged' });
-      const select = vi.spyOn(primaryImageRepository, 'setPrimaryImageWithOutcome');
+    const documentsOf = (selectBookCover) => serviceOf({ documents: { selectBookCover } });
 
-      expect(await serviceOf({ previewProbe }).setPrimaryImage(book.id, asset.id)).toEqual(selected(book, asset));
-      expect(previewProbe).toHaveBeenCalledExactlyOnceWith(asset.project_id, expect.objectContaining({ id: asset.id, extension: 'kra' }));
-      expect(select).toHaveBeenCalledOnce();
+    it('has Core select it, with the cover that is expected', async () => {
+      const select = vi.fn(async () => ({ changed: true, project_id: asset.project_id }));
+      expect(await documentsOf(select).setPrimaryImage(book.id, asset.id)).toEqual(selected(book, asset));
+      expect(select).toHaveBeenLastCalledWith(book.id, asset.id, {});
+      await documentsOf(select).setPrimaryImage(book.id, asset.id, { expectedSource: null });
+      expect(select).toHaveBeenLastCalledWith(book.id, asset.id, { expected: null });
+      expect(select).toHaveBeenCalledTimes(2);
+    });
+
+    it('asks for nothing of the kind for any other asset', async () => {
+      const select = vi.fn();
+      const archive = createAsset(project.id, 'cover.krz', 'krz', KRITA);
+      await expectCode(documentsOf(select).setPrimaryImage(book.id, archive.id), CODES.ASSET_UNSUPPORTED);
+      await documentsOf(select).setPrimaryImage(book.id, createAsset(project.id, 'plain.png').id);
+      await expectCode(documentsOf(select).setPrimaryImage(book.id, asset.id, { expectedSource: null }), CODES.STALE_SOURCE);
+      expect(select).not.toHaveBeenCalled();
     });
 
     it.each([
-      ['has no merged image', () => ({ quality: 'thumbnail' })],
-      ['cannot be read', () => { throw new Error('unreadable'); }],
-    ])('refuses one that %s', async (_, previewProbe) => {
-      await expectCode(serviceOf({ previewProbe }).setPrimaryImage(book.id, asset.id), CODES.ASSET_UNSUPPORTED);
-      await expectCode(service.setPrimaryImage(book.id, asset.id), CODES.ASSET_UNSUPPORTED);
+      ['ASSET_UNSUPPORTED', 422], ['SOURCE_CHANGED', 409], ['STALE_SOURCE', 409], ['ASSET_MISSING', 422],
+      ['ASSET_NOT_FOUND', 404], ['BOOK_NOT_FOUND', 404],
+    ])('tells its refusal %s as its own', async (code, status) => {
+      const refusing = documentsOf(async () => { throw new CatalogueChangeRefusal('select_cover', code); });
+      const error = await expectCode(refusing.setPrimaryImage(book.id, asset.id), code);
+      expect(error.status).toBe(status);
       expect(coverOf(book)).toBeNull();
     });
 
-    it('reads no file for anything else', async () => {
-      const previewProbe = vi.fn();
-      const archive = createAsset(project.id, 'cover.krz', 'krz', KRITA);
-      await expectCode(serviceOf({ previewProbe }).setPrimaryImage(book.id, archive.id), CODES.ASSET_UNSUPPORTED);
-      await serviceOf({ previewProbe }).setPrimaryImage(book.id, createAsset(project.id, 'plain.png').id);
-      expect(previewProbe).not.toHaveBeenCalled();
-    });
-
-    it('checks the expected cover again once the file was read', async () => {
-      const plain = createAsset(project.id, 'plain.png');
-      const probe = createDeferred();
-      const probed = serviceOf({ previewProbe: () => probe.promise });
-      const pending = probed.setPrimaryImage(book.id, asset.id, { expectedSource: null });
-      await service.setPrimaryImage(book.id, plain.id);
-      probe.resolve({ quality: 'merged' });
-      await expectCode(pending, CODES.STALE_SOURCE);
-      expect(coverOf(book).id).toBe(plain.id);
+    it.each([['not_performed', { failed: true }], ['uncertain', {}]])('keeps an answer of %s apart from a refusal', async (disposition, options) => {
+      const unanswered = new CatalogueChangeError(disposition, options);
+      await expect(documentsOf(async () => { throw unanswered; }).setPrimaryImage(book.id, asset.id)).rejects.toBe(unanswered);
     });
   });
 
@@ -238,21 +223,15 @@ describe('book primary-image service', () => {
     expect(`${records[1].message}${records[1].context_json}`).not.toContain('Activity book title');
   });
 
-  it('logs only authoritative changes across overlapping selections of one Krita document', async () => {
-    const book = createBook('Overlapping selections');
+  it('logs a document that became the cover, and none that was it already', async () => {
+    const book = createBook('Selected twice');
     const asset = createAsset(project.id, 'cover.kra', 'kra', KRITA);
     const logs = applicationLogsOf(db);
-    const probes = [createDeferred(), createDeferred()];
-    let probed = 0;
-    const logging = serviceOf({
-      previewProbe: () => { probed += 1; return probes[probed - 1].promise; }, applicationLogger: loggerOver(logs),
-    });
-
-    const both = [logging.setPrimaryImage(book.id, asset.id), logging.setPrimaryImage(book.id, asset.id)];
-    await vi.waitFor(() => expect(probed).toBe(2), { timeout: 30_000 });
-    for (const probe of probes) probe.resolve({ quality: 'merged' });
-    await Promise.all(both);
-    expect(logs.findPage({ kind: 'activity' })).toHaveLength(1);
+    const answers = [{ changed: true, project_id: project.id }, { changed: false, project_id: project.id }];
+    const logging = serviceOf({ documents: { selectBookCover: async () => answers.shift() }, applicationLogger: loggerOver(logs) });
+    await logging.setPrimaryImage(book.id, asset.id);
+    await logging.setPrimaryImage(book.id, asset.id);
+    expect(logs.findPage({ kind: 'activity' }).map((record) => record.project_id)).toEqual([project.id]);
   });
 
   it('isolates logger failures from an authoritative primary-image selection', async () => {

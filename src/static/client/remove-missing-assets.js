@@ -77,16 +77,17 @@ function isIdList(value, length) {
 /**
  * Whether a success answer is this project's acknowledged result: the ids and
  * counts must agree with each other and with the named outcome, or nothing it
- * says is believed.
+ * says is believed. Records too many to name are only counted: both lists are
+ * then null.
  */
 export function acknowledgedRemoveMissingResult(payload, projectId) {
   if (payload?.status !== 'success' || !OUTCOMES.has(payload.outcome)
     || String(payload.projectId) !== String(projectId)) return null;
   const { removedCount, protectedCount, totalMissingCandidates: candidates } = payload;
+  const counted = candidates > 0 && payload.removedAssetIds === null && payload.protectedAssetIds === null;
   if (![removedCount, protectedCount, candidates].every(isCount)
     || removedCount + protectedCount !== candidates
-    || !isIdList(payload.removedAssetIds, removedCount)
-    || !isIdList(payload.protectedAssetIds, protectedCount)
+    || !(counted || (isIdList(payload.removedAssetIds, removedCount) && isIdList(payload.protectedAssetIds, protectedCount)))
     || typeof payload.message !== 'string' || !payload.message) return null;
   const expected = candidates === 0 ? 'none-missing' : (removedCount === 0 ? 'protected-only' : 'removed');
   return payload.outcome === expected ? payload : null;

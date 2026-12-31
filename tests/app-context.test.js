@@ -23,9 +23,8 @@ import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createProjectService } from '../src/services/project-service.js';
+import { createProjectService } from './helpers/project-records.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { openTestDatabase } from './helpers/database.js';
 import { createCatalogueCore, isCatalogueRequest } from './helpers/catalogue-core.js';
@@ -200,7 +199,6 @@ describe('live restore — same-process application context', () => {
     const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(appContext.db));
     const projectService = createProjectService(appContext.db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(appContext.db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(appContext.db),
     });
     const project = projectService.create({
@@ -256,8 +254,9 @@ describe('live restore — same-process application context', () => {
     expect(primaryImageServiceAfterRestore).not.toBe(primaryImageServiceBeforeRestore);
     await shown();
 
-    const renamed = appContext.app.locals.assetActionService.renameAsset(project.id, restoredAsset.id, 'still-works.png');
-    expect(renamed.filename).toBe('still-works.png');
+    await request(appContext.handleRequest).post(`/projects/${project.id}/assets/${restoredAsset.id}/rename`)
+      .type('form').send({ origin: 'assets', filename: 'still-works' }).expect(302);
+    expect(appContext.app.locals.assetScanner.listProjectAssets(project.id).map(({ filename }) => filename)).toEqual(['still-works.png']);
 
     // A rescan against the restored database must also succeed cleanly.
     expect(() => appContext.app.locals.assetScanner.scanProjectAssets(project.id)).not.toThrow();
@@ -491,30 +490,6 @@ describe('application context — coordinator persistence across reconstruction'
     expect(receivedCoordinators[0]).not.toBe(impostor);
   });
 
-  it('passes one signing key to every app rebuild and accepts a deterministic injected key', async () => {
-    const initialDb = makeFakeDb('initial');
-    const receivedKeys = [];
-    const injectedKey = Buffer.from('deterministic-auto-rename-context-key');
-    const fakeFactory = (_appDeps, opts) => {
-      receivedKeys.push(opts.autoRenameSigningKey);
-      return {};
-    };
-
-    const appContext = createApplicationContext(
-      { appName: APP_NAME, appOpts: { autoRenameSigningKey: injectedKey } },
-      initialDb,
-      fakeFactory
-    );
-
-    appContext.replaceDatabase(makeFakeDb('replacement-1'));
-    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'committed' });
-
-    expect(receivedKeys).toHaveLength(3);
-    for (const key of receivedKeys) {
-      expect(Buffer.isBuffer(key)).toBe(true);
-      expect(key.equals(injectedKey)).toBe(true);
-    }
-  });
 });
 
 describe('application context — native recovery across reconstruction', () => {

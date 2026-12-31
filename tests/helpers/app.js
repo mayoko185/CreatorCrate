@@ -16,18 +16,28 @@
  * Explicit `nativeAuthority`, `nativeConnection` and `nativeAuthEnabled`
  * options are passed on unchanged. With `notifications` the application's own
  * notification work is served by a real Core as well, and with `observations`
- * what it logs and its health page.
+ * what it logs and its health page. Managed covers are a stand-in's
+ * (managed-cover-double.js), `app.locals.managedCovers.core`.
  *
  * `app.locals.assetScanner` is a test's own way to index files
- * (asset-scanner.js); production's graph has none.
+ * (asset-scanner.js), and `create`, `update`, `deleteProject`, `findById`,
+ * `findBySlug` and `repository` of `app.locals.projectService` its own way to
+ * make, change and look up projects (project-records.js), and `listForReorder`
+ * and `addWithDirectory` of `app.locals.projectAssetCategoryService` its own
+ * way to look up their categories and to give them one (category-records.js);
+ * production's graph has none of these.
  */
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { createApp as createProductionApp } from '../../src/app.js';
 import { createApplicationContext as createProductionContext } from '../../src/app-context.js';
 import { applicationLogsOf } from './application-logs.js';
 import { assetScannerOf } from './asset-scanner.js';
 import { bookRecords } from './book-records.js';
+import { categoryRecords } from './category-records.js';
+import { managedCoversOf } from './managed-cover-double.js';
 import { noteRecords } from './note-records.js';
+import { createProjectRecords } from './project-records.js';
 import { installationAuthentication, TEST_PASSWORD, TEST_USERNAME } from './native-authentication-double.js';
 
 export { ASSET_MODES, resolveAssetMode } from '../../src/app.js';
@@ -55,7 +65,9 @@ function compose({
   if (opts.nativeAuthority) return opts;
   const installation = authentication ?? installationAuthentication(crypto.randomUUID());
   installation.establish({ enabled: Boolean(opts.authConfig) });
+  const assets = () => opts.managedAssetRoot ?? path.join(opts.appDataRoot ?? path.dirname(opts.databasePath ?? database().name), 'assets');
   const composed = {
+    managedCovers: managedCoversOf(database, assets),
     authSettings: opts.authConfig ?? AUTH_SETTINGS,
     ...installation.composition({
       database, projectsRoot, now: opts.creationOperationNow, connection: opts.nativeConnection, notifications, observations,
@@ -92,6 +104,12 @@ export function createApp(base, options = {}) {
   const opts = compose(options, () => base.db, base.projectsRoot);
   const app = asBrowser(createProductionApp(base, opts), browsing.get(opts.nativeAuthority));
   databases.set(app, base.db);
+  if (app.locals.projectService) Object.assign(app.locals.projectService, createProjectRecords(base.db, base.projectsRoot));
+  const categories = app.locals.projectAssetCategoryService;
+  if (categories && Object.isExtensible(categories)) {
+    categories.listForReorder = (projectId) => categoryRecords(base.db).list(projectId);
+    categories.addWithDirectory = (projectId, input) => categoryRecords(base.db).add(projectId, input, base.projectsRoot);
+  }
   let scanner = null;
   Object.defineProperty(app.locals, 'assetScanner', {
     configurable: true, enumerable: false, get: () => { scanner ??= assetScannerOf(app, base, opts); return scanner; },

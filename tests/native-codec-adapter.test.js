@@ -17,6 +17,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import yauzl from 'yauzl';
 import yazl from 'yazl';
 import { streamZipArchive, writeArchiveFile } from '../src/services/archive-processing.js';
+import { KRITA_PREVIEW_LIMITS } from '../src/storage/krita-preview-extractor.js';
+import { makeZip } from './helpers/zip-fixture.js';
 
 const ADAPTER = fileURLToPath(new URL('../src/native/codec-adapter.js', import.meta.url));
 const MIB = 1024 * 1024;
@@ -419,6 +421,49 @@ describe('codec adapter listings', () => {
   });
 });
 
+describe('codec adapter krita_merged_probe', () => {
+  function probe(document, bytes = document.length) {
+    const file = path.join(scratch(), 'input');
+    writeFileSync(file, document);
+    return run('krita_merged_probe', file, [String(bytes)]);
+  }
+  const merged = { name: 'mergedimage.png', data: 'merged' };
+  const thumbnail = { name: 'preview.png', data: 'small' };
+
+  it.each([
+    ['a merged image', [thumbnail, merged], 'merged'],
+    ['a deflated merged image', [{ ...merged, compression: 'deflate' }], 'merged'],
+    ['a thumbnail alone', [thumbnail], 'thumbnail'],
+    ['neither', [{ name: 'maindoc.xml', data: '<DOC/>' }], null],
+    ['an encrypted merged image', [{ ...merged, flags: 0x801 }, thumbnail], null],
+    ['a merged image by another method', [{ ...merged, compressionMethod: 12 }], null],
+    ['a merged image that claims too much', [{ ...merged, uncompressedSize: KRITA_PREVIEW_LIMITS.maxUncompressedBytes + 1 }], null],
+    ['a merged image that inflates beyond its claim', [{ ...merged, compression: 'deflate', data: 'm'.repeat(5000), uncompressedSize: 50 }], null],
+    ['a merged image that would inflate absurdly', [{ ...merged, compression: 'deflate', data: Buffer.alloc(4 * MIB) }], null],
+    ['too many entries', Array.from({ length: KRITA_PREVIEW_LIMITS.maxEntries + 1 }, () => merged), null],
+  ])('tells of a document with %s', (_, entries, quality) => {
+    const { status, stdout, stderr } = probe(makeZip(entries));
+    expect([status, stdout.toString('utf8'), stderr]).toEqual([0, JSON.stringify({ quality }), '']);
+  });
+
+  it('tells of what is no readable document, and fails for one that is not the one it was given', () => {
+    const document = makeZip([thumbnail, merged]);
+    for (const broken of [Buffer.from('no archive'), document.subarray(0, document.length - 30), Buffer.alloc(0)]) {
+      const { status, stdout } = probe(broken);
+      expect([status, stdout.toString('utf8')]).toEqual([0, '{"quality":null}']);
+    }
+    const { status, stdout, stderr } = probe(document, document.length - 1);
+    expect([status, stdout.length]).toEqual([1, 0]);
+    expect(stderr).toMatch(/^codec-adapter krita_merged_probe: the document has/);
+  });
+
+  it('names no path and needs the size', () => {
+    const file = path.join(scratch(), 'input');
+    writeFileSync(file, makeZip([merged]));
+    for (const extra of [[], [file], ['1', '2']]) expect(run('krita_merged_probe', file, extra).status).toBe(2);
+  });
+});
+
 describe('codec adapter operation selection', () => {
   it.each([[undefined], ['zip_list'], ['ZIP_ENCODE'], ['zip_encode', ['extra']], ['--eval'], ['watermark']])(
     'rejects operation %s with a usage error',
@@ -430,7 +475,7 @@ describe('codec adapter operation selection', () => {
       expect(result.stderr).toBe('usage: codec-adapter.js zip_encode <manifest-bytes> | zip_inspect <entries>'
         + ' | zip_verify [<entries>] | watermark_prepare <header-bytes> | watermark_render <header-bytes>'
         + ' | image_inspect | archive_render'
-        + ' | sevenzip_encode <manifest-bytes>\n');
+        + ' | sevenzip_encode <manifest-bytes> | krita_merged_probe <bytes>\n');
     },
   );
 });

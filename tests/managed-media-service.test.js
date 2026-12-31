@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import request from 'supertest';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
-import { createManagedAssetRepository } from '../src/data/managed-asset-repository.js';
-import { createManagedImageService } from '../src/services/managed-image-service.js';
+import { managedImageRecord, storeManagedImage } from './helpers/managed-cover-double.js';
 import { createManagedMediaService, MANAGED_DERIVATIVE_CACHE_AUTHORITY_VERSION,
   MANAGED_DERIVATIVE_METADATA_MAX_BYTES } from '../src/services/managed-media-service.js';
 import { DERIVATIVE_CONFIG_VERSION } from '../src/storage/preview-cache.js';
@@ -17,15 +17,14 @@ import { makeAnimatedWebp, makeSolidAnimatedWebp, webpChunks } from './helpers/a
 import { openTestDatabase } from './helpers/database.js';
 
 describe('managed media foundation', () => {
-  let tmp, root, previewRoot, db, repository, ingest, media;
+  let tmp, root, previewRoot, db, findManagedImage, media;
   beforeEach(() => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-managed-media-'));
     root = path.join(tmp, 'assets');
     previewRoot = path.join(tmp, 'previews');
     db = openTestDatabase();
-    repository = createManagedAssetRepository(db);
-    ingest = createManagedImageService({ managedAssetRoot: root, managedAssetRepository: repository });
-    media = createManagedMediaService({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+    findManagedImage = async (id) => managedImageRecord(db, id) ?? null;
+    media = createManagedMediaService({ managedAssetRoot: root, previewRoot, findManagedImage });
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -36,13 +35,13 @@ describe('managed media foundation', () => {
     let pipeline = sharp({ create: { width, height, channels: 3, background: '#123456' } });
     if (orientation) pipeline = pipeline.withMetadata({ orientation });
     const bytes = await pipeline.toFormat(format).toBuffer();
-    const { record } = await ingest.createCommittedImage({ bytes });
+    const record = await storeManagedImage(db, root, bytes);
     return { bytes, record, file: path.join(root, record.storage_key) };
   }
   async function animatedFixture(options = {}) {
     const bytes = await makeAnimatedWebp(3, { width: 20, height: 10,
       delay: [80, 120, 160], loop: 4, transparent: true, ...options });
-    const { record } = await ingest.createCommittedImage({ bytes });
+    const record = await storeManagedImage(db, root, bytes);
     return { bytes, record, file: path.join(root, record.storage_key) };
   }
   const cached = (record, result, kind = 'thumbnail') => path.join(previewRoot, 'managed-assets', record.id, result.revision, `${kind}.webp`);
@@ -76,7 +75,7 @@ describe('managed media foundation', () => {
     }
     expect(fs.readFileSync(file)).toEqual(bytes);
     expect(fs.statSync(file).mtimeMs).toBe(originalStat.mtimeMs);
-    expect(repository.findById(record.id)).toEqual(record);
+    expect(managedImageRecord(db, record.id)).toEqual(record);
   });
 
   it('keeps managed cache identity and WebP output when project image policy changes', async () => {
@@ -112,7 +111,7 @@ describe('managed media foundation', () => {
     try {
       const imageValidation = await import('../src/services/managed-image-service.js');
       const { createManagedMediaService: createUpdated } = await import('../src/services/managed-media-service.js');
-      const updated = createUpdated({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+      const updated = createUpdated({ managedAssetRoot: root, previewRoot, findManagedImage });
       const first = await updated.getDerivative(record.id, 'preview');
       expect(first.cacheHit).toBe(false);
       expect(imageValidation.validateManagedImageBuffer).toHaveBeenCalledTimes(1);
@@ -223,7 +222,7 @@ describe('managed media foundation', () => {
 
   it('revalidates source and cache for an animation above 40M cumulative pixels', async () => {
     const bytes = await makeSolidAnimatedWebp(41, { width: 988, height: 988, delay: 63, loop: 0 });
-    const { record } = await ingest.createCommittedImage({ bytes });
+    const record = await storeManagedImage(db, root, bytes);
     const resolved = await media.resolveSource(record.id);
     expect(resolved.image).toMatchObject({ width: 988, height: 988, animated: true, frameCount: 41 });
 
@@ -296,7 +295,7 @@ describe('managed media foundation', () => {
     try {
       const imageValidation = await import('../src/services/managed-image-service.js');
       const { createManagedMediaService: createUpdated } = await import('../src/services/managed-media-service.js');
-      const updated = createUpdated({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+      const updated = createUpdated({ managedAssetRoot: root, previewRoot, findManagedImage });
       const regenerated = await updated.getDerivative(record.id, 'preview');
       expect(regenerated).toMatchObject({ bytes: first.bytes, cacheHit: false });
       expect(imageValidation.inspectManagedImageBufferLightweight).not.toHaveBeenCalled();
@@ -449,7 +448,7 @@ describe('managed media foundation', () => {
     });
     try {
       const { createManagedMediaService: createUpdated } = await import('../src/services/managed-media-service.js');
-      const updated = createUpdated({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+      const updated = createUpdated({ managedAssetRoot: root, previewRoot, findManagedImage });
       const second = await updated.getDerivative(record.id, 'thumbnail');
       expect(second.revision).not.toBe(first.revision);
       expect(second.cacheHit).toBe(false);
@@ -470,14 +469,14 @@ describe('managed media foundation', () => {
       fs.writeFileSync(file, replacement);
     }
     await unavailable(record.id);
-    expect(repository.findById(record.id)).toEqual(record);
+    expect(managedImageRecord(db, record.id)).toEqual(record);
   });
 
   it.each([new TypeError('repository type failure'), new Error('repository failure')])(
     'propagates unexpected repository failures', async (failure) => {
       const { record } = await fixture();
       media = createManagedMediaService({ managedAssetRoot: root, previewRoot,
-        managedAssetRepository: { findById: () => { throw failure; } } });
+        findManagedImage: async () => { throw failure; } });
       await expect(media.resolveSource(record.id)).rejects.toBe(failure);
     });
 
@@ -502,7 +501,7 @@ describe('managed media foundation', () => {
     }));
     try {
       const { createManagedMediaService: createUpdated } = await import('../src/services/managed-media-service.js');
-      const updated = createUpdated({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+      const updated = createUpdated({ managedAssetRoot: root, previewRoot, findManagedImage });
       await expect(updated.resolveSource(record.id)).rejects.toBe(failure);
     } finally {
       vi.doUnmock('../src/services/managed-image-service.js');
@@ -520,7 +519,7 @@ describe('managed media foundation', () => {
     }));
     try {
       const { createManagedMediaService: createUpdated } = await import('../src/services/managed-media-service.js');
-      const updated = createUpdated({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+      const updated = createUpdated({ managedAssetRoot: root, previewRoot, findManagedImage });
       await expect(updated.resolveSource(record.id)).resolves.toMatchObject({
         image: { animated: true, frameCount: 3 },
       });
@@ -548,7 +547,7 @@ describe('managed media foundation', () => {
     });
     try {
       const { createManagedMediaService: createUpdated } = await import('../src/services/managed-media-service.js');
-      const updated = createUpdated({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+      const updated = createUpdated({ managedAssetRoot: root, previewRoot, findManagedImage });
       await expect(updated.getDerivative(record.id, 'preview')).rejects.toBe(failure);
     } finally {
       vi.doUnmock('../src/services/managed-image-service.js');
@@ -566,7 +565,7 @@ describe('managed media foundation', () => {
     }));
     try {
       const { createManagedMediaService: createUpdated } = await import('../src/services/managed-media-service.js');
-      const updated = createUpdated({ managedAssetRoot: root, previewRoot, managedAssetRepository: repository });
+      const updated = createUpdated({ managedAssetRoot: root, previewRoot, findManagedImage });
       await expect(updated.getDerivative(record.id, 'thumbnail')).rejects.toBe(failure);
     } finally {
       vi.doUnmock('../src/services/preview-service.js');
@@ -592,8 +591,7 @@ describe('managed media foundation', () => {
 
   it.each(['../escape.png', '/absolute.png', 'C:/outside.png', 'book-covers/../source.png', 'book-covers\\source.png'])('rejects unsafe stored key %s', async (storage_key) => {
     const { record } = await fixture();
-    const findById = vi.fn(() => ({ ...record, storage_key }));
-    media = createManagedMediaService({ managedAssetRoot: root, previewRoot, managedAssetRepository: { findById } });
+    media = createManagedMediaService({ managedAssetRoot: root, previewRoot, findManagedImage: async () => ({ ...record, storage_key }) });
     const open = vi.spyOn(fs, 'openSync');
     await unavailable(record.id);
     expect(open).not.toHaveBeenCalled();
@@ -602,7 +600,7 @@ describe('managed media foundation', () => {
   it('rejects metadata mismatch and unsupported records', async () => {
     const { record } = await fixture();
     for (const patch of [{ width: 1 }, { mime_type: 'image/gif' }, { namespace: 'other' }]) {
-      media = createManagedMediaService({ managedAssetRoot: root, previewRoot, managedAssetRepository: { findById: () => ({ ...record, ...patch }) } });
+      media = createManagedMediaService({ managedAssetRoot: root, previewRoot, findManagedImage: async () => ({ ...record, ...patch }) });
       await unavailable(record.id);
     }
   });
@@ -640,16 +638,17 @@ describe('managed media foundation', () => {
     const { record, bytes, file } = await fixture();
     const book = db.prepare("INSERT INTO books (title, sort_order) VALUES ('Cover', 0) RETURNING *").get();
     db.prepare('INSERT INTO book_primary_images (book_id, managed_asset_id) VALUES (?, ?)').run(book.id, record.id);
-    const projectMedia = { inspectKritaPreviewSource: vi.fn(() => { throw new Error('Project media must not be used'); }),
+    const projectMedia = { inspectKritaPreviewPresentation: vi.fn(() => { throw new Error('Project media must not be used'); }),
       getDerivative: vi.fn(() => { throw new Error('Project media must not be used'); }) };
     const app = createApp({ appName: 'test', db }, { appDataRoot: tmp, mediaService: projectMedia, previewService: projectMedia });
     fs.writeFileSync(previewRoot, 'not a directory');
-    await expect(app.locals.managedMediaService.getDerivative(record.id, 'preview')).rejects.toMatchObject({ code: 'CACHE_UNAVAILABLE' });
-    expect(repository.findById(record.id)).toEqual(record);
+    const res = await request(app).get(`/managed-assets/${record.id}/preview`);
+    expect([res.status, res.text]).toEqual([503, 'Preview unavailable']);
+    expect(managedImageRecord(db, record.id)).toEqual(record);
     expect(db.prepare('SELECT * FROM books WHERE id = ?').get(book.id)).toEqual(book);
     expect(db.prepare('SELECT managed_asset_id FROM book_primary_images WHERE book_id = ?').get(book.id).managed_asset_id).toBe(record.id);
     expect(fs.readFileSync(file)).toEqual(bytes);
-    expect(projectMedia.inspectKritaPreviewSource).not.toHaveBeenCalled();
+    expect(projectMedia.inspectKritaPreviewPresentation).not.toHaveBeenCalled();
     expect(projectMedia.getDerivative).not.toHaveBeenCalled();
   });
 });

@@ -618,6 +618,7 @@ function makeCategoryManagementBody({ categoryId = '1', categoryName = 'Original
   const body = makeElement('div', { class: 'app-dialog-body project-asset-category-management-dialog-body' });
   const status = makeElement('div', {
     id: 'project-category-management-status',
+    class: 'sr-only category-management-status',
     'data-category-management-status': '',
   });
   body.appendChild(status);
@@ -1895,6 +1896,41 @@ describe('Reusable app dialog enhancement', () => {
     expect(page.fields.defaultCategory.getAttribute('aria-invalid')).toBe('true');
     expect(page.form.querySelector('[data-asset-browser-default-status]').textContent)
       .toContain('The previous setting was restored.');
+  });
+
+  it('keeps a live default that may have been saved as it was asked for, and never tells it restored', async () => {
+    const told = 'The change could not be confirmed. Reload the categories to see whether it was saved before trying again.';
+    const own = 'Could not confirm whether the asset browser default was saved. Reload the categories to see the saved setting before trying again.';
+    for (const [answer, message] of [
+      [async () => ({ ok: false, status: 500, json: async () => ({ status: 'error', message: told, native: { outcome: 'unknown' } }) }), told],
+      [async () => ({ ok: false, status: 500, json: async () => { throw new SyntaxError('not JSON'); } }), own],
+      [() => Promise.reject(new Error('offline')), own],
+    ]) {
+      const page = makeDialogPage({ standardDropdowns: true, liveDefault: true });
+      page.region.appendChild(page.trigger);
+      page.windowObject.fetch.mockImplementation(answer);
+      enhanceDropdowns(page.document);
+      enhanceAppDialogs(page.document);
+      page.document.dispatch('click', { target: page.trigger });
+      const categoryRadio = page.dropdowns.defaultCategory.panel.querySelectorAll('input[type="radio"]')[2];
+      categoryRadio.checked = true;
+      page.document.dispatch('change', { target: categoryRadio });
+      // eslint-disable-next-line no-await-in-loop
+      await flush();
+      const status = page.form.querySelector('[data-asset-browser-default-status]').textContent;
+      expect([page.fields.defaultCategory.value, status, page.liveErrorText.textContent]).toEqual(['category:1', message, message]);
+      expect(page.form.getAttribute('data-asset-browser-default-state')).toBe('unconfirmed');
+
+      // One that certainly was not saved puts back what was shown before, but no longer claims to know it saved.
+      page.windowObject.fetch.mockImplementation(async () => ({ ok: false, status: 503, json: async () => ({ status: 'error', message: 'Nothing was changed.' }) }));
+      const all = page.dropdowns.defaultCategory.panel.querySelectorAll('input[type="radio"]')[1];
+      all.checked = true;
+      page.document.dispatch('change', { target: all });
+      // eslint-disable-next-line no-await-in-loop
+      await flush();
+      expect(page.form.querySelector('[data-asset-browser-default-status]').textContent)
+        .toBe('Nothing was changed. Reload the categories to see the saved setting before trying again.');
+    }
   });
 
   it('keeps the dialog open and preserves submitted values on validation failure', async () => {
@@ -5885,7 +5921,64 @@ describe('Category slug autofill', () => {
   });
 });
 
+// Whether the dialog's message is a banner a sighted person sees.
+function categoryManagementBanner(page) {
+  const status = page.dialog.querySelector('[data-category-management-status]');
+  return status.classList.contains('error-summary') && !status.classList.contains('sr-only') && !status.hidden
+    && status.getAttribute('role') === 'alert';
+}
+
 describe('Live project category mutations', () => {
+  it('holds an enabled Add back, and says why to everyone, until it is known that no earlier one is unresolved', async () => {
+    for (const checked of [true, false]) {
+      const page = makeCategoryDialogPage();
+      const addForm = page.initial.body.querySelector('#project-category-management-add-form');
+      for (const [name, value] of [['operation', 'projects.asset-category.disabled.create'], ['scope', 'project:1:asset-categories'], ['session', 'project-asset-categories:1:add']]) {
+        addForm.setAttribute(`data-disabled-category-creation-${name}`, value);
+      }
+      addForm.setAttribute('data-creation-discover', '');
+      addForm.append = (child) => addForm.appendChild(child);
+      let answerDiscovery;
+      page.windowObject.fetch.mockImplementation((url) => (/asset-categories$/.test(String(url))
+        ? Promise.resolve({ ok: true, json: async () => ({ status: 'success', message: 'Category added.', html: '<body>' }) })
+        : new Promise((resolve) => { answerDiscovery = resolve; })));
+      enhanceAppDialogs(page.document);
+      page.document.dispatch('click', { target: page.trigger });
+      enhanceProjectAssetCategoryManagement(page.document);
+      const adds = () => page.windowObject.fetch.mock.calls.filter(([url]) => /asset-categories$/.test(String(url)));
+      const add = async () => {
+        addForm.querySelector('#add-displayName').value = 'New';
+        addForm.querySelector('#add-directorySlug').value = 'new';
+        const event = addForm.dispatch('submit', { submitter: page.initial.addSubmit });
+        await flush();
+        return event;
+      };
+      // eslint-disable-next-line no-await-in-loop
+      await flush();
+      // eslint-disable-next-line no-await-in-loop
+      expect((await add()).defaultPrevented).toBe(true);
+      expect([adds(), categoryManagementBanner(page)]).toEqual([[], true]);
+      expect(page.dialog.querySelector('[data-category-management-status]').textContent)
+        .toBe('Earlier submissions here are still being checked, so nothing was sent. Your draft is still here; try again in a moment.');
+      expect(addForm.querySelector('#add-displayName').value).toBe('New');
+
+      answerDiscovery(checked
+        ? { ok: true, status: 200, json: async () => ({ creation: { disposition: 'listed', operations: [], nextCursor: null } }) }
+        : { ok: false, status: 500, json: async () => ({}) });
+      // eslint-disable-next-line no-await-in-loop
+      await flush();
+      // eslint-disable-next-line no-await-in-loop
+      await flush();
+      // eslint-disable-next-line no-await-in-loop
+      await add();
+      expect([adds().length, categoryManagementBanner(page)]).toEqual(checked ? [1, false] : [0, true]);
+      if (!checked) {
+        expect(page.dialog.querySelector('[data-category-management-status]').textContent)
+          .toBe('Earlier submissions here could not be checked, so nothing was sent. Your draft is still here; check for earlier submissions first.');
+      }
+    }
+  });
+
   it('never sends a disabled Add unkeyed when no creation session is bound', async () => {
     const page = makeCategoryDialogPage();
     enhanceAppDialogs(page.document);
@@ -5901,6 +5994,7 @@ describe('Live project category mutations', () => {
     expect(event.defaultPrevented).toBe(true);
     expect(page.windowObject.fetch).not.toHaveBeenCalled();
     expect(page.dialog.querySelector('[data-category-management-status]').textContent).toMatch(/Nothing was sent/);
+    expect(categoryManagementBanner(page)).toBe(true);
     expect(addForm.querySelector('#add-displayName').value).toBe('Hidden');
   });
 
@@ -5972,8 +6066,74 @@ describe('Live project category mutations', () => {
     expect(mountedName.value).toBe('Replacement category');
     expect(mountedSlug.value).toBe('replacement-category');
     expect(mountedBody.querySelector('[data-category-management-status]').textContent)
-      .toMatch(/previous state was kept/i);
+      .toBe('Could not confirm whether the category was added. Reload the categories to see their saved state before trying again.');
     expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells an add, a rename and a delete without a usable answer as unconfirmed, and a refused one as such', async () => {
+    const question = { add: 'the category was added', name: 'the category name was saved', delete: 'the category was deleted' };
+    const failure = { add: 'add the category', name: 'save the category name', delete: 'delete the category' };
+    const forms = {
+      add: '#project-category-management-add-form', name: '.category-name-form', delete: '[data-category-management-delete-form]',
+    };
+    for (const kind of Object.keys(forms)) {
+      const unconfirmed = `Could not confirm whether ${question[kind]}. Reload the categories to see their saved state before trying again.`;
+      const told = 'The change could not be confirmed. Reload the categories to see whether it was saved before trying again.';
+      for (const [answer, message] of [
+        [() => Promise.reject(new Error('offline')), unconfirmed],
+        [async () => ({ ok: false, status: 500, json: async () => { throw new SyntaxError('not JSON'); } }), unconfirmed],
+        [async () => ({ ok: false, status: 502, json: async () => ({}) }), unconfirmed],
+        [async () => ({ ok: false, status: 500, json: async () => ({ status: 'error', message: told, native: { outcome: 'unknown' } }) }), told],
+        [async () => ({ ok: false, status: 403, json: async () => ({}) }), `Could not ${failure[kind]}.`],
+      ]) {
+        const page = makeCategoryDialogPage();
+        enhanceAppDialogs(page.document);
+        page.document.dispatch('click', { target: page.trigger });
+        enhanceProjectAssetCategoryManagement(page.document);
+        page.windowObject.fetch.mockImplementation(answer);
+        const form = page.initial.body.querySelector(forms[kind]);
+        if (kind === 'add') { form.querySelector('#add-displayName').value = 'New'; form.querySelector('#add-directorySlug').value = 'new'; }
+        form.dispatch('submit', { submitter: form.querySelector('button') });
+        // eslint-disable-next-line no-await-in-loop
+        await flush();
+        expect(page.dialog.querySelector('[data-category-management-status]').textContent, kind).toBe(message);
+        const state = message.startsWith('Could not ') && message !== unconfirmed ? 'error' : 'unconfirmed';
+        expect([categoryManagementBanner(page), form.getAttribute('data-category-management-state'), page.dialog.getAttribute('data-category-management-state')], kind)
+          .toEqual([true, state, state]);
+
+        // Gone with the next one that is saved.
+        page.windowObject.fetch.mockImplementation(async () => ({
+          ok: true, json: async () => ({ status: 'success', message: 'Saved.', html: '<server-rendered-category-management-body>' }),
+        }));
+        form.dispatch('submit', { submitter: form.querySelector('button') });
+        // eslint-disable-next-line no-await-in-loop
+        await flush();
+        expect(page.dialog.querySelector('[data-category-management-status]').textContent, kind).toBe('Saved.');
+        expect(categoryManagementBanner(page), kind).toBe(false);
+        expect(page.dialog.querySelectorAll('[data-category-management-state="unconfirmed"], [data-category-management-state="error"]')).toHaveLength(0);
+      }
+    }
+  });
+
+  it('brings the notice of a refusal that came with the dialog\'s markup into view, and shows it once', async () => {
+    const page = makeCategoryDialogPage();
+    const { body } = makeCategoryManagementBody();
+    const notice = makeElement('div', { class: 'notice notice--error' });
+    notice.scrollIntoView = vi.fn();
+    body.appendChild(notice);
+    page.setReplacement({ body });
+    const message = 'This category still has assets or files. Disable it instead of deleting it.';
+    page.windowObject.fetch.mockResolvedValue({ ok: false, status: 409, json: async () => ({ status: 'error', message, html: '<server-rendered-category-management-body>' }) });
+    enhanceAppDialogs(page.document);
+    page.document.dispatch('click', { target: page.trigger });
+    enhanceProjectAssetCategoryManagement(page.document);
+    const form = page.initial.body.querySelector('[data-category-management-delete-form]');
+    form.dispatch('submit', { submitter: form.querySelector('button') });
+    await flush();
+
+    expect(notice.scrollIntoView).toHaveBeenCalledTimes(1);
+    const status = page.dialog.querySelector('[data-category-management-status]');
+    expect([status.textContent, status.getAttribute('role'), categoryManagementBanner(page)]).toEqual([message, 'alert', false]);
   });
 
   it('submits the targeted delete after shared-dialog confirmation', async () => {

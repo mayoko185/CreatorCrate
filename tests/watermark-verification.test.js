@@ -8,10 +8,8 @@ import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetBrowserPreferenceRepository } from '../src/data/asset-browser-preference-repository.js';
 import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
-import { createProjectService } from '../src/services/project-service.js';
+import { createProjectRepository, createProjectService } from './helpers/project-records.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import {
   AssetProcessingError,
@@ -239,7 +237,6 @@ describe('watermark verification', () => {
     assetCategoryService = createAssetCategoryService(categoryRepository);
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
-      assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
     project = projectService.create(projectInput());

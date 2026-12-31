@@ -20,10 +20,10 @@ test('Edit Book persists committed title and cover changes while the dialog rema
     const book = shelfOf(app).createBook({ title: 'Original title' });
     pagesOf(app).createNote({ bookId: book.id, title: 'Ordered Page' });
     const coverExpectations = [];
-    const updateBookWithManagedPrimaryImage = app.locals.bookService.updateBookWithManagedPrimaryImage.bind(app.locals.bookService);
-    app.locals.bookService.updateBookWithManagedPrimaryImage = (...args) => {
-      coverExpectations.push(args[3]?.expectedSource ?? null);
-      return updateBookWithManagedPrimaryImage(...args);
+    const updateBookWithCover = app.locals.bookService.updateBookWithCover.bind(app.locals.bookService);
+    app.locals.bookService.updateBookWithCover = (...args) => {
+      coverExpectations.push(args[4]?.expectedSource ?? null);
+      return updateBookWithCover(...args);
     };
     const image = async (color) => ({
       name: `${color}.png`,
@@ -313,10 +313,10 @@ test('Edit Book reconciles a controlled stale cover before another replacement',
     const app = createApp({ appName: 'CreatorCrate', db }, { appDataRoot, authentication });
     const book = shelfOf(app).createBook({ title: 'Canonical title' });
     const coverExpectations = [];
-    const updateBookWithManagedPrimaryImage = app.locals.bookService.updateBookWithManagedPrimaryImage.bind(app.locals.bookService);
-    app.locals.bookService.updateBookWithManagedPrimaryImage = (...args) => {
-      coverExpectations.push(args[3]?.expectedSource ?? null);
-      return updateBookWithManagedPrimaryImage(...args);
+    const updateBookWithCover = app.locals.bookService.updateBookWithCover.bind(app.locals.bookService);
+    app.locals.bookService.updateBookWithCover = (...args) => {
+      coverExpectations.push(args[4]?.expectedSource ?? null);
+      return updateBookWithCover(...args);
     };
     const image = async (name, color) => ({
       name,

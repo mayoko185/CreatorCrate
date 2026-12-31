@@ -806,6 +806,7 @@ impl Managing {
                         Some(Ok(moved)) => {
                             outcome.outcome = "committed";
                             outcome.changed = Some(moved.changed);
+                            outcome.count = Some(moved.count);
                         }
                         Some(Err(refused)) => outcome.refused(refused),
                         None => return missing("move"),

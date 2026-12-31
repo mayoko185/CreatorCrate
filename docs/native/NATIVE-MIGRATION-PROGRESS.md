@@ -10,6 +10,19 @@ This ledger records verified progress only. Planning evidence is not implementat
 - **Still active in Node.** Most business transactions and direct database reads and writes, Scan, asset, directory, project and category actions, Auto Rename, Convert, and the synchronous Archive and Watermark bodies. *Subsequent standing (MR-2-WP1; not accepted):* the catalogue reads of Projects, Project Assets, the Asset Library, Release Manage Assets and the asset pickers are no longer among them; Core answers them. *Subsequent standing:* MR-2-WP1 is formally accepted, with MR-2-WP1-C1 and MR-2-WP1-MAN-01, and uncommitted ([record](#mr-2-wp1-acceptance--formal-acceptance-and-option-c-4-sign-off)). MR-2-WP2, the Backup listing improvement, is implemented, uncommitted and not accepted ([record](#mr-2-wp2--backup-listing-performance)). *Since:* MR-2-WP2 is formally accepted, uncommitted ([record](#mr-2-wp2-acceptance--formal-acceptance-mr-d06-sign-off-and-mr-d07-closure)). With MR-2-WP3 (implemented, uncommitted, not accepted), project archiving, tags and Project options are no longer among the Node writes either ([record](#mr-2-wp3--project-archiving-tags-project-options-and-native-keyed-creation)). *Since:* MR-2-WP3 is formally accepted, uncommitted ([record](#mr-2-wp3-acceptance--formal-acceptance-and-closure-of-its-review-receivers)). With MR-2-WP4 (implemented, uncommitted, not accepted), neither are settings, preferences, saved page defaults and default asset categories ([record](#mr-2-wp4--settings-preferences-page-defaults-default-asset-categories-and-the-rebuild-queue-decision)). *Since:* MR-2-WP4 is formally accepted, uncommitted ([record](#mr-2-wp4-acceptance--formal-acceptance-and-closure-of-its-review-receivers)). With MR-2-WP5 (implemented, uncommitted, not accepted), neither are processing presets, Watermark scale maps, the default Watermark and the Watermark catalogue; what goes with a Watermark's file stays in Node ([record](#mr-2-wp5--processing-presets-scale-maps-and-the-watermark-catalogue)). *Since:* MR-2-WP5 is formally accepted, uncommitted ([record](#mr-2-wp5-acceptance--formal-acceptance-and-its-open-review-receivers)). With MR-2-WP6A (implemented, uncommitted, not accepted), neither are Books, Chapters and the order of a Book's contents, nor their keyed creation; Pages, preview settings, export and import, and a Book saved with an uploaded cover stay in Node ([record](#mr-2-wp6a--books-chapters-mixed-contents-and-their-keyed-creation)). *Since:* with MR-2-WP6B (implemented, uncommitted, not accepted), neither are Pages, their revisions, deletion with Undo and related notes, nor their keyed creations; preview settings, export and import, and a Book saved with an uploaded cover stay in Node ([record](#mr-2-wp6b--pages-revisions-deletion-with-undo-related-notes-and-their-keyed-creation)). *Since:* with MR-2-WP6C (implemented, uncommitted, not accepted), neither are a Book's preview settings with `saveBookDefaults`, the covers the database alone decides, the reads of an export, nor an import that needs no file; what reads or stores the file of a cover stays in Node ([record](#mr-2-wp6c--book-previews-covers-export-and-import)). *Since:* cumulative MR-2-WP6 is formally accepted, uncommitted ([record](#mr-2-wp6-acceptance--formal-acceptance-of-books-and-notes)). With MR-2-WP7 (implemented, uncommitted, not accepted), neither are Releases, their assets, schedules and publication, Release signatures, Social Preparation with what its helper asks, nor their keyed creations; notifications and the delivery of media files stay in Node ([record](#mr-2-wp7--releases-calendar-signatures-and-social-preparation)). *Since:* MR-2-WP7 is formally accepted, uncommitted ([record](#mr-2-wp7-acceptance--formal-acceptance-of-releases-calendar-signatures-and-social-preparation)). With MR-2-WP8 (implemented, uncommitted, not accepted), neither is anything of release notifications that the database keeps; their sending stays in Node ([record](#mr-2-wp8--release-notifications)). *Since:* MR-2-WP8 is formally accepted, uncommitted ([record](#mr-2-wp8-acceptance--formal-acceptance-of-release-notifications)). With MR-2-WP9 (implemented, uncommitted, not accepted), neither are the application's log, its retention, clearing and export, nor the database question of `/health` ([record](#mr-2-wp9--health-application-logs-and-their-export)). *Since:* MR-2-WP9 and, with it, MR-2-WP10-C1 (the remaining lookups and a project's primary image) are formally accepted, uncommitted. The [final audit](#mr-2-wp10--final-cumulative-stage-2-reconciliation) finds no database work of Stage 2 left in Node. *Since ([MR-3-CLOSE-01](#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout)):* Stage 3 is formally accepted, uncommitted, so Scan is no longer among them either. Core carries out every scan, and the Node scanner is retired.
 - **Accepted but dormant.** L2 and L3 native categories, the accepted L1 Package 1, E1 and E2 components, and EA-P2A ([standing categories](NATIVE-MIGRATION-ROADMAP.md#standing-categories)).
 - **Outstanding.** Cumulative L1 acceptance. The original cumulative L0 to L3 checkpoint, not established, with its disposition returned as MR-WP1-Q1. Integrated resource qualification (MD-1). Production-image and SMB qualification (H). Full NAA-A01 (MD-2). From MR-WP1: the containerized Docker `test` target debt (MR-D13 Stages 0A to 6, with final applicable qualification under H), verified source-to-image provenance (H), MR-WP1-Q1 (undecided) and the separately authorized retirement of the qualification deployment. The authoritative list is the [outstanding receiver register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register). *From Stage 1 (MR-1-WP8):* MR-1-WP6-N1, MR-1-WP6-N2, MR-1-WP7-N1, MR-1-WP7-N2 and MR-1-WP7-C1-N1. *From Stage 0A (MR-0A-CLOSE-01):* the Docker `test` target debt as it stands now, MR-0A-WP3-F1 and N1, the Notes editor caret defect, seven unresolved browser cases, the cost of default Playwright tracing, MR-0A-MAN-01 O1 and O2, and the `project.json` description in `README.md`. *From Stage 2 (MR-2-CLOSE-01):* the open receivers of MR-2-WP3 to MR-2-WP10, among them MS-WP4-D03-R4 with `tzdata` (Stage 6) ([list](#mr-2-close-01--formal-stage-2-acceptance-and-documentation-closeout)). *Published (MR-3-WP1):* Stage 2 as `0cd644ed`; these receivers stay open. *From Stage 3 (MR-3-WP2):* MR-3-WP1-N1 (Priority H, RS-01), MR-3-WP1-N3 (Stage 5), MR-3-WP1-R1-N1 (Stage 4, before L2), the fence of MR-3-G3 (Stage 4) and MR-3-WP2-N1; MR-1-WP6-N2 is implemented and awaits the acceptance of MR-3-WP2. *Current list of Stage 3 ([MR-3-CLOSE-01](#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout); supersedes the preceding one):* MR-1-WP6-N2 and MR-3-WP2-N1 are closed. Open: for Stage 4 the fence of MR-3-G3, MR-3-WP1-R1-N1, MR-3-WP2-C1-F1 to F3 and MR-3-WP4-F1; for Stage 5 MR-3-WP1-N3; for Stage 6 the class of MR-3-G1; for Priority H and RS-01 MR-3-WP1-N1, MR-3-WP1-N2 and MR-3-WP2-C1-F4; without a stage MR-3-WP3-F1 and F2 and MR-3-WP4-F2. MR-1-WP7-C1-N1 is assigned again, at the latest to Stage 5.
+- **Stage 3 published, Stage 4 begun (MR-4-WP1).** Stage 3 is committed as `47a22a962d4834f693200034c8d07f39facc46b4` and published to `origin/main` ([record](#mr-3-push--stage-3-publication)). Its statements above that say "uncommitted" or "awaits" are superseded. Stage 4 has begun with MR-4-WP1, implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP1-R1: REVISE), corrected by MR-4-WP1-C1 and formally **ACCEPTED WITH ASSIGNED RECEIVERS** by the user after MR-4-WP1-C1-R1, MR-4-WP1-MAN-01 and MR-4-WP1-MAN-01-R1 ([record](#mr-4-wp1--stage-4-decisions-hold-log-correction-and-native-remove-missing-assets)). With it, Remove Missing Assets is no longer among the Node writes. MR-3-WP1-R1-N1 is corrected in that candidate.
+- **Current standing (MR-4-WP2).** Ownership adoption, operator recovery and the cleanup of legacy manifests in Core: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP2-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp2--ownership-adoption-operator-recovery-and-manifest-cleanup-in-core)). It also records the [acceptance of MR-4-WP1](#mr-4-wp1-acceptance--formal-acceptance-of-cumulative-mr-4-wp1). With it, none of these three is among the Node writes; the physical project lifecycle (MR-4-WP3) still is.
+- **Current standing (MR-4-WP3; supersedes the entry before it).** MR-4-WP2 is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp2-acceptance--formal-acceptance-of-cumulative-mr-4-wp2)). The physical project lifecycle in Core (MR-4-WP3) is implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP3-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp3--physical-project-lifecycle-in-core)). With it, creating, renaming and deleting projects are no longer among the Node writes; the single-asset and directory actions (MR-4-WP4) still are.
+- **Current standing (MR-4-WP4; supersedes the entry before it).** MR-4-WP3 is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp3-acceptance--formal-acceptance-of-cumulative-mr-4-wp3)). The renaming and movement of a single asset in Core (MR-4-WP4) is implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP4-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp4--single-asset-physical-actions-in-core)). With it, single-asset renames and moves are no longer among the Node writes; the batch actions and the queued Rename (MR-4-WP5) still are.
+- **Current standing (MR-4-WP5; supersedes the entry before it).** MR-4-WP4 is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp4-acceptance--formal-acceptance-of-cumulative-mr-4-wp4)). Moving, copying and deleting several assets and the queued Rename in Core (MR-4-WP5) are implemented, uncommitted over `47a22a96`, corrected by [MR-4-WP5-C1](#mr-4-wp5-c1--review-rendered-verification-and-correction-of-mr-4-wp5), and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5)) ([record](#mr-4-wp5--batch-asset-actions-and-the-queued-rename-in-core)). With it, they are no longer among the Node writes; Auto Rename (MR-4-WP6) and the project's categories (MR-4-WP7) still are.
+- **Current standing (MR-4-WP6; supersedes the entry before it).** MR-4-WP5 is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5)). Auto Rename in Core (MR-4-WP6) is implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP6-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp6--auto-rename-in-core)). MS-WP2B-F01 (FUNC03-F01) stays open until then. Of a project's files outside processing, only those of the categories (MR-4-WP7) are still written by Node.
+- **Current standing (MR-4-WP7A; supersedes the entry before it).** MR-4-WP6 is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6)), and **MS-WP2B-F01 (FUNC03-F01) is formally closed**. The database-only changes of categories in Core (MR-4-WP7A) are implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7A-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp7a--database-only-category-changes-in-core)). Of a project's files outside processing, Node still writes the directories of categories alone (MR-4-WP7B).
+- **Current standing (MR-4-WP7B; supersedes the entry before it).** MR-4-WP7A is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp7a-acceptance--formal-acceptance-of-cumulative-mr-4-wp7a)). The directories of categories in Core (MR-4-WP7B) are implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp7b--directories-of-categories-in-core)). Of a project's files, Node writes only those of processing (Stage 5).
+- **Current standing (MR-4-WP7B-C1; supersedes the standing of MR-4-WP7B in the entry before it).** MR-4-WP7B-R1 returned PASS WITH ASSIGNED RECEIVERS. MR-4-WP7B-MAN-01, the rendered verification in Chromium, held 254 of 254 checks in Part A and 159 of 166 tests in Part B, none of the misses from MR-4-WP7B; it found MR-4-WP7B-MAN-01-F1, O1 and O2. MR-4-WP7B-MAN-01-R1 returned REVISE. The bounded correction of these findings, MR-4-WP7B-C1, is implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-C1-R1) and a targeted Step 5 re-verification in Chromium, NOT accepted ([record](#mr-4-wp7b-c1--category-feedback-that-can-be-seen)). Neither it nor MR-4-WP7B is accepted.
+- **Current standing (MR-4-CLOSE-01; supersedes every entry of Stage 4 in this section, above and below).** After MR-4-WP10-R1 (PASS WITH ASSIGNED RECEIVERS) the user formally accepted MR-4-WP10 ([acceptance](#mr-4-wp10-acceptance--formal-acceptance-of-mr-4-wp10)). The cleanup MR-4-CLEAN-01 (Step 6) is done. After the final independent cumulative review MR-4-CUM-R1 (Step 7: PASS WITH ASSIGNED RECEIVERS, 0 blocking defects) the user formally accepted the complete cumulative Stage 4 (MR-D04, MR-D05, MR-D13; MR-4-WP1 to MR-4-WP10 with MR-4-CLEAN-01): **ACCEPTED WITH ASSIGNED RECEIVERS** ([record](#mr-4-close-01--formal-stage-4-acceptance-and-documentation-closeout)). This is development acceptance only: neither production activation nor cumulative L1 or full NAA-A01 acceptance. It is uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`. It awaits the read-only pre-commit verification MR-4-CLOSE-01-R1, then the commit (Step 8a) and the push (Step 8b), each authorized separately. *What it changes in the entries above:* asset, directory, project and category actions and Auto Rename are Core's; the native categories of L2 and L3 are active in every graph of `--serve`, and dormant only in `--production`; the completion condition of MR-D13 is met for Stage 4 and stays in force for Stages 5 and 6. Of a project's files, Node writes those of processing alone. Direct SQL is left in 18 files with 83 statements and 20 transactions. *Next:* Stage 5, which has not started and needs its own assignment.
+- **Current standing (MR-4-WP10; supersedes the entry of MR-4-WP9).** Cumulative MR-4-WP9 (MR-4-WP9 and MR-4-WP9-MAN-01) is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp9-acceptance--formal-acceptance-of-cumulative-mr-4-wp9)), which closes MR-2-Q11 and MR-4-WP8-MAN-01-F1. MR-4-WP10, the last package of Stage 4, is implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP10-R1), Step 6 consolidation, the final cumulative review (Step 7) and the formal acceptance of Stage 4 by the user, NOT accepted ([record](#mr-4-wp10--retirement-of-the-scan-fence-and-cumulative-qualification-of-stage-4)). It retires `stage4-scan-fence.js` (MR-3-G3). Stage 4 itself is neither accepted, committed nor published.
+- **Current standing (MR-4-WP9; supersedes the entry of MR-4-WP8).** Cumulative MR-4-WP8 (MR-4-WP8 and MR-4-WP8-MAN-01) is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp8-acceptance--formal-acceptance-of-cumulative-mr-4-wp8)), which closes MR-2-WP6-G3 and MR-2-WP6C-R1-N1. The selection of Krita documents (MR-4-WP9) is implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP9-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp9--krita-documents-selected-in-core)). Node selects no primary image and no cover any more. MR-4-WP10, the last package of Stage 4, has not started.
+- **Current standing (MR-4-WP8; supersedes the entry before it).** Cumulative MR-4-WP7B (MR-4-WP7B, MR-4-WP7B-C1, MR-4-WP7B-MAN-01 and MR-4-WP7B-MAN-02) is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted over `47a22a96` ([acceptance](#mr-4-wp7b-acceptance--formal-acceptance-of-cumulative-mr-4-wp7b)), which completes MR-4-G1 and MR-D05. The file-bearing Books and Notes (MR-4-WP8) are implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted ([record](#mr-4-wp8--managed-covers-and-their-books-in-core)). Of a project's files, Node writes only those of processing (Stage 5); of managed images it writes none.
 - **Preserved.** The permanent WP2A rejection, the EA-P2B suspension (MR-D03), and the failed and unaccepted L1a, whose corrective loop is not restarted.
 - **Next.** Stage 0A, the bounded retrospective retirement of confirmed obsolete Node backend implementations (MR-D13), after MR-WP1's completion and publication. Then Stage 1, permanent connected recovery and the applicable remaining L1 settlement (MR-D01). Each needs its own assignment ([remaining sequence](NATIVE-MIGRATION-ROADMAP.md#remaining-execution-sequence-mr-d12)). *Subsequent standing:* MR-WP1 is formally accepted and its checkpoint is prepared. Stage 0A is the next development responsibility once that checkpoint is successfully published; it is not commenced. *Subsequent standing (MR-0A-WP1):* the checkpoint is published and Stage 0A has commenced; 0A-1 is implemented and awaits independent review, and 0A-2 to 0A-5 are not authorized ([sequence](NATIVE-MIGRATION-ROADMAP.md#remaining-execution-sequence-mr-d12)). *Subsequent standing (MR-0A-WP2):* 0A-1 is formally accepted WITH ASSIGNED RECEIVERS; 0A-2 is implemented and awaits independent review ([record](#mr-0a-wp2--mandatory-rust-led-application-startup)); 0A-3 to 0A-5 are not authorized. *Subsequent standing (MR-0A-WP3):* 0A-2 is formally accepted WITH ASSIGNED RECEIVERS; 0A-3 is implemented and awaits independent review ([record](#mr-0a-wp3--outgoing-backup-restore-and-rollback-retirement)); 0A-4 and 0A-5 are not authorized. *Subsequent standing (MR-0A-WP4):* 0A-3 is formally accepted WITH ASSIGNED RECEIVERS; 0A-4 is implemented and awaits independent review ([record](#mr-0a-wp4--outgoing-authentication-authority-retirement)); 0A-5 is not authorized. *Subsequent standing (MR-0A-WP5-A):* 0A-4 is formally accepted WITH ASSIGNED RECEIVERS; the first batch of 0A-5, Core-owned test databases, is implemented and awaits independent review ([record](#mr-0a-wp5-a--core-owned-test-database-preparation)); the final batch and the cumulative 0A-5 qualification are outstanding. *Subsequent standing (MR-0A-WP5-B):* batch A is formally accepted WITH ASSIGNED RECEIVERS; the final batch, the retirement of the Node initialization and migration runner, is implemented with the cumulative 0A-5 qualification and awaits independent review ([record](#mr-0a-wp5-b--node-initialization-and-migration-runner-retirement)). Neither 0A-5 nor Stage 0A is accepted. *Subsequent standing (MR-0A-WP5-QUAL-01):* batch B is formally accepted WITH ASSIGNED RECEIVERS, and its cumulative qualification is reconciled ([record](#mr-0a-wp5-qual-01--cumulative-qualification-reconciliation)). Cumulative 0A-5 and Stage 0A are still not accepted. *Subsequent standing (MR-0A-WP5-QUAL-01-C1):* that reconciliation is formally accepted WITH ASSIGNED RECEIVERS; the corrected smoke suite passes 30 of 30 and awaits independent corrective review ([record](#mr-0a-wp5-qual-01-c1--smoke-qualification-corrections-and-documentation-reconciliation)). Cumulative 0A-5 and Stage 0A are still not accepted. *Subsequent standing (MR-0A-MAN-01):* MR-0A-WP5-QUAL-01-C1 is formally accepted WITH ASSIGNED RECEIVERS and MR-0A-WP2-R1-V02 is closed. The approved agent-led functional verification passes all 53 scenarios and awaits independent verification review ([record](#mr-0a-man-01--agent-led-cumulative-functional-verification)). Cumulative 0A-5 and Stage 0A are still not accepted. *Current standing ([MR-0A-CLOSE-01](#mr-0a-close-01--formal-stage-0a-acceptance-and-documentation-closeout); supersedes every earlier acceptance and review statement of this entry):* the user formally accepted MR-0A-MAN-01, cumulative 0A-5 and the complete Stage 0A, each **ACCEPTED WITH ASSIGNED RECEIVERS**, after the final independent cumulative review MR-0A-FINAL-R1 (PASS WITH ASSIGNED RECEIVERS). The cumulative functional verification is closed. The documentation closeout is accepted WITH ASSIGNED RECEIVERS. *Since ([MR-0A-CHECKPOINT-01-PREP](#mr-0a-checkpoint-01-prep--stage-0a-checkpoint-preparation)):* its corrections (MR-0A-CLOSE-01-C1) are accepted after an independent PASS, the Stage 0A cleanup is completed and accepted (MR-0A-CLEAN-01), and the development checkpoint is prepared; its commit and its publication are separately authorized Git operations. After Stage 0A the sequence continues with Stage 1, which has not started and needs its own assignment. *Subsequent standing (MR-1-WP1; not accepted):* Stage 0A is accepted and published, and Stage 1 has commenced with [MR-1-WP1](#mr-1-wp1--recovery-settlement-payload-and-current-worker-probes), implemented, uncommitted and awaiting independent review. No later Stage 1 package is authorized by it. *Subsequent standing (MR-1-WP2; not accepted):* MR-1-WP1 is formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, after MR-1-WP1-R1 (PASS WITH ASSIGNED RECEIVERS). [MR-1-WP2](#mr-1-wp2--permanent-historical-outcomes-settlement), the permanent historical Outcomes settlement, is implemented, uncommitted and awaiting independent review. *Subsequent standing (MR-1-WP4; not accepted):* MR-1-WP2 and [MR-1-WP3](#mr-1-wp3--recovery-execution-and-operation-ownership), the recovery execution and operation ownership, are formally accepted by the user, each ACCEPTED WITH ASSIGNED RECEIVERS after its independent review (PASS WITH ASSIGNED RECEIVERS), and stay uncommitted. [MR-1-WP4](#mr-1-wp4--crossing-caller-protection-and-reconciliation-preparation), the crossing-caller protection and reconciliation preparation, is implemented, uncommitted and awaiting independent review. *Subsequent standing (MR-1-WP5; not accepted):* MR-1-WP4 is formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, after MR-1-WP4-R1 (PASS WITH ASSIGNED RECEIVERS), and stays uncommitted. [MR-1-WP5](#mr-1-wp5--durable-adoption-of-legacy-recovery-records), the durable adoption of legacy recovery records, is implemented, uncommitted, operationally dormant and awaiting independent review. *Subsequent standing (MR-1-WP6; not accepted):* MR-1-WP5 is formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, after MR-1-WP5-R1 (PASS WITH ASSIGNED RECEIVERS), and stays uncommitted. [MR-1-WP6](#mr-1-wp6--permanent-connected-recovery-and-legacy-recovery-retirement), permanent connected recovery and the retirement of the legacy Recovery Details, is implemented, uncommitted, awaiting independent review and the user's manual verification, not accepted. *Subsequent standing (MR-1-WP6-C1; not accepted):* the rendered verification [MR-1-WP6-MAN-01](#mr-1-wp6-man-01--rendered-manual-verification) passed 7 of 8 scenarios and failed scenario 5 on MAN-01-F2. The user accepted MR-1-WP6-N1 (Stage 5) and MR-1-WP6-N2 (Stage 3) as nonblocking receivers. The corrective package [MR-1-WP6-C1](#mr-1-wp6-c1--refused-decisions-and-the-refused-restore) is implemented, uncommitted, awaiting independent corrective review. Neither MR-1-WP6 nor MR-1-WP6-C1 is accepted. *Subsequent standing (MR-1-WP7):* the user formally accepted the cumulative MR-1-WP6 with MR-1-WP6-C1, ACCEPTED WITH ASSIGNED RECEIVERS (uncommitted). [MR-1-WP7](#mr-1-wp7--automatic-cross-check-recovery-resumption-k4) (K4) is implemented, uncommitted, awaiting independent review and rendered or manual verification, not accepted. *Subsequent standing (MR-1-WP7-C1; not accepted):* the rendered verification [MR-1-WP7-MAN-01](#mr-1-wp7-man-01--rendered-verification-of-automatic-recovery) passed all 5 scenarios functionally, with one message defect (F1) and one wording observation (O1). [MR-1-WP7-C1](#mr-1-wp7-c1--refusal-wording-and-automatic-retry-guidance) corrects both and is implemented, uncommitted, awaiting independent corrective review. Neither MR-1-WP7 nor MR-1-WP7-C1 is accepted. *Subsequent standing (MR-1-WP8; not accepted):* the user formally accepted the cumulative MR-1-WP7 with MR-1-WP7-C1, ACCEPTED WITH ASSIGNED RECEIVERS (uncommitted). [MR-1-WP8](#mr-1-wp8--final-worker-qualification-and-documentation-reconciliation) is executed, uncommitted, and awaits step 6, the final independent cumulative review over `7da4d1e3` and the user's formal acceptance of Stage 1. *Current standing ([MR-1-CLOSE-01](#mr-1-close-01--formal-stage-1-acceptance-and-documentation-closeout); supersedes every earlier Stage 1 acceptance and review statement of this entry):* after the final independent cumulative review MR-1-CUM-R1 (PASS WITH ASSIGNED RECEIVERS, for MR-1-WP8 and for cumulative Stage 1), the user formally accepted MR-1-WP8 and the cumulative Stage 1 (MR-D01), each **ACCEPTED WITH ASSIGNED RECEIVERS**. This is development acceptance only: neither production activation nor cumulative L1 or full NAA-A01 acceptance. The accepted Stage 1 development checkpoint is prepared, uncommitted, and awaits separate commit and push authorizations. Stage 2 has not started and needs its own assignment. *Subsequent standing (MR-2-WP1; not accepted):* cumulative Stage 1 is committed as `47f6fd0e`, the published `origin/main`, and Stage 2 has begun. Its first package, [MR-2-WP1](#mr-2-wp1--authoritative-catalogue-reads), is implemented, uncommitted, and awaits independent review, manual verification and final MR-D06 qualification. MR-2-WP2 to MR-2-WP10 each need their own assignment. *Since:* MR-2-WP1 and MR-2-WP2 are formally accepted. MR-2-WP3 is implemented and awaits independent review (MR-2-WP3-R1) and Step 5 verification. MR-2-WP4 to MR-2-WP10 each need their own assignment. *Since:* MR-2-WP3 is formally accepted. MR-2-WP4 is implemented and awaits independent review (MR-2-WP4-R1) and Step 5 verification. MR-2-WP5 to MR-2-WP10 each need their own assignment. *Since:* MR-2-WP4 is formally accepted. MR-2-WP5 is implemented and awaits independent review (MR-2-WP5-R1) and Step 5 verification. MR-2-WP6 to MR-2-WP10 each need their own assignment. *Since:* MR-2-WP5 is formally accepted. MR-2-WP6 is delivered as 6A, 6B and 6C after MR-2-WP6-FEAS-01. MR-2-WP6A is implemented and awaits independent review (MR-2-WP6A-R1) and rendered and manual verification. 6B, 6C and MR-2-WP7 to MR-2-WP10 each need their own assignment. *Since:* MR-2-WP6A-R1 passed with assigned receivers. MR-2-WP6B is implemented and awaits independent review (MR-2-WP6B-R1), MR-2-WP6C, and Step 5 rendered and manual verification of cumulative MR-2-WP6. 6C and MR-2-WP7 to MR-2-WP10 each need their own assignment. *Since:* MR-2-WP6B-R1 passed with assigned receivers ([record](#mr-2-wp6b-r1--independent-review-and-its-receiver)). MR-2-WP6C is implemented. It awaits independent review (MR-2-WP6C-R1) and, with MR-2-WP6A and MR-2-WP6B, Step 5 rendered and manual verification of cumulative MR-2-WP6. MR-2-WP7 to MR-2-WP10 each need their own assignment. *Since:* cumulative MR-2-WP6 is formally accepted, uncommitted. MR-2-WP7 is implemented. It awaits independent review (MR-2-WP7-R1) and Step 5 rendered and manual verification. MR-2-WP8 to MR-2-WP10 each need their own assignment. *Since:* MR-2-WP7 and MR-2-WP8 are formally accepted, uncommitted. MR-2-WP9 is implemented. It awaits independent review (MR-2-WP9-R1) and Step 5 rendered and manual verification. MR-2-WP10 needs its own assignment. *Since:* MR-2-WP9 and MR-2-WP10-C1, with MR-2-WP10-C2 and MR-2-WP10-C1-MAN-01, are formally accepted, uncommitted. MR-2-WP10 is [reconciled](#mr-2-wp10--final-cumulative-stage-2-reconciliation); it and cumulative Stage 2 are **not yet accepted**. Next are the cleanup MR-2-CLEAN-01, the independent cumulative review MR-2-CUM-R1 and the user's formal acceptance, then commit and push, each authorized separately. *Current standing ([MR-2-CLOSE-01](#mr-2-close-01--formal-stage-2-acceptance-and-documentation-closeout); supersedes every earlier Stage 2 acceptance and review statement of this entry):* the cleanup MR-2-CLEAN-01 is done. After the final independent cumulative review MR-2-CUM-R1 (PASS WITH ASSIGNED RECEIVERS, for the final MR-2-WP10 and for cumulative Stage 2), the user formally accepted the final MR-2-WP10, with MR-2-CLEAN-01, and the complete cumulative Stage 2 (MR-D02, MR-D07, MR-D13, MS-WP4-D03-R4), each **ACCEPTED WITH ASSIGNED RECEIVERS**. This is development acceptance only: neither production activation nor cumulative L1 or full NAA-A01 acceptance. The accepted Stage 2 development checkpoint is prepared, uncommitted, and awaits the read-only pre-commit verification MR-2-CLOSE-01-R1 and then separately authorized commit and push operations (Step 8). Stage 3 has not started and needs its own assignment. *Published standing (MR-3-WP1; supersedes "uncommitted" and "awaits" before it):* committed and published as `0cd644ed` ([record](#mr-2-push--stage-2-publication)); development acceptance only. Stage 3 has begun with MR-3-WP1, uncommitted and not accepted. *Current standing (MR-3-WP2):* MR-3-WP1 is formally accepted WITH ASSIGNED RECEIVERS, uncommitted ([record](#mr-3-wp1-acceptance--formal-acceptance-and-dispositions)). MR-3-WP2 is implemented, uncommitted, awaiting independent review (MR-3-WP2-R1) and Step 5 rendered and manual verification, not accepted ([record](#mr-3-wp2--manual-refresh-and-recovery-scans-through-core)). MR-3-WP3 (scheduled scans) and MR-3-WP4 (retirement of the Node scanner) follow and need their own assignments. *Current standing (MR-3-WP2-C1; supersedes "awaiting independent review" and "Step 5" of MR-3-WP2 before it):* MR-3-WP2-R1 returned PASS WITH ASSIGNED RECEIVERS and MR-3-WP2-MAN-01 was carried out; its Scenario 4 reproduced MR-3-WP2-N1, which MR-3-WP2-C1 corrects: implemented, uncommitted, awaiting the consolidated independent review MR-3-WP2-C1-R1, NOT accepted ([record](#mr-3-wp2-c1--second-look-at-new-files)). MR-3-WP2 itself is not formally accepted. *Current standing (MR-3-WP3; supersedes both statements before it):* after MR-3-WP2-C1-R1 (PASS WITH ASSIGNED RECEIVERS) the user formally accepted MR-3-WP2 with MR-3-WP2-C1, WITH ASSIGNED RECEIVERS, uncommitted ([record](#mr-3-wp2-acceptance--formal-acceptance-of-mr-3-wp2-with-mr-3-wp2-c1)). MR-3-WP3 (scheduled scans) is implemented, uncommitted, awaiting independent review (MR-3-WP3-R1) and Step 5 verification, NOT accepted ([record](#mr-3-wp3--scheduled-scans-through-core)). MR-3-WP4 follows and needs its own assignment. *Current standing (MR-3-WP3-C1):* MR-3-WP3-R1 returned REVISE; MR-3-WP3 with its correction MR-3-WP3-C1 is implemented, uncommitted, awaiting independent re-review (MR-3-WP3-C1-R1) and Step 5 verification, NOT accepted ([record](#mr-3-wp3-c1--correlated-transport-parity)). *Current standing (MR-3-WP4):* MR-3-WP3 with MR-3-WP3-C1 is formally **ACCEPTED WITH ASSIGNED RECEIVERS**, uncommitted ([record](#mr-3-wp3-acceptance--formal-acceptance-of-mr-3-wp3-with-mr-3-wp3-c1)). MR-3-WP4 (retirement of the Node scanner, qualification of Stage 3) is implemented and qualified, uncommitted, awaiting independent review (MR-3-WP4-R1), NOT accepted ([record](#mr-3-wp4--retirement-of-the-node-scanner-and-stage-3-qualification)). Stage 3 is not accepted: Step 6, the final cumulative review (Step 7) and the user's formal acceptance follow. *Current standing ([MR-3-CLOSE-01](#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout); supersedes every earlier Stage 3 acceptance and review statement of this entry):* after MR-3-WP4-R1 (PASS WITH ASSIGNED RECEIVERS) the user formally accepted MR-3-WP4. The cleanup MR-3-CLEAN-01 is done. After the final independent cumulative review MR-3-CUM-R1 (PASS WITH ASSIGNED RECEIVERS, 0 blocking defects) the user formally accepted the complete cumulative Stage 3 (MR-D04, MR-D13): **ACCEPTED WITH ASSIGNED RECEIVERS**. This is development acceptance only: neither production activation nor cumulative L1 or full NAA-A01 acceptance. The candidate is uncommitted over `0cd644ed` and awaits the read-only pre-commit verification MR-3-CLOSE-01-R1, then separately approved commit (Step 8a) and push (Step 8b) operations. Stage 4 has not started and needs its own assignment.
 - **Legacy backend retirement ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)).** Once a responsibility is permanently transferred to Core and safely integrated, its obsolete Node backend implementation is removed, after its actual callers and compatibility responsibilities are established. This is a completion condition of Stages 1 to 6, and priority H keeps the final verification. No Node backend source has been removed under MR-D13 yet, and no obsolescence has been established. *Subsequent standing (MR-0A-WP1; not accepted):* four confirmed unused surfaces are removed (R01 to R04); every other outgoing Node implementation remains. *Subsequent standing (MR-0A-WP2; not accepted):* the independent Node startup, its installation guard and the two outgoing operator commands are removed. *Subsequent standing (MR-0A-WP3; not accepted):* 0A-2 is accepted, and the outgoing Node Backup, Restore and rollback are removed. *Subsequent standing (MR-0A-WP4; not accepted):* 0A-3 is accepted, and the outgoing Node authentication authority is removed. *Subsequent standing (MR-0A-WP5-A; not accepted):* 0A-4 is accepted, and ordinary tests no longer use the Node migration runner, which is not retired yet. *Subsequent standing (MR-0A-WP5-B; not accepted):* batch A is accepted, and the Node database initialization and migration runner is removed. *Subsequent standing (MR-0A-WP5-QUAL-01):* batch B is accepted WITH ASSIGNED RECEIVERS. *Subsequent standing (MR-0A-CLOSE-01):* Stage 0A, the retrospective part of this policy, is formally accepted WITH ASSIGNED RECEIVERS. Retirement continues as a completion condition of Stages 1 to 6, with final verification under H. *Subsequent standing (MR-1-CLOSE-01):* Stage 1 is formally accepted WITH ASSIGNED RECEIVERS. Its applicable retirement, the former Node recovery, is complete; the audit of MR-1-WP8 passed and MR-1-CUM-R1 confirmed it. The condition stays in force for Stages 2 to 6. *Subsequent standing (MR-2-WP1; not accepted; since accepted, uncommitted):* the Node SQL of the transferred catalogue reads is removed ([callers](#mr-2-wp1--authoritative-catalogue-reads)). *Subsequent standing (MR-2-WP10; reconciled, not yet accepted):* so is the Node SQL of every other transfer of Stage 2, with 42 files in all ([record](#mr-2-wp10--final-cumulative-stage-2-reconciliation)). *Current standing (MR-2-CLOSE-01):* Stage 2 is formally accepted WITH ASSIGNED RECEIVERS, uncommitted, so its part of the condition is met. The condition stays in force for Stages 3 to 6. *Published standing (MR-3-WP1; supersedes "uncommitted" and "awaits" before it):* committed and published as `0cd644ed` ([record](#mr-2-push--stage-2-publication)); development acceptance only. *Current standing ([MR-3-CLOSE-01](#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout)):* the Node scanner, its SQL and what only it used are retired, and Stage 3 is formally accepted WITH ASSIGNED RECEIVERS, uncommitted, so its part of the condition is met. The condition stays in force for Stages 4 to 6.
@@ -9978,6 +9991,940 @@ This is development acceptance only, uncommitted over `0cd644ed659818c1fda981d13
 6. One command ended with a stray inline interpreter call, `node -p 1`, started with `&` and awaited in the same foreground command. The rules forbid inline calls. It had no output and no effect.
 
 **Next.** The accepted Stage 3 candidate stays uncommitted over `0cd644ed659818c1fda981d13019d75d7dbf5c2c`. It awaits the read-only pre-commit verification MR-3-CLOSE-01-R1, then the commit (Step 8a) and the push (Step 8b), each approved separately. The Git history will identify the result. Stage 4 of the [sequence](NATIVE-MIGRATION-ROADMAP.md#remaining-execution-sequence-mr-d12) has not started and needs its own assignment.
+
+### MR-3-PUSH · Stage 3 publication
+
+**Standing: published (recorded by MR-4-WP1).** The accepted Stage 3 checkpoint is committed (MR-3-COMMIT, Step 8a) and published (MR-3-PUSH, Step 8b), each on the user's separate authorization. This supersedes "uncommitted" and "awaits" in every Stage 3 standing above; no acceptance, finding, receiver or disclosure changes. Evidence: `test-results/mr-3-stage3/COMMIT.md` and `PUSH.md`.
+
+| Subject | Value |
+| --- | --- |
+| Commit | `47a22a962d4834f693200034c8d07f39facc46b4` |
+| Tree | `17f379168043202d6dc6b5681d0cd51920af46e0` |
+| Sole parent | `0cd644ed659818c1fda981d13019d75d7dbf5c2c` |
+| Size | 110 files: 82 modified, 26 added, 2 deleted |
+| Push | Fast-forward `0cd644ed..47a22a96` to `origin/main`, verified on the live remote at 2026-12-28T00:27:07Z, then `0 0` |
+| Tags | 0 |
+| Final worker | SHA-256 `c60e2db28397f26fd31836310282651e41a309ce7c2a2b72f527fddec9610dac` |
+
+It remains development acceptance only: no production activation, and no cumulative L1 or full NAA-A01 acceptance. The disclosures of both steps stay as `COMMIT.md` (section 6) and `PUSH.md` (section 4) state them.
+
+### MR-4-WP1 · Stage 4 decisions, hold-log correction and native Remove Missing Assets
+
+**Standing: implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP1-R1: REVISE) and corrected by MR-4-WP1-C1, which awaits independent review (MR-4-WP1-C1-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp1-acceptance--formal-acceptance-of-cumulative-mr-4-wp1).)* Baseline: `47a22a962d4834f693200034c8d07f39facc46b4`. Evidence: `test-results/mr-4-wp1/EVIDENCE.md`.
+
+**Approved plan and decisions.** Stage 4 has ten packages, MR-4-WP1 to MR-4-WP10, each named with its scope and prerequisites in the [roadmap](NATIVE-MIGRATION-ROADMAP.md#packages-of-stage-4). The user and master supervision approved [MR-4-G1 to MR-4-G7](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g1) with Step 1. The repository does not hold the Step 1 plan itself; the scopes are recorded as the assignment of MR-4-WP1-C1 states them.
+
+**1. MR-3-WP1-R1-N1: corrected in this candidate.** `Write::record_item` and `Write::record_items` note every item they leave pending, so the restoration of a refused `standalone_capture` round (`pending: 0 -> 1`, dormant L2) tells `HoldEpochLog` once its transaction committed, and one rolled back tells nothing. The audit of every other write of `pending` in `persistence/records.rs`:
+
+| Write | Finding |
+| --- | --- |
+| `insert_item`, `insert_plan` | Write `pending = 0` only |
+| `adopt_legacy_item`, `admit_item` | Noted already |
+| `transition_item` | Writes through `record_item`, so it is covered by this correction |
+| `record_outcome` | *Found by the audit.* It could leave an item pending that was never admitted. No caller does so: each admits first. It now notes exactly that case, and allocates nothing for an item its admission had noted |
+
+Publication stays where it was, after `COMMIT` (`persistence/mod.rs`). A commit whose result is unknown is still published, as before: that only withholds a path from a scan.
+
+**2. MR-3-CUM-R1-O2, first part.** The comment of `scan/walk.rs` no longer names the retired scanner. `src/services/asset-path-classification.js:3` stays open for MR-4-WP5. *Also seen, not assigned and left:* `persistence/generated.rs:2270` names it too.
+
+**3. Remove Missing Assets is CreatorCrate Core's (MR-D04).** One further operation of `catalogue_change`, `remove_missing_assets` (`persistence/missing.rs`), under the existing `JobSubmit` with verified CSRF evidence. No action, purpose, message type, dimension or retry was added.
+- *One decision.* What the removal holds is measured in a first short transaction. A second `IMMEDIATE` one, for the generation the job was accepted under, refuses a project that is gone or archived, reads the protected paths, reads the missing records in the order of the old query, and deletes with one statement. A failure rolls everything back; what grew beyond what was measured removes nothing and is measured again.
+- *Kept.* A record of a published release is kept and counted. A record whose path a pending native item protects is neither removed nor counted. *Since MR-4-WP1-C1* the same holds for active `processing_recovery_evidence` ([record](#mr-4-wp1-c1--recovery-evidence-and-the-transitional-project-guard)). Names are compared as `Names::Folded` does and, as `pending-paths.js` did, with every sigma alike.
+- *Not touched.* No file is looked for or deleted. Tags, notes, unpublished releases and primary images follow by the schema's own references.
+- *Told.* Both counts, always. The ids fit one reply up to between about 5,000 and 43,000 records, depending on how far apart they are; beyond that both lists are `null` and the page shows the counts.
+- *Memory.* Every allocation is derived from the measured size inside `Resource::Structures`. What the result keeps is reserved for as long as the job's record.
+
+**4. Web.** `src/native/asset-action-client.js` is the only way there; there is no Node fallback. Status codes, messages, redirects, counts and the activity record are as before, with these differences:
+
+| Case | Before | Now |
+| --- | --- | --- |
+| Another Node operation of the project is under way | 409 `PROJECT_BUSY` | *Since MR-4-WP1-C1:* 409 `PROJECT_BUSY` with the same messages, at once and without asking Core ([record](#mr-4-wp1-c1--recovery-evidence-and-the-transitional-project-guard)). MR-4-WP1 itself had dropped this refusal, which the review returned (MR-4-WP1-R1-F1) |
+| Core is busy or cannot be asked | Did not exist | 503 `REMOVE_MISSING_UNAVAILABLE`, nothing removed, not asked again |
+| The request lost its authority meanwhile | Did not exist | 403 `REMOVE_MISSING_NOT_AUTHORIZED`, nothing removed |
+| The commit could not be confirmed | Did not exist | The existing 500 `REMOVE_MISSING_UNCONFIRMED` |
+
+**5. Retired under MR-D13, each without a caller left.** `removeMissingAssets` with its two helpers (`asset-action-service.js`); `findMissingByProjectId`, `deleteMissingMany` and `deleteMissingManyTx` (`asset-repository.js`); `atomically` and `heldBy` (`pending-paths.js`). The other members of `pending-paths.js` keep their callers and are unchanged.
+
+| Direct SQL in Node | `47a22a96` | MR-4-WP1 |
+| --- | --- | --- |
+| Prepared statements | 172 | 170 |
+| Transactions | 56 | 54 |
+| `src/data/` | 158 statements, 31 transactions | 156, 30 (`asset-repository.js`: 30 to 28, 9 to 8) |
+| `src/services/` | 3, 22 | 3, 22 |
+| `src/native/` | 7, 3 | 7, 2 (`pending-paths.js`: 2 to 1) |
+| Files with SQL; routes | 37; 0 | 37; 0 |
+
+**Verified on Linux AMD64 with the final worker** (SHA-256 `06ddfdf217852c4c75ba33ec3c5a2c3248d5b10a96c96023c1ef88b5378b3676`, `native/` LF digest `48603ed30a45db6e5a594a4110686dbd44cd4a0c14faf4acba9ef3f29c56dcae`, 298 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B. The new end-to-end probe passes 23 of 23. `recovery-qualify.mjs` passes 44 of 44, `registration-qualify.mjs` 33 of 33, and the scan, coexistence and fence probes 27, 15 and 18. The numbers of the Rust and Node suites, with the failures that the baseline has too, are in the evidence.
+
+**Findings, for the review.**
+- *MR-4-WP1-F1, how long a very large removal takes.* 30,000 records take about 4.8 s in the one write transaction, near the 5 s for which another writer of the database waits. SQLite needs 0.23 s for the same deletion with another C allocator, and the old Node code took 0.6 s. The cause is the one of MR-3-WP1-N1: the allocator of the static worker returns and maps memory again for every record. Requests that only read went on meanwhile (at most 67 ms). Assigned, if the review agrees, to the receivers of MR-3-WP1-N1 (Priority H and the integrated RS-01 measurement).
+- *Not established:* the rendered and manual verification (Step 5). The changed Playwright specification `project-assets-remove-missing.spec.js` was checked for syntax and not run, as it needs Core and a browser on the same system.
+
+**Open as before.** *Stage 4:* `stage4-scan-fence.js` (MR-3-G3), MR-3-WP2-C1-F1 to F3, MR-3-WP4-F1, MS-WP2B-F01, MR-2-WP6C-R1-N1 and MR-2-WP4-R1-N4, and the second part of MR-3-CUM-R1-O2. *Stage 5:* MR-3-WP1-N3, MR-1-WP6-N1, MR-1-WP7-C1-N1, MS-WP2B-F02. *Stage 6:* the class of MR-3-G1, MS-WP4-D03-R4. *Priority H and RS-01:* MR-3-WP1-N1 and N2, MR-3-WP2-C1-F4, MR-1-WP7-N1 and N2, C-R1, SMB and the published production image. L2, L3, Archive, Watermark, `EA-P2B` and `createProcessing` stay dormant, `--production` stays `LegacyAdoption::Dormant`, and `retry_registration` stays without an interface (S1-Q6). Nothing recorded as undecided, suspended, rejected or not accepted changes, and no earlier disclosure is waived. The disclosures of this package are in its evidence.
+
+### MR-4-WP1-R1 · Independent review of MR-4-WP1
+
+**Verdict: REVISE.** The repository does not hold the report of this review; its findings are recorded as the assignment of MR-4-WP1-C1 states them.
+
+| Finding | Subject | Disposition |
+| --- | --- | --- |
+| MR-4-WP1-R1-F1 | Remove Missing Assets did not leave out the records that active `processing_recovery_evidence` names, and nothing kept it apart from an active Stage 5 Node operation of the project | Corrected by MR-4-WP1-C1, sections 1 and 2 |
+| MR-4-WP1-R1-V1 | `dist/client/` still held the client of before | Rebuilt by MR-4-WP1-C1, section 3 |
+| MR-4-WP1-R1-DOC1 | The ten approved packages of Stage 4 were not all named | [Recorded](NATIVE-MIGRATION-ROADMAP.md#packages-of-stage-4) by MR-4-WP1-C1 |
+| MR-4-WP1-R1-DOC2 | The description of coexistence and of the two transactions was not accurate | Corrected by MR-4-WP1-C1 |
+| MR-4-WP1-R1-O1 | Nonblocking | Received by Priority H and RS-01 |
+| MR-4-WP1-R1-O2 | Nonblocking: `persistence/generated.rs:2270` names the retired scanner | Received by Stage 5 |
+
+The procedural disclosures of MR-4-WP1 (its `EVIDENCE.md`, section 10) and of MR-4-WP1-R1 are not waived.
+
+### MR-4-WP1-C1 · Recovery evidence and the transitional project guard
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP1-C1-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp1-acceptance--formal-acceptance-of-cumulative-mr-4-wp1).)* Evidence: `test-results/mr-4-wp1-c1/EVIDENCE.md`.
+
+**1. Core (`persistence/missing.rs`).** One query now names everything that protects a path: the pending items of native work and the active evidence of the outgoing writers (`lifecycle <> 'dispensable'`), with its artifact, source and destination paths. The measuring transaction and the deciding `IMMEDIATE` one both use it. The number and the bytes of the paths are measured exactly, so evidence recorded between the two is either within what is reserved or ends the attempt as outgrown, which measures again. Paths are compared as before: `Names::Folded`, every sigma alike, itself, above and beneath. The cap of 42 KiB for the ids, the protection of published releases and the single deletion are unchanged.
+
+**2. Web, transitional.** `asset-action-client.js` holds `projectOperationCoordinator` around the request to Core. Nothing waits, is queued or is tried again for it.
+
+| Case | Answer |
+| --- | --- |
+| A Node operation of the project runs or is queued | The removal is refused at once: 409 `PROJECT_BUSY`, status and messages as at `47a22a96`, as JSON and as a page; Core is not asked |
+| Core is removing, and a rename, a move, Auto Rename or another removal of the project arrives | 409 `PROJECT_BUSY` at once, by the coordinator |
+| Core is removing, and a processing Apply of the project arrives | 409 `PROJECT_BUSY` at once (`src/app.js`) |
+| Core is removing, and a processing job accepted earlier comes to its turn | It runs once the removal has ended, and checks its files only then |
+| Native Scan of the project; any operation of another project | Not affected |
+
+*MR-4-WP1-C1-N1, for the review.* The assignment has every competing Stage 5 preflight refused. For a job already accepted no answer is left to refuse with, and the coordinator has no hold that refuses asynchronous work. Adding one would make `runAsync` reject inside `job-delivery.js` after Core had selected the job, outside the handling that ends it, so that nobody would serve the job. Such a job is therefore the one case that follows the removal. It cannot race it, since its own preflight begins afterwards. The processing Preview, which changes nothing, is not refused either.
+
+The guard, with its check in `src/app.js`, is a Stage 5 retirement receiver of [MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13), together with the check at the prepare seam of [MR-4-G1](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g1).
+
+**3. Client bundle.** `dist/client/` (not tracked) is built again offline. It accepts a removal that names no ids. The digest of each file is in `dist-client-sha256.txt` of the evidence.
+
+**Verified on Linux AMD64** with the worker of this package (13,924,560 bytes, SHA-256 `df5b33e351493eec6e41821ce203601d9352b7b188bb63484d71e93372f551e0`, `native/` LF digest `c9187b9aa54d0940854b5c36ab7b334fd90ff3122e104f03577475bb96b9e70b`, 298 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B. Direct SQL in Node stays at 170 prepared statements and 54 transactions in 37 files. The connected probe of the removal passes 32 of 32; `recovery-qualify.mjs` 44 of 44, `registration-qualify.mjs` 33 of 33, and the scan, coexistence and fence probes 27, 15 and 18. The Rust and Node suites run are in the evidence.
+
+**Not established:** Step 5. The two Playwright specifications load, but the offline image holds no browser, so they were not run. Schema, dependencies, dormancy, `retry_registration` (S1-Q6) and `stage4-scan-fence.js` are unchanged, and every receiver listed under MR-4-WP1 stays open.
+
+### MR-4-WP1 acceptance · Formal acceptance of cumulative MR-4-WP1
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP2 on 2026-12-28 from its assignment. It covers [MR-4-WP1](#mr-4-wp1--stage-4-decisions-hold-log-correction-and-native-remove-missing-assets) with [MR-4-WP1-C1](#mr-4-wp1-c1--recovery-evidence-and-the-transitional-project-guard) and supersedes their "awaits" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP1-C1-R1, which upheld MR-4-WP1-C1-N1. MR-4-WP1-MAN-01, the rendered verification in Chromium: Part A 134 of 134; Part B 20 of 21, and 21 of 21 in behavior, as the one failure was a count in the specification (F1), not the product. MR-4-WP1-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS. The repository holds the evidence of MR-4-WP1-MAN-01 (`test-results/mr-4-wp1-man-01/EVIDENCE.md`), not the reports of the two reviews.
+- **Accepted artifacts.** Worker `df5b33e351493eec6e41821ce203601d9352b7b188bb63484d71e93372f551e0`, 13,924,560 bytes; `main-Dty7mnH6.js` `02f64220bcbf1f26d9f3d1849f258584e2f5e94884d2ef7f61ee3b3cb5da612b`.
+- **Closed since.** MAN-01-F1, by MR-4-WP2 (below).
+- **Carried.** The guard of MR-4-WP1-C1 and MR-4-WP1-R1-O2 to Stage 5; MR-4-WP1-R1-O1 and MR-4-WP1-F1 to Priority H and RS-01; every receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Not waived.** Every procedural disclosure of these packages and of their reviews, up to MR-4-WP1-MAN-01-R1.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP2 · Ownership adoption, operator recovery and manifest cleanup in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP2-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp2-acceptance--formal-acceptance-of-cumulative-mr-4-wp2).)* Baseline: the accepted working tree of MR-4-WP1 over `47a22a962d4834f693200034c8d07f39facc46b4`. Decision: [MR-4-G3](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g3), Option A. Evidence: `test-results/mr-4-wp2/EVIDENCE.md`.
+
+**1. PM-1C1 and PM-2.** `native/creatorcrate-native/src/ownership/` adopts projects older than the ownership marker and removes the manifests that are exact duplicates of the database, as [ARCHITECTURE.md](../../ARCHITECTURE.md) §9 describes them: the same proof, order, reasons, `app_meta` keys and log events, over the projects the database records, archived ones included.
+
+- *Loop.* One background schedule in the serving session (`ownership/background.rs`), one run at a time of both lifecycles together: at most 3 of the 4 workers with the automatic recovery. No request type, `Action` or IPC class was added. `--production` and its dormant adoption of recovery records are untouched.
+- *Steps.* No transaction and no connection is open while storage is looked at. Each step records what it did, moves the pass on and logs, in one short transaction that recognizes its own effect.
+- *Generation.* A run reads and writes in the generation it began in alone. A Restore stops it and lets none begin before the restored database is adopted; both then begin from that database's own record. `SIGTERM` during a pass ends the session with status 0, and the next start goes on from the recorded project.
+- *Pauses.* 1 minute doubling to 30 for what storage did not tell; 250 ms doubling to 30 minutes after a database failure, where Node gave up after three until the next start.
+- *Bound outside the ledger.* 168 bytes, asserted to be at most 256, and a thread's stack of 256 KiB (MR-4-WP2-N2).
+
+**2. The scan gate.** `eligible_projects` of `scan_read` tells `ADOPTING` instead of projects until the served database has a finished adoption record. The scheduler needs no adoption service; it skips the cycle and records no time, as before. It no longer waits for a run under way.
+
+**3. `GET /projects/:id` and `/ownership-recovery` (PM-1C2).** The notice is a record of the page's `workspace` read, from SQLite alone. The status is the read `ownership_recovery` of `catalogue_projects` (`Purpose::Read`), the recovery the job `project_ownership_recovery` (`Purpose::Write`, CSRF evidence for its submission and again for its gate). HTTP statuses, codes, reasons and redirects are unchanged, both routes are wrapped for Express 4, and there is no fallback. The refusal beside an operation of this process stays (503, `project-busy`) until Stage 5.
+
+**4. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)).** Seven modules of `src/`: the services of adoption, recovery and cleanup, the repositories of adoption and cleanup, `storage/manifest.js` and `storage/legacy-manifest-cleanup.js`. Three statements of `project-directory-ownership-repository.js`, the quarantine part of `project-ownership-marker.js`, all of their lifecycle plumbing in `app.js`, `app-context.js` and `server.js`, and `assertContinuity` (MR-3-WP4-F1). What `project-service.js` (MR-4-WP3) and the Stage 5 callers of `verifyProject` use stays. `app-meta-repository.js` held nothing of these lifecycles alone.
+
+| Direct SQL in Node | Before | After |
+| --- | --- | --- |
+| Prepared statements | 170 | 153 |
+| Transactions | 54 | 47 |
+| Files | 37 | 35 |
+| Routes | 0 | 0 |
+
+**5. MAN-01-F1.** The specification of Remove Missing Assets counts every call of the client, a test's in place of another tab included.
+
+**Verified on Linux AMD64** with the static worker of this package (14,230,480 bytes, SHA-256 `898f765fd38c82cf94558c981c76f522a6b8b517a5b96bba4321790abd76db38`, `native/` LF digest `40c412ca2753a261e532f92c6fc1b6165d2cb6da409fb6f9e3be5f1b004cfe31`, 312 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,001 tests | 1,935 passed, 59 ignored in the source, 7 failed. 6 of them also fail in the recorded runs of MR-4-WP1 (restrictions of the test container, or `c02`/`c04`); the seventh is a race in a Restore test that the accepted tree has as well (MR-4-WP2-N4: 4 of 200 runs fail here, 3 of 200 there) |
+| Node, all 468 files, beside the accepted tree | 0 tests fail only here; 240 fail in both |
+| Connected probe `ownership` (real `--serve`, HTTP) | 37 of 37 |
+| Connected probe `ownership-pass` (4,000 projects, interrupted) | 10 of 10 |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Probes `scans`, `remove`, `coexist`, `fence` | 27, 32, 15 and 18; 0 failed |
+
+**Not established.** Step 5: the offline image holds no browser, so the three Playwright specifications this package touched were loaded (29 tests), not run. Real SMB storage. A share whose calls never return, during a run, was not imitated.
+
+**Findings for the review.** MR-4-WP2-N1 to N4 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)), and the two places where Core is stricter than Node was ([ARCHITECTURE.md](../../ARCHITECTURE.md) §9). Schema, dependencies, client code, `dist/`, dormancy, `retry_registration` (S1-Q6) and `stage4-scan-fence.js` are unchanged.
+
+*Disclosures (recorded by MR-4-WP3, closing MR-4-WP2-R1-O1).* The procedural disclosures of MR-4-WP2 (its `EVIDENCE.md`, section 11), of MR-4-WP2-R1, of MR-4-WP2-MAN-01 (its `EVIDENCE.md`, section 7) and of MR-4-WP2-MAN-01-R1 stand as they were made. None of them is waived.
+
+### MR-4-WP2 acceptance · Formal acceptance of cumulative MR-4-WP2
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP3 on 2026-12-28 from its assignment. It covers [MR-4-WP2](#mr-4-wp2--ownership-adoption-operator-recovery-and-manifest-cleanup-in-core) with MR-4-WP2-MAN-01 and supersedes their "awaits" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP2-R1 and MR-4-WP2-MAN-01-R1, each PASS WITH ASSIGNED RECEIVERS. MR-4-WP2-MAN-01, the rendered verification in Chromium: 173 of 173 checks, and 28 of 29 browser tests. The repository holds the evidence of MR-4-WP2-MAN-01 (`test-results/mr-4-wp2-man-01/EVIDENCE.md`), not the reports of the two reviews; their findings are recorded as the assignment of MR-4-WP3 states them.
+- **Accepted artifacts.** Worker `898f765fd38c82cf94558c981c76f522a6b8b517a5b96bba4321790abd76db38`, 14,230,480 bytes; `native/` LF digest `40c412ca2753a261e532f92c6fc1b6165d2cb6da409fb6f9e3be5f1b004cfe31`, 312 files. MR-D06: exactly 0 B. MR-D13: 170 to 153 statements, 54 to 47 transactions, 37 to 35 files.
+- **Closed.** MR-3-WP4-F1; MAN-01-F1 (17 of 17); MR-4-WP2-R1-V1.
+- **MR-4-WP2-R1-DOC1, the Rust suite, reconciled.** All 2,001 tests have a recorded run; this supersedes the row above.
+
+| Of 2,001 | Number | Which |
+| --- | --- | --- |
+| Passed | 1,937 | MR-4-WP2-N4, `issuance`, the five sensitive to load that were run again, and `large_inventories…` among them, on the final executable `9a66e4a7…` |
+| Ignored in the source | 58 | |
+| Failed | 6 | All of them in MR-4-WP1 as well: `archive`, `authentication` and `connected` (restrictions of the musl test container), two races `c02` and one `c04` |
+| Not run | 0 | |
+
+- **MR-4-WP2-R1-O2.** Outside the ledger, beside the 262,312 bytes of MR-4-WP2-N2, a background run also takes small, short-lived allocations of constant size: about 160 bytes for its `Running` with an `Arc<str>`, a generation `String` of 32 bytes, and a read-only SQLite connection that is closed before storage is touched. Received with N2 by Priority C, RS-01, C-R1 and AP-11 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)).
+- **Deferred test maintenance.** The clean-up of `tests/browser/unified-viewer.spec.js:1143` (`DELETE FROM app_meta`, which migration `049` refuses) fails at `47a22a96` as well. The file is untouched; it is received with MR-4-WP2-N3 and N4.
+- **Carried.** The guard of MR-4-WP2 to Stage 5, and every receiver of the register.
+- **Not waived.** Every procedural disclosure named above.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP3 · Physical project lifecycle in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP3-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp3-acceptance--formal-acceptance-of-cumulative-mr-4-wp3).)* Baseline: the accepted working tree of MR-4-WP2 over `47a22a962d4834f693200034c8d07f39facc46b4`. Decision: [MR-4-G4](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g4), Option A. Evidence: `test-results/mr-4-wp3/EVIDENCE.md`. The design is described in [ARCHITECTURE.md](../../ARCHITECTURE.md) §9.
+
+**1. No schema change, and why none is needed.** The hard stop of MR-4-G4 was not reached.
+
+| Requirement | How it is met |
+| --- | --- |
+| The directory is named by an id that no row has yet | `projects.id` is `AUTOINCREMENT`. A row inserted and deleted in one transaction reserves its id: `sqlite_sequence` keeps it, no connection ever reads the row, and nothing is predicted |
+| No project is seen half made | Row, tags, categories, preference, ownership, activity and the end of the operation are one transaction, made after the directory is whole |
+| No transaction across storage | Each operation is three or four short transactions with storage between them |
+| Recovery at every phase | The operation is recorded before storage is touched, with both names and the ownership token, in the existing `native_operations` and `native_operation_items` |
+
+**2. Creation, change, relocation and deletion.** One job kind, `project_lifecycle`, under the existing `JobSubmit` and `JobProceed` with verified CSRF evidence.
+- *Change.* A change of the record alone is one transaction and claims nothing. Only a new directory name takes the claim of the whole binding, checks the marker, `native_operation_items` and `processing_recovery_evidence`, and moves without ever replacing anything. Token, id and an old `project.json` stay.
+- *Deletion.* The six outcomes are Core's assessment, and the routes' lookups before and after are gone: 404; failed with the directory where it was; deleted; deleted with incomplete clean-up; recovery required; unknown. Status codes, JSON, redirects and messages are as before.
+- *`HoldEpochLog` and scans.* A watch is keyed by project and root label with relative paths, so it goes on across a move. A scan that overlaps a move goes on under the new name. The end-to-end probe had shown such a scan being refused once the fence no longer repeated it; that is corrected in Core, without a retry in Web.
+- *Interruption.* The session was killed during a creation, a move, a deletion before and after its commit: each time the next start put back or finished what was begun, and every project agreed with its directory.
+
+**3. MR-4-WP2-N1: closed in this candidate.** Cleanup and the project lifecycle take the same claim. 40 moves and deletions beside the cleanup of 60 manifests were all carried out, and no manifest or directory was lost.
+
+**4. Web.** `src/native/project-client.js` is the only way there. `projectService` is no longer behind `stage4-scan-fence.js`, whose file is unchanged and which stays for the asset actions, Auto Rename and the categories. Both the new client and the processing Apply refuse at once with 409 `PROJECT_BUSY` beside each other's work; that guard goes with Stage 5 ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)).
+
+| Case | Before | Now |
+| --- | --- | --- |
+| A project whose files recorded work still protects is renamed or deleted | It went ahead: neither was checked | 409 `PROJECT_RECOVERY_PENDING`, nothing changed |
+| The same beside an active operation of this process | Refused only where native processing is composed, which stays dormant; otherwise it went ahead | 409 `PROJECT_BUSY` at once, nothing changed |
+| Core is busy or cannot be asked | Did not exist | The existing 500 of the route, nothing changed, not asked again |
+| The answer was lost | Did not exist | Told as unknown, never as failed |
+| A creation fails after its id was reserved | The number was used again | It is not used again |
+
+**5. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)), each without a caller left.** `tag-repository.js` and `project-option-catalogue-reader.js`; the writes of `project-service.js`; `create`, `update`, `deleteById`, `deleteReleases`, `setProjectDir`, `slugExists` and `countBySlug` of `project-repository.js` (`findById` and `findBySlug` stay); `copyEnabledDefaultsForProject`; `ensureProjectPreference`; `createPending` and `markBound` (`findByProjectId` stays); the writing part of `project-ownership-marker.js` and the project directory operations of `project-storage.js` that had no other caller.
+
+| Direct SQL in Node | Before | After |
+| --- | --- | --- |
+| Prepared statements | 153 | 137 |
+| Transactions | 47 | 42 |
+| Files | 35 | 33 |
+| Routes | 0 | 0 |
+
+**Verified on Linux AMD64** with the static worker of this package (14,471,136 bytes, SHA-256 `46bb0d18674c31be82fa3fc05c42b9dca982232e93b2ff5e4c2f095b6691e555`, `native/` LF digest `197a87bfa326a391f074110f65b6181c1b100888c7e7996e5ac16f24deb18330`, 321 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,042 tests | 1,979 passed, 58 ignored in the source, 5 failed; all 5 are among the 6 that MR-4-WP2 records |
+| Node, all 468 files, beside the accepted tree | 0 tests fail only here; 208 fail in both |
+| Connected probes `projects`, `projects-crash`, `projects-restart` (real `--serve`, HTTP) | 51, 12 and 9; 0 failed |
+| Probes `ownership`, `ownership-pass`, `scans`, `remove`, `coexist`, `fence` | 37, 10, 27, 32, 15 and 18; 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All 2,239 tests of 187 files load; none was run |
+
+**Not established.** Step 5: the offline image holds no browser. Real SMB storage.
+
+**Findings for the review.** MR-4-WP3-N1 and N2 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). Schema, dependencies, client code, `dist/`, dormancy, `retry_registration` (S1-Q6) and `stage4-scan-fence.js` are unchanged. The disclosures of this package are in its evidence.
+
+*Disclosures (recorded by MR-4-WP4).* The procedural disclosures of MR-4-WP3 (its `EVIDENCE.md`, section 13), of MR-4-WP3-R1, of MR-4-WP3-MAN-01 (its `EVIDENCE.md`, section 6) and of MR-4-WP3-MAN-01-R1 stand as they were made. None of them is waived.
+
+### MR-4-WP3 acceptance · Formal acceptance of cumulative MR-4-WP3
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP4 on 2026-12-29 from its assignment. It covers [MR-4-WP3](#mr-4-wp3--physical-project-lifecycle-in-core) with MR-4-WP3-MAN-01 and supersedes their "awaits" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP3-R1 and MR-4-WP3-MAN-01-R1, each PASS WITH ASSIGNED RECEIVERS. MR-4-WP3-MAN-01, the rendered verification in Chromium: 148 of 149 checks of Part A, with 9 of 9 for the repeated step, and 116 of 128 browser tests of Part B. The repository holds the evidence of MR-4-WP3-MAN-01 (`test-results/mr-4-wp3-man-01/EVIDENCE.md`), not the reports of the two reviews; their findings are recorded as the assignment of MR-4-WP4 states them.
+- **Accepted artifacts.** Worker `46bb0d18674c31be82fa3fc05c42b9dca982232e93b2ff5e4c2f095b6691e555`, 14,471,136 bytes; `native/` LF digest `197a87bfa326a391f074110f65b6181c1b100888c7e7996e5ac16f24deb18330`, 321 files. MR-D06: exactly 0 B. No migration. MR-D13: 153 to 137 statements, 47 to 42 transactions, 35 to 33 files. `projectService` is no longer behind `stage4-scan-fence.js`.
+- **Closed.** MR-4-WP2-N1; MR-4-WP2-R1-DOC1, O1 and O2.
+- **Carried.** The guard of MR-4-WP3 and MR-4-WP3-N1 to Stage 5 ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)); MR-4-WP3-N2 to Stage 6 or a disposition of the interface; MR-4-WP3-R1-O1 to priority H (SMB), as an option; and every receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register). MR-4-WP3-MAN-01-F1 went to MR-4-WP4.
+- **Not waived.** Every procedural disclosure named above.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP4 · Single-asset physical actions in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP4-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp4-acceptance--formal-acceptance-of-cumulative-mr-4-wp4).)* Baseline: the accepted working tree of MR-4-WP3 over `47a22a962d4834f693200034c8d07f39facc46b4`. Decisions: [MR-D04](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d04), [MR-4-G2](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g2), [MR-4-G5](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g5). Evidence: `test-results/mr-4-wp4/EVIDENCE.md`. The design is described in [ARCHITECTURE.md](../../ARCHITECTURE.md) §9.
+
+**1. What was transferred.** `renameAsset`, `renameAssetBasename` and `moveAsset`, behind `POST /projects/:projectId/assets/:assetId/rename` and `…/move`. *Directory actions:* the application has none on a subdirectory of a project. The only directories it makes or removes are those of categories (`project-asset-category-service.js`, MR-4-WP7), those of whole projects (in Core since MR-4-WP3), private staging directories, and output directories of processing (Stage 5). A move of an asset goes into a directory that is there.
+
+**2. How one change goes.** One job kind, `asset_change`, under the existing `JobSubmit` and `JobProceed` with verified CSRF evidence.
+- *Decision,* on a read-only connection, in the order and with the codes the application had, the reviewed state of the asset included. Then the marker is proven, and both names are looked at.
+- *Admission,* one transaction: everything is decided again; pending native items and active `processing_recovery_evidence` are looked for at both names, above and beneath them, without regard to case; the operation is recorded, and both names are protected and published to `HoldEpochLog`.
+- *Movement,* outside every transaction, onto a free name only (MR-4-WP4-N1 for storage without `RENAME_NOREPLACE`). Both names are looked at afterwards.
+- *Registration,* one transaction: everything is decided a third time; the asset's row, the receipt, the end of the operation and the activity.
+- *Otherwise* the file goes back.
+
+**3. Beside other work.** Changes of other files of the project, and scans, go on. Two changes that meet at a name: the second is refused at once. Twelve files of one project renamed at once were all renamed; of twelve renamed to one name one was; twelve rounds of a scan beside twelve renamings left the same twelve assets. No claim is waited for, and Web repeats nothing.
+
+**4. Interruption.** The session was killed while a file had moved and its asset was not recorded there. Each next start registered it, or took back or let go what had been changed by hand in between. A scan at once after the start missed nothing and added nothing.
+
+**5. Web.** `src/native/asset-action-client.js` is the only way there. The delivery it shares with `project-client.js` is `src/native/retained-operation.js`. The three methods are no longer behind `stage4-scan-fence.js`, whose file is unchanged and which stays for `moveAssets`, `copyAssets`, `deleteAssets`, the queued `renameAssets`, Auto Rename and the categories. *Guard:* actions of Core's on one project's assets hold the coordinator together, the first taking it and the last giving it up. So two of them never refuse each other, while an operation of this process refuses them at once with 409 `PROJECT_BUSY`, and an Apply or a batch is refused beside them. Removing missing records now goes on beside a renaming as well; two removals at once are refused as before.
+
+| Case | Before | Now |
+| --- | --- | --- |
+| The asset cannot be recorded after its file moved | The file stayed at its new name, 500 `RECOVERY_REQUIRED` | The file goes back, 500 `FILESYSTEM_OPERATION_FAILED`, nothing changed. `RECOVERY_REQUIRED` only where it cannot go back |
+| Something takes the new name between the check and the movement | It was overwritten | 409 `DESTINATION_CONFLICT`; both files stay |
+| Active recovery evidence of processing at either name | Not looked at | 409 `NATIVE_PATH_PENDING` |
+| An Apply of processing while a file is being renamed or moved | Could not happen, as Node did one thing at a time | 409 `PROJECT_BUSY` |
+| Core is busy or cannot be asked | Did not exist | 503, nothing changed, not asked again |
+| The answer was lost | Did not exist | Told as unknown, never as failed |
+
+**6. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)), each without a caller left.** `renameAsset`, `renameAssetBasename` and `moveAsset` of `asset-action-service.js` with `renameAssetLocked`, `moveAssetLocked`, `assertReviewedState` and `readReviewedOption`; `assetReviewMatches`. *Kept:* `updateAssetLocation` of `asset-repository.js`, which `moveAssets` and the queued Rename still call (MR-4-WP5). Direct SQL in Node is therefore 137 statements, 42 transactions, 33 files, 0 in routes, the same before and after.
+
+**7. MR-4-WP3-MAN-01-F1: closed in this candidate.** Three tests of `tests/browser/project-delete.spec.js` replaced functions of the Node process, which deletes no project any more. The same steps now fail on disk by permissions; every assertion of the product is unchanged. Both faults were shown to have their effect against the worker of this package. The tests themselves await Chromium in Step 5. *(They have passed since: the register, MR-4-CLOSE-01.)*
+
+**Verified on Linux AMD64** with the static worker of this package (14,615,360 bytes, SHA-256 `c07ae8e7e4beb4111fbe444231fa93c5668757eb2b9339566580944128c616e1`, `native/` LF digest `26757761631cf2199b98f0761c8c03e21f509fb97eaaab9a1757031de1ff01c0`, 330 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,078 tests | 2,012 passed, 58 ignored in the source, 8 failed; 0 not run. Three are the restrictions of the container MR-4-WP3 records. Five end differently from run to run and each passed again: two `c02` and one `c04`, which do so in the accepted source built the same way, and one of `issuance` and one of `restore`, which MR-4-WP2 saw fail as well |
+| Node, all 469 files, beside the accepted tree | 15,569 passed, 83 skipped, 205 failed; 0 tests fail only here |
+| New probes `assets` and `assets-crash` (real `--serve`, HTTP) | 48 and 18; 0 failed |
+| Probes `projects`, `projects-crash`, `projects-restart`, `ownership`, `ownership-pass`, `scans`, `remove`, `coexist`, `fence` | 51, 12, 9, 37, 10, 27, 33, 15 and 18; 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All 2,239 tests of 187 files load; none was run |
+
+**Not established.** Step 5: the offline image holds no browser. Real SMB storage.
+
+**Findings for the review.** MR-4-WP4-N1 and N2 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). Schema, dependencies, client code, `dist/`, dormancy, `retry_registration` (S1-Q6) and `stage4-scan-fence.js` are unchanged. The disclosures of this package are in its evidence.
+
+*Disclosures (recorded by MR-4-WP5).* The procedural disclosures of MR-4-WP4 (its `EVIDENCE.md`, section 14), of MR-4-WP4-R1, of MR-4-WP4-MAN-01 (its `EVIDENCE.md`, section 6) and of MR-4-WP4-MAN-01-R1 stand as they were made, as do all earlier ones. None of them is waived.
+
+### MR-4-WP4 acceptance · Formal acceptance of cumulative MR-4-WP4
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP5 on 2026-12-29 from its assignment. It covers [MR-4-WP4](#mr-4-wp4--single-asset-physical-actions-in-core) with MR-4-WP4-MAN-01 and supersedes their "awaits" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP4-R1 and MR-4-WP4-MAN-01-R1, each PASS WITH ASSIGNED RECEIVERS. MR-4-WP4-MAN-01, the rendered verification in Chromium: 179 of 179 checks of Part A, and 87 of 92 browser tests of Part B (86 of 91 different ones). The repository holds the evidence of MR-4-WP4-MAN-01 (`test-results/mr-4-wp4-man-01/EVIDENCE.md`), not the reports of the two reviews; their findings are recorded as the assignment of MR-4-WP5 states them.
+- **Accepted artifacts.** Worker `c07ae8e7e4beb4111fbe444231fa93c5668757eb2b9339566580944128c616e1`, 14,615,360 bytes; `native/` LF digest `26757761631cf2199b98f0761c8c03e21f509fb97eaaab9a1757031de1ff01c0`, 330 files. MR-D06: exactly 0 B. No migration. MR-D13: 137 statements, 42 transactions, 33 files, as before it.
+- **MR-4-WP3-MAN-01-F1: two of three.** Tests J and F1-B8 pass in Chromium. Test I does not, through its own fault; it and `F2-B3` (MR-4-WP4-R1-O1) went to MR-4-WP5 and await Chromium in its Step 5. *(They have passed since: the register, MR-4-CLOSE-01.)*
+- **NAD-033.** The user approved Option A for moves of regular files ([disposition](NATIVE-ARCHITECTURE-DECISIONS.md#nad-033-regular-files), MR-4-WP4-R1-DOC1). MR-4-WP4-N1 is closed with it.
+- **Carried.** The guard of MR-4-WP4 to Stage 5 ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)); MR-4-WP4-N2 to Stage 6 or a disposition of the user; MR-4-WP4-R1-O3 to priority C and, for fairness, Stage 5; and every receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Not waived.** Every procedural disclosure named above.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP5 · Batch asset actions and the queued Rename in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, corrected by [MR-4-WP5-C1](#mr-4-wp5-c1--review-rendered-verification-and-correction-of-mr-4-wp5), and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5)).** Baseline: the accepted working tree of MR-4-WP4 over `47a22a962d4834f693200034c8d07f39facc46b4`. Decisions: [MR-D04](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d04), [MR-4-G2](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g2), [MR-4-G5](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g5), [NAD-033](NATIVE-ARCHITECTURE-DECISIONS.md#nad-033-regular-files). Evidence: `test-results/mr-4-wp5/EVIDENCE.md`. The design is described in [ARCHITECTURE.md](../../ARCHITECTURE.md) §9.
+
+**1. What was transferred.** `moveAssets`, `copyAssets` and `deleteAssets`, behind the actions on selected assets and the deletion of one; `planRename` with `inspectRenameAssetBasename`, and `renameAssets`, behind the queued Rename. Convert, Archive, Watermark and Workflow Prompt stay in Node (Stage 5).
+
+**2. How a batch goes.** A further operation of the kind `asset_change`, under the existing `JobSubmit` and `JobProceed` with verified CSRF evidence.
+- *Decision,* on a read-only connection, in the order and with the codes the application had. Then the marker is proven, and every file and every name it is to have are looked at.
+- *Admission,* one transaction: everything is decided again; pending native items and active `processing_recovery_evidence` are looked for at every name, without regard to case; every step is recorded with `pending = 1` and published to `HoldEpochLog` on commit.
+- *Steps,* outside every transaction. A move goes onto a free name. A copy is written whole in a private directory and published from there. A deletion first only takes the files into a private directory. Renames go in the order their names come free, and a circle of names is opened by one file that steps aside.
+- *Registration,* one transaction: decided a third time; every asset, the receipt, the end of the operation and the activity. The files of a deletion go for good only after it.
+- *Otherwise* the files go back, from the last step to the first.
+
+**3. Interruption.** The session was killed while files of a move, a copy, a deletion and a circle of 40 renames were under way, six more times at arbitrary moments, and once after a deletion was committed. Each next start took it back whole or finished the deletion, and a scan then found nothing missing and nothing new.
+
+**4. MR-4-WP4-R1-O2.** A file seen under both names is taken for one this process gave the second only where the storage counts at least two names for it. Tests hold both cases: with two names one is taken away, with one name none is. A Windows folder bound into a container (`v9fs`) does count two.
+
+**5. Web.** `src/native/asset-action-client.js` is the only way there, with no fallback. The four operations are no longer behind `stage4-scan-fence.js`, whose file is unchanged and which stays for Auto Rename and the categories. Move, copy and delete hold the coordinator together with Core's other actions (the guard of MR-4-WP4); the queued Rename's own job holds it already.
+
+| Case | Before | Now |
+| --- | --- | --- |
+| A file of a batch move or a queued Rename fails | The files before it stayed changed | All go back; nothing changed |
+| Files of a queued Rename are to have each other's names | Refused | Carried out |
+| A file cannot go back | Told as recovery required | The same; its names stay protected, and recovery goes on with it |
+| A name is taken between the check and the step | It could be overwritten by a move | Refused; both files stay |
+| Active recovery evidence or a pending item at a name | Looked at for some actions only | 409 for all |
+| Files of a deletion cannot be removed once their assets are deleted | Told as recovery required, not in the activity log | Told the same; the deletion is in the activity log; recovery removes the files |
+| Core is busy or cannot be asked | Did not exist | 503 or 409, nothing changed, not asked again |
+| The answer was lost | Did not exist | Never told as failed: JSON says it is unknown, a page is the general error page, and a queued Rename says recovery is required |
+
+**6. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)), each without a caller left.** `src/services/asset-action-service.js` whole; `planRename` and what only it used in `asset-processing-planner.js`; `updateAssetLocation`, `upsertMany` and `deleteMany` of `asset-repository.js` with their transactions; `assetDeleteReviewMatches`; `assertValidAssetFilename`. *Kept for their callers:* `updateAssetLocations`, `findByProjectId` and `findProjectAssetsByIdsInBrowserOrder` (Auto Rename, MR-4-WP6), `countByCategoryId` (categories, MR-4-WP7), `executeAssetLocationUpdate` (Convert, Stage 5), and all of Stage 5. Direct SQL in Node: 137 to 136 statements, 42 to 40 transactions, 33 files as before, 0 in routes.
+
+**7. MR-3-CUM-R1-O2, final part.** `src/services/asset-path-classification.js:3` no longer names the retired scanner.
+
+**8. Faults of browser tests.** Test I of `project-delete.spec.js` and `F2-B3` of `asset-detail-file-actions.spec.js` fail on disk now, as MR-4-WP4-MAN-01 proposed. Three tests of `asset-detail-delete.spec.js` replaced functions of the Node process, which deletes no asset any more, and fail on disk as well; its test C2 deletes the other session's asset by itself. No assertion of the product changed. The faults were shown to have their effect against the worker of this package. The tests themselves await Chromium in Step 5. *(They have run since, in MR-4-WP5-MAN-01; MR-4-WP5 is formally accepted: MR-4-CLOSE-01.)*
+
+**Verified on Linux AMD64** with the static worker of this package (14,901,520 bytes, SHA-256 `a52d796babf45b4135a029e1f59d6a82732a2a4e3aabed51bbde1cfae224b668`, `native/` LF digest `10adb6099cad0e588cf377a8b452ee99eeee2d3e92091c1139c6dbada7213f73`, 336 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,121 tests | 2,059 passed, 58 ignored in the source, 4 failed; 0 not run. Three are the restrictions of the container MR-4-WP3 records. One `c02` ends differently from run to run, in the accepted source as well, and passed alone |
+| Node, all 469 files, beside the accepted tree | 15,435 passed, 83 skipped, 205 failed; 0 tests fail only here |
+| New probes `batch`, `batch-crash`, `batch-killed-1`, `batch-killed-2`, `batch-deleted`, `batch-faults` (real `--serve`, HTTP) | 41, 14, 3, 3, 4 and 5; 0 failed |
+| Probes `assets`, `assets-crash`, `projects`, `projects-crash`, `projects-restart`, `ownership`, `ownership-pass`, `scans`, `remove`, `coexist`, `fence` | 48, 18, 51, 12, 9, 37, 10, 27, 34, 15 and 18; 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All 2,239 tests of 187 files load; none was run |
+
+**Not established.** Step 5: the offline image holds no browser. Real SMB storage.
+
+**Findings for the review.** MR-4-WP5-N1 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). Schema, dependencies, client code, `dist/`, dormancy, `retry_registration` (S1-Q6) and `stage4-scan-fence.js` are unchanged. The disclosures of this package are in its evidence.
+
+### MR-4-WP5-C1 · Review, rendered verification and correction of MR-4-WP5
+
+**Standing: implemented, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`, and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user as part of cumulative MR-4-WP5 ([acceptance](#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5)).** Baseline: the working tree of [MR-4-WP5](#mr-4-wp5--batch-asset-actions-and-the-queued-rename-in-core). Evidence: `test-results/mr-4-wp5-c1/EVIDENCE.md`.
+
+**1. MR-4-WP5-R1, independent review: PASS WITH ASSIGNED RECEIVERS.** Three observations, which its assignment to this package states. O1 (`PROJECT_BUSY` of `plan_rename` answered 500) and O2 (a selection of more than 30,000 assets was told as uncertain) are closed here, subject to MR-4-WP5-C1-R1. *(Closed since, with the acceptance of MR-4-WP5: MR-4-CLOSE-01.)* O3 is kept for Stage 5, when `nativeProcessingClient` is activated.
+
+**2. MR-4-WP5-MAN-01, Step 5** (`test-results/mr-4-wp5-man-01/EVIDENCE.md`). In Chromium against the worker of MR-4-WP5, 280 of 283 checks of its own hold.
+- `project-delete.spec.js` passes 20 of 20. That closes MR-4-WP3-MAN-01-F1 for all three tests (I, J and F1-B8).
+- `F2-B3` of `asset-detail-file-actions.spec.js` passes, which closes MR-4-WP4-R1-O1. C2, D and J4 of `asset-detail-delete.spec.js` pass.
+- It found MR-4-WP5-MAN-01-F1, a defect of Core that holds up acceptance, and F2, a wrong status.
+
+**3. MR-4-WP5-MAN-01-F1, corrected.** Where the copies of a batch could be neither recorded nor taken away again, recovery settled them as `not_applied` while they were still there. Their protection ended, and the next scan indexed them.
+- *Cause.* What a copy is recognized by is known only once it is made, so it is recorded in its item alone (`stage_name`, `detail`). `end_asset_steps` overwrote both when it recorded that the copy could not be taken away. Recovery then took it for one that never got a name.
+- *Now* both stay for as long as the copy is pending. Recovery and Check again leave it `uncertain` and pending until storage lets it go. It then goes, and the batch ends `compensated`. A copy that was changed meanwhile is kept, and the batch ends `kept`.
+- *Beside it:* a copy whose record does not tell what it is recognized by is no longer taken for undone, unless nothing was recorded of it since it was planned. Such an operation stays pending.
+- *Move, deletion and Rename* were looked at for the same loss and do not have it. What their files are recognized by is recorded before they move, in `registration_context`, which nothing writes again. A test holds this for all four kinds.
+
+**4. MR-4-WP5-MAN-01-F2 and MR-4-WP5-R1-O1, corrected.** The Apply of a queued Rename answers 409 `NATIVE_PATH_PENDING` for a protected name (it was 400), and Preview and Apply answer 409 `PROJECT_BUSY` where Core finds the project's directory just renamed (it was 500). Nothing is queued or changed.
+
+**5. MR-4-WP5-R1-O2, corrected.** `asset-action-client.js` refuses more than 30,000 assets (`MAX_BATCH_ASSETS`, which a test compares with Core's `MEMBERS`) as `INVALID_ASSET_SELECTION` before it holds the project or asks Core. Move, copy and delete answer 422; copy had no answer for that code before. The processing routes answer 400, as for every other invalid selection there.
+
+**Verified on Linux AMD64** with the static worker of this package (14,901,544 bytes, SHA-256 `6a0443bab88dab9de9680ee9a61025002cb1fb72d6910b668b7e02ce24442fd6`, `native/` LF digest `0107d9a9f611f658f0fd3a5a70bbbc6644648ac1f9dff33f626abdd6019ee85b`, 336 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B. Direct SQL in Node is unchanged: 136 statements, 40 transactions, 33 files, 0 in routes.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,125 tests | 2,062 passed, 58 ignored in the source, 5 failed; 0 not run. Three are the restrictions of the container MR-4-WP3 records. Two `c02` tests of category creation fail in about half of their runs, with the message they had in the runs of MR-4-WP3 and MR-4-WP4 |
+| Node, the nine files concerned | 608 passed, 3 failed. The three, all in `assets-http`, also failed in the runs of MR-4-WP4 and MR-4-WP5 |
+| New probe `batch-copy-recovery` (real `--serve`, HTTP, closed folder) | 22 of 22. Against the worker of MR-4-WP5, 17 of its 22 checks fail |
+| The probes `batch`, `batch-crash`, `batch-killed-1`, `batch-killed-2`, `batch-deleted`, `batch-faults` | 41, 14, 3, 3, 4 and 5; 0 failed |
+| Probes `assets`, `projects`, `ownership`, `scans`, `remove`, `coexist`, `fence` | 48, 51, 37, 27, 34, 15 and 18; 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+
+**Not established.** The two findings in Chromium, which the targeted Step 5 is for. Real SMB storage. The other 460 Node test files were not run again.
+
+*Disclosures (recorded by MR-4-WP5-C1).* The procedural disclosures of MR-4-WP5, of MR-4-WP5-R1, of MR-4-WP5-MAN-01 (its `EVIDENCE.md`, section 6) and of this package (its `EVIDENCE.md`) stand as they were made, as do all earlier ones. None of them is waived.
+
+### MR-4-WP5 acceptance · Formal acceptance of cumulative MR-4-WP5
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP6 on 2026-12-29 from its assignment. It covers [MR-4-WP5](#mr-4-wp5--batch-asset-actions-and-the-queued-rename-in-core), MR-4-WP5-MAN-01, [MR-4-WP5-C1](#mr-4-wp5-c1--review-rendered-verification-and-correction-of-mr-4-wp5) and MR-4-WP5-MAN-02, and supersedes their "awaits" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP5-R1, MR-4-WP5-C1-R1 and MR-4-WP5-MAN-02-R1, the last of them PASS. MR-4-WP5-MAN-01, the rendered verification of MR-4-WP5 in Chromium, with two findings. MR-4-WP5-MAN-02, the targeted verification of their correction: 42 of 42 checks. The repository holds the evidence of the two verifications (`test-results/mr-4-wp5-man-01/EVIDENCE.md`, `test-results/mr-4-wp5-man-02/EVIDENCE.md`), not the reports of the reviews; their findings are recorded as the assignment of MR-4-WP6 states them.
+- **Accepted artifacts.** Worker `6a0443bab88dab9de9680ee9a61025002cb1fb72d6910b668b7e02ce24442fd6`, 14,901,544 bytes; `native/` LF digest `0107d9a9f611f658f0fd3a5a70bbbc6644648ac1f9dff33f626abdd6019ee85b`, 336 files. MR-D06: exactly 0 B. No migration. MR-D13: 137 to 136 statements, 42 to 40 transactions, 33 files, 0 in routes.
+- **Closed.** MR-4-WP3-MAN-01-F1 (3 of 3), MR-4-WP4-R1-O1, MR-4-WP4-R1-O2, MR-4-WP4-R1-DOC1, MR-4-WP4-N1, MR-3-CUM-R1-O2, MR-4-WP5-MAN-01-F1, MR-4-WP5-MAN-01-F2, MR-4-WP5-R1-O1 and MR-4-WP5-R1-O2.
+- **Accepted as it is.** MR-4-WP5-N1: a batch is whole or not at all.
+- **Carried.** MR-4-WP5-R1-O3 to Stage 5, with the activation of `nativeProcessingClient`; MR-4-WP5-C1-R1-O1 to Stages 5 and 6, as polish of recovery; and every receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Notes on the evidence, which is left as it was made.** MR-4-WP5-C1-R1-O2, and line 77 of `test-results/mr-4-wp5-man-02/EVIDENCE.md`, which says 11,161 where 12,161 is meant.
+- **Not waived.** Every procedural disclosure of MR-4-WP5 and of its reviews, verifications and correction, through MR-4-WP5-MAN-02-R1.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP6 · Auto Rename in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, verified by MR-4-WP6-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6)).** Baseline: the accepted working tree of MR-4-WP5 over `47a22a962d4834f693200034c8d07f39facc46b4`. Decisions: [MR-D04](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d04), [MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13), [MR-4-G2](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g2), [MR-4-G5](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g5), [MS-WP2B-F01](NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f01). Evidence: `test-results/mr-4-wp6/EVIDENCE.md`. The design is described in [ARCHITECTURE.md](../../ARCHITECTURE.md), "Category Auto Rename".
+
+**1. Auto Rename in Core.** Its review and its application, of a whole category or of selected files of it, are two more operations of the job `asset_change`. Core looks at the files, makes the names, signs the review, surveys everything again before it applies it, and carries it out as a batch of MR-4-WP5. There is no other implementation to fall back to.
+
+**2. FUNC03-F01, its cause and what changes.** Node signed what the records said of each file (size, time, generation, animation). The images of the Assets page and of the confirmation itself bring exactly that up to date (`reconcileSource`, `setSourceAnimationIfUnknown`), so a review refused itself.
+- *Now* a review is signed over the file as it is on storage and over what the records say of its name. Neither changes when a record is brought up to date.
+- *No protection is lost.* A file that is written, replaced, deleted or renamed after the review refuses it, and so does a new name that was taken on disk or in the records, a change of which assets the category has, and a change of the category, the project or its ownership. Files that native work or evidence of processing still protects refuse it with `NATIVE_PATH_PENDING`. Evidence did not do so in Node.
+- *Order.* The order is the one that was reviewed, signed as part of the review. Sorting stays presentation.
+
+**3. Web.** `auto-rename-client.js` takes the place of the service behind the same routes, attempts, answers and texts. A request that Core did not accept is told as refused (403, or 503), never as unknown. The transitional guard of MR-4-WP4 covers Auto Rename as well.
+
+**4. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)), each without a caller left.** `src/services/auto-rename-service.js`, its signing key in `app-context.js`, and of `asset-repository.js` `updateAssetLocations`, its transaction `updateAssetLocationsTx` and `findProjectAssetsByIdsInBrowserOrder`. `updateAssetLocationStmt` stays for conversions, and `findProjectAssetsByCategoryInBrowserOrder` for processing. Direct SQL in Node: 136 to 135 statements, 40 to 39 transactions, 33 files as before, 0 in routes. `stage4-scan-fence.js` is unchanged and counts the project's categories alone.
+
+**Verified on Linux AMD64** with the static worker of this package (15,052,704 bytes, SHA-256 `d42bb5bbd246d8aec2c4679c7e334f95c7d85f3028c989a0c84955b09a1295aa`, `native/` LF digest `01040e674656e65170a02a08289a3fb1367152870449ddd0f8ca98c5742e2476`, 339 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all pins; `Action` keeps 35 variants in 1 B.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,142 tests | 2,078 passed, 58 ignored in the source, 6 failed; 0 not run. Three are the restrictions of the container MR-4-WP3 records, three the `c02` tests of category creation that MR-4-WP5-C1 records as failing by chance |
+| Node, all 468 files | 15,418 passed, 84 skipped, 203 failed; 0 tests fail only here |
+| New probe `auto-rename` (real `--serve`, HTTP): `AR3-04 run 2`, `D11-A`, `D11-B`, an animation that becomes known, and 18 negative controls | 51 of 51. On the tree of MR-4-WP5, Apply refuses `AR3-04 run 2` and `D11-A`, as FUNC-03 found |
+| New probes `auto-rename-beside` and `auto-rename-killed` | 18 of 18 and 6 of 6 |
+| Probes `batch`, `batch-crash`, `batch-killed-1`, `batch-killed-2`, `batch-deleted`, `batch-faults`, `batch-copy-recovery` | 41, 14, 3, 3, 4, 5 and 22; 0 failed |
+| Probes `assets`, `projects`, `ownership`, `scans`, `remove`, `coexist`, `fence` | 48, 51, 37, 27, 34, 15 and 20; 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All 2,239 tests of 187 files load; none was run |
+
+**Not established.** Step 5: the offline image holds no browser. Real SMB storage.
+
+**Findings for the review.** MR-4-WP6-N1 and MR-4-WP6-N2 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). **MS-WP2B-F01 (FUNC03-F01) stays open** until MR-4-WP6-R1, Step 5 and the user's formal acceptance. *All three have since taken place, and it is closed ([acceptance](#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6)).* Schema, dependencies, client code, `dist/`, dormancy and `retry_registration` (S1-Q6) are unchanged. The disclosures of this package are in its evidence.
+
+### MR-4-WP6 acceptance · Formal acceptance of cumulative MR-4-WP6
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP7A on 2026-12-29 from its assignment. It covers [MR-4-WP6](#mr-4-wp6--auto-rename-in-core) and MR-4-WP6-MAN-01, and supersedes their "awaiting", "stays open" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP6-R1. MR-4-WP6-MAN-01, the rendered verification in Chromium: Part A 296 of 296 checks, Part B 22 of 24 tests. MR-4-WP6-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS. The repository holds the evidence of the verification (`test-results/mr-4-wp6-man-01/EVIDENCE.md`), not the reports of the reviews; their findings are recorded as the assignment of MR-4-WP7A states them.
+- **Accepted artifacts.** Worker `d42bb5bbd246d8aec2c4679c7e334f95c7d85f3028c989a0c84955b09a1295aa`, 15,052,704 bytes; `native/` LF digest `01040e674656e65170a02a08289a3fb1367152870449ddd0f8ca98c5742e2476`, 339 files. MR-D06: exactly 0 B. No migration. MR-D13: 136 to 135 statements, 40 to 39 transactions, 33 files, 0 in routes.
+- **Closed: MS-WP2B-F01 (FUNC03-F01)** ([closure](NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f01-closure)). In rendered Chromium `AR3-04 run 2`, `D11-A` and `D11-B` apply, 17 of 17 kinds of a real change are refused with nothing changed, and the same script on the tree before MR-4-WP6 is refused in every case with pictures. Qualification of representative SMB hardware is no part of this closure; it stays open under Priority H.
+- **Confirmed.** MR-4-WP6-N1 and MR-4-WP6-N2.
+- **Carried.** MR-4-WP6-MAN-01-F1 to MR-4-WP7A; MR-4-WP6-R1-O1 to Stages 5 and 6, as polish of recovery, beside MR-4-WP5-C1-R1-O1; and every receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register). MR-4-WP6-R1-O2 is noted.
+- **Not waived.** Every procedural disclosure of MR-4-WP6, of its review and of its verification, through MR-4-WP6-MAN-01-R1.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP7A · Database-only category changes in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, verified by MR-4-WP7A-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](#mr-4-wp7a-acceptance--formal-acceptance-of-cumulative-mr-4-wp7a)).** Baseline: the accepted working tree of MR-4-WP6 over `47a22a962d4834f693200034c8d07f39facc46b4`. Decisions: [MR-D05](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d05), [MR-4-G1](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g1), [MR-4-G2](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g2), [MR-4-G5](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g5), [MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13). Evidence: `test-results/mr-4-wp7a/EVIDENCE.md`. The design is described in [ARCHITECTURE.md](../../ARCHITECTURE.md#existing-project-category-management-in-core), "Existing-project category management in Core".
+
+**1. Decoupled and activated.** Every graph composes `createNativeCategoryManagement` over `category-catalogue-client.js`; `createProcessing` is not needed for it and stays dormant, with Archive, Watermark and EA-P2B.
+- *Core's now (L3-D2):* the name, the disablement, the complete order, the move of one, the project's browser preference, and the keyed creation of a disabled category.
+- *Node's still, for MR-4-WP7B (L2, L3-D1):* an enabled Add, the enablement and the deletion, in `project-asset-category-service.js` and counted by `stage4-scan-fence.js`, whose module is unchanged.
+- *Listing.* The pages have read a project's categories from Core since Stage 2. `listForReorder`, which the move read its order from, is gone: Core decides a move on the order it finds.
+
+**2. MR-2-WP4-R1-N4.** `requestSettings.refresh()` runs after every one of these changes that Core was asked for, also where the answer is lost.
+
+**3. The creation ledger.** All 16 types were audited; 15 already ran through Core. For the last, `projects.asset-category.disabled.create`, Core admitted and completed the creation but gave no status, listing or Close. `persistence/creation.rs` now does, which is the change in `native/`: no migration, job kind, `Action` or descriptor. Nothing in Node reads or writes the ledger any more, so the orchestrator holds no database.
+- *Kept:* the contract and presentation of the orchestrator, the forms of an identity, and `readCreationGeneration`, which the registration receipts of processing use (Stage 5).
+- *MR-4-WP8:* a Book with a cover is unkeyed and calls nothing of this.
+
+**4. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)), each without a caller left.** `src/services/creation-execution-scope.js` and `src/data/project-asset-category-creation-identity.js`; the ledger's statements of `creation-operation-repository.js`; the transactions of `creation-operation-orchestrator.js`; the Node execution of the disabled creation; and name, disablement, order, move and `listForReorder` of the category service and repository. Direct SQL in Node: 135 to 116 statements, 39 to 30 transactions, 33 to 29 files, 0 in routes. Everything the three physical operations and Stage 5 use is kept, `countByCategoryId` and `listProjectCategories` among it.
+
+**5. MR-4-WP6-MAN-01-F1.** Tests `D` and `F2` of `project-assets-auto-rename-dialog.spec.js` write the file itself again. Every assertion is as it was.
+
+**Verified on Linux AMD64** with the static worker of this package (15,055,088 bytes, SHA-256 `76dfee8c03f9fb3b3290d793a7db6d5885832cc062c779aaccea63633ac47653`, `native/` LF digest `594882498f3a6e0de9a9bdd30c531ffdf076e59bbe0f373779257981ebb4de79`, 339 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all 18 pins; `Action` keeps 35 variants in 1 B.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,143 tests | 2,079 passed, 58 ignored in the source, 6 failed; 0 not run. Three are the restrictions of the container MR-4-WP3 records, three `c02` and `c04` tests of dormant category creation (L3-D1) that fail by chance |
+| Node, all 462 files | 15,292 passed, 83 skipped, 198 failed; 0 fail only because of this package. One, the two weeks of the dashboard, is new with today's date and fails on the accepted tree too |
+| New probe `categories` (real `--serve`, HTTP) | 42 of 42 |
+| New probe `categories-beside`: scans, processing, a Conversion, unsettled work, lost answers, restarts | 27 of 27 |
+| Probes `auto-rename`, `auto-rename-beside`, `auto-rename-killed` | 51, 18 and 6; 0 failed |
+| Probes `batch`, `batch-crash`, `batch-killed-1`, `batch-killed-2`, `batch-deleted`, `batch-faults`, `batch-copy-recovery` | 41, 14, 3, 3, 4, 5 and 22; 0 failed |
+| Probes `assets`, `projects`, `ownership`, `scans`, `remove`, `coexist`, `fence` | 48, 51, 37, 27, 34, 15 and 20; 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All 2,239 tests of 187 files load; none was run |
+
+**Not established.** Step 5: the offline image holds no browser. Real SMB storage.
+
+**Findings for the review.** MR-4-WP7A-N1, N2 and N3 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). Schema, dependencies, client code, `dist/`, dormancy and `retry_registration` (S1-Q6) are unchanged. The disclosures of this package are in its evidence.
+
+### MR-4-WP7A acceptance · Formal acceptance of cumulative MR-4-WP7A
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP7B on 2026-12-30 from its assignment. It covers [MR-4-WP7A](#mr-4-wp7a--database-only-category-changes-in-core) and MR-4-WP7A-MAN-01, and supersedes their "awaiting" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP7A-R1. MR-4-WP7A-MAN-01, the rendered verification in Chromium: Part A 189 of 189 checks, Part B 202 of 204 tests. MR-4-WP7A-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS. The repository holds the evidence of the verification (`test-results/mr-4-wp7a-man-01/EVIDENCE.md`), not the reports of the reviews; their findings are recorded as the assignment of MR-4-WP7B states them.
+- **Accepted artifacts.** Worker `76dfee8c03f9fb3b3290d793a7db6d5885832cc062c779aaccea63633ac47653`, 15,055,088 bytes; `native/` LF digest `594882498f3a6e0de9a9bdd30c531ffdf076e59bbe0f373779257981ebb4de79`, 339 files. MR-D06: exactly 0 B. No migration. MR-D13: 135 to 116 statements, 39 to 30 transactions, 33 to 29 files, 0 in routes.
+- **Closed.** MR-2-WP4-R1-N4 and MR-4-WP6-MAN-01-F1.
+- **Confirmed.** MR-4-WP7A-N1, N2 and N3.
+- **Assigned to MR-4-WP7B (Option A).** MR-4-WP7A-MAN-01-F1, the dialog that tells a stored change as undone, and MR-4-WP7A-R1-O1, a comment.
+- **Carried.** MR-4-WP7A-MAN-01-O3, no activity for a change whose answer is lost, as a nonblocking receiver of Stages 5 and 6; and every receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Not waived.** Every procedural disclosure of MR-4-WP7A, of its review and of its verification, through MR-4-WP7A-MAN-01-R1.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP7B · Directories of categories in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp7b-acceptance--formal-acceptance-of-cumulative-mr-4-wp7b).)* Baseline: the accepted working tree of MR-4-WP7A over `47a22a962d4834f693200034c8d07f39facc46b4`. Decisions: [MR-D05](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d05), [MR-4-G1](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g1), [MR-4-G2](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g2), [MR-4-G5](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g5), [MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13). Evidence: `test-results/mr-4-wp7b/EVIDENCE.md`. The design is described in [ARCHITECTURE.md](../../ARCHITECTURE.md#directories-of-categories-in-core), "Directories of categories in Core".
+
+**1. The guard of Core.** A deletion (`eligibility`), an enabled Add and an enablement (`creation_eligible`) are refused as `in_use` while active `processing_recovery_evidence` (`lifecycle <> 'dispensable'`) names the category's directory or anything beneath it, in any of its three paths, compared as `Names::Folded`.
+- *Across a restart.* Core adopts such evidence as it starts. The guard therefore also reads the pending items of the adopting operation (`origin = 'legacy'`). Without that, an enablement over an existing `originals` had been accepted after a crash.
+- *Not asked for again* as a directory already made is registered: it has been protected since its admission, and a refusal then would remove a directory the evidence names.
+- *With it:* a deletion whose project folder cannot be reached now ends as a definite failure with nothing recorded, as a creation does, not without an outcome.
+
+**2. Refused rounds and `HoldEpochLog`.** Tested for both kinds: a scan under way is told of the directory at the admission, one that begins in between reads the protection, a restoration that renews a released protection is told, and once the refusal is settled nothing is held. MR-3-WP1-R1-N1 (MR-4-WP1) covers both.
+
+**3. The crossings with Stage 5, and WP3-R1-F3 (1).** The hard stop of MR-4-G1 did not apply.
+
+| Stage 5 operation | While it runs | A category's directory being changed when it arrives | After a crash |
+| --- | --- | --- | --- |
+| `convert`, `originalHandling: 'move'` | Held after its encoding and before it makes `originals`, the point WP3-R1-F3 (1) names: Add of `originals` and of others, enablement and deletion are refused at once, 409, and Core is asked for nothing | The Apply is refused, 409 | Killed with the original half moved: `originals` is neither deleted nor enabled until Recovery Details settled it; no byte is lost |
+| `archive` | Refused at once, 409 | The same guard | The same guard over its evidence; no session was killed during one |
+| `watermark` | Refused at once, 409 | The same guard | The evidence of a source that still has to be restored, laid down by hand, keeps its category from both |
+| `workflow-prompt` | Refused at once, 409 | The same guard | The same guard over its evidence; no session was killed during one |
+
+- *Why it holds.* Core's actions on a project share one hold of the coordinator (`src/native/project-hold.js`, taken out of the asset actions unchanged). It is given up only once the job is terminal or the session has ended, so a lost answer opens no gap either.
+- *Not held up:* other projects, scans, Core's own asset actions, and what concerns no directory. No wait and no retry was added.
+
+**4. Activated.** Every graph composes `category-directory-client.js`. `deleteCategory`, `createCategoryDirectory` and the Add's label left the dormant processing client, so there is one implementation. `requestSettings.refresh()` runs after each, also where the answer is lost. `createProcessing`, Archive, Watermark and EA-P2B stay dormant.
+
+**5. The scan fence.** `projectAssetCategoryService` is not wrapped any more; `stage4-scan-fence.js` counts nothing and is that of `HEAD`. MR-4-WP10 removes it.
+
+**6. MR-4-WP7A-MAN-01-F1 and MR-4-WP7A-R1-O1.** The client tells three things apart: confirmed, refused, and unconfirmed. It takes a control back and says "was restored" only for a refusal. After an unconfirmed change it no longer claims to know the former state, until one is confirmed. Settings, Asset Categories, which shares the code for status and order, gains the same. An answer of Core that is unknown carries `native.outcome`. The comment of `retained-operation.js` is corrected.
+- *Bundle.* Built offline. The same build of the tree before this package gives the accepted bundle byte for byte. New: `main-BfXrWIqi.js`, SHA-256 `4f3c0e3b1660b1563c2e1215ee6a9c8040031d725a969f6d304d4b0ee714b4b0`; the other files are listed in `test-results/mr-4-wp7b/dist-client-sha256.txt`. The 464 other files of `dist/` are untouched.
+
+**7. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)), each without a caller left.** `src/services/project-asset-category-service.js` and `src/data/asset-browser-preference-repository.js`; every write and the lookup of `asset-category-repository.js`; `countByCategoryId`; the category directories of `src/storage/project-storage.js`; and `validateCategoryInput`. *Kept:* `listProjectCategories`, which processing reads (Stage 5). Direct SQL in Node: 116 to 109 statements, 30 to 27 transactions, 29 to 27 files, 0 in routes.
+
+**Verified on Linux AMD64** with the static worker of this package (15,056,032 bytes, SHA-256 `49ec9ce62ea267eaba79c26447a293596d0c7de68bdb26cde6212bfc7535b268`, `native/` LF digest `5813ec6c881cfc45c3d4a914598feb368376e89c9550ab19978cae528c264d15`, 339 files, 0 compiler warnings). MR-D06 grows by exactly 0 B over all 18 pins; `Action` keeps 35 variants in 1 B, and `admission.rs` is that of `HEAD`.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,151 tests | 2,086 passed, 58 ignored in the source, 7 failed; 0 not run. Three are the restrictions of the container MR-4-WP3 records, three the tests of MR-4-WP7B-N3, and one, of keyed issuance, failed under load and passed three times alone |
+| Node, all 460 files | 15,173 passed, 83 skipped, 199 failed; every failure is one the accepted packages have as well |
+| New probe `directories` (real `--serve`, HTTP) | 34 of 34 |
+| New probe `crossings`: the four Stage 5 operations, both ways, and scans | 20 of 20 |
+| New probes `crossings-killed`, `directories-killed`, `directories-killed-2` | 9, 10 and 6; 0 failed |
+| New probes `lost-answers-1`, `lost-answers-2` | 4 and 4; 0 failed |
+| Probes `categories`, `categories-beside` | 42 and 27; 0 failed |
+| Probes `auto-rename`, `auto-rename-beside`, `auto-rename-killed` | 51, 18 and 6; 0 failed |
+| Probes `batch`, `batch-crash`, `batch-killed-1`, `batch-killed-2`, `batch-deleted`, `batch-faults`, `batch-copy-recovery` | 41, 14, 3, 3, 4, 5 and 22; 0 failed |
+| Probes `assets`, `projects`, `ownership`, `scans`, `remove`, `coexist`, `fence` | 48, 51, 37, 27, 34, 15 and 19; 0 failed. `fence` asks the module itself, as nothing of the application is counted |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All 2,239 tests of 187 files load; none was run |
+
+**Not established.** Step 5: the offline image holds no browser. Real SMB storage; MD-1 stays open under Priority H.
+
+**Findings for the review.** MR-4-WP7B-N1, N2 and N3 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). Schema, dependencies, dormancy and `retry_registration` (S1-Q6) are unchanged. The disclosures of this package are in its evidence.
+
+### MR-4-WP7B-C1 · Category feedback that can be seen
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-C1-R1) and a targeted Step 5 re-verification in Chromium, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp7b-acceptance--formal-acceptance-of-cumulative-mr-4-wp7b) with MR-4-WP7B.)* Baseline: the working tree of MR-4-WP7B over `47a22a962d4834f693200034c8d07f39facc46b4`. Evidence: `test-results/mr-4-wp7b-c1/EVIDENCE.md`.
+
+**1. What led to it.**
+
+| Step | Result |
+| --- | --- |
+| MR-4-WP7B-R1 | PASS WITH ASSIGNED RECEIVERS |
+| MR-4-WP7B-MAN-01, rendered verification in Chromium | Part A 254 of 254; Part B 159 of 166, none of the misses from MR-4-WP7B. Found MR-4-WP7B-MAN-01-F1, O1, O2 and O3 |
+| MR-4-WP7B-MAN-01-R1 | REVISE: MR-4-WP7A-MAN-01-F1 is closed in its words and not for the eye |
+
+**2. MR-4-WP7B-MAN-01-F1.** Every message of a category change was in a live region of 1 by 1 pixel, and an unconfirmed change leaves its control as asked for, so it looked saved.
+- *One element, two looks.* The live region stays for screen readers alone while a change is under way or saved. It becomes a banner (`error-summary`, `role="alert"`) where the change was refused, failed or is unconfirmed, and is hidden again with the next one. Nothing is announced twice.
+- *Where.* Manage Categories: status, order, Add, name and deletion. Settings, Asset Categories: status and order. The message about a status is in the card of its category; the others stay in view while the list is scrolled. The browser default keeps the banner it had.
+- *A refusal that brings the dialog's own markup* shows its notice at the top as before, which was out of view for a category further down. It is now scrolled to.
+- *The control is marked:* the switch, the list, or the form of the name, the deletion or the Add. Solid where it was refused, dashed where it is not known.
+
+**3. MR-4-WP7B-MAN-01-O1 and O2.** The reason of a refused enablement is shown: another operation, a directory in use, one that may be inaccessible, a busy or unavailable Core. `category_directory_in_use` now reads "This category's folder is in use or awaiting recovery. Open Recovery Details for this project and use Check again before trying again.", in the notice as in the dialog. The route still answers 302.
+- *Beyond the assignment:* a disablement that failed was told as `category_enable_failed`, which names a directory it never reaches for. It is `category_mutation_failed` now.
+
+**4. MR-4-WP7B-MAN-01-O3, inspected.** The guard is intended. The Add form is shared with the keyed creation of a disabled category, and `nativeFallbackAllowed()` refuses an unkeyed Add until the search for earlier creations has completed and found none unresolved. An enabled Add needs no ledger of its own; it is held back so that no second category is made beside one that may still come. With nothing unresolved it is therefore held back only while that search is under way, or after it failed. `creation-operation.js` is unchanged. The text claimed an unresolved earlier submission in all three cases; it now says which one it is.
+
+**5. Unchanged.** Nothing under `native/`: LF digest `5813ec6c881cfc45c3d4a914598feb368376e89c9550ab19978cae528c264d15`, 339 files. The static worker is that of MR-4-WP7B and was not rebuilt: 15,056,032 bytes, SHA-256 `49ec9ce62ea267eaba79c26447a293596d0c7de68bdb26cde6212bfc7535b268`. MR-D06 therefore grows by exactly 0 B. [MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13): 109 statements, 27 transactions, 27 files, 0 in routes. No migration, dependency or browser specification changed.
+
+**6. Bundle.** Built offline. The same build of the tree before this package gives the accepted bundle byte for byte. New: `main-BBZbd5Av.js`, SHA-256 `4a917499bfb9747f1bd2e9a8d892e3b6f3d55ae0c0a07946e9407479316c4360`, and `main-BrbKOb93.css`, SHA-256 `4f862ace560ac7d469bfe87a0f1e5d6ee912bb5e192e05af8efc2d450c5ba957`; the other files are listed in `test-results/mr-4-wp7b-c1/dist-client-sha256.txt`. The 464 other files of `dist/` are untouched.
+
+| Check | Result |
+| --- | --- |
+| Vitest, the affected files (64 files) | 2,943 passed, 21 failed; each failure is one of the tree before this package as well |
+| Probes `lost-answers-1`, `lost-answers-2`, `directories`, `crossings`, with the unchanged worker | 4, 4, 34 and 20; 0 failed. `directories` asks for the new text |
+| The application's own templates, stylesheet and bundle in Chromium, with made-up answers | 32 of 32: seen, in view and not covered. The tree before this package fails 14 of them |
+| Playwright | All 2,239 tests of 187 files load; none was run |
+
+**Not established.** The targeted Step 5 with the real application. Real SMB storage; MD-1 stays open under Priority H.
+
+**Findings.** MR-4-WP7B-C1-N1 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)).
+
+**Disclosures, not waived.** The deviations from `AGENTS.md` of the packages of Stage 4 up to MR-4-WP7B and MR-4-WP7B-MAN-01 stand as their evidence records them. Those of this package are in its evidence.
+
+### MR-4-WP7B acceptance · Formal acceptance of cumulative MR-4-WP7B
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP8 on 2026-12-30 from its assignment. It covers [MR-4-WP7B](#mr-4-wp7b--directories-of-categories-in-core), [MR-4-WP7B-C1](#mr-4-wp7b-c1--category-feedback-that-can-be-seen), MR-4-WP7B-MAN-01 and MR-4-WP7B-MAN-02, and supersedes their "awaiting" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP7B-R1. MR-4-WP7B-MAN-01, rendered in Chromium: Part A 254 of 254, Part B 159 of 166. MR-4-WP7B-C1-R1. MR-4-WP7B-MAN-02, the targeted re-verification: 394 of 399. MR-4-WP7B-MAN-02-R1: PASS WITH ASSIGNED RECEIVERS. The repository holds the evidence of the verifications (`test-results/mr-4-wp7b-man-01/`, `test-results/mr-4-wp7b-man-02/`), not the reports of the reviews; their results are recorded as the assignment of MR-4-WP8 states them.
+- **Accepted artifacts.** Worker `49ec9ce62ea267eaba79c26447a293596d0c7de68bdb26cde6212bfc7535b268`, 15,056,032 bytes; `native/` LF digest `5813ec6c881cfc45c3d4a914598feb368376e89c9550ab19978cae528c264d15`, 339 files. `dist/client/`: `main-BBZbd5Av.js` `4a917499bfb9747f1bd2e9a8d892e3b6f3d55ae0c0a07946e9407479316c4360` and `main-BrbKOb93.css` `4f862ace560ac7d469bfe87a0f1e5d6ee912bb5e192e05af8efc2d450c5ba957`. MR-D06: exactly 0 B. No migration. MR-D13: 116 to 109 statements, 30 to 27 transactions, 29 to 27 files, 0 in routes.
+- **Completed.** [MR-4-G1](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g1) and [MR-D05](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d05): the safe integration of native categories.
+- **Closed.** MR-4-WP7A-MAN-01-F1, MR-4-WP7A-R1-O1, MR-4-WP7B-MAN-01-F1, and MR-4-WP7B-MAN-01-O1, O2 and O3.
+- **Carried, low severity, to Stage 6 or the next maintenance of the interface.** MR-4-WP7B-MAN-02-F1, MR-4-WP7B-MAN-02-F2, MR-4-WP7B-C1-N1 and MR-4-WP7B-C1-R1-O1.
+- **Carried.** The transitional `project-hold.js` (MR-4-WP7B-N1) to Stage 5; the deletion of `stage4-scan-fence.js` to MR-4-WP10; the SMB qualification (MD-1) to Priority H; and every other receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Not waived.** Every procedural disclosure of these packages, their reviews and verifications, through MR-4-WP7B-MAN-02-R1.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP8 · Managed covers and their Books in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp8-acceptance--formal-acceptance-of-cumulative-mr-4-wp8).)* Baseline: the accepted working tree of MR-4-WP7B over `47a22a962d4834f693200034c8d07f39facc46b4`. Evidence: `test-results/mr-4-wp8/EVIDENCE.md`.
+
+**1. Transferred (MR-2-WP6-G3).** The storage of managed images, a Book created or changed with an uploaded cover, and every import of an archive that brings covers. Each stays one compound operation, now in Core: images, records and Books together, or nothing. A cover of an existing Book is uploaded and replaced through the form that edits the Book, as before; there is no route of its own.
+
+**2. Staged transfer (MR-4-G5).** One new job kind, `cover_change`, with the operations `stage`, `discard`, `create_book`, `update_book` and `import_books`. A cover is one specification of its own, below 14 MiB as text, delivered in the pages every specification has. No new `Action`, request type or descriptor.
+- *Owner.* A staged cover is bound to the owner the authorization of the last page already carries, to an operation named by 256 random bits, and to the generation. A requester without an owner can stage nothing in a session that has authentication.
+- *Verification.* Size, first bytes against media type and extension, sides, exact length and SHA-256 before it is kept; the digest once more before it is published.
+- *Publication.* A rename that replaces nothing, or a second name where storage has no such rename ([NAD-033](NATIVE-ARCHITECTURE-DECISIONS.md)). Its place stays `book-covers/<id>/source.<extension>`, which the media service requires.
+- *No receipt and no schema change.* The staging directory carries the id of the record and outlasts the publication. A start asks the records and takes away what is not in them.
+
+**3. Codec boundary (MR-4-G6, Option B).** No dependency and no feature is added. `managed-image-service.js` decodes with Sharp before an image is sent, and is registered beside `codec-adapter.js` as a receiver of MR-D08 in Stage 6.
+
+**4. Historical revisions (MR-4-G7, Option A).** `readable_connections` accepts distinct positive safe integers in any order, for view and restore. Every writer still writes them ascending, and nothing stored is rewritten. The Node writer that stored them unsorted is gone. MR-2-WP6C-R1-N1 closes with the acceptance.
+
+**5. Left for MR-4-WP9.** Probing and selecting Krita documents. An archive whose Book links a `.kra` file takes the archive's own copy of the cover, with the reason `asset_unsupported`. The application always did: the probe the Node service could have used was never composed. Core tells such an asset apart (`ASSET_NEEDS_PROBE`), which is where MR-4-WP9 continues.
+
+**6. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)).** 109 to 87 statements, 27 to 22 transactions, 27 to 22 files, 0 in routes.
+
+| Gone | Left |
+| --- | --- |
+| `book-repository.js`, `managed-asset-repository.js` with its `TEMP` table and triggers, `book-import-persistence-repository.js`, `book-import-association-repository.js` | `book-primary-image-repository.js`: two statements, for the selection of a Krita document |
+| `book-import-persistence-service.js`, `book-import-association-persistence-service.js`, `book-import-cover-persistence-service.js`, `managed-asset-storage.js` | `book-import-orchestration-service.js` and `book-import-database-service.js`, without SQL |
+| The ingestion of `managed-image-service.js`; `findBySlug` of `project-repository.js` | The validation of `managed-image-service.js` |
+
+**7. Changed on the way.** A Book's save whose transaction failed was answered with an internal error; it is `DATABASE_ERROR` now, with the same status 500. `COLLISION` is told as `STORAGE_ERROR`. A save or import whose end is not known is told as unconfirmed.
+
+**8. Accounting.** MR-D06 grows by exactly 0 B: all 18 pinned rows are unchanged, `Action` has 35 variants in 1 B, and `admission.rs` is byte-identical to `47a22a96`. What a job and a staged cover hold is reserved from the ordinary structures.
+
+**9. Artifacts.** Static `x86_64-unknown-linux-musl` worker, built offline with 0 warnings: 15,183,784 bytes, SHA-256 `acccdf3091dc80048d5fa7e35ad5af0c769e1f85dd99a27ebbb04ad15ca05e60`. `native/` LF digest `d3122f91af97f6bc2a7a75f221dba431b0abf2dc601582bb80437e111400f327`, 342 files. No migration; `effects.sql`, the manifests, the lock files and `dist/` are unchanged.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,172 tests | 2,108 passed, 58 ignored in the source, 6 failed; 0 not run. The six are the restrictions of the container MR-4-WP3 records and the tests of MR-4-WP7B-N3 |
+| Node, all 457 files | 14,990 passed, 85 skipped, 194 failed; each failure is one of the accepted trees as well |
+| `covers`, `covers-import`, `covers-killed`, `covers-ends`, `revisions` over `--serve` | 42, 20, 13, 22 and 8; 0 failed |
+| The 26 earlier probes of Stage 4 | 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All tests load; none was run |
+
+**Not established.** Step 5 in Chromium. Real SMB storage; MD-1 stays open under Priority H.
+
+**Findings for the review.** MR-4-WP8-N1 and N2 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). Dormancy, `stage4-scan-fence.js` and `retry_registration` (S1-Q6) are unchanged. The disclosures of this package are in its evidence.
+
+### MR-4-WP8 acceptance · Formal acceptance of cumulative MR-4-WP8
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP9 on 2026-12-30 from its assignment. It covers [MR-4-WP8](#mr-4-wp8--managed-covers-and-their-books-in-core) and MR-4-WP8-MAN-01, and supersedes their "awaiting" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP8-R1. MR-4-WP8-MAN-01, rendered in Chromium: 333 of 333 checks of the four scenarios and 19 of 19 of dormancy in Part A, 93 of 97 tests in Part B. MR-4-WP8-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS. The repository holds the evidence of the verification (`test-results/mr-4-wp8-man-01/`), not the reports of the reviews; their results are recorded as the assignment of MR-4-WP9 states them.
+- **Accepted artifacts.** Worker `acccdf3091dc80048d5fa7e35ad5af0c769e1f85dd99a27ebbb04ad15ca05e60`, 15,183,784 bytes; `native/` LF digest `d3122f91af97f6bc2a7a75f221dba431b0abf2dc601582bb80437e111400f327`, 342 files. `dist/client/` as accepted with MR-4-WP7B. MR-D06: exactly 0 B. No migration. MR-D13: 109 to 87 statements, 27 to 22 transactions, 27 to 22 files, 0 in routes.
+- **Closed.** [MR-2-WP6-G3](NATIVE-ARCHITECTURE-DECISIONS.md#mr-2-wp6-g3), the managed cover that is not split, and MR-2-WP6C-R1-N1, the revisions stored unsorted ([MR-4-G7](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g7), Option A).
+- **Folded into MR-4-WP9 (Option A).** MR-4-WP8-MAN-01-F1, the browser specification that read two images without a request.
+- **Carried.** MR-4-WP8-R1-O1. MR-4-WP8-R1-O2 with the validation of covers by Sharp in Web, to Stage 6 ([MR-D08](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d08)). MR-4-WP8-N1 and N2. MR-4-WP8-MAN-01-F2, F3 and F4 and the tests of `book-order-dialog` that fail by chance, all older than MR-4-WP8. Every other receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Not waived.** Every procedural disclosure of these packages, their reviews and verifications, through MR-4-WP8-MAN-01-R1.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP9 · Krita documents selected in Core
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP9-R1) and Step 5 rendered and manual verification, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp9-acceptance--formal-acceptance-of-cumulative-mr-4-wp9).)* Baseline: the accepted working tree of MR-4-WP8 over `47a22a962d4834f693200034c8d07f39facc46b4`. Evidence: `test-results/mr-4-wp9/EVIDENCE.md`.
+
+**1. Transferred ([MR-2-Q11](NATIVE-ARCHITECTURE-DECISIONS.md#mr-2-q11)).** The selection of a `.kra` document as the primary image of a project and as the cover of a Book. Any other image is still selected by its record alone, with no look at storage and no process; Core refuses a document there (`ASSET_NEEDS_PROBE`), and Web then asks for the new operation.
+
+**2. Codec boundary ([MR-4-G6](NATIVE-ARCHITECTURE-DECISIONS.md#mr-4-g6), Option B).** `codec-adapter.js` has one operation more, `krita_merged_probe`. It reads the document through its standard input, a descriptor Core opened for reading alone, and answers which image it holds. It is given no path, writes nothing and has no database. The reader and its limits are those Web always used (`krita-preview-extractor.js`): 10,000 entries, 128 MiB compressed, 256 MiB uncompressed, a ratio of 1,000, and no encrypted entry. The size of the document itself has no limit, as before. No dependency and no feature is added.
+
+**3. One selection.** The job kind `krita_selection` (`krita.rs`) with `select_primary_image` and `select_cover`; no new `Action`, request type or descriptor.
+- *Whose it is.* The project's directory is proven by its marker before anything of it is read, and the file is opened beneath it without following a link.
+- *Capacity.* It waits for a `Resource::Codecs` unit without a worker, and gives it back as soon as the adapter was reaped. With it, it takes one of the units that never cover every execution slot (`Resource::StagedValidations`), so any number of slow documents leaves a slot for other changes. It holds no database request unit and no transaction while a document is read.
+- *Still the same file.* After the read the directory is proven and the file opened again, and compared by device, number, size and time; by content too where the storage reports no number. A file that is another one is refused as `SOURCE_CHANGED`, with status 409.
+- *One transaction* decides the project, the Book, its expected cover and the asset with its path, type and generation once more, and asks no storage. A managed image that is replaced stays recorded, and its file where it is.
+- *Interruption.* A selection only writes a reference, so nothing is left to recover. An unconfirmed commit is read back and never repeated.
+
+**4. As it was.** Every refusal of a document keeps its code and status (`ASSET_UNSUPPORTED`, 422), also for one whose directory is not proven. An archive whose Book links a document takes its own copy of the cover, as before. The viewer's hint (`inspectKritaPreviewPresentation`) stays a read of Web without a marker.
+
+**5. Changed on the way.** `SOURCE_CHANGED` is new: Web selected a document that was replaced while it was read. An adapter that cannot run is told as a failure with nothing changed (500), no longer as an unsupported asset.
+
+**6. Retired ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)).** 87 to 83 statements, 22 to 20 transactions, 22 to 18 files, 0 in routes.
+
+| Gone | Left |
+| --- | --- |
+| `project-primary-image-repository.js`, `book-primary-image-repository.js` | `project-primary-image-service.js` and `book-primary-image-service.js`, without SQL and without files |
+| The transactions, probes and fallbacks of both services; `inspectKritaPreviewSource` of `preview-service.js` | `inspectKritaPreviewPresentation`, for the viewer |
+
+**7. MR-4-WP8-MAN-01-F1.** `book-cover-loading.spec.js` reads its two images over HTTP in the session of the page. No assertion changed. It closes once Step 5 has run it in Chromium.
+
+**8. Accounting.** MR-D06 grows by exactly 0 B: all 18 pinned rows are unchanged, `Action` has 35 variants in 1 B, and `admission.rs` is byte-identical to `47a22a96`.
+
+**9. Artifacts.** Static `x86_64-unknown-linux-musl` worker, built offline with 0 warnings: 14,809,792 bytes, SHA-256 `e720d11822fe87c51b2ff64304dabc7279340f27bceee38e1c11bf78f3b6f9a0`. `native/` LF digest `bb811c20c7a2e6490c7b968cf214769e853da31a12d0a22f45177b6379ee9adc`, 346 files. No migration; `effects.sql`, the manifests, the lock files and `dist/` are unchanged.
+
+| Check | Result |
+| --- | --- |
+| Rust, all 2,190 tests | 2,127 passed, 58 ignored in the source, 5 failed; 0 not run. The 5 are the restrictions of the container MR-4-WP3 records and tests of MR-4-WP7B-N3 |
+| Node, all 456 files | 15,014 passed, 83 skipped, 195 failed; each failure is one of the accepted trees as well |
+| `krita`, `krita-ends` over `--serve` | 37 and 34; 0 failed |
+| The 31 earlier probes of Stage 4 | 659 checks, 0 failed |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Playwright | All tests load; none was run |
+
+**Not established.** Step 5 in Chromium. Real SMB storage; MD-1 stays open under Priority H.
+
+**Findings for the review.** MR-4-WP9-N1 and N2 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)). Dormancy, `stage4-scan-fence.js` and `retry_registration` (S1-Q6) are unchanged. The disclosures of this package are in its evidence.
+
+### MR-4-WP9 acceptance · Formal acceptance of cumulative MR-4-WP9
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-WP10 on 2026-12-30 from its assignment. It covers [MR-4-WP9](#mr-4-wp9--krita-documents-selected-in-core) and MR-4-WP9-MAN-01, and supersedes their "awaiting" and "NOT accepted".
+
+- **Reviews and verification.** MR-4-WP9-R1. MR-4-WP9-MAN-01, rendered in Chromium: 354 of 354 checks in Part A, 24 of them of dormancy; `book-cover-loading.spec.js`, unmodified, in 4 of 4 runs; 0 DNS queries and 0 TCP connections to the outside in 85 network logs. MR-4-WP9-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS. The repository holds the evidence of the verification (`test-results/mr-4-wp9-man-01/`), not the reports of the reviews; their results are recorded as the assignment of MR-4-WP10 states them.
+- **Accepted artifacts.** Worker `e720d11822fe87c51b2ff64304dabc7279340f27bceee38e1c11bf78f3b6f9a0`, 14,809,792 bytes; `native/` LF digest `bb811c20c7a2e6490c7b968cf214769e853da31a12d0a22f45177b6379ee9adc`, 346 files. MR-D06: exactly 0 B. No migration. MR-D13: 87 to 83 statements, 22 to 20 transactions, 22 to 18 files, 0 in routes.
+- **Closed.** [MR-2-Q11](NATIVE-ARCHITECTURE-DECISIONS.md#mr-2-q11), the physical crossings Stage 2 left out, of which the selection of Krita documents was the last of Stage 4. MR-4-WP8-MAN-01-F1, the browser specification that read two images without a request.
+- **Assigned to Stage 5, mandatory before a native resumable Archive or Watermark is activated.** MR-4-WP9-R1-F1, the consolidation of what `Selecting` reserves of `Structures`.
+- **Carried.** MR-4-WP9-N1 and N2, MR-4-WP9-R1-O1 and O2, MR-4-WP9-MAN-01-O2, and to Priority H the qualification with real and large Krita documents and on real SMB storage. Every other receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Not waived.** Every procedural disclosure of these packages, their reviews and verifications, through MR-4-WP9-MAN-01-R1.
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-WP10 · Retirement of the scan fence and cumulative qualification of Stage 4
+
+**Standing: implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP10-R1), Step 6 consolidation, the final cumulative review (Step 7) and the formal acceptance of Stage 4 by the user, NOT accepted.** *(As first recorded; since [formally accepted](#mr-4-wp10-acceptance--formal-acceptance-of-mr-4-wp10), as is [cumulative Stage 4](#mr-4-close-01--formal-stage-4-acceptance-and-documentation-closeout).)* Baseline: the accepted working tree of MR-4-WP9 over `47a22a962d4834f693200034c8d07f39facc46b4`. Evidence: `test-results/mr-4-wp10/EVIDENCE.md`.
+
+**1. Nothing is left to fence ([MR-3-G3](NATIVE-ARCHITECTURE-DECISIONS.md#mr-3-g3)).** Every module of `src/` that can change a file was read and classified. None of them renames, moves, copies or deletes a project's folder, an asset or a category's directory for Stage 4. Those that still write into a project's folder are the processing writers of Stage 5, and a scan is protected from them by `processing_recovery_evidence`.
+
+**2. Retired.** `src/native/stage4-scan-fence.js`, its test and its wiring in `app.js`, `app-context.js`, `server.js` and `scan-client.js`. A scan is asked for once and never repeated by Web.
+
+| What the fence did besides counting | What does it now |
+| --- | --- |
+| Ended scheduled scans as a maintenance or the shutdown began | The scheduler, which always cancelled its cycle too, and awaits its end |
+| Kept a replaced graph from scanning | The database generation every scheduled request names. Core refuses another one |
+| Did not ask for a scan whose request had ended | `scan-client.js`, unchanged |
+| Told a recovery's rescan as failed (502), with nothing settled, when a Restore had closed its graph's database while it ran | `recovery.js`, which now says so itself. Without it the answer had become 409, "The database was replaced", also where the Restore was refused and replaced nothing |
+| Refused a manual scan during a maintenance or the shutdown | Nothing in Web (MR-4-WP10-N1). Like every other action it is asked of Core, which admits no work during the exclusive part of a Restore and refuses what a request from before it still asks for afterwards (`authority_stale`) |
+
+**3. Retired with it, left without a caller by Stage 4.** `src/util/url.js`, `isProjectOwnershipMarkerName` and `planBookImportTitles`. Core decides and tests the same.
+
+**4. Findings that end with the fence, once this package is accepted.** *(It is, and they are closed: MR-4-CLOSE-01.)* MR-3-G3. MR-3-WP2-C1-F1 (a name changed and changed back), F2 (an action between disk and database) and F3 (a name changed in case alone): each needed an action of Node, and Core protects the paths of its own from a scan. F3 was not tried on storage that ignores case; that stays with the SMB qualification of Priority H.
+
+**5. Direct SQL over the whole of Stage 4 ([MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)).** 172 to 83 statements, 56 to 20 transactions, 37 to 18 files, 0 in routes, from `47a22a96` to this package, which itself removes none. The 18 files belong to Stage 5, to Stage 6 or to the shared database infrastructure; the evidence names the owner of each. *(Corrected by [MR-4-CLOSE-01](#mr-4-close-01--formal-stage-4-acceptance-and-documentation-closeout): the evidence names Stage 6 for the four files of generated images; they stay in Stage 5.)* Two statements of `asset-repository.js` need the reviewer's eye (MR-4-WP10-N2).
+
+**6. Accounting over the whole of Stage 4 ([MR-D06](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d06)).** Exactly 0 B: all 18 pinned rows are those of `47a22a96`. No file of `native/` changed in this package, so the worker is the accepted one of MR-4-WP9, `e720d11822fe87c51b2ff64304dabc7279340f27bceee38e1c11bf78f3b6f9a0`, 14,809,792 bytes, not rebuilt; LF digest `bb811c20c7a2e6490c7b968cf214769e853da31a12d0a22f45177b6379ee9adc`, 346 files.
+
+| Check | Result |
+| --- | --- |
+| Scans beside every native action, a Restore and `SIGTERM` during a scan (`scan-beside`, new) | 53 of 53; the same on the tree before this package |
+| The 37 earlier probes of Stage 4 | 780 checks, 0 failed. The probe of the fence is replaced by the new one, and a part of `restore` that held a rescan by the fence holds it as its scan is asked for |
+| Node, all 455 files | 14,996 passed, 83 skipped, 194 failed; none that passed in MR-4-WP9 |
+| `recovery-qualify`, `registration-qualify` | 44 of 44, 33 of 33 |
+| Rust | Not repeated: no source changed. MR-4-WP9 ran all 2,190 tests on the same digest |
+| Playwright | 2,239 tests load; none was run |
+
+**7. Findings for the review.** MR-4-WP10-N1, N2 and N3 ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)) *(since: N1 and N3 closed, N2 confirmed for Stage 6; MR-4-CLOSE-01)*.
+
+**8. What Stage 4 carries when it closes.** Nothing here is waived.
+
+| Receiver | Carried |
+| --- | --- |
+| Stage 5 | MR-4-WP9-R1-F1, before activation. The transitional project coordination of MR-4-WP1-C1, MR-4-WP2, MR-4-WP3, MR-4-WP4 and MR-4-WP7B (`project-hold.js`), with MR-4-WP1-C1-N1, MR-4-WP3-N1 and MR-4-WP7B-N1. MR-4-WP2-N1 and N3, MR-4-WP4-R1-O3, MR-4-WP5-R1-O3. MR-3-WP1-N3, MR-1-WP6-N1, MR-1-WP7-C1-N1, MS-WP2B-F02, RC-02, EA-P2B |
+| Stage 5 (corrected by MR-4-CLOSE-01) | MR-4-WP2-N1, named in the row above, is **not** carried: it was closed with MR-4-WP3. Of MR-4-WP2 the transitional guard (`projectOperationCoordinator`) and MR-4-WP2-N3 stay open. Missing above: MR-4-WP1-R1-O2, `finalizePublication` and `installPublication` with all four files of generated images |
+| Stages 5 and 6 | MR-4-WP5-C1-R1-O1, MR-4-WP6-R1-O1, MR-4-WP7A-MAN-01-O3 |
+| Stage 6 | MR-4-WP3-N2, MR-4-WP4-N2, MR-4-WP7A-N3, MR-4-WP7B-MAN-02-F1 and F2, MR-4-WP7B-C1-N1 and MR-4-WP7B-C1-R1-O1, MR-4-WP8-R1-O2 with the validation of covers by Sharp, the class of MR-3-G1, MS-WP4-D03-R4 |
+| Priority C and RS-01 | MR-4-WP2-N2, MR-4-WP4-R1-O3, C-R1, MR-1-WP7-N1 and N2 |
+| Priority H | MD-1 with real SMB storage (MR-4-WP3-R1-O1), real and large Krita documents, the published production image, MR-3-WP1-N1 and N2, MR-3-WP2-C1-F4 |
+| Priority H and RS-01 (completed by MR-4-CLOSE-01) | Missing above: MR-4-WP1-F1 and MR-4-WP1-R1-O1 |
+| Without a stage of their own | MR-4-WP8-N1 and N2, MR-4-WP8-R1-O1, MR-4-WP8-MAN-01-F2, F3 and F4, MR-4-WP9-N1 and N2, MR-4-WP9-R1-O1 and O2, MR-4-WP9-MAN-01-O2; and the test maintenance of MR-4-WP2-N4, MR-4-WP7B-N3, `unified-viewer.spec.js:1143` and `book-order-dialog` |
+
+The [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register) stays the authority for each and for those older than Stage 4.
+
+**9. Still dormant.** `createProcessing`, native Archive and Watermark, EA-P2B, and `retry_registration` in the interface (S1-Q6). `--production` stays `LegacyAdoption::Dormant`.
+
+**10. Not waived.** Every procedural disclosure of Stage 4, those of this package included; its own are in its evidence.
+
+**Not established.** The acceptance, the commit and the publication of Stage 4. *(The acceptance has since been given: MR-4-CLOSE-01.)* Real SMB storage. A rendered verification of this package, which changes no page.
+
+### MR-4-WP10 acceptance · Formal acceptance of MR-4-WP10
+
+**Standing: formally accepted by the user, ACCEPTED WITH ASSIGNED RECEIVERS, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`.** Recorded by MR-4-CLOSE-01 on 2026-12-31 from its assignment. It covers [MR-4-WP10](#mr-4-wp10--retirement-of-the-scan-fence-and-cumulative-qualification-of-stage-4) and supersedes its "awaiting" and "NOT accepted".
+
+- **Review.** MR-4-WP10-R1: PASS WITH ASSIGNED RECEIVERS, 0 blocking defects, one nonblocking observation (MR-4-WP10-R1-O1). It confirmed that this package, which changes neither Rust nor the interface, needs no Step 5 in Chromium, and the user waived a separate run. The review was delivered in chat. The repository does not hold its report; its results are recorded as the assignment of MR-4-CLOSE-01 states them.
+- **Accepted artifacts.** Those of MR-4-WP9, not rebuilt: worker `e720d11822fe87c51b2ff64304dabc7279340f27bceee38e1c11bf78f3b6f9a0`, 14,809,792 bytes; `native/` LF digest `bb811c20c7a2e6490c7b968cf214769e853da31a12d0a22f45177b6379ee9adc`, 346 files. MR-D06: exactly 0 B. No migration. MR-D13: 83 statements, 20 transactions and 18 files, 0 in routes, unchanged by this package.
+- **Closed.** [MR-3-G3](NATIVE-ARCHITECTURE-DECISIONS.md#mr-3-g3), the scan fence. MR-3-WP2-C1-F1, F2 and F3; the verification of F3 on SMB storage that ignores case goes to Priority H. MR-4-WP10-N1, a manual scan during a maintenance: Core, which owns the scan, decides whether it is admitted.
+- **Carried.** MR-4-WP10-N2 to Stage 6. MR-4-WP10-R1-O1, which needs no change. Every other receiver of the [register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register).
+- **Not waived.** Every procedural disclosure of this package and of MR-4-WP10-R1 ([below](#mr-4-close-01--formal-stage-4-acceptance-and-documentation-closeout)).
+- **Not meant.** Approval of a commit or a push, production activation, or qualification of real SMB storage.
+
+### MR-4-CLOSE-01 · Formal Stage 4 acceptance and documentation closeout
+
+**Standing (2026-12-31): documentation closeout performed; uncommitted.** It records MR-4-WP10-R1 and the acceptance of MR-4-WP10 (section above), Steps 6 and 7, and the user's formal acceptance of cumulative Stage 4, by insertion only, in the six governing documents. It also brings the index of the Stage 4 evidence and its SQL inventory up to date (`test-results/mr-4-stage4/SUMMARY.md` and `SQL-INVENTORY.md`). No source, test, schema, dependency, client bundle, worker or evidence of a package was changed. Verification: `test-results/mr-4-stage4/close-01/CLOSE-01.md`.
+
+The source of the verdicts, and of what is attributed to MR-4-WP10-R1, MR-4-CUM-R1 and the nine reviews of section 5, is the user's supervisory assignment of this closeout. The reviews were delivered in chat; their reports are not in the repository. The places in the source that section 5 names were read again for this closeout.
+
+**1. Step 6, evidence consolidation and retention cleanup (MR-4-CLEAN-01): done.** 11 superseded worker binaries of Stage 4 were verified by hash and removed, 161,316,080 bytes (`test-results/mr-4-stage4/cleanup-removed.sha256`). Kept: the final worker `test-results/mr-4-wp9/bin/creatorcrate-native-worker` (14,809,792 bytes, `e720d11822fe87c51b2ff64304dabc7279340f27bceee38e1c11bf78f3b6f9a0`), all 12 `.build-record` files, and all 37,663 remaining files of the 26 Stage 4 directories. The live `native/` LF digest is `bb811c20c7a2e6490c7b968cf214769e853da31a12d0a22f45177b6379ee9adc` (346 files). `test-results/archive/` and `test-results/existing-install-evidence/` were not changed, and Docker held nothing of Stage 4.
+
+**2. Step 7, final independent cumulative review.** **MR-4-CUM-R1** (read-only, over `HEAD` `47a22a962d4834f693200034c8d07f39facc46b4`) returned **PASS WITH ASSIGNED RECEIVERS**.
+
+| Subject | Result of MR-4-CUM-R1 |
+| --- | --- |
+| Blocking defects; code to be changed before the commit | 0; 0 |
+| MR-D06 | Exactly 0 B over all 18 pins |
+| Writers of Stage 4 left in Node, of files or of SQL | 0 |
+
+**3. Formal acceptance by the user.** Complete cumulative Stage 4 ([MR-D04](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d04), [MR-D05](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d05), [MR-D13](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d13)), MR-4-WP1 to MR-4-WP10 with their corrections and verifications, and MR-4-CLEAN-01: **ACCEPTED WITH ASSIGNED RECEIVERS**.
+
+| Accepted | Value |
+| --- | --- |
+| Baseline | `47a22a962d4834f693200034c8d07f39facc46b4`; everything is uncommitted over it |
+| Worker | `e720d11822fe87c51b2ff64304dabc7279340f27bceee38e1c11bf78f3b6f9a0`, 14,809,792 bytes |
+| `native/` LF digest | `bb811c20c7a2e6490c7b968cf214769e853da31a12d0a22f45177b6379ee9adc`, 346 files |
+| `dist/client/` | `main-BBZbd5Av.js` `4a917499bfb9747f1bd2e9a8d892e3b6f3d55ae0c0a07946e9407479316c4360`; `main-BrbKOb93.css` `4f862ace560ac7d469bfe87a0f1e5d6ee912bb5e192e05af8efc2d450c5ba957` |
+| MR-D06, cumulative | Exactly 0 B |
+| Migrations | None; `001` to `060` are as before |
+| MR-D13, cumulative | 172 to 83 statements, 56 to 20 transactions, 37 to 18 files, 0 in routes |
+
+This is development acceptance only: neither production activation nor cumulative L1 or full NAA-A01 acceptance. It supersedes every statement of the governing documents that a package of Stage 4, or Stage 4 itself, awaits review, verification or acceptance, or is not accepted; those statements describe the time of each package.
+
+**4. Who receives the direct SQL that is left.** This supersedes the owners that MR-4-WP10 names in its evidence and in its [record](#mr-4-wp10--retirement-of-the-scan-fence-and-cumulative-qualification-of-stage-4), section 5.
+
+| Receiver | Files | Statements | Transactions |
+| --- | --- | --- | --- |
+| **Stage 5** | 13 | **72** | **20**, every one that is left |
+| Stages 5 and 6: `data/project-repository.js` (1 statement), `data/project-directory-ownership-repository.js` (1) | 2 | 2 | 0 |
+| Stage 6: `setSourceAnimationIfUnknownStmt` and `reconcileSourceStmt` of `data/asset-repository.js` (MR-4-WP10-N2) | none of its own | 2 | 0 |
+| Shared infrastructure: `data/app-meta-repository.js` (2), `data/creation-operation-repository.js` (1), `db.js` (4) | 3 | 7 | 0 |
+| **All, 0 in routes** | **18** | **83** | **20** |
+
+**The four files of generated images stay in Stage 5:** `data/generated-image-publication-repository.js` (11 statements, 2 transactions), `data/generated-image-publication-lifecycle-repository.js` (2, 5), `services/generated-image-publication-lifecycle-service.js` (0, 2) and `data/generated-image-rebuild-repository.js` (2, 1), together 15 statements and 10 transactions. So the accepted inventory of Stage 3 has it, and the register for `finalizePublication` and `installPublication`, and so Master Supervision sets the scope of Stage 5. The label "Stage 6" of MR-4-WP10 had no decision behind it and is overruled.
+
+**5. What nine reviews assigned, stated in full.** Until now the register named these receivers and referred to reviews whose reports the repository does not hold.
+
+| Receiver | What it is | Boundary |
+| --- | --- | --- |
+| MR-4-WP1-R1-O1 | `native/creatorcrate-native/src/persistence/missing.rs:249–253`: deleting 30,000 records of missing assets in one `IMMEDIATE` transaction holds SQLite's write lock for about 4.78 to 5.16 s. The time goes to the `mallocng` allocator of static musl and to the foreign key checks; the loop of Core itself takes about 10 ms. The cause is that of MR-3-WP1-N1 and MR-4-WP1-F1 | Priority H and integrated RS-01 |
+| MR-4-WP4-R1-O3 | `src/native/retained-operation.js:41–50`; `test-results/mr-4-wp4/EVIDENCE.md`, section 11. If a caller submits a gated job and holds back its `job_proceed` on purpose, the next gated submission waits until that specification is delivered. This is older than MR-4-WP4. In production `createRetainedOperation` sends `job_proceed` immediately after `admit`, so only a probe has shown it | Priority C, and Stage 5 for fairness |
+| MR-4-WP5-R1-O3 | `POST /projects/:id/assets/processing/rename/{plan,apply}` has to stay mounted when Stage 5 activates `nativeProcessingClient`. `src/routes/processing.js:696–697` then leaves out each operation that names no native processing method, and the queued Rename, which is Core's already (`core: true`), names none | Stage 5, activation of processing |
+| MR-4-WP5-C1-R1-O1 | `Settling::unrecorded` (`native/creatorcrate-native/src/assets/recovery.rs:199–206`) reports every failed write with `recoverable: true`. It has to pass on `fault.failure.recoverable()`, so that the record of a copy that is permanently corrupted settles at once as contradicted (`Ended::Contradicted` in the words of the review) instead of being tried again after pauses of up to 5 minutes | Stages 5 and 6, polish of recovery |
+| MR-4-WP6-R1-O1 | After a cyclic Auto Rename has put every file back (409 `STALE_PLAN`, `pending = 0`), the `rmdir` of its empty hidden folder `.creatorcrate-rename-<id>` can fail for a moment. Automatic recovery then removes the empty folder when it tries again. The user's files are intact throughout | Stages 5 and 6, polish of recovery, beside MR-4-WP5-C1-R1-O1 |
+| MR-4-WP7B-C1-R1-O1 | In Manage Categories and in Settings, Asset Categories, two live regions for screen readers can overlap: a `.notice[role="status"]` that the server's HTML inserts, beside the status region of class `sr-only` with `role="alert"`. This is older than MR-4-WP7B-C1. Nothing that is seen and no function is affected | Stage 6, or future UI maintenance |
+| MR-4-WP8-R1-O1 | `sendChapterFailure` (`src/routes/notes.js:103–112`, called for a Book at 1037–1039 and 1328–1330) sends `code: 'BOOK_OPERATION_FAILED'` with HTTP 500 for `CatalogueChangeError('uncertain')` as well. The accepted client takes an answer with a `code` for a refusal that certainly wrote nothing (`book-create-dialog.js:229–233`, `book-edit-fetch-save.js:198–203`), and so does not run `showUnconfirmed()` or `reconcileEditBook()`. Only two faults at once lead there, since `Covering::uncertain` first asks `store.records_managed`; and 409 `STALE_SOURCE` keeps a repeated save from overwriting something newer. Correction: leave out `code` where `disposition === 'uncertain'` | Stage 6, or the next maintenance of the Notes interface and its HTTP contract |
+| MR-4-WP9-R1-O1 | Where `codec-adapter.js` cannot run, nothing is changed (`outcome: 'failed'`, `src/native/krita-selection-client.js:36`), and `src/routes/assets.js:2910–2939` answers HTTP 500 with `outcome: 'refused'`. The accepted client counts only an answer below 500 as refused (`src/static/client/asset-edit-dialog.js:790–794`, used through line 865). It therefore takes this one for uncertain, reads the page again at once, shows the unchanged saved state with "could not be confirmed", and gives the button back. Nothing crashes and nothing stays locked | Stage 6, or future UI maintenance |
+| MR-4-WP9-R1-O2 | `native/creatorcrate-native/src/codec.rs:5–8`: the head of the module still calls the standard input of the adapter "the private file" alone. `Operation::KritaMergedProbe` (lines 93–96) and `src/native/codec-adapter.js:6–8` pass the `.kra` document itself, opened for reading only. It has no effect at run time, and is left so that the accepted worker stays as it is | Stage 5, with the next native build |
+
+*Beside MR-4-WP8-R1-O1, and unchanged:* MR-4-WP8-R1-O2. Web decodes a cover with Sharp before Core stores it, and again when it is served (`src/services/managed-image-service.js`); Stage 6 ([MR-D08](NATIVE-ARCHITECTURE-DECISIONS.md#mr-d08)).
+
+**6. Closed.**
+
+| Receiver | Closed |
+| --- | --- |
+| MR-3-G3; MR-3-WP2-C1-F1, F2 and F3 | With MR-4-WP10. The verification of F3 on SMB storage that ignores case stays open under Priority H |
+| MR-3-WP1-R1-N1; MR-3-WP4-F1; MR-3-CUM-R1-O2; MR-2-WP4-R1-N4 | With MR-4-WP1, MR-4-WP2, MR-4-WP5 and MR-4-WP7A |
+| Safe activation of native categories (MR-D05, MR-4-G1); MS-WP2B-F01 (FUNC03-F01) | With MR-4-WP7B and MR-4-WP6 |
+| Books and Notes with a file: MR-2-WP6-G3, MR-2-WP6C-R1-N1, MR-2-Q11 | With MR-4-WP8 and MR-4-WP9 |
+| MR-4-WP1-MAN-01-F1; MR-4-WP3-MAN-01-F1; MR-4-WP6-MAN-01-F1; MR-4-WP7A-MAN-01-F1; MR-4-WP7A-R1-O1; MR-4-WP7B-MAN-01-F1, O1, O2 and O3; MR-4-WP8-MAN-01-F1 | With the package that corrected each, as the register says |
+| MR-4-WP2-N1 | With MR-4-WP3. The record of MR-4-WP10 lists it for Stage 5, which is superseded. The transitional guard of MR-4-WP2 and MR-4-WP2-N3 stay open for Stage 5 |
+| MR-4-WP7B-N2 | Here: confirmed as the accepted custody rule of L3-D1 |
+| MR-4-WP10-N1 | With MR-4-WP10: confirmed as sound, since the authority is Core's |
+| MR-4-WP10-N3 | Here, by explicit decision: lines 8257 and 8334 of `ARCHITECTURE.md`, as MR-4-WP10 left that file, stay as text of `47a22a96` about Stage 3. Their lines 8284 and 8335 supersede them in place |
+| The completion condition of MR-D13 for Stage 4 | **Met.** MR-D13 stays in force for Stages 5 and 6 |
+
+**7. New and changed dispositions, none a waiver.**
+
+| Receiver | Disposition |
+| --- | --- |
+| **MR-4-WP9-R1-F1** | **Mandatory for Stage 5 before a native resumable Archive or Watermark is activated.** `Selecting::start` (`native/creatorcrate-native/src/krita.rs:240–243`) reserves `FIXED_BYTES` and `expected_bytes` of `Resource::Structures`, and `Step::Probe` (line 269) reserves the constant `RUN_BYTES` of it once more while the first is held. Both have to become the one reservation `FIXED_BYTES + RUN_BYTES + expected_bytes` in `Selecting::start`, so that `Step::Probe` reserves `Resource::Codecs` and `Resource::StagedValidations` alone. Otherwise a native resumable Archive or Watermark, which reserves the same resources, could wait for a selection that waits for it: the like of Cycle B of DBF-L4-WP4-WP1-I1-C3-R1. The change costs 0 B of MR-D06 |
+| MR-4-WP1-F1 | Had no row in the register and has one now. Deleting 30,000 to 45,000 records of missing assets in one `IMMEDIATE` transaction holds SQLite's write lock for about 3.8 to 5.4 s under the allocator of static musl. In MR-4-WP1-MAN-01, writes and one page of another project waited 4.6 to 5.0 s beside it, against a `busy_timeout` of 5 s, so a somewhat larger removal may make unrelated work fail. The allocator is the cause of MR-3-WP1-N1 too. Open, nonblocking; carried by the acceptances of MR-4-WP1 and Stage 4; Priority H and integrated RS-01, beside MR-3-WP1-N1 |
+| MR-4-WP7A-N3 | `set_project_browser_default` in `native/creatorcrate-native/src/changes.rs` has no caller; no effect at run time, 0 B of MR-D06. MR-4-WP8 changed the file and missed it. Assigned again to the cleanup of `changes.rs` in Stage 5 or 6, no later than Stage 6, so that the accepted worker stays as it is |
+| MR-4-WP10-N2 | `setSourceAnimationIfUnknownStmt` (`src/data/asset-repository.js:137`) and `reconcileSourceStmt` (line 150), called only by `source-animation-service.js` and, through it, `preview-service.js`. They bring size, time and animation of a record up to date when a preview reads its file. Confirmed and binding for Stage 6 (MR-D08, MR-D13) |
+| MR-4-WP10-R1-O1 | `src/native/recovery.js:145–156, 198–208, 331–338`: if a Restore closes the old graph's database in the moment of about 20 ms between `job_submit` and `prepare()` of a gated recovery job, `assertServed()` ends its authorization cleanly, with nothing changed. The answer is 409 `RECOVERY_DATABASE_CHANGED`, not 502 or 503. Stage 4 needs no change of code for it |
+| MR-4-WP8-N1, MR-4-WP9-N1 | Confirmed as characteristics that block nothing: how long a cover takes in pages, and the start of `codec-adapter.js` for each `.kra` document (about 300 ms). Eligible for Stage 6 with the transport and the codec (MR-D08) |
+| MR-4-WP9-N2 | Confirmed as the boundary of NAD-008: the file is looked at last before the write owner's turn |
+| MR-4-WP8-N2 | Stage 6, or a decision on the maintenance of storage |
+| MR-4-WP8-MAN-01-F2, F3 and F4; MR-4-WP9-MAN-01-O2; MR-4-WP7B-C1-N1 | Stage 6, or future UI maintenance |
+| MR-3-WP3-F1 and F2 | Stage 6, with the class of MR-3-G1 (MR-D08) |
+| MR-3-WP4-F2 (`tests/native-qualification/correlated-connected.mjs:1469`) | Stage 5 or Priority H, maintenance of the test harness |
+| A run of the whole browser suite, 187 files | Priority H (Stage 7) |
+| The observations of `test-results/mr-4-stage4/SUMMARY.md`, section 8.4 | One row in the register: Stage 5 with the next native build for `codec.rs`, future UI and test maintenance for the others |
+
+**8. Open receivers, none closed or waived** ([register](NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)):
+
+| Received by | What stays open |
+| --- | --- |
+| **Stage 5, mandatory before activation** | **MR-4-WP9-R1-F1** |
+| Stage 5 | The transitional coordination in Web, `src/native/project-hold.js` and `projectOperationCoordinator`: the guards of MR-4-WP1-C1, MR-4-WP2, MR-4-WP3, MR-4-WP4 and MR-4-WP7B, with MR-4-WP1-C1-N1, MR-4-WP3-N1 and MR-4-WP7B-N1. MR-4-WP1-R1-O2, the comment of `native/creatorcrate-native/src/persistence/generated.rs:2270` that names `asset-scanner.js`. MR-4-WP2-N3, MR-4-WP4-R1-O3, MR-4-WP5-R1-O3, MR-4-WP9-R1-O2. `finalizePublication` and `installPublication`, with all four files of generated images. MR-3-WP1-N3, MR-1-WP6-N1, MR-1-WP7-C1-N1, MS-WP2B-F02 |
+| Stages 5 and 6 | MR-4-WP5-C1-R1-O1, MR-4-WP6-R1-O1, MR-4-WP7A-MAN-01-O3, MR-4-WP7A-N3 |
+| Stage 6 | MR-4-WP10-N2; the validation of covers by Sharp with MR-4-WP8-R1-O2; MR-4-WP8-R1-O1; MR-4-WP8-N1 and N2; MR-4-WP9-N1; MR-4-WP3-N2; MR-4-WP4-N2; the class of MR-3-G1 with MR-3-WP3-F1 and F2; MS-WP4-D03-R4 with `tzdata`; the sending of release notifications |
+| Stage 6, or future UI maintenance | MR-4-WP7B-MAN-02-F1 and F2; MR-4-WP7B-C1-N1; MR-4-WP7B-C1-R1-O1; MR-4-WP8-MAN-01-F2, F3 and F4; MR-4-WP9-R1-O1; MR-4-WP9-MAN-01-O2 |
+| Priority C, RS-01 and C-R1 | MR-4-WP2-N2, MR-4-WP4-R1-O3, MR-1-WP7-N2 |
+| Priority H and integrated RS-01 | MR-4-WP1-F1, MR-4-WP1-R1-O1, MR-3-WP1-N1 and N2, MR-3-WP2-C1-F4 |
+| Priority H | Representative SMB storage, with MD-1, MR-4-WP3-R1-O1 and storage that ignores case (MR-3-WP2-C1-F3); real and large Krita documents; the published production image; MR-1-WP7-N1; a run of the whole browser suite |
+| Maintenance of tests | MR-4-WP2-N4, MR-4-WP7B-N3, MR-3-WP4-F2, `unified-viewer.spec.js:1143`, `book-order-dialog`, and the observations named in section 7 |
+
+**From before Stage 4, unchanged by this acceptance.** Every other receiver stays as registered.
+- *Undecided:* MR-WP1-Q1 (MR-D14 is not approved) and the automatic worker restart (DBF-D3).
+- *Outstanding:* cumulative L1 (step G); integrated RS-01; full NAA-A01; the Recovery Report of the original installation (projects 45, 48, 51 and 64), which Stage 4 did not touch.
+- *Suspended:* RC-02 and EA-P2B. *Permanently rejected:* DBF-L4-WP2A and EA-16. *Not accepted:* DBF-L1a and C2B of RC-02-WP3.
+- *Dormant:* `createProcessing`, native Archive and Watermark, `retry_registration` in the interface (S1-Q6); `--production` stays `LegacyAdoption::Dormant`.
+
+**9. Procedural disclosures (`AGENTS.md`): none is waived.** The 259 of the 26 evidence reports of Stage 4 stay as each report has them (index: `test-results/mr-4-stage4/SUMMARY.md`, section 7), and so do those that every review of Stage 4 made in chat, `-R1` and `-MAN-*-R1`, through MR-4-CUM-R1.
+
+*Of MR-4-WP10-R1 (read-only):*
+1. Its tooling moved two read-only sweeps to the background.
+2. One read-only Docker check ran with `BypassSandbox`.
+
+*Of MR-4-CLEAN-01:* the 9 of `test-results/mr-4-stage4/CLEANUP.md`, section 9.
+
+*Of MR-4-CUM-R1 (read-only):*
+1. Its tooling moved one read-only sweep to the background (`task-44`).
+2. The same happened to a second one (`task-112`).
+3. Some windows of its file tool were larger than 6 KB, and its Docker checks met the boundary of the sandbox at the Docker pipe.
+
+*Of this closeout (`CLOSE-01.md`, section 6):*
+1. The first command created `close-01/tmp/` before it set `TEMP` and `TMP`, ran beside the first reading of `AGENTS.md`, not after it, and printed about 19 KB, over the cap of 6 KB.
+2. A few later commands ran several tools, each cut below 6 KB by itself, and printed up to about 8 KB in all. Long sections of the governing documents were read with the file tool in windows over 6 KB.
+3. Hashing the evidence took over 5 seconds: two batches of 5.6 and 8.4 s, and then about 7 s for each whole pass, on 8 threads of one foreground command.
+4. Independent read-only calls were sent together and may have run at the same time.
+5. The first three Git calls (`rev-parse`, `branch`, `diff --cached`), all read-only, lacked `-c core.safecrlf=false`.
+6. Some small corrections of the closeout's own tools and texts, and one list in `tmp/`, were written by a shell command and not by the file tool.
+7. The index of the agent's memory outside the project was loaded by its own tooling; no note was opened or written.
+8. After `tmp/` was removed, `TEMP` and `TMP` named `test-results/mr-4-stage4/close-01` for the final checks.
+
+**Next.** Stage 4 is uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`. It awaits the read-only pre-commit verification MR-4-CLOSE-01-R1, then the commit (Step 8a) and the push (Step 8b), each authorized separately. The Git history will identify the result. Stage 5 of the [sequence](NATIVE-MIGRATION-ROADMAP.md#remaining-execution-sequence-mr-d12) has not started and needs its own assignment.
 
 ## Stage ledger
 

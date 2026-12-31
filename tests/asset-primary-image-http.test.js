@@ -9,6 +9,9 @@ import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 import { primaryImagesOf } from './helpers/project-primary-images.js';
+import { makeZip } from './helpers/zip-fixture.js';
+import { BookPrimaryImageError } from '../src/services/book-primary-image-service.js';
+import { ProjectPrimaryImageError } from '../src/services/project-primary-image-service.js';
 
 // WP10A2: the four existing Project/Book primary-image routes answer the Edit
 // Asset dialog's enhanced submission (Accept: application/json) as JSON, with
@@ -226,6 +229,51 @@ describe('asset primary-image actions — enhanced JSON', () => {
     });
   });
 
+  describe('Krita documents, whose files tell whether they can be selected', () => {
+    const documents = () => createProject(['first.png', 'merged.kra', 'thumbnail.kra', 'broken.kra'], {
+      'merged.kra': makeZip([{ name: 'preview.png', data: 'small' }, { name: 'mergedimage.png', data: 'merged' }]),
+      'thumbnail.kra': makeZip([{ name: 'preview.png', data: 'small' }]),
+      'broken.kra': 'no archive',
+    });
+
+    it('selects one with a merged image for its project and for a Book, and refuses any other', async () => {
+      const fixture = await documents();
+      const [merged, thumbnail, broken] = ['merged.kra', 'thumbnail.kra', 'broken.kra'].map(fixture.assetId);
+      const book = shelfOf(app).createBook({ title: 'Krita Book' });
+      const routes = (id) => [
+        [`/projects/${fixture.projectId}/assets/${id}/primary-image`, { _csrf: csrfToken }],
+        [`/projects/${fixture.projectId}/assets/${id}/book-primary-image`, { _csrf: csrfToken, bookId: book.id }],
+      ];
+      for (const id of [thumbnail, broken]) {
+        for (const [route, body] of routes(id)) {
+          const refusal = await postJson(route, body).expect(422);
+          expect(refusal.body).toMatchObject({ status: 'error', code: 'ASSET_UNSUPPORTED', outcome: 'refused' });
+        }
+      }
+      expect([await projectPrimary(fixture.projectId), bookPrimary(book.id)]).toEqual([null, null]);
+      for (const [route, body] of routes(merged)) await postJson(route, body).expect(200);
+      expect([await projectPrimary(fixture.projectId), bookPrimary(book.id)]).toEqual([merged, merged]);
+    });
+
+    it('tells of one that changed while it was read, in either form', async () => {
+      const fixture = await documents();
+      const merged = fixture.assetId('merged.kra');
+      const book = shelfOf(app).createBook({ title: 'Changing Book' });
+      const message = 'This file changed while it was being checked. Try again once it is saved.';
+      vi.spyOn(app.locals.projectPrimaryImageService, 'setPrimaryImage')
+        .mockRejectedValue(new ProjectPrimaryImageError('changed', { code: 'SOURCE_CHANGED' }));
+      vi.spyOn(app.locals.bookPrimaryImageService, 'setPrimaryImage')
+        .mockRejectedValue(new BookPrimaryImageError('changed', { code: 'SOURCE_CHANGED' }));
+      for (const [route, body] of [['primary-image', {}], ['book-primary-image', { bookId: book.id }]]) {
+        const url = `/projects/${fixture.projectId}/assets/${merged}/${route}`;
+        const refusal = await postJson(url, { _csrf: csrfToken, ...body }).expect(409);
+        expect(refusal.body).toEqual({ status: 'error', code: 'SOURCE_CHANGED', outcome: 'refused', message });
+        const page = await agent.post(url).type('form').send({ _csrf: csrfToken, ...body }).expect(409);
+        expect(page.text).toContain(message);
+      }
+    });
+  });
+
   describe('B. Project Remove', () => {
     it('rejects a bad or missing CSRF token and an unauthenticated request, clearing nothing', async () => {
       const fixture = await createProject();
@@ -247,7 +295,7 @@ describe('asset primary-image actions — enhanced JSON', () => {
       const fixture = await createProject();
       const first = fixture.assetId('first.png');
       await primaryImagesOf(db).setPrimaryImage(fixture.projectId, first);
-      const repositories = [app.locals.projectPrimaryImageRepository, app.locals.projectService.repository, app.locals.assetScanner.repository];
+      const repositories = [app.locals.projectService.repository, app.locals.assetScanner.repository];
       const asked = repositories.flatMap((repository) => Object.keys(repository)
         .filter((name) => typeof repository[name] === 'function').map((name) => [name, vi.spyOn(repository, name)]));
       await postJson(`/projects/${fixture.projectId}/assets/${first}/primary-image/remove`, { _csrf: csrfToken }).expect(200);

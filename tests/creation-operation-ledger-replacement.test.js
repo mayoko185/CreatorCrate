@@ -56,7 +56,7 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
   // rowid included: a delete-and-reinsert would change it even with equal columns.
   const table = () => db.prepare('SELECT rowid AS row_id, * FROM creation_operations ORDER BY rowid').all();
   const issue = () => orchestrator.issue({ ownerKey, operationType: WIDGET_TYPE, scope: SCOPE });
-  const deliver = (ticket, input) => orchestrator.deliver({ ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input });
+  const deliver = async (ticket, input) => orchestrator.deliver({ ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input });
   const params = (operationId) => {
     const r = row(operationId);
     return {
@@ -65,17 +65,17 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
     };
   };
 
-  /** One operation in each ledger state, created through the real orchestrator. */
-  function operationsInEveryState() {
+  /** One operation in each ledger state. */
+  async function operationsInEveryState() {
     const issued = issue();
     const accepted = issue();
-    orchestrator.admit({ ticket: accepted.ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input: { title: 'Accepted' } });
+    await orchestrator.admit({ ticket: accepted.ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input: { title: 'Accepted' } });
     const committed = issue();
-    deliver(committed.ticket, { title: 'Committed', parts: ['p'] });
+    await deliver(committed.ticket, { title: 'Committed', parts: ['p'] });
     const rejected = issue();
-    deliver(rejected.ticket, { title: 'Rejected', parts: ['REFUSE'] });
+    await deliver(rejected.ticket, { title: 'Rejected', parts: ['REFUSE'] });
     const closed = issue();
-    orchestrator.close({ ticket: closed.ticket, ownerKey });
+    await orchestrator.close({ ticket: closed.ticket, ownerKey });
     const ids = {
       issued: issued.operationId, accepted: accepted.operationId, committed: committed.operationId,
       rejected: rejected.operationId, closed: closed.operationId,
@@ -92,7 +92,7 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
     clock = T0;
     repository = createCreationOperationRepository(db);
     const service = createCreationServiceDouble({ installation: PEPPER, repository, now: () => clock });
-    orchestrator = createIssuingOrchestrator({ db, repository, service, adapters: [createWidgetAdapter()] });
+    orchestrator = createIssuingOrchestrator({ database: db, repository, service, adapters: [createWidgetAdapter()] });
     ownerKey = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'admin' } });
   });
 
@@ -124,19 +124,19 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
     expect(table()).toEqual(before);
   });
 
-  it('a valid first issuance is accepted, and normal transitions still succeed', () => {
+  it('a valid first issuance is accepted, and normal transitions still succeed', async () => {
     const fresh = { ...params(issue().operationId), operationId: 'b'.repeat(32) };
     expect(db.prepare(`INSERT INTO creation_operations ${COLUMNS} ${VALUES}`).run(fresh).changes).toBe(1);
     expect(row('b'.repeat(32)).state).toBe('issued');
-    const ids = operationsInEveryState();
+    const ids = await operationsInEveryState();
     expect(counts(db)).toEqual({ widgets: 1, parts: 1 });
     expect(JSON.parse(row(ids.committed).result_refs)).toEqual([{ kind: 'fixture_widget', id: 1, key: ids.committed }]);
   });
 
   for (const recursive of [0, 1]) {
     for (const [name, sql] of Object.entries(ATTEMPTS)) {
-      it(`${name} cannot recreate or alter any existing identity (recursive_triggers=${recursive})`, () => {
-        const ids = operationsInEveryState();
+      it(`${name} cannot recreate or alter any existing identity (recursive_triggers=${recursive})`, async () => {
+        const ids = await operationsInEveryState();
         db.pragma(`recursive_triggers = ${recursive ? 'ON' : 'OFF'}`);
         expect(db.pragma('recursive_triggers', { simple: true })).toBe(recursive);
         const before = table();
@@ -155,8 +155,8 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
     }
   }
 
-  it('the rowid of a terminal receipt survives replacement attempts (no delete-and-reinsert)', () => {
-    const { committed } = operationsInEveryState();
+  it('the rowid of a terminal receipt survives replacement attempts (no delete-and-reinsert)', async () => {
+    const { committed } = await operationsInEveryState();
     const rowidBefore = db.prepare('SELECT rowid FROM creation_operations WHERE operation_id = ?').pluck().get(committed);
     for (const recursive of ['OFF', 'ON']) {
       db.pragma(`recursive_triggers = ${recursive}`);
@@ -165,8 +165,8 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
     expect(db.prepare('SELECT rowid FROM creation_operations WHERE operation_id = ?').pluck().get(committed)).toBe(rowidBefore);
   });
 
-  it('UPDATE paths, including UPDATE OR REPLACE, still cannot reopen or re-key a terminal receipt', () => {
-    const ids = operationsInEveryState();
+  it('UPDATE paths, including UPDATE OR REPLACE, still cannot reopen or re-key a terminal receipt', async () => {
+    const ids = await operationsInEveryState();
     const before = table();
     expect(() => db.prepare(`UPDATE OR REPLACE creation_operations SET ${RESET_SET} WHERE operation_id = ?`).run(ids.committed))
       .toThrow(GUARDED);
@@ -177,8 +177,8 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
     expect(table()).toEqual(before);
   });
 
-  it('expired unused-ticket cleanup still removes only expired issued rows', () => {
-    const ids = operationsInEveryState();
+  it('expired unused-ticket cleanup still removes only expired issued rows', async () => {
+    const ids = await operationsInEveryState();
     clock = T0 + 8 * DAY;
     const removed = repository.deleteExpiredUnadmitted({ now: clock, limit: 25 });
     expect(removed).toBe(1);
@@ -186,13 +186,13 @@ describe('ledger receipt replacement guard (ID-F1 / F5)', () => {
     for (const state of ['accepted', 'committed', 'rejected', 'closed']) expect(row(ids[state]).state).toBe(state);
   });
 
-  it('the accepted fingerprint survives replacement attempts and the original still executes', () => {
+  it('the accepted fingerprint survives replacement attempts and the original still executes', async () => {
     const { ticket, operationId } = issue();
-    orchestrator.admit({ ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input: { title: 'Survivor', parts: ['s'] } });
+    await orchestrator.admit({ ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input: { title: 'Survivor', parts: ['s'] } });
     const fingerprint = row(operationId).payload_fingerprint;
     for (const sql of Object.values(ATTEMPTS)) expect(() => db.prepare(sql).run(params(operationId))).toThrow(/never reissued/);
     expect(row(operationId)).toMatchObject({ state: 'accepted', payload_fingerprint: fingerprint });
-    expect(deliver(ticket, { title: 'Survivor', parts: ['s'] })).toMatchObject({ disposition: 'committed', replayed: false });
+    expect(await deliver(ticket, { title: 'Survivor', parts: ['s'] })).toMatchObject({ disposition: 'committed', replayed: false });
     expect(row(operationId)).toMatchObject({ state: 'committed', payload_fingerprint: fingerprint });
   });
 });

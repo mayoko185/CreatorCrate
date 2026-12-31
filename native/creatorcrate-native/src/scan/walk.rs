@@ -1,10 +1,9 @@
 //! What a project's directory holds, observed without a database: which
 //! entries the asset index knows, and the traversal that lists them.
 //!
-//! The rules are the application's (`src/services/asset-scanner.js`,
-//! `src/services/asset-metadata.js`): a recorded file whose extension, media
-//! type or time were derived differently here would be rewritten by its next
-//! scan.
+//! The rules are the application's (`src/services/asset-metadata.js`): a
+//! recorded file whose extension, media type or time were derived differently
+//! here would be rewritten by its next scan.
 //!
 //! A traversal either observes the whole project or ends without an answer.
 //! The one thing it goes on without is an entry confirmed to be gone: missing

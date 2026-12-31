@@ -142,10 +142,6 @@ export function createShutdownHandler({
     const comicClosing = startComicClose(appContext);
     appContext.generatedImageRebuildService?.stop();
     appContext.generatedImagePublicationLifecycle?.stop();
-    appContext.projectOwnershipAdoption?.stop();
-    appContext.legacyManifestCleanup?.stop();
-    // A project scan not yet asked of Core is not begun any more.
-    appContext.stage4ScanFence?.stop();
     applicationLogger.info({
       kind: 'diagnostic',
       subsystem: 'runtime',
@@ -171,8 +167,6 @@ export function createShutdownHandler({
       await appContext.processingJobService.waitForIdle();
       await appContext.generatedImageRebuildService?.waitForIdle();
       await appContext.generatedImagePublicationLifecycle?.waitForIdle();
-      await appContext.projectOwnershipAdoption?.waitForIdle();
-      await appContext.legacyManifestCleanup?.waitForIdle();
       await releaseNotificationScheduler?.waitForIdle();
       await appContext.releaseNotificationRuntime?.waitForIdle();
       await finishComicClose(comicClosing, applicationLogger);
@@ -483,8 +477,8 @@ export async function main() {
     applicationLogger: appContext.app.locals.applicationLogger,
     // Of one graph: a cycle keeps what it is given here to its end.
     getScanDependencies: () => {
-      const { scheduledScans, watermarkService, projectOwnershipAdoption } = appContext.app.locals;
-      return { scheduledScans, watermarkService, projectOwnershipAdoption };
+      const { scheduledScans, watermarkService } = appContext.app.locals;
+      return { scheduledScans, watermarkService };
     },
   });
   appContext.attachAutomaticProjectScans(automaticProjectScanScheduler);

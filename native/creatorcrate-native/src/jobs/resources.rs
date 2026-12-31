@@ -95,7 +95,8 @@ pub enum Resource {
     /// Expensive staged Backup validations (L4-WP3-D03): one unit per
     /// creation, preparation of a Restore or explicit verification whose
     /// integrity check may run, held from just before that check until it has
-    /// ended. Its capacity derives from
+    /// ended. The reading of a Krita document by the codec adapter
+    /// (`crate::krita`) takes one likewise. Its capacity derives from
     /// the configured execution slots (`crate::jobs::staged_validations`),
     /// so concurrent validations never take every slot; it reserves no slot,
     /// and other work may still use all of them.

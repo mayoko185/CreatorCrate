@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
@@ -24,7 +24,6 @@ import { createNativeRestoreDouble, resetRestoredPublications } from './helpers/
 import {
   createManagedUploadTracker,
 } from '../src/services/managed-upload-tracker.js';
-import { formatProjectDirName } from '../src/storage/project-storage.js';
 import {
   META_FILENAME,
   PREVIEW_FILENAME,

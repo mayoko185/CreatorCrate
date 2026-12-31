@@ -21,7 +21,7 @@ import sharp from 'sharp';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository } from './helpers/project-records.js';
 import { StorageError } from '../src/storage/path-manager.js';
 import {
   createAssetWorkflowMetadataService,

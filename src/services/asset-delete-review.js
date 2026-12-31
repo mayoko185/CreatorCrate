@@ -3,11 +3,11 @@
  * Move (WP10A3-A F2B).
  *
  * The Asset detail page renders this token into its Delete form from the asset
- * row it shows. The Delete request carries it back, and the asset action
- * service recomputes it from the authoritative row under the project lock,
- * before anything is staged or deleted: a Delete confirmed against one state of
- * the asset can never remove a later state of it (a Rename, a Move, a replaced
- * source) — however late the request reaches the service, and from whichever
+ * row it shows. The Delete request carries it back, and CreatorCrate Core
+ * derives it again from the authoritative row before anything is recorded, and
+ * once more in the transaction that deletes the row: a Delete confirmed against
+ * one state of the asset can never remove a later state of it (a Rename, a Move,
+ * a replaced source) — however late the request arrives, and from whichever
  * document it was sent.
  *
  * The token is a domain-separated SHA-256 digest of:
@@ -16,6 +16,10 @@
  * in readable form, and is never used to locate a file — only compared with the
  * digest of the current row. A forged or tampered token is simply a mismatch.
  *
+ * Core derives the same token itself
+ * (native/creatorcrate-native/src/persistence/assets.rs), so neither derivation
+ * changes without the other.
+ *
  * relative_path changes on every Rename and every Move (the category directory
  * is part of it); category_id is included as well so a category re-pointed at
  * the same directory also counts; source_generation is the row's monotonic
@@ -23,11 +27,11 @@
  * that path (scan, processing, request-time reconciliation).
  *
  * Rename and Move (F2B) carry the same token in their own field: it names the
- * asset state the page showed when the request was submitted, and the service
+ * asset state the page showed when the request was submitted, and Core
  * refuses a Rename or Move whose row no longer has that state (ASSET_REVIEW_STALE)
  * before any file is touched — so a request delayed past a newer change, made
  * from another tab or before a reload, can never overwrite that change. The
- * generic names below (assetReviewToken, isAssetReviewToken, assetReviewMatches)
+ * generic names below (assetReviewToken, isAssetReviewToken)
  * are the same functions as the Delete-named ones.
  *
  * Known limit (no monotonic location revision exists in the schema): a Rename
@@ -70,14 +74,6 @@ export function isAssetDeleteReviewToken(value) {
   return typeof value === 'string' && TOKEN_PATTERN.test(value);
 }
 
-/** Constant-time comparison of a submitted token with the current row's. */
-export function assetDeleteReviewMatches(asset, submitted) {
-  const expected = assetDeleteReviewToken(asset);
-  if (!expected || !isAssetDeleteReviewToken(submitted)) return false;
-  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(submitted));
-}
-
 // Shared names for every action that confirms one reviewed asset state.
 export const assetReviewToken = assetDeleteReviewToken;
 export const isAssetReviewToken = isAssetDeleteReviewToken;
-export const assetReviewMatches = assetDeleteReviewMatches;

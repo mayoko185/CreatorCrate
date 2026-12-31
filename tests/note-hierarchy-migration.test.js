@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase, openDatabase } from '../src/db.js';
-import { createBookRepository } from '../src/data/book-repository.js';
 import { bookRecords } from './helpers/book-records.js';
 import { noteRecords, noteServiceOf } from './helpers/note-records.js';
 import { bookRecords } from './helpers/book-records.js';
@@ -232,11 +231,10 @@ describe('note hierarchy migration (008_add_note_hierarchy)', () => {
     `).run(bookId, chapterId).lastInsertRowid);
     expect(nextNoteId).toBe(deletedHighNoteId + 1);
 
-    const bookRepository = createBookRepository(db);
     const shelf = bookRecords(db);
     const service = noteServiceOf(db);
     const pages = noteRecords(db);
-    expect(bookRepository.findById(bookId)).toMatchObject({ title: 'Notes', sort_order: 0 });
+    expect(shelf.getBook(bookId)).toMatchObject({ title: 'Notes', sort_order: 0 });
     expect(shelf.getChapter(chapterId)).toMatchObject({
       book_id: bookId,
       title: 'Unfiled',

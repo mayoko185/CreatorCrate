@@ -233,6 +233,9 @@ pub struct Composition {
     /// The Restore authority over this composition's database
     /// (`crate::restore`), granted with the managed Backups.
     restoration: Option<Arc<crate::restore::Authority>>,
+    /// The covers the application keeps itself (`crate::covers`), where the
+    /// composition is given the installation they are in.
+    covers: Option<Arc<crate::covers::storage::Covers>>,
     /// Whether it takes over the legacy recovery records of outgoing writers.
     legacy_adoption: LegacyAdoption,
     /// Whether the application's log keeps records of the level `debug`
@@ -309,6 +312,7 @@ impl Composition {
             dispositions: no_dispositions(),
             backups: None,
             restoration: None,
+            covers: None,
             legacy_adoption: LegacyAdoption::Dormant,
             debug_logs: false,
         })
@@ -342,6 +346,7 @@ impl Composition {
             dispositions: no_dispositions(),
             backups: None,
             restoration: None,
+            covers: None,
             legacy_adoption: LegacyAdoption::Dormant,
             debug_logs: false,
         })
@@ -371,6 +376,18 @@ impl Composition {
         self.restoration.as_ref()
     }
 
+    /// Grants the composition's jobs the covers of its installation
+    /// (`crate::covers`).
+    pub(crate) fn with_covers(mut self, covers: Arc<crate::covers::storage::Covers>) -> Composition {
+        self.covers = Some(covers);
+        self
+    }
+
+    /// The covers of its installation, if the composition grants them.
+    pub(crate) fn covers(&self) -> Option<&Arc<crate::covers::storage::Covers>> {
+        self.covers.as_ref()
+    }
+
     /// Says whether the composition takes over the legacy recovery records of
     /// outgoing writers, at a finished writer's handoff and in a Restore's
     /// stage; without it they stay with the application.
@@ -396,7 +413,11 @@ impl Composition {
 
     /// Serves `generation` from now on: only a managed Restore's verified
     /// installation, or its recovery of the original, sets it.
+    /// What was staged beside the database served before goes with it.
     pub(crate) fn set_generation(&self, generation: &str) {
+        if let Some(covers) = &self.covers {
+            covers.clear();
+        }
         generation.clone_into(&mut self.generation.write().unwrap_or_else(std::sync::PoisonError::into_inner));
     }
 
@@ -1499,6 +1520,14 @@ fn handover<'e>(
             id.as_str()
         )))));
     }
+    // Likewise a change of an asset's file, which its own recovery registers or
+    // puts back.
+    if record.label == crate::persistence::assets::LABEL && super::recovered_by_continuation(&record, store.generation()) {
+        return Ok(Ok(Box::new(Refusing::new(format!(
+            "{}: a change of an asset's file is never retried or disposed of; Check again resolves it",
+            id.as_str()
+        )))));
+    }
     // A category deletion of this generation (any operation labelled one) is
     // never retried or disposed of through the synchronous path: its round
     // is never requested again, and its disposal is the shared targeted
@@ -1998,6 +2027,12 @@ fn attempt_registration(
     if label.as_deref() == Some(crate::category::creation::LABEL) {
         return Err(unattempted(PersistenceError::Conflict(format!(
             "{}: a category creation's round is registered only by its own settlement",
+            request.operation_id.as_str()
+        ))));
+    }
+    if label.as_deref() == Some(crate::persistence::assets::LABEL) {
+        return Err(unattempted(PersistenceError::Conflict(format!(
+            "{}: a change of an asset's file is registered only by its own transaction",
             request.operation_id.as_str()
         ))));
     }

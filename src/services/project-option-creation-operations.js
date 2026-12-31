@@ -26,8 +26,7 @@
  * two intentional submissions (two tickets); the second is the existing
  * duplicate-name refusal.
  *
- * Execution: CreatorCrate Core creates the option (`completion` and `ledger`
- * 'native'). Its admission and completion transactions append the entry to the
+ * Execution: CreatorCrate Core creates the option. Its admission and completion transactions append the entry to the
  * catalogue document, record its stable result identity (migration 057) and
  * the receipt together, and it alone reads that ledger afterwards. Validation,
  * normalization, ordering and name/value uniqueness are its own; a refusal is
@@ -102,7 +101,6 @@ export function createProjectOptionCreationAdapters() {
   return [defineCreationAdapter({
     operationType: PROJECT_OPTION_CREATE_OPERATION,
     label: 'Add Project option',
-    execution: 'database',
     keyEnforcement: 'required',
     refusalCodes: Object.keys(PROJECT_OPTION_CREATION_REFUSALS),
     parseScope(raw) {
@@ -113,8 +111,6 @@ export function createProjectOptionCreationAdapters() {
       return catalogueOfScope(scope) !== null;
     },
     canonicalize: canonicalizeOption,
-    completion: 'native',
-    ledger: 'native',
     presentNativeResult: ({ entity }) => ({ value: entity.value, label: entity.label, color: entity.color }),
     describeRefusal(code) {
       return PROJECT_OPTION_CREATION_REFUSALS[code] ? { message: PROJECT_OPTION_CREATION_REFUSALS[code] } : null;

@@ -10,8 +10,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import {
+  importedBookTitle,
   parseBookImportArchive,
-  planBookImportTitles,
 } from '../src/services/book-import-service.js';
 import {
   BOOK_TRANSFER_LIMITS,
@@ -25,6 +25,7 @@ import { makeAnimatedWebp, makeSolidAnimatedWebp, setWebpCanvas,
 import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { openTestDatabase } from './helpers/database.js';
+import { managedMediaOf, selectManagedImage, storeManagedImage } from './helpers/managed-cover-double.js';
 
 const WHEN = '2026-09-18 10:00:00';
 
@@ -149,7 +150,7 @@ async function expectCode(promise, code) {
 }
 
 const exportsOf = (app, db) => createBookExportService({
-  reads: catalogueReadsOf(db).books, managedMediaService: app.locals.managedMediaService, mediaService: app.locals.mediaService,
+  reads: catalogueReadsOf(db).books, managedMediaService: managedMediaOf(db, path.join(path.dirname(db.name), 'app')), mediaService: app.locals.mediaService,
 });
 
 describe('Book import parser', () => {
@@ -234,8 +235,8 @@ describe('Book import parser', () => {
     const managedBytes = await sharp({
       create: { width: 9, height: 6, channels: 4, background: '#ff8844' },
     }).png().toBuffer();
-    const { record } = await app.locals.managedImageService.createCommittedImage({ bytes: managedBytes });
-    app.locals.bookPrimaryImageService.setManagedPrimaryImage(managedBook.id, record.id);
+    const record = await storeManagedImage(db, path.join(path.dirname(db.name), 'app', 'assets'), managedBytes);
+    selectManagedImage(db, managedBook.id, record.id);
 
     const projectBook = shelfOf(app).createBook({ title: 'Project cover Book' });
     const projectId = insertProject(db, 'Cover Project', 'cover-project');
@@ -748,28 +749,13 @@ describe('Book import parser', () => {
   });
 });
 
-describe('Book import title collision planner', () => {
-  it('reserves case-sensitive names in manifest order without interpreting numeric suffixes', () => {
-    expect(planBookImportTitles([
-      { key: 'a', title: ' Book ' }, { key: 'b', title: 'Book' },
-      { key: 'c', title: 'Name-1' }, { key: 'd', title: 'book' },
-    ], ['Book', 'Name-1'])).toEqual([
-      { sourceKey: 'a', sourceTitle: ' Book ', destinationTitle: 'Book-1' },
-      { sourceKey: 'b', sourceTitle: 'Book', destinationTitle: 'Book-2' },
-      { sourceKey: 'c', sourceTitle: 'Name-1', destinationTitle: 'Name-1-1' },
-      { sourceKey: 'd', sourceTitle: 'book', destinationTitle: 'book' },
-    ]);
+describe('the title Core gave an imported Book', () => {
+  it('is the trimmed one, with the number Core told', () => {
+    expect([[' Book ', 0], ['Book', 2], ['Name-1', 1]].map(([title, suffix]) => importedBookTitle(title, suffix))).toEqual(['Book', 'Book-2', 'Name-1-1']);
   });
 
-  it('fits deterministic suffixes within the reusable title maximum without splitting surrogate pairs', () => {
-    const full = 'A'.repeat(BOOK_TITLE_MAX);
-    const emojiBoundary = `${'A'.repeat(BOOK_TITLE_MAX - 3)}😀B`;
-    const fullPlan = planBookImportTitles([{ key: 'full', title: full }], [full]);
-    const emojiPlan = planBookImportTitles([{ key: 'emoji', title: emojiBoundary }], [emojiBoundary]);
-    const plans = [...fullPlan, ...emojiPlan];
-    expect(plans[0].destinationTitle).toBe(`${'A'.repeat(BOOK_TITLE_MAX - 2)}-1`);
-    expect(plans[1].destinationTitle).toBe(`${'A'.repeat(BOOK_TITLE_MAX - 3)}-1`);
-    expect(plans.every((plan) => plan.destinationTitle.length <= BOOK_TITLE_MAX)).toBe(true);
-    expect(plans[1].destinationTitle).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  it('fits its number within the title maximum without splitting surrogate pairs', () => {
+    const titles = [importedBookTitle('A'.repeat(BOOK_TITLE_MAX), 1), importedBookTitle(`${'A'.repeat(BOOK_TITLE_MAX - 3)}😀B`, 1)];
+    expect(titles).toEqual([`${'A'.repeat(BOOK_TITLE_MAX - 2)}-1`, `${'A'.repeat(BOOK_TITLE_MAX - 3)}-1`]);
   });
 });

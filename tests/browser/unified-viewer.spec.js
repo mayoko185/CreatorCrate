@@ -97,7 +97,7 @@ test.afterAll(async () => {
     await appContext?.processingJobService.waitForIdle();
     if (app) {
       const comicPause = app.locals.comicMediaService?.pauseForMaintenance();
-      const services = ['generatedImageRebuildService', 'generatedImagePublicationLifecycle', 'projectOwnershipAdoption', 'legacyManifestCleanup'];
+      const services = ['generatedImageRebuildService', 'generatedImagePublicationLifecycle'];
       for (const name of services) app.locals[name]?.stop();
       app.locals.comicMediaService?.stop();
       await Promise.all([...services.map((name) => app.locals[name]?.waitForIdle()), comicPause?.waitForIdle()]);

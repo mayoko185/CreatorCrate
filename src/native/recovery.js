@@ -320,8 +320,7 @@ export function createNativeRecovery({
 
   // The worker carries out the request it retained and says, in the
   // transaction that reconciled the catalogue, what that established of every
-  // requested path; the settlement takes exactly that. Whatever repeats the
-  // scan has ended before the settlement is asked for, which happens once.
+  // requested path; the settlement takes exactly that.
   async function scanAndSettle(projectId, requested, signal) {
     assertServed();
     let reconciliation;
@@ -332,6 +331,13 @@ export function createNativeRecovery({
       if (err instanceof NativeJobError) throw recoveryError(err);
       if (err instanceof WorkerErrorResponse) throw err;
       throw new NativeRecoveryError('scan_failed', `The reconciliation scan failed, so nothing was settled: ${err.message}`, { cause: err });
+    }
+    // A Restore closes this graph's database even where it then replaces
+    // nothing, so what ended here is this rescan, not always the database.
+    try {
+      assertServed();
+    } catch (err) {
+      throw new NativeRecoveryError('scan_failed', 'The database was closed while the reconciliation scan ran, so nothing was settled.', { cause: err });
     }
     const { operationId, coverage, projectCoverage } = reconciliation;
     if (operationId !== requested.result.operation_id || coverage.length !== requested.result.paths) {
@@ -442,7 +448,7 @@ export function createNativeRecovery({
      * The reconciliation of an adopted operation by a scan, or "Accept
      * current files". What it scanned is told as `scan`: the project's
      * coverage and one code per requested path. `signal`, here and below,
-     * ends only the wait before the scan is asked for.
+     * prevents a scan not yet asked for and ends none that was.
      */
     reconcile(projectId, operationId, { acceptCurrentFiles = false, signal = null } = {}) {
       return reconcile(projectId, {

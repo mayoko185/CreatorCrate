@@ -109,7 +109,7 @@ function parseCacheAuthority(bytes) {
   return authority;
 }
 
-// Configuration owns the root's ancestors, as in managed-asset-storage.
+// Configuration owns the root's ancestors.
 // Check component identities around open/read; downstream decoders receive only
 // owned bytes, never a path. Node has no portable openat walk: this shares the
 // documented local-filesystem TOCTOU limitation, not an arbitrary-writer sandbox.
@@ -158,8 +158,14 @@ function readSource(root, record) {
   }
 }
 
-/** ID-only managed media authority. No Project repositories, routes or record writes. */
-export function createManagedMediaService({ managedAssetRoot, previewRoot, managedAssetRepository }) {
+/**
+ * ID-only managed media authority. No Project repositories, routes or writes.
+ *
+ * @param {object} deps
+ * @param {(id: string) => Promise<object|null>} deps.findManagedImage - the image as
+ *   CreatorCrate Core has it recorded (catalogue-client.js)
+ */
+export function createManagedMediaService({ managedAssetRoot, previewRoot, findManagedImage }) {
   const root = path.resolve(managedAssetRoot);
   const cacheRoot = path.resolve(previewRoot);
   const locks = new Map();
@@ -167,7 +173,7 @@ export function createManagedMediaService({ managedAssetRoot, previewRoot, manag
   async function resolveSource(id) {
     try {
       if (typeof id !== 'string' || !UUID.test(id)) throw sourceUnavailable();
-      const record = managedAssetRepository.findById(id);
+      const record = await findManagedImage(id);
       const format = record && Object.hasOwn(FORMATS, record.mime_type) && FORMATS[record.mime_type];
       if (!record || record.id !== id || record.namespace !== 'book-covers' || !format
         || record.storage_key !== `book-covers/${id}/source.${format[0]}`

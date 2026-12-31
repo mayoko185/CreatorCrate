@@ -29,7 +29,8 @@ import { initializeApplicationDatabase } from './core-database.mjs';
 import { nativeJobChannel, NativeJobError } from '/app/src/native/job-delivery.js';
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
-import { createNativeProcessingClient } from '/app/src/native/processing-client.js';
+import { createCategoryDirectoryClient } from '/app/src/native/category-directory-client.js';
+import { createProjectHold } from '/app/src/native/project-hold.js';
 import { createProjectOperationCoordinator } from '/app/src/services/project-operation-coordinator.js';
 
 const [TEST_BINARY, ACCEPTED_WORKER] = process.argv.slice(2);
@@ -1136,7 +1137,6 @@ async function sectionR() {
     scanner: { scanProjectAssets: () => { throw new Error('no reconciliation scan in this qualification'); } },
     pendingPaths: { generation: () => generation },
   });
-  const processing = createNativeProcessingClient({ worker, projects, projectOperationCoordinator: coordinator, ownershipVerifier });
 
   // N: Reads.
   const first = await recovery.view(1).then((page) => ({ page }), (err) => ({ err }));
@@ -1200,14 +1200,16 @@ async function sectionR() {
 
   // P: category delivery: a refusal (a directory not empty) and a deletion
   // of an empty directory, each to the outcome the worker retained.
+  const directories = createCategoryDirectoryClient({ connection: worker, hold: createProjectHold(coordinator) });
+  const busy = () => new Error('the project is busy');
   const outcomeOf = (promise) => promise.then((outcome) => ({ outcome }), (err) => ({ err }));
   const shown = ({ outcome, err }) => (err ? `${err.code}: ${err.message}` : JSON.stringify(outcome).slice(0, 300));
-  const refusedDeletion = await outcomeOf(processing.deleteCategory({ projectId: 1, categoryId: 6, slug: 'kept' }));
+  const refusedDeletion = await outcomeOf(directories.remove(project, { categoryId: 6, slug: 'kept' }, busy));
   check('a category deletion the worker refuses is delivered with its retained refusal',
     refusedDeletion.outcome?.outcome === 'refused' && refusedDeletion.outcome?.operation_id !== null
     && fs.existsSync(path.join(projectsRoot, 'p1', 'kept', 'a.txt')), shown(refusedDeletion));
   const ownedBefore = channel.communication().owned;
-  const deletion = await outcomeOf(processing.deleteCategory({ projectId: 1, categoryId: 5, slug: 'art' }));
+  const deletion = await outcomeOf(directories.remove(project, { categoryId: 5, slug: 'art' }, busy));
   check('a category deletion is admitted, registered by the worker and delivered to its terminal outcome',
     deletion.outcome?.outcome === 'deleted' && deletion.outcome?.phase === 'settled', shown(deletion));
   note(`category directory after the job: ${fs.existsSync(path.join(projectsRoot, 'p1', 'art')) ? 'present' : 'removed'}`);

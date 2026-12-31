@@ -68,7 +68,10 @@
 //! Backup read that may not be served yet, and Backup reads are served
 //! oldest first among themselves. Its retirement is observed while it runs
 //! ([`Serving::retirement`]): a listing ends once the service retires, and
-//! is answered as unserved, never as a partial one. Backup reads hold no capacity ordinary reads
+//! is answered as unserved, never as a partial one. The look at a project
+//! directory's ownership (`crate::ownership::recovery`) is one of these reads
+//! for the same reason: it waits for the projects' storage, and reads the
+//! database only in short snapshots of its own. Backup reads hold no capacity ordinary reads
 //! cannot use while none is held.
 //!
 //! **Paged reads.** A read whose complete result may exceed one reply

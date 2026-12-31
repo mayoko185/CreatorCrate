@@ -103,7 +103,7 @@ composers=$(grep -rlE "from '[^']*connected-recovery\.js'" src --include=*.js ||
   || fail "connected recovery is composed by: ${composers:-nothing}"
 # src/app.js only asks whether a composition offers it; a harness supplies it.
 dormant=$(grep -rnE 'createProcessing *(:|,|=[^=]|\([^)]*\) *\{)|createNativeProcessingClient\(' src --include=*.js | grep -v '^src/native/processing-client\.js:' || true)
-[ -z "$dormant" ] && pass "nothing supplies createProcessing: native processing and category work stay dormant" \
+[ -z "$dormant" ] && pass "nothing supplies createProcessing: native processing stays dormant" \
   || fail "native processing is supplied: $dormant"
 retired=$(grep -rlE 'processing-recovery-evidence-service|manual-scan-acceptance|createProcessingRecoveryEvidenceService|createManualScanAcceptanceAuthority|reconcileAfterManualScan' src --include=*.js || true)
 [ -z "$retired" ] && pass "no superseded recovery authority is left in the application" || fail "superseded recovery authority: $retired"

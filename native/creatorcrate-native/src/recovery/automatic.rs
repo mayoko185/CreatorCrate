@@ -82,7 +82,7 @@ const BATCH: usize = 16;
 const LANES: usize = 4;
 /// Attempts entered at once: fewer than the engine's workers, so storage that
 /// stops answering during them never takes every worker.
-const ENTERED: usize = 2;
+pub(crate) const ENTERED: usize = 2;
 /// Operations whose last attempt is remembered. Beyond them no further
 /// operation is attempted until one settles, rather than any being attempted
 /// again without its pause.
@@ -323,6 +323,7 @@ fn resumable(row: &Obligation) -> bool {
         || crate::persistence::generated::registers_natively(&row.label)
         || row.label == crate::category::LABEL
         || row.label == crate::category::creation::LABEL
+        || row.label == crate::persistence::assets::LABEL
 }
 
 enum Eligible {
@@ -779,6 +780,13 @@ struct Session {
     proving: Arc<AtomicUsize>,
 }
 
+/// What it asked to read is not kept for nobody.
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
 /// One fewer proof under way, however its thread ended.
 struct Proving(Arc<AtomicUsize>);
 
@@ -921,8 +929,9 @@ impl Host for Session {
     }
 }
 
-/// The running schedule of one session, on a thread of its own that holds no
-/// database connection, storage or engine.
+/// A running schedule of one session, on a thread of its own that holds no
+/// database connection, storage or engine: this one, or another that likewise
+/// only enters background jobs (`crate::ownership::background`).
 pub(crate) struct Automatic {
     stop: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
@@ -930,6 +939,7 @@ pub(crate) struct Automatic {
 
 impl Automatic {
     pub(crate) fn start(engine: &Arc<Engine>, reads: Arc<Reads>, composition: Arc<Composition>) -> io::Result<Automatic> {
+        let covers = composition.covers().map(Arc::clone);
         let session = Session {
             engine: Arc::downgrade(engine),
             reads,
@@ -937,12 +947,31 @@ impl Automatic {
             survey: None,
             proving: Arc::default(),
         };
+        let mut schedule = Schedule::new(session, Instant::now());
+        Automatic::turning("creatorcrate-recovery", None, move |now| {
+            if let Some(covers) = &covers {
+                covers.expire(now);
+            }
+            schedule.turn(now)
+        })
+    }
+
+    /// Runs `turn` on a thread named `name`, again and again after the pause it
+    /// tells, until it tells none or the schedule is ended.
+    pub(crate) fn turning(
+        name: &str,
+        stack: Option<usize>,
+        mut turn: impl FnMut(Instant) -> Option<Duration> + Send + 'static,
+    ) -> io::Result<Automatic> {
         let stop: Arc<(Mutex<bool>, Condvar)> = Arc::default();
         let observed = Arc::clone(&stop);
-        let thread = thread::Builder::new().name("creatorcrate-recovery".to_owned()).spawn(move || {
+        let mut builder = thread::Builder::new().name(name.to_owned());
+        if let Some(bytes) = stack {
+            builder = builder.stack_size(bytes);
+        }
+        let thread = builder.spawn(move || {
             let (stopped, changed) = &*observed;
-            let mut schedule = Schedule::new(session, Instant::now());
-            while let Some(pause) = schedule.turn(Instant::now()) {
+            while let Some(pause) = turn(Instant::now()) {
                 let stopped = stopped.lock().unwrap_or_else(PoisonError::into_inner);
                 let (stopped, _) = changed
                     .wait_timeout_while(stopped, pause, |stopped| !*stopped)
@@ -951,7 +980,6 @@ impl Automatic {
                     break;
                 }
             }
-            schedule.host.reset();
         })?;
         Ok(Automatic { stop, thread: Some(thread) })
     }

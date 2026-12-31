@@ -165,6 +165,97 @@ over `0cd644ed`; it awaits the read-only pre-commit verification MR-3-CLOSE-01-R
 separately approved commit and push operations. Stage 4 has not started and needs its own
 assignment.
 
+*Published standing (recorded by MR-4-WP1; supersedes "uncommitted", "awaits" and "Stage 4 has not
+started" in the preceding paragraph):* the Stage 3 checkpoint is committed as
+`47a22a962d4834f693200034c8d07f39facc46b4` (tree
+`17f379168043202d6dc6b5681d0cd51920af46e0`, sole parent
+`0cd644ed659818c1fda981d13019d75d7dbf5c2c`) and published to `origin/main` by the
+fast-forward push `0cd644ed..47a22a96`, verified at 2026-12-28T00:27:07Z, with no tag
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-push--stage-3-publication)). Its acceptance stays
+development acceptance only, and every receiver stays open. Stage 4 has begun with MR-4-WP1, which is
+uncommitted over `47a22a96`, reviewed (MR-4-WP1-R1: REVISE), corrected by MR-4-WP1-C1 and formally
+**ACCEPTED WITH ASSIGNED RECEIVERS** by the user
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp1-acceptance--formal-acceptance-of-cumulative-mr-4-wp1)):
+Core also removes the records of missing assets (§16), after which 170 statements and 54 transactions were
+left in the 37 files of Node that hold SQL.
+
+*Current standing (MR-4-WP2; implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP2-R1 and MR-4-WP2-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp2--ownership-adoption-operator-recovery-and-manifest-cleanup-in-core)):*
+Core also adopts older projects, removes their redundant manifests and recovers a project directory's
+ownership for an operator (§9), and names no project for the scheduled scans before that adoption has looked
+at every one (§13). Nothing of it is left in Node, which holds 153 statements and 47 transactions in 35
+files.
+
+*Current standing (MR-4-WP3; implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP3-R1 and MR-4-WP3-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp3--physical-project-lifecycle-in-core)):* MR-4-WP2 is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp2-acceptance--formal-acceptance-of-cumulative-mr-4-wp2)). Core also creates projects with
+their directories, changes them and renames those directories, and deletes them (§9). Nothing of that is left in Node, which holds
+137 statements and 42 transactions in 33 files.
+
+*Current standing (MR-4-WP4; implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP4-R1 and MR-4-WP4-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp4--single-asset-physical-actions-in-core)):* MR-4-WP3 is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp3-acceptance--formal-acceptance-of-cumulative-mr-4-wp3)). Core also renames and moves the file of a
+single asset (§9). The statements in Node stay as many as they were, as the move of several assets and the queued Rename still use them.
+
+*Current standing (MR-4-WP5; implemented, uncommitted over `47a22a96`, corrected by [MR-4-WP5-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5-c1--review-rendered-verification-and-correction-of-mr-4-wp5), and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5));
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5--batch-asset-actions-and-the-queued-rename-in-core)):* MR-4-WP4 is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp4-acceptance--formal-acceptance-of-cumulative-mr-4-wp4)). Core also moves, copies and deletes several assets
+and carries out the queued Rename (§9). `asset-action-service.js` is gone, and Node holds 136 statements and 40 transactions
+in 33 files. Of a project's files outside processing, Node still changes those of Auto Rename and of the categories.
+
+*Current standing (MR-4-WP6; implemented, uncommitted over `47a22a96`, verified by MR-4-WP6-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6));
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6--auto-rename-in-core)):* MR-4-WP5 is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5)). Core also reviews and carries out Auto Rename (§11).
+`auto-rename-service.js` is gone, and Node holds 135 statements and 39 transactions in 33 files. Of a project's files outside
+processing, Node still changes those of the categories alone.
+
+*Current standing (MR-4-WP7A; implemented, uncommitted over `47a22a96`, verified by MR-4-WP7A-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7a-acceptance--formal-acceptance-of-cumulative-mr-4-wp7a));
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7a--database-only-category-changes-in-core)):* MR-4-WP6 is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6)), and MS-WP2B-F01 (FUNC03-F01) is closed.
+In every graph, and without `createProcessing`, Core now makes the changes of a project's categories that concern the database alone
+([Existing-project category management](#existing-project-category-management-in-core)). The creation ledger has no Node implementation left. Node holds 116 statements and
+30 transactions in 29 files. What creates or deletes a category's directory is still Node's, behind the scan fence, until MR-4-WP7B.
+
+*Current standing (MR-4-WP7B; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-R1) and Step 5 rendered and manual verification, NOT accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7b--directories-of-categories-in-core)):* MR-4-WP7A is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7a-acceptance--formal-acceptance-of-cumulative-mr-4-wp7a)).
+In every graph Core now also creates, enables and deletes the categories whose directory that concerns
+([Directories of categories](#directories-of-categories-in-core)). `project-asset-category-service.js` is gone, and the scan fence counts nothing any more; its module
+stays until MR-4-WP10. Node holds 109 statements and 27 transactions in 27 files. Of a project's files Node still writes those of processing (Stage 5), and reads the
+rest that MR-4-WP8, MR-4-WP9 and Stage 5 name.
+
+*Current standing (MR-4-WP7B-C1; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-C1-R1) and a targeted Step 5 re-verification in Chromium, NOT accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7b-c1--category-feedback-that-can-be-seen)):* MR-4-WP7B was reviewed (MR-4-WP7B-R1, PASS WITH ASSIGNED
+RECEIVERS) and verified in Chromium (MR-4-WP7B-MAN-01), whose review (MR-4-WP7B-MAN-01-R1) returned REVISE. This correction makes the outcome of a category change visible
+([Directories of categories](#directories-of-categories-in-core)). It changes the web client, templates, stylesheet and notices alone; Core and the 109 statements are as they were.
+
+*Current standing (MR-4-WP8; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp8--managed-covers-and-their-books-in-core)):* cumulative MR-4-WP7B is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7b-acceptance--formal-acceptance-of-cumulative-mr-4-wp7b)).
+Core now also keeps the covers the application stores itself, and saves and imports the Books they belong to
+([Managed covers in Core](#managed-covers-in-core)). Node writes no managed image and no Book any more. It holds 87 statements and 22 transactions in 22 files.
+Of Books, only the selection of a Krita document as a cover is left to it, until MR-4-WP9.
+
+*Current standing (MR-4-WP9; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP9-R1) and Step 5 rendered and manual verification, NOT accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp9--krita-documents-selected-in-core)):* cumulative MR-4-WP8 is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp8-acceptance--formal-acceptance-of-cumulative-mr-4-wp8)).
+Core now also selects Krita documents as primary images and covers ([Krita documents in Core](#krita-documents-in-core)). Node selects none any more.
+It holds 83 statements and 20 transactions in 18 files.
+
+*Current standing (MR-4-WP10; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP10-R1), Step 6 consolidation, the final cumulative review (Step 7) and the formal acceptance of Stage 4 by the user, NOT accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp10--retirement-of-the-scan-fence-and-cumulative-qualification-of-stage-4)):* cumulative MR-4-WP9 is formally accepted
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp9-acceptance--formal-acceptance-of-cumulative-mr-4-wp9)).
+The scan fence is gone, as nothing was left that it counted (§10). Node holds the same 83 statements and 20 transactions in 18 files: those of processing (Stage 5),
+and those of previews, generated images and settings with the shared database modules (Stage 6). It changes a project's files for processing alone.
+
+*Current standing (MR-4-CLOSE-01; supersedes every "awaiting" and "NOT accepted" of the standings of Stage 4 above;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-close-01--formal-stage-4-acceptance-and-documentation-closeout)):* after MR-4-WP10-R1 and
+MR-4-CUM-R1 (each PASS WITH ASSIGNED RECEIVERS), MR-4-WP10 and the complete cumulative Stage 4 are formally ACCEPTED WITH ASSIGNED RECEIVERS by the user. This is development
+acceptance only, uncommitted over `47a22a962d4834f693200034c8d07f39facc46b4`. It awaits the read-only pre-commit verification MR-4-CLOSE-01-R1, then the commit (Step 8a) and the push (Step 8b), each authorized separately.
+Of the 83 statements and 20 transactions in 18 files, **Stage 5 receives 72 statements and all 20 transactions in 13 files**: those of processing and of the four files of
+generated images, which the entry above gave to Stage 6. Two files with 2 statements go to Stages 5 and 6. Stage 6 receives the two statements by which a preview brings an
+asset's record up to date (`asset-repository.js`), and 3 files with 7 statements are shared infrastructure. Nothing of Stage 4 is left in Node.
+
 **Composition (MR-0A-Q1).** Every operational start runs through Core. Docker runs
 `creatorcrate-native-worker --serve` directly. On Linux, `pnpm start` and
 `pnpm dev` run [`scripts/start.js`](scripts/start.js), which resolves the
@@ -2469,6 +2560,7 @@ key in the options object can never shadow it:
 - the **Auto Rename signing key**, so signatures on outstanding plan tokens
   remain valid across rebuilds; route-local attempts/receipts have a separate
   lifetime (§11);
+  *Since MR-4-WP6* there is no such key in Node: Core signs a review with the token of the project's ownership (§11).
 - the **project operation coordinator** and the **processing-job service**,
   so scanners and mutation services retain the same per-project exclusion and
   any later permitted rebuild keeps the same process-local job registry (the
@@ -2728,10 +2820,15 @@ is no Node writer to fall back to.
   Core refuses to decide it and
   [`project-primary-image-service.js`](src/services/project-primary-image-service.js)
   probes and selects it. A scan chooses one inside its own transaction.
+  *Since MR-4-WP9 (not accepted; since formally accepted, see MR-4-CLOSE-01)* Core has the document read and selects it ([Krita documents in Core](#krita-documents-in-core)).
 - **Not here.** Creating and updating a project writes its folder, record and
   tags as one operation of `project-service.js`. Its tag statements
   (`tag-repository.js`) and its check of status and type
   (`project-option-catalogue-reader.js`) stay in that transaction.
+- **Since MR-4-WP3** (implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP3-R1 and MR-4-WP3-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user; supersedes "Not here" above)
+  creating, updating and deleting a project are Core's as well, asked for through
+  [`project-client.js`](src/native/project-client.js) (§9). `project-service.js` keeps the reads, archiving and the
+  error classes of the routes; `tag-repository.js` and `project-option-catalogue-reader.js` are gone.
 
 Tests reach the same reads through a real Core worker over a copy of their
 database ([`catalogue-core.js`](tests/helpers/catalogue-core.js)).
@@ -2897,6 +2994,61 @@ previews, its cover as far as no file decides it, and whole Books
   first. It answers with the ids it made and one bit for each association, from
   which [`book-import-database-service.js`](src/services/book-import-database-service.js)
   makes the same report as before.
+- *Since MR-4-WP8 (implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01):*
+  a managed image is stored with its Book by Core, and Core imports every archive, whether or not its Books bring covers
+  ([Managed covers in Core](#managed-covers-in-core)). Of what the entries above leave to Node, only the selection of a Krita document stays there.
+- *Since MR-4-WP9 (implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP9-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01):*
+  Core selects a Krita document as a cover too ([Krita documents in Core](#krita-documents-in-core)). Nothing the entries above leave to Node stays there.
+- *Historical revisions (MR-4-G7, Option A; MR-4-WP8, not accepted; since formally accepted, see MR-4-CLOSE-01).* A revision keeps the ids it was connected to as two JSON lists. Every writer writes them ascending
+  and each once. Reading accepts them in any order, since imports of earlier versions stored the archive's order, and refuses anything but distinct positive safe integers.
+  Nothing that is stored is rewritten.
+
+### Krita documents in Core
+
+*(MR-4-WP9; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP9-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01.)*
+*Current standing (MR-4-WP10):* formally ACCEPTED WITH ASSIGNED RECEIVERS by the user, uncommitted ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp9-acceptance--formal-acceptance-of-cumulative-mr-4-wp9)).
+
+`native/creatorcrate-native/src/krita.rs` (the job kind `krita_selection`) and `persistence/documents.rs` (records) select a `.kra` document as the primary image
+of a project or the cover of a Book. [`krita-selection-client.js`](src/native/krita-selection-client.js) is their thin client; nothing of them falls back to Node.
+
+- **Only for documents.** An image is selected by its record alone. Core refuses a document there (`ASSET_NEEDS_PROBE`), and the service then asks for this selection.
+- **Proven first.** What the document holds decides what is recorded, so the project's directory is proven by its marker (§8) before anything of it is read. The file is
+  opened beneath it without following a link.
+- **Read by the codec adapter.** [`codec-adapter.js`](src/native/codec-adapter.js) is given the open file as its standard input and no path. It tells which image the
+  document holds, by the reader and limits previews use (`krita-preview-extractor.js`), and keeps nothing of it. Only a merged image can be selected.
+- **Checked again.** After the read the directory is proven and the file opened once more. Another number, size or time, or another content where the storage reports no
+  number, refuses the selection with HTTP 409 (`SOURCE_CHANGED`).
+- **One transaction** decides the project, the Book, its expected cover, and the asset with its path, type and generation anew. It asks no storage. A managed image that is
+  replaced stays recorded, and its file stays.
+- **It holds up nothing.** No grant and no name is claimed. A codec unit is waited for without a worker, and the document is read with no transaction open and no database
+  request unit held. A unit that never covers every execution slot is taken with it, so slow documents always leave a slot for other changes.
+- **The viewer's hint** (`inspectKritaPreviewPresentation`) and previews stay reads of Web. They authorize nothing.
+
+### Managed covers in Core
+
+*(MR-4-WP8; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01.)*
+
+`native/creatorcrate-native/src/covers.rs` (the job kind `cover_change`), `covers/storage.rs` (files) and `persistence/covers.rs` (records) own the covers the application
+keeps itself. [`managed-cover-client.js`](src/native/managed-cover-client.js) is their thin client; nothing of them falls back to Node.
+
+- **Two requests.** An image is brought by a request of its own (`stage`), and a later one of the same operation saves the Book it belongs to (`create_book`,
+  `update_book`) or the Books of an archive (`import_books`). So an archive of 64 MiB is brought cover by cover, and no request holds more than one image, which is
+  below 14 MiB as text and thus within the 32 MiB of a specification. `discard` gives up what an operation will not use.
+- **What Web decides, and what Core does.** Web decodes an image with Sharp before it is sent ([`managed-image-service.js`](src/services/managed-image-service.js),
+  a receiver of MR-D08 in Stage 6). Core decodes nothing. It checks its size (10 MiB, 16,384 pixels a side, 40 million in all), that what it begins with, its media type and its
+  extension are of one format, and its exact length and SHA-256; the last again right before the image is published.
+- **Whose a staged cover is.** Each request is authorized like any other change: `Purpose::Write`, with the CSRF evidence and the generation. What is staged belongs to the
+  requester that authority derived, to an operation that names itself by 256 random bits no browser is told, and to the database it was staged beside. Nobody else is given it,
+  and it is used once. No name a client sends is part of a path.
+- **Bounds.** One operation stages at most 256 covers and 64 MiB, all of them together 1,024 and 512 MiB.
+- **Order.** Images are moved to `assets/book-covers/<id>/source.<extension>` first, by a rename that replaces nothing, with no transaction open. One transaction then records
+  the images, the Books and which cover is whose, or nothing. A change that is refused or fails takes away its own images and no other: a replaced or cleared cover keeps its file.
+- **Durable identity.** An image is staged as `assets/.staging/cover-<id>/source`, under the id its record will have. That directory outlasts the publication and goes only once the
+  records say whose the image is. So a published image that may be unrecorded always has one. This replaces the receipts and `TEMP` triggers of the Node repository.
+- **What takes staged images away:** the end of the job that uses them, however it ends; `discard`; 15 minutes without use; a Restore; the end of the session (RET-01); and
+  the next start, before anything is served. That start also takes away a published image which has its staging directory and no record. Where the outcome of a commit cannot be
+  told, everything stays for it.
+- **It holds up nothing.** The managed root belongs to no project, so the job takes no grant. While one operation stages, every other request is served.
 
 ### Releases, signatures and Social Preparation
 
@@ -3718,6 +3870,9 @@ idempotent creation. **No creation route uses it yet**: every current
 creation path keeps its existing behavior until its approved integration
 package. Nothing below describes a domain as protected.
 
+*Since MR-4-WP7A (accepted, uncommitted)* the ledger is Core's alone: `creation-operation-repository.js` keeps the
+forms of an identity and `readCreationGeneration`, its ledger primitives are gone, and the graph has no `creationOperationService`.
+
 **Pieces.** Migration `049_add_creation_operations.sql` (the
 `creation_operations` ledger, its triggers, and the
 `creation_operation_generation` app_meta record);
@@ -3877,6 +4032,12 @@ no production creation route is keyed yet, production wiring registers no
 domain adapter, and Notes, Projects, Releases and every other creation path
 keep their existing behavior.** Nothing below describes a production domain
 as protected.
+
+*Since MR-4-WP7A (accepted, uncommitted)* the orchestrator holds no database, repository or transaction. It checks an
+adapter's contract and a ticket's target, builds the intent and the fingerprint, and presents what Core decided. Admission, completion,
+status, listing, Close and recovery run in Core for every registered type ([`native-creation-operations.js`](src/services/native-creation-operations.js)); `runNativeCreationDelivery` is
+the one route helper, and `runCreationDelivery` is gone. The two durable steps below are Core's transactions. An adapter has no `create`,
+`afterFirstCommit`, `execution`, `completion` or `ledger` any more.
 
 **Pieces.** `src/services/creation-operation-orchestrator.js` (adapter
 contract, two-step delivery, status, Close, recovery listing);
@@ -4039,6 +4200,9 @@ the receipt stayed `accepted` (so a matching retry could create again); and
 the public admission object let a caller change `intent` after its
 fingerprint was bound, so content B committed under A's fingerprint and
 replays of A returned B.
+
+*Retired by MR-4-WP7A (accepted, uncommitted):* no adapter runs a statement in Node any more, so
+`creation-execution-scope.js` and its handles are gone. What follows is kept as the record of why they existed.
 
 *Scoped handles* (`src/services/creation-execution-scope.js`). Adapters never
 receive the raw connection. `create` gets a **write** handle leased inside
@@ -4209,6 +4373,9 @@ infrastructure only: production wiring registers no domain adapter, so no
 Notes, Projects, Releases, Book, Chapter or other production creation form
 uses it yet.** It is qualified with the disposable ID-02 widget domain
 registered only through isolated test construction.
+
+*Since MR-4-WP7A (accepted, uncommitted)* the server's part of this, `recover`, `closeById` and the listing, reads and
+closes through Core for all types, disabled Project categories included. The client is unchanged.
 
 **Pieces.** `src/static/client/creation-operation.js` (registry, sessions,
 operations, intent, persistence, outcome model, default recovery renderer);
@@ -6047,6 +6214,11 @@ unavailable. Enabled categories create their directory and stay the existing
 unkeyed route code (Milestone V); renaming, enabling, reordering, deletion and
 the Project default are unchanged.
 
+*Since MR-4-WP7A (accepted, uncommitted)* Core admits and completes this type in every graph, and gives its status, listing
+and Close (`Kind::DisabledCategory` in `persistence/creation.rs`). The rules, refusals, identity row and answers below are unchanged.
+`project-asset-category-creation-identity.js`, the adapter's `create` and `recordCategoryCreatedActivity` are gone; the table, its triggers and
+migration 056 are not. For a project that is gone, the recovery listing answers with the owner's own history, as for every other type.
+
 **Pieces.** `src/services/project-asset-category-creation-operations.js`;
 `src/data/project-asset-category-creation-identity.js`; migration
 `056_add_project_asset_category_creation_operations.sql`; the keyed branch of
@@ -6564,6 +6736,10 @@ earlier section calls a type `optional` this inventory supersedes it. The
 production registry holds 16 operation types: 15 required (two of them
 conditionally) and one optional (`releases.signature.create`).
 
+*Since MR-4-WP7A (accepted, uncommitted)* the native completion of `projects.asset-category.disabled.create` is that of every
+graph, not of an isolated composition, and no type has another. All 16 operation types run through Core. A Book with a cover stays an unkeyed
+file operation of Node's until MR-4-WP8, and uses nothing of the ledger.
+
 | Type | Route | Key | Maintained callers |
 |---|---|---|---|
 | `notes.page.create` | `POST /notes` | required | Book and Chapter New Page dialogs; standalone `/notes/new` (controller, or the ticket its native preparation issued) |
@@ -6875,6 +7051,12 @@ parent directory or `PROJECTS_ROOT`; the existing app-data mount persists it.
 Migration 029 adds `managed_assets`: string identity, unique relative storage
 key, namespace (initially `book-covers`), verified MIME type, byte size,
 dimensions, SHA-256 and creation time. These records have no Project ownership.
+
+*Since MR-4-WP8 (implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01):* the repository, the storage module and the
+ingestion that the next paragraphs describe are retired. Core stages, publishes and records managed images ([Managed covers in Core](#managed-covers-in-core)), and
+`managed-image-service.js` keeps the validation alone. A single record is read from Core (`managed` of `catalogue_books`). What is said of accepted images and of the
+place and immutability of originals still holds; animated WebP within the managed limits is accepted.
+
 The SQL-only managed-asset repository accepts committed metadata and provides
 single-record reads and a reference check; it does not perform filesystem work.
 
@@ -6955,6 +7137,11 @@ the destination remains `/notes/books/:id`. The shelf's New Book dialog submits
 the same multipart form with `Accept: application/json` and stays on the shelf:
 success returns `201` with the created Book's URL, and refusals return JSON
 errors. A directly visited `/notes/books/new` keeps the native redirect.
+
+*Since MR-4-WP8 (implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01):* the adapter validates the title,
+decodes the image, stages it with Core and has `bookService.createBookWithCover` (or `updateBookWithCover`) save both in one request. A request whose client is gone
+before that save gives up what it staged. Core compensates by itself, so the token, `rollbackCommitted` and `compensate` of the paragraphs below are gone. The routes answer as
+before; a save whose transaction failed is told as `DATABASE_ERROR` with status 500, and one whose end is not known as unconfirmed.
 
 If compound save fails, the operation token goes through WP7A
 `rollbackCommitted` before `compensate`. A refused/uncertain cleanup stops safe
@@ -7156,6 +7343,13 @@ or corrupt sources retain their selection with `source_unavailable` and no URLs.
 The shared cover partial remains source-neutral; no Project identity is invented.
 Notes applies Project/tag-derived NSFW classification only to Project sources.
 
+*Since MR-4-WP8 (implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP8-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01):* the compound operation the next
+paragraph describes is Core's. `book-primary-image-service.js` keeps one transaction of its own, the selection of a Krita document (until MR-4-WP9), and records the activity of a
+cover that Core saved with its Book.
+
+*Since MR-4-WP9 (implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP9-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01):* it keeps none.
+It asks Core for every selection ([Krita documents in Core](#krita-documents-in-core)).
+
 Book service's `createBookWithManagedPrimaryImage` and
 `updateBookWithManagedPrimaryImage` compose validated Book writes with selection
 through the existing authority's synchronous `saveBookWithManagedPrimaryImage`.
@@ -7235,6 +7429,46 @@ originals directory), root-level asset actions and Scan, whose native
 migrations receive those dependencies (user decision D2); until then only
 category component and connected category qualification are in scope.
 
+<a id="existing-project-category-management-in-core"></a>
+
+**Existing-project category management in Core (MR-4-WP7A; implemented, uncommitted over `47a22a96`, verified by MR-4-WP7A-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7a-acceptance--formal-acceptance-of-cumulative-mr-4-wp7a));
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7a--database-only-category-changes-in-core)).** The database-only half of L3 no longer depends on `createProcessing`.
+- *Core in every graph.* A category's name, its disablement, the complete order, the move of one, the project's browser preference and the keyed creation of a
+  disabled category. Each is one job of the kind `category_catalogue`, asked for once by
+  [`category-catalogue-client.js`](src/native/category-catalogue-client.js) under the request's own authority and CSRF evidence, and presented by
+  `createNativeCategoryManagement`. There is nothing to fall back to.
+- *Node's until MR-4-WP7B* ([below](#directories-of-categories-in-core)): an enabled Add, an enablement and a deletion, through `project-asset-category-service.js` and counted by the scan fence. L2 and L3-D1
+  stayed dormant: `createNativeCategoryDirectories` was composed only with `createProcessing`.
+- *What it holds up.* Nothing. These changes touch no file, so, as before, they neither take nor ask the project's coordination: a scan, a Conversion, an asset
+  action or a directory's creation goes on beside them, and none of them is refused or waits. A physical action beside such work is refused with 409 as before.
+- *Settings of the request.* After every change Core was asked for, also one whose answer is lost, `requestSettings.refresh()` renews what the request read at
+  its start, so the page or fragment that answers a change shows it (MR-2-WP4-R1-N4).
+- *A lost answer* is told as unknown and never repeated. It mostly comes with the end of Core's session, where the page cannot be read either; the outcome is then told by itself.
+
+<a id="directories-of-categories-in-core"></a>
+
+**Directories of categories in Core (MR-4-WP7B; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7b--directories-of-categories-in-core)).** The second step of MR-4-G1. The accepted L2 deletion and L3-D1 creation and enablement no longer
+depend on `createProcessing`, which stays dormant with Archive, Watermark and EA-P2B.
+- *One service.* `createNativeCategoryManagement` ([`native-category-management.js`](src/services/native-category-management.js)) is `projectAssetCategoryService` in every graph. For an enabled Add, an
+  enablement and a deletion it asks Core once, by a job of the kinds `category_create` and `category_delete`
+  ([`category-directory-client.js`](src/native/category-directory-client.js)), under the request's own authority and CSRF evidence. There is nothing to fall back to.
+- *No filesystem work within a transaction.* Core binds the project and its ownership, admits the directory in one short transaction, changes it outside every transaction, and
+  registers the category with the receipt in another. A deletion removes the directory only once that committed, and puts it back where it was refused.
+- *Beside processing (Stage 5).* Core's actions on a project's files and directories hold `projectOperationCoordinator` together ([`project-hold.js`](src/native/project-hold.js)). While a Conversion, an
+  archive, a watermark or a workflow prompt has the project, a directory is neither made, enabled nor deleted: 409 `category_project_busy`, at once, with Core asked for nothing. An Apply that
+  arrives while Core works is refused the same way. The hold ends only once Core told the outcome or its session is over, so no Conversion can meet a directory Core is still making. It is a
+  Stage 5 retirement receiver of MR-D13.
+- *After a crash.* What processing left protects its paths without that hold: Core refuses a deletion, an Add and an enablement whose directory active `processing_recovery_evidence` names, itself or
+  beneath it, compared as `Names::Folded`, also once an operation adopted that evidence. A Conversion's `originals` is such a name (WP3-R1-F3 (1)).
+- *A scan* goes on beside each of them and is not repeated: Core protects the directory by its own record from the admission until the operation is settled, a refused one included.
+- *What is not known is told so.* A lost answer, a deletion or creation that did not settle, or a connection that dropped is told as unconfirmed. The dialog then keeps what was asked for and
+  says to reload the categories, and to open Recovery Details where a directory is still held. It says that a former state was restored only where the change was certainly refused.
+- *What was not saved is seen (MR-4-WP7B-C1; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-C1-R1) and a targeted Step 5 re-verification in Chromium, NOT accepted; since formally accepted, see MR-4-CLOSE-01).*
+  One element tells each change, in Manage Categories and in Settings, Asset Categories (`tellCategoryChange`). While a change is under way or saved it is for a screen reader alone, as the control
+  shows that itself. Where a change was refused, or may not have been saved, the same element becomes a banner. The control is marked as well: solid where it was refused, dashed where the outcome
+  is not known. A refusal tells its reason, and for a directory that is in use or awaits recovery it names Recovery Details and Check again.
+
 **Known defect: database writes blocked during category directory creation
 (ordinary production legacy behavior).** Holding a SQLite write transaction
 across the directory `mkdir` and `lstat` calls blocks every other database
@@ -7249,6 +7483,9 @@ transaction workaround is made, and the legacy path is disclosed rather than
 repaired
 ([NATIVE-MIGRATION-PROGRESS.md](docs/native/NATIVE-MIGRATION-PROGRESS.md#outstanding-rc-02-findings-and-receiving-packages),
 Finding 1).
+
+*Since MR-4-WP7B (implemented, uncommitted, not accepted; since formally accepted, see MR-4-CLOSE-01):* the implementation this describes is gone. No category's directory is made, looked at or removed by Node, and none
+within a database transaction ([Directories of categories](#directories-of-categories-in-core)). Representative SMB hardware stays outstanding under priority H.
 
 **Legacy `project.json`.** SQLite is the sole runtime authority for project
 and project-category metadata (title, slug, description, notes, link, status,
@@ -7361,11 +7598,16 @@ SQLite token. Failures are distinct, fail closed, and are never repaired
   and `delete`. `add` with `enabled: false`, `setEnabled(false)`,
   display-name edits, and reorder stay SQLite-only and never resolve the
   project directory.
+  *Since MR-4-WP7A* the second kind, the SQLite-only one, is Core's, and still never resolves the project directory.
+  *Since MR-4-WP7B (implemented, uncommitted, not accepted; since formally accepted, see MR-4-CLOSE-01)* the first kind is Core's as well. It checks the same ownership, in its records and in the directory's marker, before anything physical.
 
 - **Asset actions**: the shared project-path preflight of
   [`asset-action-service.js`](src/services/asset-action-service.js) — rename,
   basename rename, move, batch move, copy, batch copy, delete, and batch
   delete, and queued processing Rename, which reuses the same prepared rename.
+  *Since MR-4-WP4* Core proves the directory itself for the rename and the move of one asset (§9), so those are no
+  longer among them.
+  *Since MR-4-WP5* Core does so for every one of them, and the service named here is retired (§9).
   Move and copy remain same-project only.
 - **Processing execution**: the one project preflight of
   [`asset-processing-service.js`](src/services/asset-processing-service.js),
@@ -7375,11 +7617,14 @@ SQLite token. Failures are distinct, fail closed, and are never repaired
 - **Auto Rename**: Preview and Apply each verify independently; Apply reuses
   its one verification across plan rebuild, revalidation, and the temporary and
   final rename phases, with existing rollback unchanged.
+  *Since MR-4-WP6* Core proves the directory itself, for a review and again for its application (§11).
 - **Source-derived SQLite authority**: the asset scan (§10), source
   animation/tuple/generation reconciliation
   ([`source-animation-service.js`](src/services/source-animation-service.js)),
   and KRA merged-preview eligibility when it authorizes a project or Book
   primary-image selection (`previewService.inspectKritaPreviewSource`).
+  *Since MR-4-WP9* Core proves the directory for such a selection, before it reads the document and again after, and `inspectKritaPreviewSource` is gone
+  ([Krita documents in Core](#krita-documents-in-core)).
 
 **Planning is not execution authority.** Processing plans (Convert, Watermark,
 Archives, Prompt Editor, Rename) verify once at the planning boundary, so
@@ -7592,6 +7837,161 @@ and on success the SQLite row is `bound` to token X and the marker carries X.
 The scanner never indexes the marker (root-level dotfiles are skipped), and
 asset rename, move, and copy refuse to place an asset at the project-root
 marker name.
+
+**Since MR-4-WP2 adoption, operator recovery and manifest cleanup are CreatorCrate Core's
+(implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP2-R1 and MR-4-WP2-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user; supersedes, in the three descriptions around this paragraph, where the work is
+done and which modules do it).** The proofs, the order of the steps, the reasons, the `app_meta` keys and
+their form, the log events, the HTTP contract and what is never touched are as described there. The Node
+services and repositories named there, `manifest.js` and `legacy-manifest-cleanup.js` are gone, and so are
+`readiness()`, `getProjectStatus()`, `listUnresolved()` and `dryRun()`, which had no caller. Core's part is
+`native/creatorcrate-native/src/ownership/` with `persistence/ownership.rs`.
+
+- *Two background lifecycles* (`ownership/background.rs`; MR-4-G3). They run in the serving session itself, on
+  the model of the automatic recovery, and answer to no request: there is no new class of request. They start
+  with the session and are not the adoption of legacy recovery records, which stays dormant under
+  `--production`. One run at a time, of both together, goes from project to project as a background job of the
+  engine: records read in short snapshots, storage looked at with no database connection open, then one short
+  transaction of the write owner that records the step and logs it. With the two attempts of the automatic
+  recovery that is at most three of the engine's four workers, so storage that never answers cannot take the
+  last one. Web no longer prepares, signals, pauses, stops or awaits anything of it.
+- *Bounds.* Which projects are left is the database's to tell. The process remembers one value of fixed size
+  (168 bytes with its generation, asserted at compile time to be at most 256) beside its one thread's stack of
+  256 KiB, outside the resource ledger (provisional, RS-01). A run reserves 11,796,480 bytes of `Structures`
+  when it begins and gives way at once if they are not there.
+- *Generation.* A run belongs to the database generation it began in, confirmed by every read and every
+  transaction. While a Restore is prepared, installed or not yet adopted none is entered, and one under way
+  stops between two projects. The restored database's own record decides where both begin again. Retirement
+  ends the schedule within the one deadline; what an interruption leaves is one of the states adoption
+  completes.
+- *The scan gate.* `eligible_projects` tells no project, and says so, until the served database holds a
+  finished adoption record. The scheduler then skips the cycle as before (`ownership-adoption-pending`). It
+  does not wait for a run under way any more: the next interval asks again.
+- *Cleanup and other work.* A project is left for later (`project-busy`) while a job of Core runs under its
+  grant. Work Node still carries out under its own coordinator is not visible to Core. Immediately before a
+  removal the project's row, categories, binding and note are read again and must be unchanged, the marker
+  must still match, and the directory must still be the one that is open.
+- *The page's notice* is a record of the `workspace` read of `GET /projects/:id`, from the same snapshot as the
+  rest of the page and from SQLite alone.
+- *Operator recovery.* `GET /projects/:id/ownership-recovery` is the catalogue read `ownership_recovery` under
+  the request's own authority, without CSRF evidence. It waits for the projects' storage, so it is served with
+  the Backup reads, on at most one of the two read threads. The `POST` is one `project_ownership_recovery`
+  job, whose submission and authorization each need the request's CSRF evidence. `statusVersion` stays
+  opaque; one shown before an update of Core is refused as stale. A note that sound ownership contradicts is
+  retired by a job of the session, as a read writes nothing. Web keeps its coordinator around the `POST` and
+  refuses at once beside its own work (503, `project-busy`) until Stage 5
+  ([src/native/project-ownership-client.js](src/native/project-ownership-client.js)).
+- *Stricter than before.* A manifest JavaScript accepted but Core's JSON reader does not (a lone surrogate, a
+  number beyond a double, nesting beyond 128 levels) proves nothing and is kept: the project is left for an
+  operator. A stored directory is one plain name; a spelling that only resolves to one is refused.
+
+**Creating, changing and deleting a project (MR-4-WP3; implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP3-R1 and MR-4-WP3-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp3--physical-project-lifecycle-in-core)).** CreatorCrate Core alone does all three
+(`native/creatorcrate-native/src/projects.rs` with `projects/storage.rs` and `projects/recovery.rs`, and
+`persistence/projects.rs`), for one `project_lifecycle` job that stands under the request's own authority and CSRF
+evidence. Web asks through [`project-client.js`](src/native/project-client.js) and has no implementation of its own.
+
+- *Storage and the database cannot change at once.* Each operation records what it is about to do, does it, and records
+  in one short transaction that it is done, together with everything the application may see of it. No transaction and
+  no database connection is open while storage is asked for anything. The record is an ordinary native operation under
+  a root label of its own (`project-directories`) with paths relative to the projects root. It does not refer to the
+  project, so it exists before the project does and after it is gone, and needs no change of the schema.
+- *Creation.* `projects.id` is `AUTOINCREMENT`, so a row that is inserted and deleted in one transaction reserves its id
+  for good, and no other connection ever sees it. The directory is made whole under a private name
+  (`.cc-creating-<hex>`: marker, then the enabled default categories), and moved to its canonical name, which must be
+  free. Only then do the project's row, tags, categories, browser preference, ownership and activity appear, in one
+  transaction. An id whose creation failed is not used again.
+- *Change.* A change that keeps the directory's name is one transaction. It takes no authority over the project's files,
+  waits for none, and is not refused beside other work. Otherwise the directory is moved and the record follows with
+  everything that was submitted, or the directory moves back. The id, the ownership token, the marker and an old
+  `project.json` stay as they are.
+- *Deletion.* The directory is moved to `.cc-quarantine-<hex>`, the project is deleted, and what was moved is removed.
+  Core tells what it established, from the records of the database generation it ran in: not found; failed, with the
+  directory where it was; deleted; deleted with a part of the directory left; neither deleted nor put back; or
+  unknown. The routes look nothing up before or after it. The activity of a deletion is logged once nothing is left.
+- *Authority.* A directory moves only while no running job has the project's grant or a claim in it, claimed at once
+  or refused with 409, and only while nothing recorded protects a path in it: an unsettled native item, active
+  `processing_recovery_evidence`, or another operation of this kind. Its marker must hold the project's token
+  immediately before it moves. Nothing is ever replaced. Cleanup of old manifests takes the same claim.
+- *Interruption.* An operation nobody owns was interrupted. The first background run of a session resolves it before it
+  looks at any project (adoption, above): a creation without its project is taken away, unless something else was put
+  into the directory; a moved directory whose project records the old name goes back there; a deleted project's
+  directory is removed further. A record that a Restore brought back takes nothing away.
+- *What watches a project* (`persistence::holds`) goes by its id and by paths inside its directory, so a move
+  changes nothing for it.
+- *Transitional guard.* Operations Node still carries out itself hold the project coordinator (§11), which Core does not
+  see. Web therefore refuses a move or a deletion at once with 409 `PROJECT_BUSY` while one is active, and an Apply of
+  processing while a move or deletion is under way. Core first refuses a change that would move the directory, having
+  done nothing, and Web asks again holding the coordinator, so that a change of the record alone never meets the guard.
+  It is a Stage 5 retirement receiver of MR-D13, with those of MR-4-G1, MR-4-WP1 and MR-4-WP2.
+
+**Renaming and moving one asset (MR-4-WP4; implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP4-R1 and MR-4-WP4-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp4--single-asset-physical-actions-in-core)).** CreatorCrate Core alone renames an asset's file,
+with or without its extension, and moves it into a category's directory or the project's own
+(`native/creatorcrate-native/src/assets.rs` with `assets/storage.rs` and `assets/recovery.rs`, and
+`persistence/assets.rs`), for one `asset_change` job that stands under the request's own authority and CSRF evidence.
+Web asks through [`asset-action-client.js`](src/native/asset-action-client.js) and has no implementation of its own.
+Until MR-4-WP5 the move, copy and deletion of several assets and the renames of a queued Rename stayed in Node.
+
+- *Order.* The change is decided from the records on a read-only connection; the project's directory is proven its own
+  and both names are looked at; then one short transaction decides it again and records the movement, the file moves,
+  and a second transaction decides it once more and registers it. That one commits the asset's new location, the
+  receipt of the operation and the activity together. No transaction is open while storage is asked for anything. The asset
+  keeps its id, so releases, primary images, tags and notes that refer to it stay as they are.
+- *What it holds up.* Nothing but its own two names. It takes no project's grant and claims the two names at once or is
+  refused with 409; only work on the whole directory, such as renaming the project, excludes it. From its admission on, an
+  ordinary `native_operations` row (label `Asset change`, one `move` item) protects both names, compared without regard to
+  case, from scans, processing and other changes. A change is refused with `NATIVE_PATH_PENDING` where a pending
+  native item or active `processing_recovery_evidence` meets either name, above or beneath it. Changes of other files of
+  the project go on beside it.
+- *Nothing is replaced.* The kernel or the share itself refuses to rename onto a name that is taken. Storage without such
+  a rename (a Windows folder bound into a container) is given a second name for the file, which it refuses where the name is
+  taken, and only then loses the first. After every movement both names are looked at; nothing is inferred from an answer.
+- *What fails.* If the change cannot be registered, the file goes back and nothing has changed. If it cannot go back, the
+  request is told that recovery is required, and both names stay protected.
+- *Interruption.* An operation nobody owns was interrupted. The automatic recovery of the session, or "Check again",
+  finds the file by its number, or its size and time: under its new name the change is registered as it was asked for, or,
+  where it is allowed no more, the file goes back; under its old one, or both, it keeps the old one alone; under neither, nothing
+  is protected any more and a scan tells what is there. Storage that does not answer ends nothing. Nothing of an archived
+  project is acted on.
+- *Transitional guard.* All actions of Core's on a project's assets hold the project coordinator (§11) together, so they go on
+  beside each other, while an operation Node still carries out itself refuses them at once with 409 `PROJECT_BUSY` and is
+  refused by them. It is a Stage 5 retirement receiver of MR-D13, with those of MR-4-G1, MR-4-WP1, MR-4-WP2 and MR-4-WP3.
+- *No directory of its own.* There is no action on a subdirectory of a project apart from its categories: a move only ever goes into
+  a directory that is there, and makes none.
+
+**Several assets at once, and the queued Rename (MR-4-WP5; implemented, uncommitted over `47a22a96`, corrected by [MR-4-WP5-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5-c1--review-rendered-verification-and-correction-of-mr-4-wp5), and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5));
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5--batch-asset-actions-and-the-queued-rename-in-core)).** Core alone moves, copies and deletes selected assets, and
+plans and carries out the queued Rename (`assets/batch.rs`, `assets/recovery/batch.rs` and
+`persistence/assets/batch.rs`), as further operations of the same `asset_change` job. Web asks through
+[`asset-action-client.js`](src/native/asset-action-client.js);
+[`asset-rename-planner.js`](src/services/asset-rename-planner.js) only presents the plan Core made. `asset-action-service.js` is retired.
+
+- *Whole or not at all.* Every file is looked at first. One transaction decides and records all of it, the files go their steps
+  in slices, and one transaction registers all of it with its receipt and activity. Where a step or the registration fails, the files
+  go back from the last step to the first. Only where one cannot go back is the request told that recovery is required.
+  No transaction is open while storage is asked for anything.
+- *What stands aside.* The files of a deletion wait in a private directory of the operation, hidden directly in the project's,
+  until the transaction that deletes their assets is committed. Only then do they go for good. A copy is written whole there from the
+  file that was looked at, which is opened without following a link, and gets its name only where that is free.
+- *A queued Rename in order.* A name is given only once the file that had it is out of the way. Where files are to have each other's names,
+  one of them steps aside into the private directory and comes back last. The assets keep their ids.
+- *A deletion as it was reviewed.* The state each asset was reviewed in and the protection of published Releases are decided
+  in the transaction that records the deletion, and again in the one that deletes the assets. The tokens are those of
+  [`asset-delete-review.js`](src/services/asset-delete-review.js).
+- *What it holds up.* The names it concerns, claimed at once or refused with 409, never the project. Scans, single changes and other
+  batches of the same project go on beside it. One batch names at most 30,000 assets.
+- *Interruption.* What was not registered is taken back, a page at a time. A deletion whose assets are deleted is finished. As with one asset,
+  nothing of an archived project is acted on. A copy that cannot be taken away stays pending, with what it is recognized by, until storage lets it
+  go. One that was changed meanwhile is kept.
+- *A file with two names.* It is recognized as one that was given its second name by this process only where the storage says it has at least two
+  names. One name that answers to two spellings, as on storage that disregards case, is never taken away.
+- *Guard.* Move, copy and delete hold the coordinator together with Core's other actions. The queued Rename does not take it, because
+  the processing job it belongs to already holds it.
+
+**Auto Rename (MR-4-WP6; implemented, uncommitted over `47a22a96`, verified by MR-4-WP6-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6));
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6--auto-rename-in-core)).** The renaming itself is one more batch of the kind above, with its order of names, its
+private directory, its taking back and its recovery. What comes before it, the review, is described with
+[Category Auto Rename](#category-auto-rename) (§11).
 
 **Legacy manifest cleanup (PM-2).**
 [`legacy-manifest-cleanup-service.js`](src/services/legacy-manifest-cleanup-service.js)
@@ -7809,7 +8209,8 @@ separate from asset reconciliation.
 
 Assets are soft-deleted: a vanished file is marked *missing*, not removed,
 so that a temporarily unmounted share or a moved file does not destroy tags,
-release membership, or notes.
+release membership, or notes. Only Remove Missing Assets, which a person
+confirms, deletes such records.
 
 Each asset row also carries an application-controlled `source_generation`
 (migration 040; existing and new rows start at 0). It is the durable
@@ -7867,6 +8268,32 @@ connected" above for every scan but the scheduled one).**
   only once none of its project is under way, a wait in Node that holds nothing of Core's and that a
   maintenance, the shutdown or the end of the request ends at once. A scan an action took place in is
   repeated once, before anything is settled from it. The fence is transitional and goes with Stage 4.
+- *A project that is renamed while it is scanned (MR-4-WP3; implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP3-R1 and MR-4-WP3-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user).*
+  Creating, renaming and deleting a project are no actions of this fence any more. A scan has the directory itself
+  open, so a move does not disturb it: it goes on under the name the project's record gives it now, once that is
+  confirmed to be the same directory. While the move is not recorded yet, the scan waits for that alone and holds
+  nothing meanwhile. A move whose operation was interrupted is not waited for. A scan that meets a deletion ends as the
+  project does.
+- *An asset that is renamed or moved while its project is scanned (MR-4-WP4; implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP4-R1 and MR-4-WP4-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user).*
+  Renaming and moving one asset is no action of this fence any more: Core protects both names of the file from a scan
+  itself, for as long as the change is under way, and a scan under way is told of them. The fence still counts the move, copy and
+  deletion of several assets, the queued Rename, Auto Rename and the project's categories.
+- *Several assets while their project is scanned (MR-4-WP5; implemented, uncommitted over `47a22a96`, corrected by [MR-4-WP5-C1](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5-c1--review-rendered-verification-and-correction-of-mr-4-wp5), and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp5-acceptance--formal-acceptance-of-cumulative-mr-4-wp5))).*
+  Moving, copying and deleting several assets and the queued Rename are no actions of this fence any more, for the same reason.
+  It counts Auto Rename and the project's categories alone.
+- *Auto Rename while its project is scanned (MR-4-WP6; implemented, uncommitted over `47a22a96`, verified by MR-4-WP6-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6))).*
+  It is no action of this fence any more either. The fence, whose module is unchanged, counts the project's categories alone, until MR-4-WP7 and MR-4-WP10.
+- *Changes of a category's record while its project is scanned (MR-4-WP7A; implemented, uncommitted over `47a22a96`, verified by MR-4-WP7A-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp7a-acceptance--formal-acceptance-of-cumulative-mr-4-wp7a))).*
+  A new name, a disablement, the order, the preference and the creation of a disabled category touch no file. No scan is repeated for them, and they are not counted, as they were not before.
+  What the fence counts is unchanged: `add`, `setEnabled` and `delete`, of which only what makes or deletes a directory is left in Node, until MR-4-WP7B and MR-4-WP10.
+- *A category's directory while its project is scanned (MR-4-WP7B; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP7B-R1) and Step 5 rendered and manual verification, NOT accepted; since formally accepted, see MR-4-CLOSE-01).*
+  Creating, enabling and deleting one are no actions of this fence any more, for the same reason as the others. Nothing is left that it counts, so no scan waits or is repeated for it. Its module is
+  unchanged, and goes with MR-4-WP10.
+- *No fence any more (MR-4-WP10; implemented, uncommitted over `47a22a96`, awaiting independent review (MR-4-WP10-R1), Step 6 consolidation, the final cumulative review (Step 7) and the formal acceptance of Stage 4 by the user, NOT accepted; since formally accepted, see MR-4-CLOSE-01).*
+  `stage4-scan-fence.js`, which the entries above speak of, is removed. A scan is asked for once, whatever is done to the project's files meanwhile, and Web neither waits nor repeats it. What a scan
+  must not misread is protected by records alone: those of Core's operations, and `processing_recovery_evidence` for processing, which is still Node's. **So whatever changes a project's files in Node has
+  to record that first.** The scheduler ends the scans on a timer when a maintenance or the shutdown begins; a manual scan is then asked of Core like every other action
+  ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp10--retirement-of-the-scan-fence-and-cumulative-qualification-of-stage-4)).
 - *Known limit (MR-3-WP2-N1).* A file renamed while a scan traverses keeps its asset, but its old name can
   be left behind as a missing asset row.
 - *Corrected by MR-3-WP2-C1 (implemented, uncommitted, awaiting the consolidated independent review MR-3-WP2-C1-R1, NOT accepted;
@@ -7913,6 +8340,7 @@ not (§10).
 *Since MR-3-WP3 (accepted, uncommitted) and MR-3-WP4 (not accepted):* no scan takes it, and the scanner is gone.
 *Since (MR-3-CLOSE-01):* MR-3-WP4 is formally accepted too, with cumulative Stage 3; uncommitted.
 The fence of [`stage4-scan-fence.js`](src/native/stage4-scan-fence.js) stands between a scan and these actions until Stage 4.
+*Since MR-4-WP10 (not accepted; since formally accepted, see MR-4-CLOSE-01):* that module is gone; the actions are Core's, and a scan is kept from misreading them by what they record (§10).
 
 Its deliberate limitations are part of the contract: it is not distributed
 and does not persist across process restarts. The synchronous `run()` path
@@ -8042,6 +8470,9 @@ single-file basename primitive in deterministic planned order. If a later item
 fails, prior successful renames remain committed and the job fails; there is no
 unsafe batch rename-back compensation. Category Auto Rename uses its own
 signed-plan contract below rather than a Processing job.
+
+*Since MR-4-WP5* the queued Rename is one operation of Core's (§9). It is planned and decided there, files may take each other's names,
+and where an item fails the renames before it are taken back, so the job fails with nothing changed.
 
 ### Standalone archive request planning
 
@@ -8198,6 +8629,28 @@ Recovery-required keeps the hold. Confirmed changes use the state-preserving
 Project Assets installation contract in §16; refresh failure never repeats Apply.
 Native forms retain the server-rendered Preview and redirect flow.
 
+*Since MR-4-WP6 (implemented, uncommitted over `47a22a96`, verified by MR-4-WP6-MAN-01 and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6-acceptance--formal-acceptance-of-cumulative-mr-4-wp6));
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp6--auto-rename-in-core))* Core reviews and applies, and `auto-rename-service.js` is retired. The routes, the attempts,
+the confirmation and every rule above stay; what this section says of the service is Core's now
+(`assets/numbering.rs` and `persistence/assets/numbering.rs`, asked through [`auto-rename-client.js`](src/native/auto-rename-client.js)):
+
+- *One survey, made twice.* Preview (`plan_auto_rename`) looks at every file, numbers those that are there, lists the directories
+  they lie in and compares the new names with every recorded and every listed one, regardless of case and of how Unicode composes
+  them. Apply (`auto_rename`) makes the same survey again and goes on only where it has the same signature. It then claims
+  the names, looks at each file once more, and is carried out as a batch (§9).
+- *What is signed.* What the records say of the names (project, directory, ownership, category, the assets it has, their paths and
+  presence), what each file on storage is recognized by (device, file number, size and time), and what was made of both.
+  Not signed is what the records say of a file's size, time, generation and animation. The application brings that up to date
+  by itself whenever it shows a file that was changed outside of it. The file itself is looked at instead, so a change of it
+  after the review still refuses the review.
+- *The key* is the token of the project's ownership, which is told to nobody. A signature is worth nothing for another project, owner
+  or database generation, and stays good over a restart. The attempt that has to go with it does not.
+- *The plan token* names the files in their order beside that signature. It is no authority: only a survey that comes to the same makes it good.
+- *What is told* is what the names are made of and one byte for each file, so the review of 30,000 files fits one answer. Web writes the names out
+  from the category as Core reads it, and shows them only where Core's digest of what it signed proves them the same.
+- *What it holds up.* A review changes nothing and holds nothing. Its application holds what a batch does, and no project.
+  Both are refused with 409 while this process itself changes files of the project.
+
 **Known defect (FUNC03-F01; open).** The signed snapshot includes each row's
 size, modification time and source generation. When a category file was
 changed outside CreatorCrate and not yet rescanned, the Project Assets page's
@@ -8207,6 +8660,11 @@ current; a second review applies. It is not corrected in Node.js: the
 permanent native Auto Rename and file-action migration receives it
 ([MS-WP2B-F01](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f01)) and
 must keep genuine stale-plan protection.
+*MR-4-WP6* provides that (above) and reproduces the defect on the tree before it. The finding stays **open** until MR-4-WP6 is
+reviewed, verified in Step 5 and accepted by the user.
+
+**Closed (MS-WP2B-F01, FUNC03-F01).** The user accepted MR-4-WP6 after MR-4-WP6-R1, the rendered verification MR-4-WP6-MAN-01 and MR-4-WP6-MAN-01-R1, and
+with it closed this finding ([closure](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f01-closure)). The paragraph above describes the retired implementation.
 
 ### Stage, publish, roll back
 
@@ -8257,6 +8715,12 @@ attempted**. The destination file is left alone and the caller receives
 `RECOVERY_REQUIRED`, because renaming back races with concurrent actors and
 could silently overwrite a newly created file. A rescan re-indexes whatever
 is actually on disk.
+
+*Since MR-4-WP4* this holds for the move of several assets and the queued Rename alone. Core renames and moves one
+asset with an operation that never replaces a file, so there the file does go back, and only one that cannot is told as
+`RECOVERY_REQUIRED` (§9).
+
+*Since MR-4-WP5* it holds for neither any more: Core puts the files of a batch back as well (§9).
 
 The same principle governs `createCategoryDirExclusive` (never remove a
 pathname whose occupant was not verified) and
@@ -8903,6 +9367,8 @@ The timer stays in Node until Stage 6; everything it causes is carried out by Cr
   graph's Watermark service, ownership adoption and scheduled scans
   ([`createScheduledScanClient`](src/native/scan-client.js), bound to the graph's database generation) to its
   end. It never goes on in another graph, and Core refuses it in another database.
+- *Since MR-4-WP2* (implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP2-R1 and MR-4-WP2-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user) the ownership adoption is Core's and no part of what a cycle is given: Core
+  itself names no project before it is done (§9), and such a cycle is skipped and records no time.
 - *Maintenance.* The application context pauses the scheduler with its other background work before a Restore
   or an authentication change replaces the graph: no cycle begins, the one under way is cancelled, the scan
   Core carries out for it included, and the replacement waits until nothing of it is left. An interrupted cycle
@@ -9982,6 +10448,8 @@ exactly the same witnessed state matches again. Primary-image Remove instead
 uses `clearPrimaryImage(..., expectedAssetId)` with an atomic match against the
 retained selection; Set retains its existing service eligibility checks.
 
+*Since MR-4-WP5* Core compares that witness, in the transaction that records the deletion and in the one that deletes the assets (§9).
+
 Lost Tag Save, Rename or Move answers keep all Edit Asset mutations held for the
 life of this document; a GET describes saved state but cannot settle those
 requests. Rename/Move recovery-required also keeps a hold pending folder
@@ -10005,6 +10473,30 @@ acknowledged response and uses the shared Project Assets refresh. A lost answer
 keeps a document-local Remove Missing hold across dismissal and refreshed
 regions. There is no operation receipt: Check again can refresh observations
 but cannot settle that request or enable another removal on this document.
+*Since MR-4-WP1 (uncommitted over `47a22a96`, reviewed (MR-4-WP1-R1: REVISE), corrected by MR-4-WP1-C1 and formally
+**ACCEPTED WITH ASSIGNED RECEIVERS**;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp1--stage-4-decisions-hold-log-correction-and-native-remove-missing-assets)):*
+CreatorCrate Core decides and removes, through [`asset-action-client.js`](src/native/asset-action-client.js),
+and Node has no implementation of it. A first short transaction only measures what the removal will hold. A single
+`IMMEDIATE` one then decides and deletes: it refuses a project that is gone or archived, keeps the records of published
+releases, leaves alone, uncounted, every record whose path is protected, and deletes the rest
+(`persistence/missing.rs`). What protects a path, compared under `Names::Folded`, is an active item of native work
+(`native_operation_items` with `pending = 1`) and active evidence of the outgoing processing writers
+(`processing_recovery_evidence` with `lifecycle <> 'dispensable'`), with its artifact, source and destination paths.
+Where the ids are too many for one reply, both lists are `null` and the page shows the counts.
+
+*Transitional guard (MR-4-WP1-C1;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-wp1-c1--recovery-evidence-and-the-transitional-project-guard)).*
+Web still holds the project coordinator around the removal, without ever waiting for it: while an operation this
+process carries out itself holds the project, the removal is refused at once with 409 `PROJECT_BUSY`, and while Core
+removes, such an operation of the same project and a processing Apply are refused the same way. A processing job
+accepted before the removal began to hold the project is not refused any more; it runs, and checks its files, once the
+removal has ended. Native Scan and every other project go on beside it. The user approved this caller of the
+coordinator (§11) with the assignment of MR-4-WP1-C1. It is a Stage 5 retirement receiver of MR-D13, together with
+the check at the prepare seam of MR-4-G1.
+
+*Since MR-4-WP4* the removal and the renames and moves of single assets hold the coordinator together (§9): they go on beside
+each other, and a second removal of the same project is refused as before.
 
 **Settings category defaults.**
 [`settings-category-delete.js`](src/static/client/settings-category-delete.js)

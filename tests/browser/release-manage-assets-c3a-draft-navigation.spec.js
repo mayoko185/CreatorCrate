@@ -95,7 +95,7 @@ async function createFixture(title) {
   const categories = app.locals.projectAssetCategoryService;
   const project = projects.create({ title, status: 'tbd' });
   if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-    categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+    categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const projectDir = path.join(projectsRoot, project.project_dir);
   fs.mkdirSync(path.join(projectDir, 'wip'), { recursive: true });

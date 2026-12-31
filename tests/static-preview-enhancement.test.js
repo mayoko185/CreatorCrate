@@ -533,16 +533,37 @@ function flushAsync() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function makeEnabledFixture({ action, checked = true } = {}) {
-  const status = { textContent: '' };
+// A live region as the templates render it: heard, and not seen.
+function makeHiddenRegion() {
+  return makeCategoryNode({ className: 'sr-only', attrs: { role: 'status', 'aria-live': 'polite' } });
+}
+
+// Whether a region is a banner a sighted person sees, and announced as such.
+function isBanner(region) {
+  const { classList } = region;
+  return !region.hidden && classList.contains('error-summary') && !classList.contains('sr-only')
+    && region.getAttribute('role') === 'alert' && region.getAttribute('aria-live') === 'assertive';
+}
+
+function isOnlyHeard(region) {
+  const { classList } = region;
+  return classList.contains('sr-only') && !classList.contains('error-summary')
+    && region.getAttribute('role') === 'status' && region.getAttribute('aria-live') === 'polite';
+}
+
+function makeEnabledFixture({ action, checked = true, managed = false } = {}) {
+  const status = makeHiddenRegion();
+  const card = { querySelector: (selector) => (selector === '[data-category-enabled-status]' ? status : null) };
   const attributes = new Map();
   const form = {
     action,
     method: 'post',
     csrfToken: 'csrf-enabled',
     control: null,
-    querySelector(selector) {
-      return selector === '[data-category-enabled-status]' ? status : null;
+    querySelector: () => null,
+    closest(selector) {
+      if (selector === '[data-category-id]') return card;
+      return managed && selector === '#project-asset-category-management-dialog' ? {} : null;
     },
     setAttribute(name, value) { attributes.set(name, String(value)); },
     removeAttribute(name) { attributes.delete(name); },
@@ -561,9 +582,8 @@ function makeEnabledFixture({ action, checked = true } = {}) {
 
 describe('category enabled autosubmit enhancement', () => {
   it('refreshes Project Assets only after a confirmed enable or disable redirect', async () => {
-    const fixture = makeEnabledFixture({ action: '/projects/7/asset-categories/11/enabled' });
+    const fixture = makeEnabledFixture({ action: '/projects/7/asset-categories/11/enabled', managed: true });
     const changed = vi.fn();
-    fixture.form.closest = () => ({});
     fixture.form.ownerDocument = { dispatchEvent: changed };
     const responses = [
       { ok: true, redirected: true, url: 'http://creatorcrate.test/projects/7/assets?notice=category_disabled' },
@@ -674,14 +694,122 @@ describe('category enabled autosubmit enhancement', () => {
     });
   });
 
-  it('restores the previous state and announces a controlled failure for HTTP and network errors', async () => {
+  // A managed category's status, whose form is in the dialog of the project.
+  const managed = (options) => makeEnabledFixture({ action: '/projects/7/asset-categories/11/enabled', managed: true, ...options });
+  const ofDefault = (options) => makeEnabledFixture({ action: '/settings/asset-categories/12/enabled', ...options });
+  const toggled = async (fixture, answer) => {
+    await withBrowserGlobals(answer, async () => {
+      enhanceAutoSubmit({ querySelectorAll: () => [fixture.control] });
+      fixture.control.checked = !fixture.control.checked;
+      fixture.control.dispatch('change');
+      await flushAsync();
+    });
+    return fixture;
+  };
+  const redirectedTo = (notice) => async () => ({ ok: true, redirected: true, url: `http://creatorcrate.test/projects/7/assets?notice=${notice}` });
+
+  it('never tells a status restored whose change may have been saved, and keeps showing what was asked for', async () => {
+    const answers = [
+      ...['category_outcome_unknown', 'category_create_unconfirmed', 'category_create_unsettled'].map(redirectedTo),
+      async () => ({ ok: false, status: 500, url: 'http://creatorcrate.test/projects/7/asset-categories/11/enabled' }),
+      async () => ({ ok: false, status: 502 }),
+      () => Promise.reject(new Error('secret server detail')),
+      // An answer that tells neither.
+      async () => ({ ok: true, redirected: false, url: 'http://creatorcrate.test/projects/7/assets' }),
+    ];
+    for (const checked of [true, false]) {
+      for (const [index, answer] of answers.entries()) {
+        // eslint-disable-next-line no-await-in-loop
+        const { control, status, form } = await toggled(managed({ checked }), answer);
+        expect([control.checked, form.getAttribute('data-category-enabled-state')], String(index)).toEqual([!checked, 'unconfirmed']);
+        expect(isBanner(status), String(index)).toBe(true);
+        expect(status.textContent).toContain('Could not confirm whether the category status was saved.');
+        expect(status.textContent).toContain('Reload the categories to see the saved status before trying again.');
+        expect(status.textContent).not.toMatch(/restored|kept|secret|Could not save/);
+        expect(/Recovery Details/.test(status.textContent), String(index)).toBe(index === 1 || index === 2);
+      }
+    }
+  });
+
+  it('restores the status, and says so, for a change that certainly was not saved', async () => {
+    for (const [answer, told] of [
+      [redirectedTo('category_enable_failed'), " The category's folder may be inaccessible."],
+      [redirectedTo('category_directory_in_use'),
+        " This category's folder is in use or awaiting recovery. Open Recovery Details for this project and use Check again."],
+      [redirectedTo('category_native_busy'), ' CreatorCrate is busy; try again shortly.'],
+      [redirectedTo('category_native_unavailable'), ' Category changes are unavailable right now.'],
+      [redirectedTo('category_project_busy'), ' Another project operation is already in progress; try again once it has finished.'],
+      [redirectedTo('category_mutation_failed'), ''],
+      [redirectedTo('category_create_unfinished'), 'Open Recovery Details for this project and use Check again.'],
+      [async () => ({ ok: false, status: 409 }), ''], [async () => ({ ok: false, status: 403 }), ''],
+      [async () => ({ ok: true, redirected: true, url: 'http://creatorcrate.test/login?next=%2F' }), ''],
+    ]) {
+      // eslint-disable-next-line no-await-in-loop
+      const { control, status, form } = await toggled(managed({ checked: false }), answer);
+      expect([control.checked, form.getAttribute('data-category-enabled-state')]).toEqual([false, 'error']);
+      expect(isBanner(status), told).toBe(true);
+      expect(status.textContent).toMatch(/^Could not save category status\. The previous status was restored\./);
+      expect(status.textContent).toContain(told);
+      expect(status.textContent).not.toContain('Could not confirm');
+    }
+  });
+
+  it('shows a failed change to everyone and hides the message again once one is saved, in a project and in Settings', async () => {
+    const lost = () => Promise.reject(new Error('offline'));
+    for (const [make, saved, refused] of [
+      [managed, redirectedTo('category_enabled'), redirectedTo('category_project_busy')],
+      [ofDefault, async () => ({ ok: true, redirected: true, url: 'http://creatorcrate.test/settings/asset-categories?notice=category_enabled' }), async () => ({ ok: false, status: 403 })],
+    ]) {
+      const fixture = make({ checked: false });
+      expect(isOnlyHeard(fixture.status)).toBe(true);
+      let answer;
+      // eslint-disable-next-line no-await-in-loop
+      await withBrowserGlobals(() => answer(), async () => {
+        enhanceAutoSubmit({ querySelectorAll: () => [fixture.control] });
+        const state = () => fixture.form.getAttribute('data-category-enabled-state');
+        for (const [next, expected] of [[refused, 'error'], [lost, 'unconfirmed']]) {
+          answer = next;
+          fixture.control.checked = true;
+          fixture.control.dispatch('change');
+          // No message of an earlier change stays beside the one that is being saved.
+          expect([isOnlyHeard(fixture.status), fixture.status.textContent]).toEqual([true, 'Saving category status.']);
+          // eslint-disable-next-line no-await-in-loop
+          await flushAsync();
+          expect([isBanner(fixture.status), state()]).toEqual([true, expected]);
+        }
+        answer = saved;
+        fixture.control.checked = true;
+        fixture.control.dispatch('change');
+        await flushAsync();
+        expect([isOnlyHeard(fixture.status), fixture.status.textContent, state()]).toEqual([true, 'Enabled status saved.', null]);
+      });
+    }
+  });
+
+  it('claims no restored status after an unconfirmed change, until one is confirmed', async () => {
+    const fixture = managed({ checked: true });
+    const answers = ['category_outcome_unknown', 'category_mutation_failed', 'category_disabled', 'category_mutation_failed'].map(redirectedTo);
+    await withBrowserGlobals(() => answers.shift()(), async () => {
+      enhanceAutoSubmit({ querySelectorAll: () => [fixture.control] });
+      const ask = async (checked) => { fixture.control.checked = checked; fixture.control.dispatch('change'); await flushAsync(); };
+      await ask(false);
+      await ask(true);
+      expect(fixture.status.textContent).toBe('Could not save category status. Reload the categories to see the saved status before trying again.');
+      await ask(false);
+      expect(fixture.status.textContent).toBe('Disabled status saved.');
+      await ask(true);
+      expect([fixture.control.checked, fixture.status.textContent]).toEqual([false, 'Could not save category status. The previous status was restored.']);
+    });
+  });
+
+  it('tells a refused change of a default as restored and one without an answer as unconfirmed, leaking nothing', async () => {
     const httpFailure = makeEnabledFixture({ action: '/settings/asset-categories/12/enabled', checked: true });
-    const networkFailure = makeEnabledFixture({ action: '/projects/7/asset-categories/11/enabled', checked: false });
+    const networkFailure = makeEnabledFixture({ action: '/settings/asset-categories/11/enabled', checked: false });
     let call = 0;
 
     await withBrowserGlobals(() => {
       call += 1;
-      return call === 1 ? Promise.resolve({ ok: false, status: 500 }) : Promise.reject(new Error('secret server detail'));
+      return call === 1 ? Promise.resolve({ ok: false, status: 409 }) : Promise.reject(new Error('secret server detail'));
     }, async () => {
       const scope = { querySelectorAll: () => [httpFailure.control, networkFailure.control] };
       enhanceAutoSubmit(scope);
@@ -693,10 +821,11 @@ describe('category enabled autosubmit enhancement', () => {
       await flushAsync();
 
       expect(httpFailure.control.checked).toBe(true);
-      expect(networkFailure.control.checked).toBe(false);
+      expect(networkFailure.control.checked).toBe(true);
       expect(httpFailure.status.textContent).toContain('previous status was restored');
-      expect(networkFailure.status.textContent).toContain('previous status was restored');
-      expect(httpFailure.status.textContent).not.toContain('500');
+      expect(networkFailure.status.textContent).toContain('Could not confirm whether the category status was saved.');
+      expect(networkFailure.status.textContent).not.toContain('restored');
+      expect(httpFailure.status.textContent).not.toContain('409');
       expect(networkFailure.status.textContent).not.toContain('secret');
       expect(httpFailure.form.hasAttribute('aria-busy')).toBe(false);
       expect(networkFailure.form.hasAttribute('aria-busy')).toBe(false);
@@ -4484,7 +4613,8 @@ function makeCategoryReorderFixture({
   form.method = 'post';
   form.csrfToken = csrfToken;
   const orderInput = makeCategoryNode({ tagName: 'input', attrs: { 'data-category-order-input': '' } });
-  const live = makeCategoryNode({ attrs: { 'data-category-reorder-live': '' } });
+  const live = makeHiddenRegion();
+  live.setAttribute('data-category-reorder-live', '');
   const list = makeCategoryNode({ attrs: {
     'data-category-reorder-list': '',
     'data-reorder-form-target': 'category-reorder-form',
@@ -5063,7 +5193,7 @@ describe('project category reorder enhancement', () => {
 
     await withBrowserGlobals(async (action, options) => {
       calls.push({ action, options });
-      return { ok: false, status: 503 };
+      return { ok: false, status: 409 };
     }, async () => {
       expect(enhanceCategoryReorder(fixture.document)).toBe(1);
       expect(enhanceCategoryReorder(fixture.document)).toBe(1);
@@ -5079,6 +5209,105 @@ describe('project category reorder enhancement', () => {
       expect(fixture.form.getAttribute('aria-busy')).toBe(null);
       expect(fixture.submitCount).toBe(0);
     });
+  });
+
+  it('never tells an order restored that may have been saved, keeps what was asked for and claims no known order after it', async () => {
+    for (const project of [true, false]) {
+      const page = `http://creatorcrate.test/${project ? 'projects/7/assets' : 'settings/asset-categories'}?notice=`;
+      for (const answer of [
+        async () => ({ ok: true, redirected: true, url: `${page}${project ? 'category_outcome_unknown' : 'category_mutation_unconfirmed'}` }),
+        async () => ({ ok: false, status: 500 }), () => Promise.reject(new Error('secret server detail')),
+      ]) {
+        const fixture = makeCategoryReorderFixture();
+        if (project) fixture.list.closest = () => ({});
+        const refused = async () => ({ ok: true, redirected: true, url: `${page}category_reorder_failed` });
+        const answers = [answer, refused];
+        // eslint-disable-next-line no-await-in-loop
+        await withBrowserGlobals(() => answers.shift()(), async () => {
+          enhanceCategoryReorder(fixture.document);
+          fixture.items[1].handle.dispatch('keydown', { key: 'ArrowUp' });
+          await flushAsync();
+          expect([fixture.order(), fixture.form.getAttribute('data-category-reorder-state')]).toEqual([['2', '1', '3'], 'unconfirmed']);
+          expect(isBanner(fixture.live)).toBe(true);
+          expect(fixture.live.textContent).toBe('Could not confirm whether the category order was saved. Reload the categories to see the saved order before trying again.');
+
+          // Back to the former order: asked for as well, and no longer known to be what a refusal leaves.
+          fixture.items[1].handle.dispatch('keydown', { key: 'ArrowDown' });
+          await flushAsync();
+          expect(answers).toEqual([]);
+          expect([isBanner(fixture.live), fixture.form.getAttribute('data-category-reorder-state')]).toEqual([true, 'error']);
+          expect(fixture.live.textContent).toBe('Could not update the category order. Reload the categories to see the saved order before trying again.');
+        });
+      }
+    }
+  });
+
+  it('tells a refused reorder of a project as restored, with the reason of a busy one', async () => {
+    for (const [notice, reason] of [
+      ['category_reorder_failed', ''], ['category_native_busy', ' CreatorCrate is busy; try again shortly.'],
+    ]) {
+      const fixture = makeCategoryReorderFixture();
+      fixture.list.closest = () => ({});
+      // eslint-disable-next-line no-await-in-loop
+      await withBrowserGlobals(async () => ({ ok: true, redirected: true, url: `http://creatorcrate.test/projects/7/assets?notice=${notice}` }), async () => {
+        enhanceCategoryReorder(fixture.document);
+        fixture.items[1].handle.dispatch('keydown', { key: 'ArrowUp' });
+        await flushAsync();
+        expect(fixture.order()).toEqual(['1', '2', '3']);
+        expect(isBanner(fixture.live)).toBe(true);
+        expect(fixture.live.textContent).toBe(`Could not update the category order. The previous order was restored.${reason}`);
+      });
+    }
+  });
+
+  it('shows a failed reorder to everyone until a later one is asked for, by keyboard or by dragging', async () => {
+    for (const project of [true, false]) {
+      const page = `http://creatorcrate.test/${project ? 'projects/7/assets' : 'settings/asset-categories'}?notice=`;
+      for (const drag of [true, false]) {
+        const fixture = makeCategoryReorderFixture();
+        if (project) fixture.list.closest = () => ({});
+        expect(isOnlyHeard(fixture.live)).toBe(true);
+        const saved = async () => ({ ok: true, redirected: true, url: `${page}category_reordered` });
+        const answers = [() => Promise.reject(new Error('offline')), saved];
+        // eslint-disable-next-line no-await-in-loop
+        await withBrowserGlobals(() => answers.shift()(), async () => {
+          enhanceCategoryReorder(fixture.document);
+          fixture.items[1].handle.dispatch('keydown', { key: 'ArrowUp' });
+          await flushAsync();
+          expect([isBanner(fixture.live), fixture.form.getAttribute('data-category-reorder-state')]).toEqual([true, 'unconfirmed']);
+
+          if (drag) {
+            fixture.items[2].dispatch('dragstart', { dataTransfer: { setData() {} } });
+            fixture.list.dispatch('drop', { target: fixture.items[1], clientY: 0 });
+          } else {
+            fixture.items[2].handle.dispatch('keydown', { key: 'ArrowUp' });
+          }
+          await flushAsync();
+          expect(answers).toEqual([]);
+          expect([isOnlyHeard(fixture.live), fixture.form.getAttribute('data-category-reorder-state')]).toEqual([true, null]);
+          expect(fixture.live.textContent).toBe(drag ? '' : 'Source 3 moved to position 2 of 3.');
+        });
+      }
+    }
+  });
+
+  it('styles the banners and the controls of a change that was not saved or may not have been', () => {
+    const css = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../src/static/creatorcrate.css'), 'utf8');
+    const rule = (selector) => {
+      const at = css.indexOf(`${selector} {`);
+      expect(at, selector).toBeGreaterThan(-1);
+      return css.slice(at, css.indexOf('}', at));
+    };
+    for (const selector of [
+      '.category-enabled-form[data-category-enabled-state="STATE"] .form-switch-track',
+      '.category-reorder-form[data-category-reorder-state="STATE"] + .category-reorder-list',
+      'form[data-category-management-state="STATE"]',
+    ]) {
+      expect(rule(selector.replace('STATE', 'unconfirmed'))).toContain('outline: 2px dashed var(--warning)');
+      expect(rule(selector.replace('STATE', 'error'))).toContain('outline: 2px solid var(--danger)');
+    }
+    expect(rule(':is(.category-management-status, .category-reorder-live-region, .category-enabled-status).error-summary')).toContain('var(--surface-card)');
+    expect(rule(':is(.category-management-status, .category-reorder-live-region).error-summary')).toContain('position: sticky');
   });
 
   it('uses a successful response as the confirmed baseline for a later failed reorder', async () => {

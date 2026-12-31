@@ -18,8 +18,7 @@
  * separate operations is two intentional signatures (two tickets), never
  * deduplicated.
  *
- * The signature is added by CreatorCrate Core (`completion` and `ledger`
- * 'native'): the catalogue document with the new entry, its stable result
+ * The signature is added by CreatorCrate Core: the catalogue document with the new entry, its stable result
  * identity and the committed receipt are one transaction. A name or body it
  * does not accept is a definitive rejected receipt with nothing written; a
  * stored catalogue that is itself invalid is no refusal, and the operation
@@ -68,7 +67,6 @@ export function createReleaseSignatureCreationAdapters() {
   return [defineCreationAdapter({
     operationType: RELEASE_SIGNATURE_CREATE_OPERATION,
     label: 'Add signature',
-    execution: 'database',
     keyEnforcement: 'optional',
     refusalCodes: Object.keys(RELEASE_SIGNATURE_CREATION_REFUSALS),
     parseScope(raw) {
@@ -78,8 +76,6 @@ export function createReleaseSignatureCreationAdapters() {
       return scope === RELEASE_SIGNATURE_CREATION_SCOPE;
     },
     canonicalize: canonicalizeSignature,
-    completion: 'native',
-    ledger: 'native',
     presentNativeResult: ({ entity }) => ({ id: entity.id, name: entity.name, body: entity.body }),
     describeRefusal(code) {
       return RELEASE_SIGNATURE_CREATION_REFUSALS[code] ? { message: RELEASE_SIGNATURE_CREATION_REFUSALS[code] } : null;

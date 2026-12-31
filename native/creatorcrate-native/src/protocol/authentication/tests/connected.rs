@@ -1178,6 +1178,7 @@ fn a_keyed_creation_beyond_one_frame_is_accepted_only_as_its_authority_bound_it(
 }
 
 mod abandonment;
+mod assets;
 mod backup;
 mod catalogue;
 mod creations;
@@ -1186,6 +1187,8 @@ mod issuance;
 mod notes;
 mod notifications;
 mod observations;
+mod ownership;
+mod projects;
 mod scans;
 mod settings;
 mod transfer;

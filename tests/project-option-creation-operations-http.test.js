@@ -15,7 +15,7 @@ import { createApp } from './helpers/app.js';
 import {
   PROJECT_STATUS_CATALOGUE_KEY,
   PROJECT_TYPE_CATALOGUE_KEY,
-} from '../src/services/project-option-catalogue-reader.js';
+} from './helpers/project-option-catalogue-reader.js';
 import {
   PROJECT_OPTION_CREATE_OPERATION as TYPE,
   projectOptionCreationScope,

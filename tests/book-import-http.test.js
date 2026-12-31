@@ -16,6 +16,7 @@ import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { catalogueReadsOf } from './helpers/catalogue-core.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { openTestDatabase } from './helpers/database.js';
+import { managedMediaOf, selectManagedImage, storeManagedImage } from './helpers/managed-cover-double.js';
 
 vi.mock('../src/middleware/book-import-multipart.js', async (importOriginal) => {
   const actual = await importOriginal();
@@ -72,7 +73,7 @@ describe('Book import HTTP contract', () => {
     const bookIds = await configure(source);
     const exported = await createBookExportService({
       reads: catalogueReadsOf(source.db).books,
-      managedMediaService: source.app.locals.managedMediaService,
+      managedMediaService: managedMediaOf(source.db, path.dirname(source.db.name)),
       mediaService: opts.mediaService ?? source.app.locals.mediaService,
       tempRoot: path.join(source.dir, 'exports'),
     }).createExport(bookIds);
@@ -322,8 +323,8 @@ describe('Book import HTTP contract', () => {
         return book.id;
       });
       const bytes = await sharp({ create: { width: 12, height: 12, channels: 3, background: 'red' } }).png().toBuffer();
-      const { record } = await app.locals.managedImageService.createCommittedImage({ bytes, namespace: 'book-covers' });
-      app.locals.bookPrimaryImageService.setManagedPrimaryImage(books[0], record.id);
+      const record = await storeManagedImage(db, path.join(path.dirname(db.name), 'assets'), bytes);
+      selectManagedImage(db, books[0], record.id);
       return books;
     });
     const { db } = destination;

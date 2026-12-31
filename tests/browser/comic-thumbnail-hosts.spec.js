@@ -541,7 +541,7 @@ test('Project Assets: comic loading and style/filter refresh preserve a pending 
   const f = fixture.create();
   const categories = fixture.app.locals.projectAssetCategoryService;
   if (!categories.listForReorder(f.project.id).some(row => row.directory_slug === 'wip')) {
-    categories.add(f.project.id, { displayName: 'WIP', directorySlug: 'wip' });
+    categories.addWithDirectory(f.project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const category = categories.listForReorder(f.project.id).find(row => row.directory_slug === 'wip');
   const dir = path.join(f.dir, 'wip'); fs.mkdirSync(dir, { recursive: true });

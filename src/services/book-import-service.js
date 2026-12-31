@@ -557,35 +557,3 @@ export function importedBookTitle(sourceTitle, suffix) {
   const ending = suffix === 0 ? '' : `-${suffix}`;
   return `${truncateWithoutSplittingSurrogate(wellFormed(sourceTitle).trim(), BOOK_TITLE_MAX - ending.length)}${ending}`;
 }
-
-export function planBookImportTitles(incomingBooks, existingTitles) {
-  if (!Array.isArray(incomingBooks) || existingTitles == null || typeof existingTitles[Symbol.iterator] !== 'function') {
-    throw invalid('Book title collision planning inputs are invalid.', 'INVALID_TITLE_PLAN');
-  }
-  const occupied = new Set();
-  for (const existing of existingTitles) {
-    if (typeof existing !== 'string') throw invalid('Existing Book titles must be strings.', 'INVALID_TITLE_PLAN');
-    occupied.add(existing);
-  }
-  return incomingBooks.map((book) => {
-    const sourceTitle = book?.title;
-    if (typeof sourceTitle !== 'string') throw invalid('Incoming Book titles must be strings.', 'INVALID_TITLE_PLAN');
-    const base = sourceTitle.trim();
-    if (!base) throw invalid('An incoming Book title is empty after trimming.', 'INVALID_TITLE_PLAN');
-    let destinationTitle = truncateWithoutSplittingSurrogate(base, BOOK_TITLE_MAX);
-    if (!occupied.has(destinationTitle)) {
-      occupied.add(destinationTitle);
-      return { sourceKey: book.key, sourceTitle, destinationTitle };
-    }
-    for (let index = 1; ; index += 1) {
-      const suffix = `-${index}`;
-      const stem = truncateWithoutSplittingSurrogate(base, BOOK_TITLE_MAX - suffix.length);
-      if (!stem) throw invalid('An incoming Book title cannot fit a collision suffix.', 'INVALID_TITLE_PLAN');
-      destinationTitle = `${stem}${suffix}`;
-      if (!occupied.has(destinationTitle)) {
-        occupied.add(destinationTitle);
-        return { sourceKey: book.key, sourceTitle, destinationTitle };
-      }
-    }
-  });
-}

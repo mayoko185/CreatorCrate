@@ -221,11 +221,12 @@
                       </form>
                     </div>
                   </div>
+                  <div class="category-enabled-status sr-only" data-category-enabled-status role="status" aria-live="polite" aria-atomic="true"></div>
                 </div>
               </article>
             {% endfor %}
           </div>
-          <div class="category-reorder-live-region sr-only" data-category-reorder-live aria-live="polite" aria-atomic="true"></div>
+          <div class="category-reorder-live-region sr-only" data-category-reorder-live role="status" aria-live="polite" aria-atomic="true"></div>
         {% else %}
           {% set emptyHeading = "No asset category defaults" %}
           {% set emptyDescription = "Add a default above to have it copied into newly created projects." %}

@@ -83,9 +83,7 @@ async function createFixture(page, records) {
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot, assetManifest, useViteAssets: true, viteDistRoot, authentication,
       nativeRecoveryComposition: {
-        pendingPaths: {
-          heldBy: () => () => false, conflicts: () => [], generation: () => 'g', atomically: (write) => write(),
-        },
+        pendingPaths: { conflicts: () => [], generation: () => 'g' },
         createRecovery: () => recovery,
       },
     });

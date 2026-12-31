@@ -8,13 +8,17 @@ import { closeDatabase } from '../src/db.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 import { archiveProjectRecord } from './helpers/catalogue-records.js';
+import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
+import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { ProjectConflictError, ProjectDeletionError } from '../src/services/project-service.js';
 
-// WP11A-2: the existing Project Delete route answers the Edit Project
-// dialog's enhanced submission (Accept: application/json) as JSON, with the
-// real project service (ownership-verified quarantine, transaction, cleanup),
-// repository and activity log, while the native form contract (redirect to
-// /projects, error pages) is unchanged. Every reported outcome is checked
-// against the database and the disposable projects folder.
+// The Project Delete route answers the Edit Project dialog's enhanced submission
+// (Accept: application/json) as JSON and the native form with a redirect or an
+// error page. CreatorCrate Core itself deletes here: each reported outcome that
+// a real fault can bring about is checked against the database and the
+// disposable projects folder, and the others are answered by a client that
+// tells them (every one of them is Core's own in its tests,
+// native/creatorcrate-native/src/projects/tests.rs).
 
 const MARKER = '.creatorcrate-owner';
 
@@ -26,6 +30,7 @@ describe('Project Delete — enhanced JSON and native', () => {
   let agent;
   let csrfToken;
   let maintenanceState;
+  let coordinator;
   let fixtureCount = 0;
 
   beforeEach(async () => {
@@ -36,11 +41,19 @@ describe('Project Delete — enhanced JSON and native', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     maintenanceState = { active: false };
-    app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-      authConfig: AUTH_CONFIG, maintenanceState,
+    coordinator = createProjectOperationCoordinator();
+    await start();
+  });
+
+  async function start(options = {}) {
+    app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot: path.join(tmpDir, 'previews') }, {
+      authConfig: AUTH_CONFIG, maintenanceState, projectOperationCoordinator: coordinator, ...options,
     });
     ({ agent, csrfToken } = await authenticate(app));
-  });
+  }
+
+  // The same application, with a client whose deletion ends with `error`.
+  const startTelling = (error) => start({ projectClient: { deleteProject: vi.fn(async () => { throw error; }) } });
 
   afterEach(() => {
     vi.restoreAllMocks();
@@ -83,22 +96,6 @@ describe('Project Delete — enhanced JSON and native', () => {
   const addAsset = (projectId, name = 'a.png') => Number(db.prepare(
     'INSERT INTO assets (project_id, relative_path, filename) VALUES (?, ?, ?)',
   ).run(projectId, `wip/${name}`, name).lastInsertRowid);
-  // A real restore failure: the quarantine rename succeeds, putting it back fails.
-  function failRestore(project) {
-    const original = dirOf(project);
-    const actualRename = fs.renameSync;
-    const staged = { path: null };
-    vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
-      if (source === original && path.basename(destination).startsWith('.cc-quarantine-')) {
-        actualRename(source, destination);
-        staged.path = destination;
-        return undefined;
-      }
-      if (source === staged.path && destination === original) throw new Error(`restore failed at ${original}`);
-      return actualRename(source, destination);
-    });
-    return staged;
-  }
   const failDatabaseDelete = () => db.exec(`CREATE TRIGGER fail_project_delete BEFORE DELETE ON projects
     BEGIN SELECT RAISE(ABORT, 'delete fault ${tmpDir.replace(/'/g, "''")}'); END`);
 
@@ -112,7 +109,6 @@ describe('Project Delete — enhanced JSON and native', () => {
       const otherRelease = addRelease(other.id, 'Other release');
       const otherAsset = addAsset(other.id);
       const otherBefore = projectRow(other.id);
-      const spy = vi.spyOn(app.locals.projectService, 'deleteProject');
 
       const response = await postJson(deleteRoute(project.id));
 
@@ -128,7 +124,6 @@ describe('Project Delete — enhanced JSON and native', () => {
         projectPagesRemain: false,
         redirect: '/projects',
       });
-      expect(spy).toHaveBeenCalledTimes(1);
       expect(projectRow(project.id)).toBeUndefined();
       expect(count('SELECT COUNT(*) AS c FROM releases WHERE project_id = ?', project.id)).toBe(0);
       expect(count('SELECT COUNT(*) AS c FROM assets WHERE project_id = ?', project.id)).toBe(0);
@@ -227,13 +222,11 @@ describe('Project Delete — enhanced JSON and native', () => {
 
     it('answers maintenance with 503 before the route runs, deleting nothing', async () => {
       const project = createProject();
-      const spy = vi.spyOn(app.locals.projectService, 'deleteProject');
       maintenanceState.active = true;
       const response = await postJson(deleteRoute(project.id));
       maintenanceState.active = false;
       expect(response.status).toBe(503);
       expect(response.body.outcome).toBeUndefined();
-      expect(spy).not.toHaveBeenCalled();
       expect(projectRow(project.id)).toBeTruthy();
     });
   });
@@ -242,7 +235,6 @@ describe('Project Delete — enhanced JSON and native', () => {
     it('answers 404 PROJECT_NOT_FOUND (refused) for unknown, malformed and already-deleted ids', async () => {
       const project = createProject();
       const other = createProject();
-      const spy = vi.spyOn(app.locals.projectService, 'deleteProject');
       for (const route of [deleteRoute(999999), '/projects/abc/delete', '/projects/0/delete']) {
         const response = await postJson(route);
         expect(response.status).toBe(404);
@@ -253,12 +245,10 @@ describe('Project Delete — enhanced JSON and native', () => {
           message: 'This project no longer exists. Nothing was deleted by this request.',
         });
       }
-      expect(spy).not.toHaveBeenCalled();
       expect((await postJson(deleteRoute(project.id))).status).toBe(200);
       const again = await postJson(deleteRoute(project.id));
       expect(again.status).toBe(404);
       expect(again.body.code).toBe('PROJECT_NOT_FOUND');
-      expect(spy).toHaveBeenCalledTimes(1);
       expect(projectRow(other.id)).toBeTruthy();
       expect(deleteLogs(project.id)).toEqual(['project.deleted']);
     });
@@ -267,7 +257,6 @@ describe('Project Delete — enhanced JSON and native', () => {
   describe('H5 — authentication and CSRF', () => {
     it('refuses a missing or wrong token and an anonymous request without deleting', async () => {
       const project = createProject();
-      const spy = vi.spyOn(app.locals.projectService, 'deleteProject');
       const noToken = await postJson(deleteRoute(project.id), {});
       expect(noToken.status).toBe(403);
       const badToken = await postJson(deleteRoute(project.id), { _csrf: 'not-the-token' });
@@ -281,7 +270,6 @@ describe('Project Delete — enhanced JSON and native', () => {
         expectNoLeak(response);
         expect(response.body?.outcome).not.toBe('deleted');
       }
-      expect(spy).not.toHaveBeenCalled();
       expect(projectRow(project.id)).toBeTruthy();
       expect(fs.existsSync(dirOf(project))).toBe(true);
     });
@@ -315,28 +303,66 @@ describe('Project Delete — enhanced JSON and native', () => {
 
     it('reports a staging failure before any move as failed: nothing moved', async () => {
       const project = createProject();
-      vi.spyOn(fs, 'renameSync').mockImplementation(() => {
-        const error = new Error('permission denied');
-        error.code = 'EPERM';
-        throw error;
-      });
-      vi.spyOn(console, 'error').mockImplementation(() => {});
+      // Nothing can be renamed in a folder that cannot be written.
+      fs.chmodSync(projectsRoot, 0o555);
       const response = await postJson(deleteRoute(project.id));
+      fs.chmodSync(projectsRoot, 0o755);
       expect(response.status).toBe(500);
       expect(response.body).toMatchObject({ code: 'PROJECT_DELETE_FAILED', outcome: 'failed' });
-      vi.mocked(fs.renameSync).mockRestore();
       expect(projectRow(project.id)).toBeTruthy();
       expect(fs.existsSync(dirOf(project))).toBe(true);
       expect(quarantineEntries()).toEqual([]);
     });
+
+    it('reports as failed what Core was never asked, whatever kept it from it', async () => {
+      const project = createProject();
+      await startTelling(new CatalogueChangeError('not_performed', { busy: true, cause: new Error(`busy at ${projectsRoot}`) }));
+      const response = await postJson(deleteRoute(project.id));
+      expect(response.status).toBe(500);
+      expect(response.body).toMatchObject({ code: 'PROJECT_DELETE_FAILED', outcome: 'failed' });
+      expectNoLeak(response);
+    });
+  });
+
+  describe('files other work has', () => {
+    it('refuses at once (409 PROJECT_BUSY) beside an operation of this process, and holds up none itself', async () => {
+      const project = createProject();
+      let end;
+      const active = coordinator.runAsync(project.id, () => new Promise((resolve) => { end = resolve; }));
+      const response = await postJson(deleteRoute(project.id));
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({
+        status: 'error',
+        code: 'PROJECT_BUSY',
+        outcome: 'refused',
+        message: 'Another project operation is already in progress. Try again. Nothing was deleted.',
+        projectId: project.id,
+      });
+      const native = await postNative(deleteRoute(project.id));
+      expect(native.status).toBe(409);
+      expect(native.headers['content-type']).toContain('text/html');
+      expect(projectRow(project.id)).toBeTruthy();
+      expect(fs.existsSync(dirOf(project))).toBe(true);
+      end();
+      await active;
+      expect((await postJson(deleteRoute(project.id))).status).toBe(200);
+      expect(coordinator.isActive(project.id)).toBe(false);
+    });
+
+    it('refuses (409) while recovery still has files of the project to settle', async () => {
+      const project = createProject();
+      await startTelling(new ProjectConflictError('PROJECT_RECOVERY_PENDING'));
+      const response = await postJson(deleteRoute(project.id));
+      expect(response.status).toBe(409);
+      expect(response.body).toMatchObject({ code: 'PROJECT_RECOVERY_PENDING', outcome: 'refused', projectId: project.id });
+      expect(response.body.message).toMatch(/ Nothing was deleted\.$/);
+    });
   });
 
   describe('H7 — recovery required', () => {
-    it('reports a failed restore as recovery-required: row kept, folder left staged', async () => {
+    it('reports a folder that could not be put back as recovery-required', async () => {
       const project = createProject();
-      const staged = failRestore(project);
-      failDatabaseDelete();
-      vi.spyOn(console, 'error').mockImplementation(() => {});
+      await startTelling(new ProjectDeletionError('Project deletion failed and filesystem recovery is required.', 'recovery_required'));
 
       const response = await postJson(deleteRoute(project.id));
 
@@ -350,50 +376,19 @@ describe('Project Delete — enhanced JSON and native', () => {
         projectId: project.id,
       });
       expectNoLeak(response);
-      expect(projectRow(project.id)).toBeTruthy();
-      expect(fs.existsSync(dirOf(project))).toBe(false);
-      expect(fs.readFileSync(path.join(staged.path, 'owned-file.txt'), 'utf8')).toBe(`content ${project.id}`);
-      expect(deleteLogs(project.id)).toEqual([]);
-    });
-
-    it('reports a staged folder that fails verification and cannot be put back as recovery-required', async () => {
-      const project = createProject();
-      const original = dirOf(project);
-      const actualRename = fs.renameSync;
-      let stagedPath = null;
-      vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
-        if (source === original && path.basename(destination).startsWith('.cc-quarantine-')) {
-          actualRename(source, destination);
-          stagedPath = destination;
-          // The staged copy no longer carries this project's marker.
-          fs.writeFileSync(path.join(destination, MARKER), 'tampered');
-          return undefined;
-        }
-        if (source === stagedPath) throw new Error('restore failed');
-        return actualRename(source, destination);
-      });
-      vi.spyOn(console, 'error').mockImplementation(() => {});
-
-      const response = await postJson(deleteRoute(project.id));
-
-      expect(response.status).toBe(500);
-      expect(response.body).toMatchObject({ code: 'PROJECT_DELETE_RECOVERY_REQUIRED', outcome: 'recovery-required' });
-      expect(projectRow(project.id)).toBeTruthy();
-      expect(fs.existsSync(stagedPath)).toBe(true);
     });
   });
 
   describe('H8 — committed delete with cleanup incomplete', () => {
     it('never reports a clean delete when the staged folder could not be removed', async () => {
       const project = createProject();
-      vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => {
-        const error = new Error('permission denied');
-        error.code = 'EACCES';
-        throw error;
-      });
-      vi.spyOn(console, 'error').mockImplementation(() => {});
+      const kept = path.join(dirOf(project), 'kept');
+      fs.mkdirSync(kept);
+      fs.writeFileSync(path.join(kept, 'a.txt'), 'x');
+      fs.chmodSync(kept, 0o555);
 
       const response = await postJson(deleteRoute(project.id));
+      for (const name of quarantineEntries()) fs.chmodSync(path.join(projectsRoot, name, 'kept'), 0o755);
 
       expect(response.status).toBe(500);
       expect(response.body).toEqual({
@@ -412,17 +407,18 @@ describe('Project Delete — enhanced JSON and native', () => {
       expect(projectRow(project.id)).toBeUndefined();
       expect(fs.existsSync(dirOf(project))).toBe(false);
       expect(quarantineEntries()).toHaveLength(1);
-      // The service logs no completed deletion while cleanup is outstanding.
+      // No completed deletion is logged while cleanup is outstanding.
       expect(deleteLogs(project.id)).toEqual([]);
     });
   });
 
   describe('H9 — unknown errors', () => {
-    it('reports an unexpected service error as unknown, never as a clean refusal', async () => {
+    it.each([
+      ['an unexpected error', () => new Error(`surprise at ${projectsRoot}`)],
+      ['an outcome nobody could read', () => new CatalogueChangeError('uncertain', { cause: new Error(projectsRoot) })],
+    ])('reports %s as unknown, never as a clean refusal', async (_, error) => {
       const project = createProject();
-      vi.spyOn(app.locals.projectService, 'deleteProject').mockImplementation(() => {
-        throw new Error(`surprise at ${projectsRoot}`);
-      });
+      await startTelling(error());
       const response = await postJson(deleteRoute(project.id));
       expect(response.status).toBe(500);
       expect(response.body).toEqual({
@@ -433,41 +429,6 @@ describe('Project Delete — enhanced JSON and native', () => {
         projectId: project.id,
       });
       expectNoLeak(response);
-    });
-
-    it('reports unknown when a service outcome contradicts the row, in either direction', async () => {
-      const project = createProject();
-      const service = app.locals.projectService;
-      const actual = service.deleteProject.bind(service);
-      // A "failed" outcome whose row is in fact gone.
-      vi.spyOn(service, 'deleteProject').mockImplementationOnce((id) => {
-        actual(id);
-        const { ProjectDeletionError } = failureClasses;
-        throw new ProjectDeletionError('Project deletion failed. Please try again.', 'restored');
-      });
-      const response = await postJson(deleteRoute(project.id));
-      expect(response.status).toBe(500);
-      expect(response.body.outcome).toBe('unknown');
-
-      // A normal return whose row is still present.
-      const other = createProject();
-      vi.spyOn(service, 'deleteProject').mockImplementationOnce(() => true);
-      const second = await postJson(deleteRoute(other.id));
-      expect(second.status).toBe(500);
-      expect(second.body.outcome).toBe('unknown');
-      expect(projectRow(other.id)).toBeTruthy();
-    });
-
-    it('treats a failure of the opening read as failed before anything was attempted', async () => {
-      const project = createProject();
-      const service = app.locals.projectService;
-      const deleteSpy = vi.spyOn(service, 'deleteProject');
-      vi.spyOn(service, 'findById').mockImplementationOnce(() => { throw new Error('read fault'); });
-      const response = await postJson(deleteRoute(project.id));
-      expect(response.status).toBe(500);
-      expect(response.body).toMatchObject({ code: 'PROJECT_DELETE_FAILED', outcome: 'failed' });
-      expect(deleteSpy).not.toHaveBeenCalled();
-      expect(projectRow(project.id)).toBeTruthy();
     });
   });
 
@@ -513,5 +474,3 @@ describe('Project Delete — enhanced JSON and native', () => {
     });
   });
 });
-
-const failureClasses = await import('../src/services/project-service.js');

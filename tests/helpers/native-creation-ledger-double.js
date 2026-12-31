@@ -3,7 +3,7 @@
  * (`creation_status`, `creation_list`, `creation_close`), for ordinary
  * application-graph tests: Core derives the owner itself, and the stand-in
  * owner's keys (native-authentication-double.js) are not Core's. Rows are read
- * through the application's own ledger repository, in Core's shapes
+ * through the ledger of tests (creation-ledger.js), in Core's shapes
  * (native/creatorcrate-native/src/creations.rs). Never evidence of Core's own
  * behavior.
  */
@@ -24,9 +24,21 @@ export function ageCreationOperations(db, ms) {
   })();
 }
 
-function entityOf(db, row) {
+/** What the committed receipt `row` resolves to now, as Core tells it. */
+export function entityOf(db, row) {
   if (row.state !== 'committed') return null;
   const [ref] = row.resultRefs;
+  // Of the disposable fixture domain (creation-fixture-domain.js).
+  if (ref.kind === 'fixture_widget') {
+    const widget = db.prepare(`SELECT id, title, (SELECT COUNT(*) FROM fixture_widget_parts WHERE widget_id = w.id) AS part_count
+      FROM fixture_widgets w WHERE id = ? AND creation_key = ?`).get(ref.id, ref.key);
+    return widget ? { state: 'available', entity: widget } : { state: 'deleted' };
+  }
+  if (ref.kind === 'project_asset_category') {
+    const category = db.prepare(`SELECT c.id, c.project_id, c.display_name, c.directory_slug, c.enabled FROM project_asset_categories c
+      JOIN project_asset_category_creation_operations o ON o.category_id = c.id WHERE c.id = ? AND o.operation_id = ?`).get(ref.id, row.operationId);
+    return category ? { state: 'available', entity: { ...category, enabled: category.enabled === 1 } } : { state: 'deleted' };
+  }
   if (ref.kind === 'release') {
     const release = db.prepare(`SELECT r.id, r.project_id, r.title, (SELECT COUNT(*) FROM release_assets WHERE release_id = r.id) AS asset_count
       FROM releases r JOIN release_creation_operations o ON o.release_id = r.id WHERE r.id = ? AND o.operation_id = ?`).get(ref.id, row.operationId);

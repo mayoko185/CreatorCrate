@@ -221,9 +221,15 @@ describe('acknowledgedRemoveMissingResult', () => {
     expect(acknowledgedRemoveMissingResult(success({
       outcome: 'protected-only', removedCount: 0, protectedCount: 1, totalMissingCandidates: 1, removedAssetIds: [], protectedAssetIds: [13],
     }), PROJECT_ID)).toBeTruthy();
+    // Too many to name.
+    expect(acknowledgedRemoveMissingResult(success({ removedAssetIds: null, protectedAssetIds: null }), PROJECT_ID)).toBeTruthy();
   });
 
   it.each([
+    ['only one list without its ids', { removedAssetIds: null }],
+    ['no lists of nothing', {
+      outcome: 'none-missing', removedCount: 0, protectedCount: 0, totalMissingCandidates: 0, removedAssetIds: null, protectedAssetIds: null,
+    }],
     ['another project', { projectId: 7 }],
     ['an unknown outcome', { outcome: 'deleted' }],
     ['counts that do not add up', { totalMissingCandidates: 4 }],

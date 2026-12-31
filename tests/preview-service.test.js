@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
@@ -21,9 +21,6 @@ import { createProcessingConcurrencyService } from '../src/services/processing-c
 import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
 import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
-import {
-  formatProjectDirName,
-} from '../src/storage/project-storage.js';
 import {
   THUMBNAIL_FILENAME,
   PREVIEW_FILENAME,

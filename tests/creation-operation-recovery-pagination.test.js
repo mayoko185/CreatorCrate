@@ -39,7 +39,7 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
       authConfig: AUTH_CONFIG,
       authentication: installationAuthentication(PEPPER),
       creationOperationNow: () => clock,
-      creationOperationAdapters: [createWidgetAdapter({}, { label: 'Fixture widget' })],
+      creationOperationAdapters: [createWidgetAdapter({ label: 'Fixture widget' })],
     });
   });
 
@@ -55,11 +55,14 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
     return { ownerKey: db.prepare('SELECT owner_key FROM creation_operations WHERE operation_id = ?').pluck().get(issued.operationId), first: issued };
   };
   const issue = (ownerKey, scope = SCOPE) => orchestrator().issue({ ownerKey, operationType: WIDGET_TYPE, scope });
-  const admit = (ownerKey, ticket, scope = SCOPE) => {
-    const admitted = orchestrator().admit({ ticket, ownerKey, operationType: WIDGET_TYPE, scope, input: { title: 'Unresolved', parts: [] } });
+  const admit = async (ownerKey, ticket, scope = SCOPE) => {
+    const admitted = await orchestrator().admit({ ticket, ownerKey, operationType: WIDGET_TYPE, scope, input: { title: 'Unresolved', parts: [] } });
     expect(admitted.disposition).toBe('admitted');
   };
-  const commit = (ownerKey, ticket, title = 'Done') => expect(orchestrator().deliver({ ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input: { title, parts: [] } }).disposition).toBe('committed');
+  const commit = async (ownerKey, ticket, title = 'Done') => {
+    const delivered = await orchestrator().deliver({ ticket, ownerKey, operationType: WIDGET_TYPE, scope: SCOPE, input: { title, parts: [] } });
+    expect(delivered.disposition).toBe('committed');
+  };
   const listJson = (s, query = {}, scope = SCOPE) => s.agent.get('/creation-operations').query({ operationType: WIDGET_TYPE, scope, ...query });
 
   async function traverseJson(s, limit, between = null) {
@@ -73,7 +76,7 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
       expect(page.operations.length).toBeLessThanOrEqual(limit);
       pages.push(page);
       cursor = page.nextCursor;
-      if (cursor) between?.(pages.length);
+      if (cursor) await between?.(pages.length);
     } while (cursor && pages.length < 200);
     return pages;
   }
@@ -83,10 +86,10 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
     const { ownerKey, first } = await ownerOf(s);
     // All 101 share one issued_at (fixed clock): the tie-breaker alone orders them.
     const ids = [first.operationId];
-    admit(ownerKey, first.ticket);
+    await admit(ownerKey, first.ticket);
     for (let n = 0; n < 100; n += 1) {
       const op = issue(ownerKey);
-      admit(ownerKey, op.ticket);
+      await admit(ownerKey, op.ticket);
       ids.push(op.operationId);
     }
     expect(db.prepare("SELECT COUNT(DISTINCT issued_at) FROM creation_operations WHERE state = 'accepted'").pluck().get()).toBe(1);
@@ -135,8 +138,8 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
       const kind = n % 3;
       const op = issue(ownerKey);
       if (kind === 0) unused.push(op.operationId);
-      if (kind === 1) { admit(ownerKey, op.ticket); accepted.push(op); }
-      if (kind === 2) { commit(ownerKey, op.ticket); done.push(op.operationId); }
+      if (kind === 1) { await admit(ownerKey, op.ticket); accepted.push(op); }
+      if (kind === 2) { await commit(ownerKey, op.ticket); done.push(op.operationId); }
     }
     // An expired unused ticket is history, not attention.
     clock = T0 + 9000;
@@ -166,28 +169,28 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
   it('additions and resolutions between page reads: no pre-existing unchanged row is skipped or duplicated', async () => {
     const s = await authenticate(app);
     const { ownerKey, first } = await ownerOf(s);
-    admit(ownerKey, first.ticket);
+    await admit(ownerKey, first.ticket);
     const tickets = new Map([[first.operationId, first.ticket]]);
     for (let n = 0; n < 24; n += 1) {
       clock = T0 + n; // distinct timestamps, newest first
       const op = issue(ownerKey);
-      admit(ownerKey, op.ticket);
+      await admit(ownerKey, op.ticket);
       tickets.set(op.operationId, op.ticket);
     }
     const all = [...tickets.keys()];
     let resolved = null;
     let inserted = null;
-    const pages = await traverseJson(s, 5, (pageNumber) => {
+    const pages = await traverseJson(s, 5, async (pageNumber) => {
       if (pageNumber === 1) {
         // A new operation is issued and admitted after the traversal began.
         clock = T0 + 1000;
         inserted = issue(ownerKey);
-        admit(ownerKey, inserted.ticket);
+        await admit(ownerKey, inserted.ticket);
       }
       if (pageNumber === 2) {
         // An operation not yet visited resolves (moves to history).
         resolved = first.operationId;
-        commit(ownerKey, tickets.get(resolved), 'Unresolved');
+        await commit(ownerKey, tickets.get(resolved), 'Unresolved');
       }
     });
     const seen = pages.flatMap((page) => page.operations.map((op) => op.operationId));
@@ -205,18 +208,18 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
   it('owner, type and scope boundaries hold for every page and for any cursor', async () => {
     const s = await authenticate(app);
     const { ownerKey, first } = await ownerOf(s);
-    admit(ownerKey, first.ticket);
+    await admit(ownerKey, first.ticket);
     const otherOwner = orchestrator().resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'someone-else' } });
     const foreign = [];
     for (let n = 0; n < 12; n += 1) {
       const op = issue(otherOwner);
-      admit(otherOwner, op.ticket);
+      await admit(otherOwner, op.ticket);
       foreign.push(op.operationId);
     }
     const otherScope = [];
     for (let n = 0; n < 6; n += 1) {
       const op = issue(ownerKey, shelfScope(2));
-      admit(ownerKey, op.ticket, shelfScope(2));
+      await admit(ownerKey, op.ticket, shelfScope(2));
       otherScope.push(op.operationId);
     }
     const mine = (await traverseJson(s, 3)).flatMap((page) => page.operations.map((op) => op.operationId));
@@ -230,7 +233,7 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
     expect(forged.operations.every((op) => !foreign.includes(op.operationId))).toBe(true);
     expect(JSON.stringify(forged)).not.toContain(otherOwner);
     // The other owner sees only its own (12), never this owner's.
-    const theirs = orchestrator().list({ ownerKey: otherOwner, operationType: WIDGET_TYPE, scope: SCOPE, limit: 50 });
+    const theirs = await orchestrator().list({ ownerKey: otherOwner, operationType: WIDGET_TYPE, scope: SCOPE, limit: 50 });
     expect(theirs.operations.map((op) => op.operationId).sort()).toEqual(foreign.sort());
     expect(theirs.counts).toEqual({ accepted: 12, unused: 0 });
   });
@@ -254,17 +257,17 @@ describe('ID-F2 F4 — bounded recovery traversal', () => {
       expect((await listJson(s, { limit })).status).toBe(400);
     }
     expect((await listJson(s, { limit: '50' })).status).toBe(200);
-    expect(orchestrator().list({ ownerKey: 'b'.repeat(64), operationType: WIDGET_TYPE, scope: SCOPE, cursor: 'bogus' }).disposition).toBe('invalid-cursor');
+    expect((await orchestrator().list({ ownerKey: 'b'.repeat(64), operationType: WIDGET_TYPE, scope: SCOPE, limit: 5, cursor: 'bogus' })).disposition).toBe('invalid-cursor');
   });
 
   it('native page: bounded pages with Next/First links reach every operation; an omitted older one is closed natively', async () => {
     const s = await authenticate(app);
     const { ownerKey, first } = await ownerOf(s);
-    admit(ownerKey, first.ticket);
+    await admit(ownerKey, first.ticket);
     const ids = [first.operationId];
     for (let n = 0; n < 100; n += 1) {
       const op = issue(ownerKey);
-      admit(ownerKey, op.ticket);
+      await admit(ownerKey, op.ticket);
       ids.push(op.operationId);
     }
     let location = `/creation-operations/recovery?operationType=${encodeURIComponent(WIDGET_TYPE)}&scope=${encodeURIComponent(SCOPE)}`;

@@ -95,7 +95,7 @@ fn a_book_is_imported_with_everything_in_it() {
              INSERT OR REPLACE INTO app_meta (key, value) VALUES ('notes.revision_retention_count', '1');",
         )
         .unwrap();
-    let imported = db.write(|w| w.import_books(&plan(&[atlas(), book("Birds", vec![page("Only", "text", &[], &[], vec![])])]))).unwrap();
+    let imported = db.write(|w| w.import_books(&plan(&[atlas(), book("Birds", vec![page("Only", "text", &[], &[], vec![])])]), &[])).unwrap();
     let [first, second] = imported.books[..] else { panic!("{imported:?}") };
     assert_eq!((first.id, first.suffix, second.id, second.suffix), (6, 0, 7, 0));
     assert_eq!((first.chapter.is_some(), second.chapter, second.page), (true, None, Some(first.page.unwrap() + 3)));
@@ -127,7 +127,7 @@ fn a_book_is_imported_with_everything_in_it() {
 fn an_import_exports_the_same_books() {
     let mut db = Db::new();
     image(&db);
-    let id = db.write(|w| w.import_books(&plan(&[atlas()]))).unwrap().books[0].id;
+    let id = db.write(|w| w.import_books(&plan(&[atlas()]), &[])).unwrap().books[0].id;
     let told = exported(&db, &[id, 999]);
     let of = |kind: u8| told.iter().filter(|record| record[0] == kind).map(|record| record.as_array().unwrap()[1..].to_vec()).collect::<Vec<_>>();
     assert_eq!(of(tag::EXISTING), [[json!(1)]]);
@@ -154,7 +154,7 @@ fn an_import_exports_the_same_books() {
 #[test]
 fn what_a_revision_lost_is_only_counted() {
     let mut db = Db::new();
-    let id = db.write(|w| w.import_books(&plan(&[book("a", vec![page("b", "", &[], &[], vec![revision("", &[], &[])])])]))).unwrap().books[0].id;
+    let id = db.write(|w| w.import_books(&plan(&[book("a", vec![page("b", "", &[], &[], vec![revision("", &[], &[])])])]), &[])).unwrap().books[0].id;
     db.conn().execute("UPDATE note_revisions SET project_ids_json = '[9, 500, 7, 9, 501]', asset_ids_json = '[600,90,600]'", []).unwrap();
     let told = exported(&db, &[id]);
     let at = told.iter().position(|record| record[0] == tag::REVISION).unwrap();
@@ -168,7 +168,7 @@ fn a_damaged_book_is_told_as_damaged() {
     let damaged = |sql: &str| {
         let mut db = Db::new();
         image(&db);
-        let books = db.write(|w| w.import_books(&plan(&[atlas(), book("Birds", vec![page("Only", "", &[], &[], vec![])])]))).unwrap().books;
+        let books = db.write(|w| w.import_books(&plan(&[atlas(), book("Birds", vec![page("Only", "", &[], &[], vec![])])]), &[])).unwrap().books;
         db.conn().execute_batch(&format!("PRAGMA foreign_keys = OFF; {sql}")).unwrap();
         let last = exported(&db, &[books[1].id, books[0].id]).pop().unwrap();
         (last[0] == tag::DAMAGE).then(|| last[1].as_str().unwrap().to_owned())
@@ -195,7 +195,7 @@ fn a_title_is_numbered_until_no_book_has_it() {
     let mut db = Db::new();
     let mut import = |titles: &[&str]| -> Vec<String> {
         let books: Vec<Value> = titles.iter().map(|title| book(title, vec![])).collect();
-        let created = db.write(|w| w.import_books(&plan(&books))).unwrap().books;
+        let created = db.write(|w| w.import_books(&plan(&books), &[])).unwrap().books;
         created.iter().map(|book| {
             let title = db.text(&format!("SELECT title FROM books WHERE id = {}", book.id)).unwrap();
             assert_eq!(book.suffix == 0 || title.ends_with(&format!("-{}", book.suffix)), true, "{title}");
@@ -230,7 +230,7 @@ fn a_free_number_is_found_beyond_one_pass() {
         .unwrap();
     let import = plan(&[book(&long, vec![])]);
     let ((), peak) = crate::allocations::measure_charged(|| {
-        let imported = db.write(|w| w.import_books(&import)).unwrap();
+        let imported = db.write(|w| w.import_books(&import, &[])).unwrap();
         assert_eq!(imported.books[0].suffix, 9001);
     });
     assert!(peak < 16 * 1024, "{peak}");
@@ -245,7 +245,7 @@ fn a_failure_leaves_no_book_of_the_plan() {
         .unwrap();
     let bad = book("Second", vec![page("b", "", &["p"], &[], vec![revision("yes", &[], &[]), revision("no", &[], &[])])]);
     let mut store = Store::open(&db.path).unwrap();
-    assert!(store.write(|w| w.import_books(&plan(&[book("First", vec![page("a", "", &["p"], &[], vec![])]), bad]))).is_err());
+    assert!(store.write(|w| w.import_books(&plan(&[book("First", vec![page("a", "", &["p"], &[], vec![])]), bad]), &[])).is_err());
     let left = "SELECT (SELECT COUNT(*) FROM books) + (SELECT COUNT(*) FROM notes) + (SELECT COUNT(*) FROM note_projects)
         + (SELECT COUNT(*) FROM note_revisions) + (SELECT COUNT(*) FROM book_contents) + (SELECT COUNT(*) FROM book_page_preview_settings)";
     assert_eq!(db.number(left), 0);
@@ -263,14 +263,14 @@ fn a_cover_that_cannot_be_linked_refuses_the_whole_plan() {
     };
     // The asset has no media type yet.
     for path in ["a.png", "none.png"] {
-        assert_eq!(db.write(|w| w.import_books(&linking(path))).unwrap_err().code, COVER_CHANGED);
+        assert_eq!(db.write(|w| w.import_books(&linking(path), &[])).unwrap_err().code, COVER_CHANGED);
         assert_eq!(db.number("SELECT COUNT(*) FROM books"), 0);
     }
     image(&db);
-    assert!(db.write(|w| w.import_books(&linking("a.png"))).is_ok());
+    assert!(db.write(|w| w.import_books(&linking("a.png"), &[])).is_ok());
     for (sql, changed) in [("extension = 'kra', mime_type = 'application/x-krita'", true), ("extension = 'png', mime_type = 'image/png'", false), ("is_present = 0", true)] {
         db.conn().execute(&format!("UPDATE assets SET {sql} WHERE id = 90"), []).unwrap();
-        assert_eq!(db.write(|w| w.import_books(&linking("a.png"))).is_err(), changed, "{sql}");
+        assert_eq!(db.write(|w| w.import_books(&linking("a.png"), &[])).is_err(), changed, "{sql}");
     }
 }
 

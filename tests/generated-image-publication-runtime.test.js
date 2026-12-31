@@ -20,7 +20,7 @@ import slugify from '@sindresorhus/slugify';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openDatabase, closeDatabase } from '../src/db.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
@@ -38,7 +38,6 @@ import {
   PreviewPublicationJournalError,
   PreviewPublicationNotReadyError,
 } from '../src/services/preview-service.js';
-import { formatProjectDirName } from '../src/storage/project-storage.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import {
   CURRENT_POINTER_FILENAME,

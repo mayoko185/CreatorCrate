@@ -3,16 +3,10 @@
  * chunk 1). Validates a single filename/basename in isolation — it does not
  * know about the asset's current name, so it cannot reject an unchanged or
  * case-only rename; that requires source-path context and belongs in the
- * action service that will call this in a later chunk.
+ * caller. CreatorCrate Core refuses the same names itself
+ * (native/creatorcrate-native/src/persistence/assets.rs); this says in words
+ * why.
  */
-
-export class AssetFilenameValidationError extends Error {
-  constructor(message, { code } = {}) {
-    super(message);
-    this.name = 'AssetFilenameValidationError';
-    this.code = code;
-  }
-}
 
 // Conservative cross-platform limit: 255 bytes is the ceiling on ext4, NTFS,
 // APFS, and HFS+ alike (NTFS/APFS count UTF-16/UTF-8 units respectively, but
@@ -85,18 +79,4 @@ export function validateAssetFilename(value) {
     return `Filename must not exceed ${PORTABLE_FILENAME_MAX_BYTES} bytes.`;
   }
   return null;
-}
-
-/**
- * Assert that `value` is a valid asset filename.
- * @param {unknown} value
- * @returns {string} `value`, unchanged
- * @throws {AssetFilenameValidationError}
- */
-export function assertValidAssetFilename(value) {
-  const error = validateAssetFilename(value);
-  if (error) {
-    throw new AssetFilenameValidationError(error, { code: 'INVALID_FILENAME' });
-  }
-  return value;
 }

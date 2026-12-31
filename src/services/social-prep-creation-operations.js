@@ -22,8 +22,7 @@
  * (`input-invalid`, ticket unused): anything the existing route rejects as
  * malformed input.
  *
- * The attempt is recorded by CreatorCrate Core (`completion` and `ledger`
- * 'native'): the session, its asset snapshot, the platforms it has (and, for
+ * The attempt is recorded by CreatorCrate Core: the session, its asset snapshot, the platforms it has (and, for
  * reissue, the expiry of the replaced session), the stable result identity
  * and the committed receipt are one transaction of its write owner, which a
  * redemption of the replaced session waits for or comes before. Every
@@ -153,9 +152,6 @@ function canonicalizeReissue(input) {
  */
 export function createSocialPrepCreationAdapters({ reads }) {
   const shared = {
-    execution: 'database',
-    completion: 'native',
-    ledger: 'native',
     keyEnforcement: 'required',
     refusalCodes: Object.keys(SOCIAL_PREP_CREATION_REFUSALS),
     parseScope(raw) {

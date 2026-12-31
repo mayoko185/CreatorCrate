@@ -5,7 +5,7 @@ import path from 'node:path';
 import { createApp } from '../helpers/app.js';
 import { closeDatabase } from '../../src/db.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
-import { createProjectOwnershipAdoptionRepository } from '../../src/data/project-ownership-adoption-repository.js';
+import { adoptionRecords } from '../helpers/project-ownership.js';
 import { resolveProjectDir } from '../../src/storage/project-storage.js';
 import { PROJECT_OWNERSHIP_MARKER_FILENAME } from '../../src/storage/project-ownership-marker.js';
 import { openTestDatabase } from '../helpers/database.js';
@@ -18,8 +18,7 @@ test('project ownership recovery: explicit open, confirmation, and live notice u
   const db = openTestDatabase(path.join(root, 'test.db'));
   let server;
   try {
-    const adoption = createProjectOwnershipAdoptionRepository(db);
-    adoption.initialize();
+    const adoption = adoptionRecords(db);
     adoption.complete();
     const authentication = installationAuthentication(appDataRoot);
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot, authentication });
@@ -27,7 +26,7 @@ test('project ownership recovery: explicit open, confirmation, and live notice u
     const dir = resolveProjectDir(projectsRoot, db.prepare('SELECT project_dir FROM projects WHERE id = ?').pluck().get(project.id));
     db.prepare('DELETE FROM project_directory_ownership WHERE project_id = ?').run(project.id);
     fs.unlinkSync(path.join(dir, PROJECT_OWNERSHIP_MARKER_FILENAME));
-    adoption.setClassification(project.id, { status: 'recovery-required', reason: 'manifest-missing' });
+    adoption.note(project.id);
 
     server = app.listen(0, '127.0.0.1');
     await new Promise((resolve) => server.once('listening', resolve));

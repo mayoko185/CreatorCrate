@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createProjectRepository } from '../src/data/project-repository.js';
+import { createAssetCategoryRepository } from './helpers/category-records.js';
+import { createProjectRepository, copyEnabledDefaultsForProject } from './helpers/project-records.js';
 import {
   createAssetBrowserPreferenceService,
   AssetCategoryValidationError,
@@ -55,7 +55,7 @@ describe('asset-browser preference service', () => {
       publishedDate: null,
       patreonUrl: null,
     });
-    const categories = assetCategoryRepository.copyEnabledDefaultsForProject(project.id)
+    const categories = copyEnabledDefaultsForProject(db, project.id)
       .map(({ created_at: _created, updated_at: _updated, ...category }) => category);
     return { project, categories };
   }
@@ -82,30 +82,6 @@ describe('asset-browser preference service', () => {
     const [mode, id] = value.split(':');
     preferenceRepository.upsertProjectPreference(projectId, mode, id === undefined ? null : Number(id));
   };
-
-  it('sets inherit, all, and a valid owned enabled category', async () => {
-    const { project, categories } = createProject();
-
-    expect(await service.setProjectPreference(project.id, 'all')).toEqual({ mode: 'all', categoryId: null });
-    expect(await service.setProjectPreference(project.id, 'inherit')).toEqual({ mode: 'inherit', categoryId: null });
-    expect(await service.setProjectPreference(project.id, `category:${categories[0].id}`)).toEqual({
-      mode: 'category',
-      categoryId: categories[0].id,
-    });
-    expect(await service.getProjectPreference(project.id)).toEqual({ mode: 'category', categoryId: categories[0].id });
-  });
-
-  it('rejects malformed tokens and categories the project cannot use', async () => {
-    const { project, categories } = createProject('First Project');
-    const second = createProject('Second Project');
-    setProjectCategoryEnabled(project.id, categories[0].id, false);
-    for (const value of ['', 'inherit ', 'ALL', 'category:', 'category:0', 'category:-1', 'category:1.5', 'category:01x',
-      `category:${second.categories[0].id}`, `category:${categories[0].id}`]) {
-      // eslint-disable-next-line no-await-in-loop
-      await expect(service.setProjectPreference(project.id, value), value).rejects.toThrow(AssetCategoryValidationError);
-    }
-    expect(await service.getProjectPreference(project.id)).toEqual({ mode: 'inherit', categoryId: null });
-  });
 
   describe('effective resolution', () => {
     it('exposes presentation state through the same fallback implementation', async () => {

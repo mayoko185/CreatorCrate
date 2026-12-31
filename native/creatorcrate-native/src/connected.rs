@@ -60,8 +60,9 @@
 //!    until this process exits ([`refuse`]).
 //! 7. The execution root ([`lifecycle::start`]), the write owner and read
 //!    service, the automatic recovery of what earlier sessions left
-//!    (`recovery::automatic`), and the protocol session over the channel,
-//!    served at once. The recovery waits for neither the frontend nor its
+//!    (`recovery::automatic`), the adoption of older projects and the cleanup
+//!    of their manifests (`ownership::background`), and the protocol session
+//!    over the channel, served at once. Neither waits for the frontend or its
 //!    readiness.
 //!
 //! Readiness: until [`lifecycle::ready`] installs the opened owner in the
@@ -525,7 +526,18 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     };
     let backups = crate::backup::Managed::new(root, database, backup_retention);
     let restoration = Arc::new(crate::restore::Authority::new(database, establishing.migrations));
-    let authorities = Some((backups, Arc::clone(&restoration)));
+    let covers = Arc::new(crate::covers::storage::Covers::new(root));
+    // Before anything of this session can stage or publish one.
+    match crate::covers::storage::recover(covers.root(), |id| store.records_managed(id).map_err(std::io::Error::other)) {
+        Ok(found) if found == crate::covers::storage::Recovered::default() => {}
+        Ok(found) => {
+            let _ = writeln!(err, "{NAME}: covers an earlier session left unrecorded: {} taken away, {} left for the next start", found.cleared, found.left);
+        }
+        Err(e) => {
+            let _ = writeln!(err, "{NAME}: covers an earlier session may have left unrecorded stay until the next start: {e}");
+        }
+    }
+    let authorities = Some((backups, Arc::clone(&restoration), Arc::clone(&covers)));
     let composition = match crate::reserved_workspace(&mut store, database, projects, authorities, legacy_adoption, debug_logs) {
         Ok(composition) => composition,
         Err(e) => {
@@ -642,6 +654,15 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         }
     };
 
+    let mut ownership = match crate::ownership::background::start(&engine, Arc::clone(&composition)) {
+        Ok(ownership) => Some(ownership),
+        Err(e) => {
+            // Projects that are not adopted stay as they are, refused alone.
+            let _ = writeln!(err, "{NAME}: the adoption of project directories cannot start: {e}");
+            None
+        }
+    };
+
     let jobs = protocol::Jobs {
         engine: &engine,
         staging: None,
@@ -657,11 +678,16 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
     // itself, and whatever of its group remains at the drain is killed. A
     // stop that ended it has already asked the frontend to exit.
     let (timing, first) = begin(proposed(Some(&engine)));
-    // It only enters work, which the engine's retirement settles; a schedule
+    // What a job still holds goes with the job.
+    covers.close();
+    // They only enter work, which the engine's retirement settles; a schedule
     // that did not end is an incomplete retirement like any other thread's.
-    let ended = automatic.as_mut().is_none_or(|automatic| automatic.end_by(timing.deadline));
-    if !ended {
-        let _ = writeln!(err, "{NAME}: automatic recovery did not end by the retirement deadline");
+    let mut ended = true;
+    for (schedule, what) in [(&mut automatic, "automatic recovery"), (&mut ownership, "the adoption of project directories")] {
+        if !schedule.as_mut().is_none_or(|schedule| schedule.end_by(timing.deadline)) {
+            let _ = writeln!(err, "{NAME}: {what} did not end by the retirement deadline");
+            ended = false;
+        }
     }
     retire(engine, Some(reads), ended, timing, code, Ending { root, covered, requested: !first }, err)
 }

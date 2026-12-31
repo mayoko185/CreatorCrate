@@ -10,6 +10,7 @@ import { expectBookCoverForm } from './helpers/book-cover-form.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedBookPost } from './helpers/keyed-creation-post.js';
 import { openTestDatabase } from './helpers/database.js';
+import { selectManagedImage } from './helpers/managed-cover-double.js';
 import { catalogueRecords } from './helpers/catalogue-records.js';
 
 function expectBookSections(dialog, { edit = false, hasCover = false } = {}) {
@@ -458,12 +459,10 @@ describe('Book HTTP routes', () => {
     const unavailableBook = shelfOf(app).createBook({ title: 'Unavailable NSFW cover' });
     const noImageBook = shelfOf(app).createBook({ title: 'No image cover' });
     const managedBook = shelfOf(app).createBook({ title: 'Managed cover' });
-    const managedCover = app.locals.managedAssetRepository.insertCommitted({
-      id: 'managed-cover', storageKey: 'book-covers/managed-cover/source.png',
-      namespace: 'book-covers', mimeType: 'image/png', sizeBytes: 20,
-      width: 2, height: 2, sha256: 'a'.repeat(64),
-    });
-    app.locals.bookPrimaryImageService.setManagedPrimaryImage(managedBook.id, managedCover.id);
+    const managedCover = { id: 'managed-cover' };
+    db.prepare(`INSERT INTO managed_assets (id, storage_key, namespace, mime_type, size_bytes, width, height, sha256)
+      VALUES (?, 'book-covers/managed-cover/source.png', 'book-covers', 'image/png', 20, 2, 2, ?)`).run(managedCover.id, 'a'.repeat(64));
+    selectManagedImage(db, managedBook.id, managedCover.id);
     const directProjectId = insertProject(db, 'Direct NSFW project');
     const inheritedProjectId = insertProject(db, 'Inherited NSFW project');
     const safeProjectId = insertProject(db, 'Safe project');

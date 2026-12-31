@@ -48,14 +48,16 @@ describe('catalogue change delivery', () => {
     expect(await changes.deleteOption('status', 'old', 'new')).toBe(2);
     expect(await changes.selectPrimaryImage(3, 9)).toMatchObject({ changed: true });
     expect(await changes.clearPrimaryImage(3, 9)).toMatchObject({ changed: true });
+    expect(await changes.removeMissingAssets(3)).toMatchObject({ count: 2 });
     expect(given.seen.specifications).toEqual([
       { operation: 'archive_project', project: 3, time_zone: effectiveTimeZone() }, { operation: 'ensure_tag', name: 'NS\ufffdFW' },
       { operation: 'rename_tag', tag: 1, name: 'Name' },
       { operation: 'delete_option', catalogue: 'status', value: 'old', replacement: 'new' },
       { operation: 'select_primary_image', project: 3, asset: 9 }, { operation: 'clear_primary_image', project: 3, asset: 9 },
+      { operation: 'remove_missing_assets', project: 3 },
     ]);
     expect(given.seen.admitted.every(([project, spec]) => project === null && spec.kind === 'catalogue_change')).toBe(true);
-    expect(given.seen.released).toBe(6);
+    expect(given.seen.released).toBe(7);
   });
 
   it('names each part of a Book’s contents by what it is, and a title that is no text as none', async () => {

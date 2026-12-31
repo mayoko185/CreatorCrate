@@ -675,10 +675,10 @@ describe('ID-04 production Notes creation (keyed POST /notes and POST /notes/pro
       // Another operator (same installation): the ticket and its receipt are concealed.
       const { orchestrator } = graphCreation(app, { database: db, installation: PEPPER, now: () => Date.now() });
       const otherOwner = orchestrator.resolveOwnerKey({ auth: { enabled: true, authenticated: true, username: 'someone-else' } });
-      expect(orchestrator.status({ ticket: op.ticket, ownerKey: otherOwner })).toEqual({ disposition: 'not-found' });
+      expect(await orchestrator.status({ ticket: op.ticket, ownerKey: otherOwner })).toEqual({ disposition: 'not-found' });
       expect(orchestrator.verifyNativeDelivery({ ticket: op.ticket, ownerKey: otherOwner, operationType: PAGE, scope: `book:${book.id}`, input: body }))
         .toEqual({ disposition: 'not-found' });
-      expect(orchestrator.recover({ ownerKey: otherOwner, operationType: PAGE, scope: `book:${book.id}`, operationId: op.operationId }))
+      expect(await orchestrator.recover({ ownerKey: otherOwner, operationType: PAGE, scope: `book:${book.id}`, operationId: op.operationId }))
         .toEqual({ disposition: 'not-found' });
       // Unauthenticated requests never reach creation.
       expect((await request(app).post('/notes').set('Accept', 'application/json').set('Idempotency-Key', op.ticket).send(body)).status).toBe(401);

@@ -165,7 +165,7 @@ export const PROJECT_ASSET_CATEGORY_NOTICES = Object.freeze({
   category_delete_failed: { variant: 'error', text: 'Could not delete the category. Please try again.' },
   category_directory_in_use: {
     variant: 'warning',
-    text: "This category's folder is being deleted or awaits recovery. Try again once that has settled.",
+    text: "This category's folder is in use or awaiting recovery. Open Recovery Details for this project and use Check again before trying again.",
   },
   project_default_saved: { variant: 'success', text: 'Project asset default saved.' },
   // Native category outcomes (services/native-category-management.js) that
@@ -214,6 +214,15 @@ export const PROJECT_ASSET_CATEGORY_NOTICES = Object.freeze({
   category_create_unfinished: {
     variant: 'warning',
     text: 'The change was not saved, and it has not finished settling. Open Recovery Details for this project and use Check again before trying again.',
+  },
+  // Whether a deletion went through is not known, or not settled yet.
+  category_delete_unconfirmed: {
+    variant: 'warning',
+    text: 'Whether this category was deleted could not be confirmed. Its folder stays protected; open Recovery Details for this project and use Check again before trying again.',
+  },
+  category_project_busy: {
+    variant: 'warning',
+    text: 'Another project operation is already in progress. Nothing was changed; try again once it has finished.',
   },
   category_native_busy: { variant: 'warning', text: 'CreatorCrate is busy. Nothing was changed; try again shortly.' },
   category_native_unavailable: { variant: 'error', text: 'Category changes are unavailable right now. Nothing was changed.' },

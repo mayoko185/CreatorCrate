@@ -1,5 +1,5 @@
 import { BookCoverMultipartError, parseBookCoverMultipart } from '../services/book-cover-multipart.js';
-import { ManagedImageError } from '../services/managed-image-service.js';
+import { validateManagedImageBuffer } from '../services/managed-image-service.js';
 
 // Mounted only on Book create/edit POSTs, before the existing global CSRF gate.
 export async function parseBookCreateMultipart(req, res, next) {
@@ -27,42 +27,29 @@ export async function parseBookCreateMultipart(req, res, next) {
   }
 }
 
-export async function rollbackBookCover(managedImageService, ownershipToken) {
-  try {
-    await managedImageService.rollbackCommitted(ownershipToken);
-    await managedImageService.compensate(ownershipToken);
-  } catch {
-    // A refused/uncertain rollback must never fall through to file deletion or
-    // masquerade as the original ordinary Book validation failure.
-    throw new ManagedImageError('RECOVERY_REQUIRED');
-  }
-}
-
-export async function createBookWithUploadedCover(req, res, { bookService, managedImageService }, bytes) {
+export async function createBookWithUploadedCover(req, res, { bookService, managedCovers }, bytes) {
   const input = { title: req.body.title };
   bookService.validateCreateBook(input);
-  return saveBookWithUploadedCover(req, res, managedImageService, bytes,
-    (managedAssetId) => bookService.createBookWithManagedPrimaryImage(input, managedAssetId));
+  return saveBookWithUploadedCover(req, res, managedCovers, bytes,
+    (covers, cover) => bookService.createBookWithCover(input, covers, cover));
 }
 
-// Shared New/Edit lifecycle. Socket closure cancels, but only terminal handling releases.
-export async function saveBookWithUploadedCover(req, res, managedImageService, bytes, saveBook) {
-  const disconnected = () => req.aborted || res.destroyed;
-  if (disconnected()) return null;
+/**
+ * Shared New/Edit lifecycle: decodes the image, stages it with Core and has
+ * `saveBook` save it with its Book in one transaction, which is the durable
+ * boundary. A disconnected client cancels until that is asked for, and Core
+ * takes away what was staged; only terminal handling releases the upload.
+ */
+export async function saveBookWithUploadedCover(req, res, managedCovers, bytes, saveBook) {
   const operation = req.bookUploadLifetime?.operation;
+  const cancelled = () => req.aborted || res.destroyed || operation?.signal.aborted;
+  if (req.aborted || res.destroyed) return null;
   if (!operation) throw new Error('Book upload requires early request admission.');
-  if (operation.signal.aborted) return null;
-  // WP7A has no cancellation API: let ingestion settle before guarded cleanup.
-  const { record, ownershipToken } = await managedImageService.createCommittedImage({ bytes, namespace: 'book-covers' });
-  if (operation.signal.aborted || disconnected()) {
-    await rollbackBookCover(managedImageService, ownershipToken);
-    return null;
-  }
-  try {
-    // Synchronous compound transaction; success is the durable boundary.
-    return saveBook(record.id);
-  } catch (error) {
-    await rollbackBookCover(managedImageService, ownershipToken);
-    throw error;
-  }
+  if (cancelled()) return null;
+  const image = await validateManagedImageBuffer(bytes);
+  if (cancelled()) return null;
+  return managedCovers.operate(async (covers) => {
+    const cover = await covers.stage(bytes, image);
+    return cancelled() ? null : saveBook(covers, cover);
+  });
 }

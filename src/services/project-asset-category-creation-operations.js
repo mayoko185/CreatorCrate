@@ -28,58 +28,20 @@
  * and an enabled category. Excluded: transport (CSRF, ticket) and `returnTo`
  * (where the dialog answers, never what is created).
  *
- * Execution: `create` builds the existing Project category service and its
- * repositories over the transaction-scoped write handle of that one call
- * (never the app-graph services) and calls its existing `add`, so
- * validation, archived/missing Project checks, case-insensitive slug
- * uniqueness within the Project and display ordering (appended last) are the
- * existing domain rules, and the category row, its stable result identity
- * (migration 056) and the committed receipt commit in the orchestrator's
- * completion transaction together. A domain refusal becomes a definitive
- * rejected receipt with nothing written (a genuine naming conflict is
- * `CATEGORY_SLUG_TAKEN`, distinct from a replayed success). Any other error
- * rolls the whole transaction back and the operation stays retryable. The
- * activity is recorded at the route's delivery boundary (first confirmed
- * commit only).
- *
- * Native composition (L3-D2): the native worker owns the type's admission
- * and completion (`category_catalogue`, `create_disabled`): its two ledger
- * transactions, the category business rules, the append, the result
- * identity and the receipt. The adapter is then registered with
- * `completion: 'native'` and no `create`; the canonicalization, scope
- * authorization, result resolution and refusal texts above stay the web
- * layer's, and `presentNativeDisabledCategoryResult` presents what the
- * worker resolved.
- *
- * Trust boundary (ARCHITECTURE.md, "Transaction-scoped adapter access"): no
- * hook in this module captures or reaches an unrestricted connection,
- * repository or service.
+ * The category is created by CreatorCrate Core, in two transactions of its own
+ * job (`category_catalogue`, `create_disabled`): its admission and its
+ * completion write the category (appended last), its stable result identity
+ * (migration 056) and the receipt, and it alone reads that ledger afterwards.
+ * Validation, the project's standing and the slug's case-insensitive
+ * uniqueness within it are its decisions; a refusal is a definitive rejected
+ * receipt with nothing written (a genuine naming conflict is
+ * `CATEGORY_SLUG_TAKEN`, distinct from a replayed success). The activity is
+ * recorded at the route's delivery boundary (first confirmed commit only).
  */
-import { createAssetBrowserPreferenceRepository } from '../data/asset-browser-preference-repository.js';
-import { createAssetCategoryRepository } from '../data/asset-category-repository.js';
-import { createAssetRepository } from '../data/asset-repository.js';
-import {
-  createProjectAssetCategoryCreationIdentityRecorder,
-  createProjectAssetCategoryCreationResultReader,
-} from '../data/project-asset-category-creation-identity.js';
-import { createProjectDirectoryOwnershipRepository } from '../data/project-directory-ownership-repository.js';
-import { createProjectRepository } from '../data/project-repository.js';
 import { AssetCategoryValidationError, parseEnabledField } from './asset-category-validation.js';
-import {
-  createProjectAssetCategoryService,
-  ProjectArchivedError,
-  ProjectAssetCategoryError,
-  ProjectNotFoundError,
-} from './project-asset-category-service.js';
-import {
-  CreationInputError,
-  CreationRefusal,
-  defineCreationAdapter,
-} from './creation-operation-orchestrator.js';
+import { CreationInputError, defineCreationAdapter } from './creation-operation-orchestrator.js';
 
 export const PROJECT_DISABLED_CATEGORY_CREATE_OPERATION = 'projects.asset-category.disabled.create';
-/** Result reference kind: `{ kind, id: project_asset_categories.id, key: operation id }`. */
-export const PROJECT_ASSET_CATEGORY_RESULT_KIND = 'project_asset_category';
 
 const SCOPE = /^project:([1-9][0-9]*):asset-categories$/;
 
@@ -96,11 +58,8 @@ function parseScope(raw) {
   return Number.isSafeInteger(id) ? id : null;
 }
 
-/** The existing route's directory-slug conflict message. */
-export const PROJECT_CATEGORY_SLUG_TAKEN_MESSAGE = 'A category with this directory slug already exists in this project.';
 /** The keyed form never sends this: an enabled category stays unkeyed. */
 export const PROJECT_CATEGORY_ENABLED_KEYED_MESSAGE = 'Only a disabled category can be added with a creation key.';
-const ADD_FAILED_MESSAGE = 'Could not add the category. Fix the fields below and try again.';
 
 /** Versioned by name: a released code never changes meaning. */
 export const PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS = Object.freeze({
@@ -154,188 +113,40 @@ function canonicalizeDisabledCategory(input, { scope }) {
   };
 }
 
-// ─── Execution over the transaction-scoped handle ──────────────────────────
-
 /**
- * The existing Project category service over one scoped write handle. No
- * application logger (activity is recorded at the delivery boundary). The
- * Projects root is required by its constructor only: a disabled `add` never
- * resolves, verifies or touches the Project directory.
+ * The production disabled Project category creation adapter. `reads` are the
+ * catalogue's of projects (catalogue-client.js), for what a scope is named
+ * after. Core issues a ticket only while the Project exists; whether it is
+ * archived and the slug is free is decided at execution, and status, recovery
+ * and listing stay available for the owner's history after it is gone.
  */
-function scopedCategoryService(db, projectsRoot) {
-  return createProjectAssetCategoryService({
-    db,
-    projectRepository: createProjectRepository(db),
-    assetCategoryRepository: createAssetCategoryRepository(db),
-    assetRepository: createAssetRepository(db),
-    assetBrowserPreferenceRepository: createAssetBrowserPreferenceRepository(db),
-    projectDirectoryOwnershipRepository: createProjectDirectoryOwnershipRepository(db),
-    projectsRoot,
-    logger: { error() {} },
-  });
-}
-
-// The unique index idx_project_asset_categories_project_slug (NOCASE).
-function isDuplicateSlugError(error) {
-  return error?.code === 'SQLITE_CONSTRAINT_UNIQUE'
-    && typeof error.message === 'string'
-    && error.message.includes('project_asset_categories');
-}
-
-function refusalFor(error) {
-  if (error instanceof ProjectNotFoundError) {
-    return new CreationRefusal('PROJECT_NOT_FOUND', { message: PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS.PROJECT_NOT_FOUND });
-  }
-  if (error instanceof ProjectArchivedError) {
-    return new CreationRefusal('PROJECT_ARCHIVED', { message: PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS.PROJECT_ARCHIVED });
-  }
-  if (error instanceof AssetCategoryValidationError) {
-    const fields = error.errors && typeof error.errors === 'object' ? { ...error.errors } : {};
-    return new CreationRefusal('CATEGORY_INVALID', { fields, message: ADD_FAILED_MESSAGE });
-  }
-  if ((error instanceof ProjectAssetCategoryError && error.code === 'SLUG_CONFLICT') || isDuplicateSlugError(error)) {
-    return new CreationRefusal('CATEGORY_SLUG_TAKEN', {
-      fields: { directorySlug: PROJECT_CATEGORY_SLUG_TAKEN_MESSAGE },
-      message: ADD_FAILED_MESSAGE,
-    });
-  }
-  // Anything else is not a definitive refusal: the whole transaction rolls
-  // back and the accepted operation stays retryable.
-  return error;
-}
-
-function createDisabledCategory(projectsRoot) {
-  return ({ db, intent, scope, operationId }) => {
-    const projectId = parseScope(scope);
-    let category;
-    try {
-      category = scopedCategoryService(db, projectsRoot).add(projectId, {
-        displayName: intent.displayName,
-        directorySlug: intent.directorySlug,
-        enabled: false,
-      });
-    } catch (error) {
-      throw refusalFor(error);
-    }
-    createProjectAssetCategoryCreationIdentityRecorder(db).record(category.id, operationId);
-    return { resultRefs: [{ kind: PROJECT_ASSET_CATEGORY_RESULT_KIND, id: category.id, key: operationId }] };
-  };
-}
-
-// ─── Read hooks (read-only scoped handles) ─────────────────────────────────
-
-// A committed receipt resolves to its category only while the identity row
-// pairs the referenced id with the receipt's own operation id, in the scope's
-// Project. A deleted category (its row cascaded away), or another one under a
-// reused id or slug, is the original result being deleted.
-function resolveDisabledCategoryResult({ db, scope, resultRefs }) {
-  const projectId = parseScope(scope);
-  const ref = Array.isArray(resultRefs)
-    ? resultRefs.find((candidate) => candidate?.kind === PROJECT_ASSET_CATEGORY_RESULT_KIND)
-    : null;
-  if (projectId === null || !ref || !Number.isSafeInteger(ref.id) || typeof ref.key !== 'string') {
-    return { state: 'unauthorized' };
-  }
-  const category = createProjectAssetCategoryCreationResultReader(db).findCreatedCategory(ref.id, projectId, ref.key);
-  if (!category) return { state: 'deleted' };
-  return {
-    state: 'available',
-    result: {
-      id: category.id,
-      projectId: category.project_id,
-      displayName: category.display_name,
-      directorySlug: category.directory_slug,
-      enabled: category.enabled === 1,
-    },
-  };
-}
-
-// A committed result as the native worker resolved it (L3-D2). The
-// delivered intent's slug presents a category only where the worker
-// established that intent's fingerprint agreement (`exact`), as the native
-// result reports no slug; otherwise, and for anything more, the
-// identity-paired reader is asked, which never substitutes another category.
-// Neither is evidence of the commit, which the worker alone reported.
-function presentNativeDisabledCategoryResult({ db, scope, operationId, result, intent, exact }) {
-  if (result?.state === 'deleted') return { state: 'deleted' };
-  const projectId = parseScope(scope);
-  if (result?.state !== 'available' || projectId === null || !Number.isSafeInteger(result.id)) {
-    return { state: 'unavailable' };
-  }
-  const record = result.record;
-  if (exact && record && record.id === result.id && record.project_id === projectId) {
-    return {
-      state: 'available',
-      result: {
-        id: record.id,
-        projectId: record.project_id,
-        displayName: record.display_name,
-        directorySlug: intent.directorySlug,
-        enabled: record.enabled === true,
-      },
-    };
-  }
-  const category = createProjectAssetCategoryCreationResultReader(db).findCreatedCategory(result.id, projectId, operationId);
-  if (!category) return { state: 'deleted' };
-  return {
-    state: 'available',
-    result: {
-      id: category.id,
-      projectId: category.project_id,
-      displayName: category.display_name,
-      directorySlug: category.directory_slug,
-      enabled: category.enabled === 1,
-    },
-  };
-}
-
-/**
- * The production disabled Project category creation adapter.
- * @param {{ projectsRoot: string, completion?: 'node'|'native' }} deps - the
- *   configured Projects root, for the existing service's constructor only
- *   (never accessed); `completion: 'native'` in the native composition,
- *   whose worker admits and completes the type (L3-D2): the adapter then has
- *   no `create`, so the outgoing completion below is unreachable there.
- */
-export function createProjectAssetCategoryCreationAdapters({ projectsRoot, completion = 'node' } = {}) {
-  if (typeof projectsRoot !== 'string' || projectsRoot.length === 0) {
-    throw new Error('createProjectAssetCategoryCreationAdapters requires a projectsRoot.');
-  }
-  const execution = completion === 'native'
-    ? { completion: 'native', presentNativeResult: presentNativeDisabledCategoryResult }
-    : { create: createDisabledCategory(projectsRoot) };
+export function createProjectAssetCategoryCreationAdapters({ reads }) {
   return [defineCreationAdapter({
     operationType: PROJECT_DISABLED_CATEGORY_CREATE_OPERATION,
     label: 'Add disabled category',
-    execution: 'database',
     // Shares POST /projects/:id/asset-categories with the unkeyed enabled
     // Add, which the route keeps apart from this type.
     keyEnforcement: 'required',
     refusalCodes: Object.keys(PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS),
-    ...execution,
     parseScope(raw) {
       const projectId = parseScope(raw);
       return projectId === null ? null : projectDisabledCategoryCreationScope(projectId);
     },
-    // Issuance requires the Project to exist now; eligibility (archived,
-    // slug availability) is decided at execution. Status, recovery and
-    // listing stay available for the owner's history after it is gone.
-    authorizeScope({ db, scope, purpose }) {
-      const projectId = parseScope(scope);
-      if (projectId === null) return false;
-      if (purpose !== 'issue') return true;
-      return Boolean(db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId));
-    },
+    authorizeScope: ({ scope }) => parseScope(scope) !== null,
     canonicalize: canonicalizeDisabledCategory,
-    resolveResult: resolveDisabledCategoryResult,
+    presentNativeResult: ({ entity }) => ({
+      id: entity.id,
+      projectId: entity.project_id,
+      displayName: entity.display_name,
+      directorySlug: entity.directory_slug,
+      enabled: entity.enabled,
+    }),
     describeRefusal(code) {
       return PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS[code]
         ? { message: PROJECT_DISABLED_CATEGORY_CREATION_REFUSALS[code] } : null;
     },
-    describeScope({ db, scope }) {
-      const projectId = parseScope(scope);
-      if (projectId === null) return null;
-      const project = db.prepare('SELECT title FROM projects WHERE id = ?').get(projectId);
+    async describeScope({ scope }) {
+      const project = await reads.find(parseScope(scope));
       return project ? `Asset categories of Project “${project.title}”` : null;
     },
   })];

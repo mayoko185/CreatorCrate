@@ -9,6 +9,8 @@ import { closeDatabase } from '../src/db.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { buildBookPrimaryImageModel, resolveBookPrimaryImageMedia } from '../src/services/primary-image-presenter.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { managedImageRecord, selectManagedImage, storeManagedImage } from './helpers/managed-cover-double.js';
+import { createManagedMediaService } from '../src/services/managed-media-service.js';
 import { openTestDatabase } from './helpers/database.js';
 import { createBookPrimaryImageService } from '../src/services/book-primary-image-service.js';
 import { coverCoreOf } from './helpers/book-covers.js';
@@ -27,19 +29,23 @@ function captureChapterDetailLocals(app) {
 }
 
 describe('WP7C2 managed media HTTP and Book presentation', () => {
-  let tmp, db, app, agent, record, book, sourceFile;
+  let tmp, db, app, agent, record, book, sourceFile, lookup, managedMediaService;
   beforeEach(async () => {
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-wp7c2-'));
     db = openTestDatabase();
+    lookup = vi.fn(async (id) => managedImageRecord(db, id) ?? null);
+    managedMediaService = createManagedMediaService({
+      managedAssetRoot: path.join(tmp, 'assets'), previewRoot: path.join(tmp, 'previews'), findManagedImage: (id) => lookup(id),
+    });
     app = createApp({ appName: 'CreatorCrate', db, previewRoot: path.join(tmp, 'previews') }, {
-      appDataRoot: tmp, authConfig: AUTH_CONFIG,
+      appDataRoot: tmp, authConfig: AUTH_CONFIG, managedMediaService,
     });
     ({ agent } = await authenticate(app));
     const bytes = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer();
-    ({ record } = await app.locals.managedImageService.createCommittedImage({ bytes }));
+    record = await storeManagedImage(db, path.join(tmp, 'assets'), bytes);
     sourceFile = path.join(tmp, 'assets', record.storage_key);
     book = shelfOf(app).createBook({ title: 'Managed cover' });
-    app.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
+    selectManagedImage(db, book.id, record.id);
   });
   afterEach(() => {
     vi.restoreAllMocks();
@@ -52,11 +58,10 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
       .toEqual({ kind: 'managed_asset', id: record.id });
   }
   it.each(['thumbnail', 'preview'])('serves authenticated %s bytes with media headers; anonymous requests cannot generate media', async (kind) => {
-    const spy = vi.spyOn(app.locals.managedAssetRepository, 'findById');
     const anonymous = await request(app).get(url(record.id, kind));
     expect(anonymous.status).toBe(302);
     expect(anonymous.headers.location).toContain('/login');
-    expect(spy).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
     const res = await agent.get(url(record.id, kind)).expect(200);
     expect(res.headers['content-type']).toBe('image/webp');
     expect(res.headers['x-content-type-options']).toBe('nosniff');
@@ -64,12 +69,22 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
     expect((await sharp(res.body).metadata()).format).toBe('webp');
     expect(res.body).toEqual((await app.locals.managedMediaService.getDerivative(record.id, kind)).bytes);
   });
+  it('asks Core for the record in the application itself, under the authority of the request', async () => {
+    const served = createApp({ appName: 'CreatorCrate', db, previewRoot: path.join(tmp, 'core-previews') }, { appDataRoot: tmp, authConfig: AUTH_CONFIG });
+    const operator = await authenticate(served);
+    for (const kind of ['thumbnail', 'preview']) {
+      const res = await operator.agent.get(url(record.id, kind)).expect(200);
+      expect(res.body).toEqual((await managedMediaService.getDerivative(record.id, kind)).bytes);
+    }
+    await operator.agent.get(url('00000000-0000-4000-8000-000000000000')).expect(404);
+    await request(served).get(url(record.id)).expect(302);
+  });
   it('serves animated managed preview bytes while its thumbnail stays static and cacheable', async () => {
     const bytes = await makeAnimatedWebp(3, { width: 20, height: 10,
       delay: [80, 120, 160], loop: 4, transparent: true });
-    const animated = await app.locals.managedImageService.createCommittedImage({ bytes });
-    const thumbnail = await agent.get(url(animated.record.id, 'thumbnail')).expect(200);
-    const preview = await agent.get(url(animated.record.id, 'preview')).expect(200);
+    const animated = await storeManagedImage(db, path.join(tmp, 'assets'), bytes);
+    const thumbnail = await agent.get(url(animated.id, 'thumbnail')).expect(200);
+    const preview = await agent.get(url(animated.id, 'preview')).expect(200);
     expect(thumbnail.headers['content-type']).toBe('image/webp');
     expect(preview.headers['content-type']).toBe('image/webp');
     const thumbnailMetadata = await sharp(thumbnail.body, { animated: true, pages: -1 }).metadata();
@@ -78,9 +93,9 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
     expect(await sharp(preview.body, { animated: true, pages: -1 }).metadata())
       .toMatchObject({ format: 'webp', width: 20, height: 30, pageHeight: 10,
         pages: 3, delay: [80, 120, 160], loop: 4 });
-    const repeated = await agent.get(url(animated.record.id, 'preview')).expect(200);
+    const repeated = await agent.get(url(animated.id, 'preview')).expect(200);
     expect(repeated.body).toEqual(preview.body);
-    expect((await app.locals.managedMediaService.getDerivative(animated.record.id, 'preview')).cacheHit).toBe(true);
+    expect((await app.locals.managedMediaService.getDerivative(animated.id, 'preview')).cacheHit).toBe(true);
   });
   it.each(['missing', 'corrupt'])('keeps %s source selected and returns safe unavailable media and cover', async (damage) => {
     if (damage === 'missing') fs.unlinkSync(sourceFile);
@@ -92,7 +107,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
       expect(res.headers['x-content-type-options']).toBe('nosniff');
     }
     const [presented] = await resolveBookPrimaryImageMedia(
-      await createBookPrimaryImageService({ ...coverCoreOf(db), db }).attachPrimaryImages([book]), app.locals.managedMediaService);
+      await createBookPrimaryImageService(coverCoreOf(db)).attachPrimaryImages([book]), app.locals.managedMediaService);
     expect(presented.primaryImage).toMatchObject({ state: 'unavailable', unavailableReason: 'source_unavailable',
       selectedAssetId: null, selectedSource: { kind: 'managed_asset', id: record.id }, thumbnailUrl: null, previewUrl: null });
     for (const route of ['/notes', `/notes/books/${book.id}`, `/notes/books/${book.id}/edit`]) {
@@ -102,7 +117,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
       expect(res.text).not.toContain(record.storage_key);
     }
     selected();
-    expect(app.locals.managedAssetRepository.findById(record.id)).toBeDefined();
+    expect(managedImageRecord(db, record.id)).toBeDefined();
   });
   it('maps cache infrastructure failure to the existing safe 503 behavior', async () => {
     fs.writeFileSync(path.join(tmp, 'previews'), 'not a directory');
@@ -125,14 +140,13 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
   });
   it('routes unexpected repository failures through the controlled 500 handler', async () => {
     const failure = new TypeError('repository runtime failure');
-    vi.spyOn(app.locals.managedAssetRepository, 'findById').mockImplementation(() => { throw failure; });
+    lookup.mockImplementation(async () => { throw failure; });
     const res = await agent.get(url(record.id)).expect(500);
     expect(res.text).toContain('Something went wrong.');
     expect(res.text).not.toContain(failure.message);
     expect(res.headers['cache-control']).toBe('no-store');
   });
   it('rejects missing/malformed IDs before repository access and ignores path inputs', async () => {
-    const lookup = vi.spyOn(app.locals.managedAssetRepository, 'findById');
     const projectLookup = vi.spyOn(app.locals.projectService, 'findById');
     const assetLookup = vi.spyOn(app.locals.assetScanner.repository, 'findById');
     for (const id of ['1', 'invalid', '..%5Csource.png', '%2Fetc%2Fpasswd']) {
@@ -204,7 +218,7 @@ describe('WP7C2 managed media HTTP and Book presentation', () => {
       { asset_id: 7, source: { kind: 'project_asset', id: 7 } },
       { id: 7, project_id: 9, is_present: 1, extension: 'png', mime_type: 'image/png', relative_path: 'cover.png', size_bytes: 100, modified_at: '2026-09-06 12:00:00' }) };
     const none = { id: 43, primaryImage: buildBookPrimaryImageModel(null, null) };
-    const [managed] = await createBookPrimaryImageService({ ...coverCoreOf(db), db }).attachPrimaryImages([book]);
+    const [managed] = await createBookPrimaryImageService(coverCoreOf(db)).attachPrimaryImages([book]);
     const result = await resolveBookPrimaryImageMedia([none, project, managed], app.locals.managedMediaService);
     expect(result[0]).toBe(none);
     expect(result[1]).toBe(project);

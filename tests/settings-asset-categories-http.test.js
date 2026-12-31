@@ -79,7 +79,6 @@ function makeFakeCategoryService(seed = []) {
       return true;
     }),
     listProjectCategories: vi.fn(() => []),
-    copyDefaultsForProject: vi.fn(() => []),
   };
 }
 
@@ -153,23 +152,6 @@ describe('settings — asset category defaults HTTP', () => {
       const res = await agent.get('/settings/asset-categories').expect(200);
       expect(fake.listDefaults).toHaveBeenCalled();
       expect(res.text).toContain('Final');
-    });
-
-    it('a project copies the defaults through the physical category service, which Settings does not read', async () => {
-      ctx = setupTmp();
-      const fake = makeFakeCategoryService();
-      const app = createApp(
-        { appName: APP_NAME, db: ctx.db, projectsRoot: ctx.projectsRoot },
-        { assetCategoryService: fake, authConfig: AUTH_CONFIG, authentication: CREATION_AUTHENTICATION }
-      );
-      const { agent, csrfToken } = await authenticate(app);
-
-      await createProject(agent, csrfToken, 'DI Probe');
-      expect(fake.copyDefaultsForProject).toHaveBeenCalled();
-
-      const page = await agent.get('/settings/asset-categories').expect(200);
-      expect(fake.listDefaults).not.toHaveBeenCalled();
-      expect(page.text).toContain('Final');
     });
 
     it('existing Settings routes (backups) still receive their prior dependencies when the category service is injected', async () => {

@@ -21,6 +21,7 @@ import {
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { AUTH_CONFIG, getDisabledModeCsrf, requestLoginPage } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { managedMediaOf, selectManagedImage, storeManagedImage } from './helpers/managed-cover-double.js';
 
 function binaryParser(res, callback) {
   const chunks = [];
@@ -86,7 +87,7 @@ function createCountedStream(chunks) {
 
 // The application's own service, for what no response tells of an export.
 const exportServiceOf = (app, db, options) => createBookExportService({
-  reads: catalogueReadsOf(db).books, managedMediaService: app.locals.managedMediaService, ...options,
+  reads: catalogueReadsOf(db).books, managedMediaService: managedMediaOf(db, path.join(path.dirname(db.name), 'app')), ...options,
 });
 
 describe('Book export HTTP contract', () => {
@@ -239,8 +240,8 @@ describe('Book export HTTP contract', () => {
     const managedBytes = await sharp({
       create: { width: 9, height: 6, channels: 4, background: '#ff8844' },
     }).png().toBuffer();
-    const { record } = await app.locals.managedImageService.createCommittedImage({ bytes: managedBytes });
-    app.locals.bookPrimaryImageService.setManagedPrimaryImage(managedBook.id, record.id);
+    const record = await storeManagedImage(db, path.join(appDataRoot, 'assets'), managedBytes);
+    selectManagedImage(db, managedBook.id, record.id);
 
     const projectBook = shelfOf(app).createBook({ title: 'Project cover Book' });
     const projectId = insertProject(db, 'Cover Project', 'cover-project');
@@ -328,8 +329,8 @@ describe('Book export HTTP contract', () => {
     const managedBytes = await sharp({
       create: { width: 9, height: 6, channels: 4, background: '#ff8844' },
     }).png().toBuffer();
-    const { record } = await app.locals.managedImageService.createCommittedImage({ bytes: managedBytes });
-    app.locals.bookPrimaryImageService.setManagedPrimaryImage(book.id, record.id);
+    const record = await storeManagedImage(db, path.join(appDataRoot, 'assets'), managedBytes);
+    selectManagedImage(db, book.id, record.id);
     fs.rmSync(path.join(appDataRoot, 'assets', record.storage_key));
 
     const response = await agent.post('/notes/books/export').type('form')
@@ -399,7 +400,7 @@ describe('Book export HTTP contract', () => {
     const book = shelfOf(app).createBook({ title: 'Archive failure Book' });
     const service = createBookExportService({
       reads: catalogueReadsOf(db).books,
-      managedMediaService: app.locals.managedMediaService,
+      managedMediaService: managedMediaOf(db, path.join(tmpDir, 'app')),
       mediaService,
       tempRoot: exportTempRoot,
       archiveWriter: async () => { throw new Error('simulated writer failure'); },
@@ -770,7 +771,7 @@ describe('Book export HTTP contract', () => {
     const source = shelfOf(app).createBook({ title: 'Compressed limit Book' });
     const service = createBookExportService({
       reads: catalogueReadsOf(db).books,
-      managedMediaService: app.locals.managedMediaService,
+      managedMediaService: managedMediaOf(db, path.join(tmpDir, 'app')),
       mediaService,
       tempRoot: exportTempRoot,
       archiveWriter: async (filePath) => {

@@ -13,7 +13,8 @@
 //! (`crate::scan`).
 //!
 //! **Three operations.** They are all there is. `eligible_projects` reads
-//! which projects are scanned, in their order. `project` scans one of them as
+//! which projects are scanned, in their order, once the adoption of older
+//! projects has looked at every project of that database. `project` scans one of them as
 //! a diagnostic of the application's. `schedule` records when the scans were
 //! last completed and are next due, two settings named here and no other. None
 //! names a path, a statement, a setting, a kind of log record or a
@@ -175,7 +176,9 @@ fn timing(root: Node<'_>) -> Result<ScanTiming, String> {
     Ok(ScanTiming { last_completed: instant("last_completed_at", completed)?, next_scheduled: instant("next_scheduled_at", next)? })
 }
 
-/// The read of the projects that are scanned, of the database `generation`.
+/// The read of the projects that are scanned, of the database `generation`:
+/// or, until the adoption of older projects has looked at all of them in that
+/// database (`crate::ownership`), only that it has not.
 pub(crate) fn eligible_projects(generation: String) -> PagedRead {
     Box::new(move |store, out| store.browse_scanned_projects(out, &generation))
 }

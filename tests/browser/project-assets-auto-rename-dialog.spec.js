@@ -61,7 +61,7 @@ async function createProject(title, files = FILES) {
   const project = app.locals.projectService.create({ title, status: 'tbd' });
   const categories = app.locals.projectAssetCategoryService;
   if (!categories.listForReorder(project.id).some((candidate) => candidate.directory_slug === 'wip')) {
-    categories.add(project.id, { displayName: 'WIP', directorySlug: 'wip' });
+    categories.addWithDirectory(project.id, { displayName: 'WIP', directorySlug: 'wip' });
   }
   const category = categories.listForReorder(project.id).find((candidate) => candidate.directory_slug === 'wip');
   const projectDir = path.join(projectsRoot, project.project_dir);
@@ -78,6 +78,7 @@ async function createProject(title, files = FILES) {
     assetId,
     generated: (number, extension) => `${slug}-wip-${String(number).padStart(2, '0')}.${extension}`,
     row: (id) => db.prepare('SELECT filename, relative_path FROM assets WHERE id = ?').get(id),
+    fileOf: (id) => path.join(projectDir, db.prepare('SELECT relative_path FROM assets WHERE id = ?').pluck().get(id)),
     onDisk: (filename) => fs.existsSync(path.join(categoryDir, filename)),
   };
 }
@@ -301,7 +302,7 @@ test('D: stale and tampered plans are refused locally with nothing renamed', asy
   const { a, b, c, d } = await filteredReview(page, f);
 
   await preview(page);
-  db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2001-01-01T00:00:00.000Z', a);
+  await writeImage(f.fileOf(a), 201);
   await applyButton(page).click();
   await expect(dialog(page).locator('[data-dialog-error-text]')).toContainText('The rename preview is no longer current.');
   await expect(dialog(page).locator('[data-dialog-error-text]')).toContainText('choose Auto Rename again');
@@ -405,7 +406,7 @@ test('F2: an unreadable Apply answer is settled by its recorded refusal, not by 
   const { a } = await filteredReview(page, f);
   await preview(page);
   // A stale plan: the server refuses, but the answer is replaced by an unreadable page.
-  db.prepare('UPDATE assets SET modified_at = ? WHERE id = ?').run('2001-01-01T00:00:00.000Z', a);
+  await writeImage(f.fileOf(a), 201);
   control.apply = 'unreadable';
   await applyButton(page).click();
   await expect(dialog(page).locator('[data-dialog-error-text]')).toContainText('The rename preview is no longer current.');

@@ -17,8 +17,7 @@
  * (book-creation-operations.js). The parent Book is the scope, not part of
  * the payload.
  *
- * The Chapter is created by CreatorCrate Core (`completion` and `ledger`
- * 'native'): its admission and completion transactions write the Chapter
+ * The Chapter is created by CreatorCrate Core: its admission and completion transactions write the Chapter
  * (last among the Book's Chapters), its entry at the end of the Book's
  * contents, its stable result identity (migration 053) and the receipt, and
  * it alone reads that ledger afterwards. The title and whether the parent
@@ -64,9 +63,6 @@ export function createChapterCreationAdapters({ reads } = {}) {
   return [defineCreationAdapter({
     operationType: CHAPTER_CREATE_OPERATION,
     label: 'New Chapter',
-    execution: 'database',
-    completion: 'native',
-    ledger: 'native',
     keyEnforcement: 'required',
     refusalCodes: Object.keys(CHAPTER_CREATION_REFUSALS),
     parseScope(raw) {

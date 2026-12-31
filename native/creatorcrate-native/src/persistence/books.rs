@@ -70,6 +70,12 @@ pub mod tag {
     pub const PREVIEW: u8 = 77;
     /// A Page chosen for that: its id.
     pub const PREVIEW_PAGE: u8 = 78;
+    /// A managed image: id, storage key, namespace, media type, size, width,
+    /// height, digest, created.
+    pub const MANAGED: u8 = 79;
+    /// What a locator of a cover names: an asset's id or null, and the code of
+    /// why it cannot be a cover, or null.
+    pub const LINK: u8 = 91;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,11 +97,11 @@ pub struct Chapter {
     pub updated_at: String,
 }
 
-const BOOK_COLUMNS: &str = "id, title, sort_order, created_at, updated_at";
+pub(super) const BOOK_COLUMNS: &str = "id, title, sort_order, created_at, updated_at";
 const CHAPTER_COLUMNS: &str = "id, book_id, title, sort_order, created_at, updated_at";
 const PAGE_COLUMNS: &str = "id, book_id, chapter_id, title, sort_order, created_at, updated_at";
 
-fn book_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
+pub(super) fn book_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Book> {
     Ok(Book { id: row.get(0)?, title: row.get(1)?, sort_order: row.get(2)?, created_at: row.get(3)?, updated_at: row.get(4)? })
 }
 

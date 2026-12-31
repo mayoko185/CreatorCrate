@@ -404,16 +404,18 @@ pub fn recover_excluding_generated(
     pass_over(store, scope, workspace_bytes, dispositions, decide, Ownerships::Each(owners), true)
 }
 
-/// Whether `record` is one of this generation's native generated operations
-/// or category deletions (any operation labelled one, so malformed category
-/// evidence is reported by the settlement that withholds it), which
+/// Whether `record` is one of this generation's native generated operations,
+/// category operations (any operation labelled one, so malformed category
+/// evidence is reported by the settlement that withholds it) or changes of an
+/// asset's file, which
 /// [`recover_excluding_generated`] leaves to the shared continuations.
 pub(crate) fn recovered_by_continuation(record: &OperationRecord, generation: &str) -> bool {
     record.origin == Origin::Native
         && record.generation == generation
         && (crate::persistence::generated::registers_natively(&record.label)
             || record.label == crate::category::LABEL
-            || record.label == crate::category::creation::LABEL)
+            || record.label == crate::category::creation::LABEL
+            || record.label == crate::persistence::assets::LABEL)
 }
 
 /// The pass of [`recover`] over the one native operation `owned` names, if
