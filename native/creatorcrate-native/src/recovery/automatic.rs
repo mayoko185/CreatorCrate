@@ -113,7 +113,8 @@ enum Cause {
     /// The attempt was stopped before it was done, as for a Restore.
     Stopped,
     /// A restoration was refused, as by an occupied target or another
-    /// operation's pending effect: tried a few times only.
+    /// operation's pending effect, or what is left over could not be removed:
+    /// tried a few times only.
     Refused,
     /// The attempt ended without saying why: tried a few times only.
     Unexplained,
@@ -188,7 +189,7 @@ fn standing(report: &Report) -> Standing {
             Condition::InProgress { .. } => Standing::Deferred(Cause::Owned),
             Condition::RestorationRefused { .. } => Standing::Deferred(Cause::Refused),
             // What a cleanup could not finish now, a later one finishes.
-            Condition::CandidateDue { .. } | Condition::CompensationDue { .. } => Standing::Deferred(Cause::Refused),
+            Condition::CandidateDue { .. } | Condition::CompensationDue { .. } | Condition::Residue(_) => Standing::Deferred(Cause::Refused),
             Condition::Refused(_)
             | Condition::Unauthorized { .. }
             | Condition::OtherGeneration(_)
@@ -201,7 +202,6 @@ fn standing(report: &Report) -> Standing {
             | Condition::Retained { .. }
             | Condition::KeptStage { .. }
             | Condition::PrivateDataMissing
-            | Condition::Residue(_)
             | Condition::ReconciliationDue(_)
             | Condition::AcceptanceRequired => Standing::Ended(Ended::Decision),
         })

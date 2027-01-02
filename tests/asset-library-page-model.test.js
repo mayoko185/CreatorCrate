@@ -10,7 +10,7 @@ import { formatFileSize } from '../src/services/asset-presentation.js';
 import { formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { createTestProjectOptionCatalogueService } from './helpers/project-option-catalogue.js';
 import { createDatabaseFile } from './helpers/database.js';
-import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { catalogueReadsOf, observeCatalogueReads } from './helpers/catalogue-core.js';
 import { catalogueRecords } from './helpers/catalogue-records.js';
 import { releaseRecords } from './helpers/release-records.js';
 
@@ -375,7 +375,7 @@ describe('workflow query service — asset library page model', () => {
     fs.writeFileSync(path.join(projectsRoot, projectDir, corrupt.relative_path), 'not an image');
     fs.writeFileSync(path.join(projectsRoot, projectDir, unsupported.relative_path), 'krita source');
 
-    const assetWorkflowMetadataService = createAssetWorkflowMetadataService({ db, projectsRoot });
+    const assetWorkflowMetadataService = createAssetWorkflowMetadataService({ catalogueReads: catalogueReadsOf(db), projectsRoot });
     const dimensionService = createWorkflowQueryService({
       catalogueReads: catalogueReadsOf(db),
       db,
@@ -412,7 +412,7 @@ describe('workflow query service — asset library page model', () => {
       relativePath: `source-${String(index + 1).padStart(2, '0')}.kra`,
       extension: 'kra',
     }));
-    const assetWorkflowMetadataService = createAssetWorkflowMetadataService({ db, projectsRoot });
+    const assetWorkflowMetadataService = createAssetWorkflowMetadataService({ catalogueReads: catalogueReadsOf(db), projectsRoot });
     const getImageDimensions = vi.spyOn(assetWorkflowMetadataService, 'getImageDimensions');
     const dimensionService = createWorkflowQueryService({
       catalogueReads: catalogueReadsOf(db),
@@ -421,9 +421,12 @@ describe('workflow query service — asset library page model', () => {
       assetWorkflowMetadataService,
     });
 
-    executedSql.length = 0;
-    await Promise.all(assets.map((asset) => assetWorkflowMetadataService.getImageDimensions(asset.id)));
-    expect(executedSql.filter((sql) => /^SELECT\b/i.test(sql.trim()))).toHaveLength(50);
+    // Asked for by id alone, each takes its asset's and its project's record.
+    const { reads } = await observeCatalogueReads(
+      () => Promise.all(assets.map((asset) => assetWorkflowMetadataService.getImageDimensions(asset.id))),
+    );
+    expect(Object.groupBy(reads, ({ read }) => read)).toEqual({ named: expect.any(Array), project: expect.any(Array) });
+    expect(reads).toHaveLength(50);
 
     const page = await dimensionService.getAssetLibraryPage({ pageSize: 25 });
     getImageDimensions.mockClear();

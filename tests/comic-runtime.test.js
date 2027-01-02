@@ -540,7 +540,7 @@ describe('preparation ownership, replacement and shutdown', () => {
       appContext: {
         get db() { return db; },
         comicRuntime,
-        processingJobService: { waitForIdle: async () => {} },
+        processingJobs: { waitForIdle: async () => {} },
       },
       server: { close: (callback) => { events.push('http'); finishHttp = callback; } },
       viteServer: null,
@@ -576,7 +576,7 @@ describe('preparation ownership, replacement and shutdown', () => {
       appContext: {
         get db() { return db; },
         comicRuntime: { close: () => Promise.reject(failure) },
-        processingJobService: { waitForIdle: async () => {} },
+        processingJobs: { waitForIdle: async () => {} },
       },
       server: { close: (callback) => callback() },
       automaticProjectScanScheduler: { stop: () => {} },

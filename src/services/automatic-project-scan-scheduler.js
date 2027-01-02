@@ -8,12 +8,6 @@ function formatError(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isPromiseLike(value) {
-  return value !== null &&
-    (typeof value === 'object' || typeof value === 'function') &&
-    typeof value.then === 'function';
-}
-
 // The client's own word that its work is over, not that it failed
 // (ScanInterruptedError, src/native/scan-client.js).
 function isInterruption(error) {
@@ -23,7 +17,9 @@ function isInterruption(error) {
 /**
  * Create the process-local recurring project scan scheduler. CreatorCrate Core
  * decides which projects are scanned, scans them and keeps the timing shown in
- * Settings; only the timer and the order of a cycle are here.
+ * Settings; only the timer and the order of a cycle are here. The global
+ * Watermarks it scans by itself, in the same interval
+ * (native/creatorcrate-native/src/ownership/background.rs).
  *
  * One cycle, one graph. `getScanDependencies` is asked once as a cycle begins
  * and everything the cycle does goes through what it answered, whose
@@ -39,7 +35,7 @@ function isInterruption(error) {
  *
  * @param {object} deps
  * @param {number|null} deps.intervalMinutes - null disables scheduling
- * @param {() => {scheduledScans: object, watermarkService?: object}} deps.getScanDependencies
+ * @param {() => {scheduledScans: object}} deps.getScanDependencies
  *   - of the graph serving now; `scheduledScans` as createScheduledScanClient
  *   (src/native/scan-client.js) makes them
  * @param {typeof setInterval} [deps.setIntervalFn]
@@ -180,21 +176,7 @@ export function createAutomaticProjectScanScheduler({
     try {
       logger.log('[CreatorCrate] Automatic project scan cycle started.');
 
-      const dependencies = getScanDependencies();
-      const scheduledScans = resolveScheduledScans(dependencies);
-      const { watermarkService } = dependencies;
-      if (watermarkService && typeof watermarkService.scanWatermarks === 'function') {
-        try {
-          const watermarkResult = watermarkService.scanWatermarks();
-          const scan = isPromiseLike(watermarkResult) ? await watermarkResult : watermarkResult;
-          if (scan?.failed > 0) {
-            logger.error(`[CreatorCrate] Automatic global Watermark scan completed with ${scan.failed} failed source read(s).`);
-          }
-        } catch (error) {
-          logger.error(`[CreatorCrate] Automatic global Watermark scan failed: ${formatError(error)}`);
-        }
-      }
-      if (signal.aborted) return interrupted(summary);
+      const scheduledScans = resolveScheduledScans(getScanDependencies());
 
       // Project scans never race ahead of Core's one pass that adopts older
       // projects: until it looked at every one, Core names none, and the next

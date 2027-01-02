@@ -31,14 +31,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { openDatabase, closeDatabase } from '/app/src/db.js';
-import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '/app/src/db.js';
 // The outgoing Restore's rotation, from the mounted historical reference.
 import { rotateCreationGenerationForRestore } from '/app/reference/src/data/creation-operation-repository.js';
-import { createAssetRepository } from '/app/src/data/asset-repository.js';
-import { createProjectOperationCoordinator } from '/app/src/services/project-operation-coordinator.js';
 import { createProjectDirectoryOwnershipRepository } from '/app/src/data/project-directory-ownership-repository.js';
 import { createProjectDirectoryOwnershipVerifier } from '/app/src/services/project-directory-ownership.js';
-import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
 import { createScanClient } from '/app/src/native/scan-client.js';
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
@@ -94,7 +91,7 @@ async function main() {
   const db = openDatabase(DB_PATH);
   const original = readCreationGeneration(db);
   const projects = createProjectRepository(db);
-  const assets = createAssetRepository(db);
+  const present = (projectId, relativePath) => db.prepare('SELECT is_present FROM assets WHERE project_id = ? AND relative_path = ?').pluck().get(projectId, relativePath) === 1;
   let project = projects.create({
     title: 'Recovery', slug: 'recovery', description: '', notes: '', status: 'planned', projectType: 'images',
   });
@@ -195,11 +192,13 @@ async function main() {
     && json(session.identity.capabilities) === '["jobs","recovery","correlated"]';
   let worker = await recoverySession();
   check('the worker grants jobs and recovery over correlated transport', granted(worker), json(worker.identity.capabilities));
-  const coordinator = createProjectOperationCoordinator();
-  const pendingPaths = createNativePendingPaths(db, { rootLabel: ROOT_LABEL });
+  // Whether Core's own records protect `path` of the project.
+  const protects = (projectId, path) => db.prepare(`SELECT 1 FROM native_operation_items AS item JOIN native_operations AS operation
+    ON operation.operation_id = item.operation_id WHERE item.pending = 1 AND operation.phase <> 'settled' AND operation.root_label = ?
+    AND operation.project_id = ? AND item.path = ?`).get(ROOT_LABEL, projectId, path) !== undefined;
   const ownershipVerifier = createProjectDirectoryOwnershipVerifier({ ownershipRepository: ownership, projectsRoot: PROJECTS });
   const recoveryOf = (connection) => createNativeRecovery({
-    worker: connection, generation, projects, ownershipVerifier, scanClient: createScanClient({ connection }), pendingPaths,
+    worker: connection, generation, projects, ownershipVerifier, scanClient: createScanClient({ connection }), currentGeneration: () => generation,
   });
   let recovery = recoveryOf(worker);
   const entry = (page, op) => page.entries.find((e) => e.operation_id === op);
@@ -233,8 +232,8 @@ async function main() {
   console.log('== a plan never admitted, in its own project');
   const planView = await recovery.view(unadmitted.id);
   check('its operation is listed before the pass, and no path of its project is protected',
-    entry(planView, planOp)?.phase === 'executing' && pendingPaths.conflicts(unadmitted.id, ['plan.png']).length === 0
-    && pendingPaths.conflicts(project.id, ['shared.png']).length > 0, json(planView.entries.map((e) => [e.phase, e.actions])));
+    entry(planView, planOp)?.phase === 'executing' && !protects(unadmitted.id, 'plan.png')
+    && protects(project.id, 'shared.png'), json(planView.entries.map((e) => [e.phase, e.actions])));
   const planChecked = await recovery.checkAgain(unadmitted.id);
   check('the pass classifies the plan as not applied and settles its operation, leaving nothing to decide',
     planChecked.state === 'succeeded' && planChecked.result.operations === 1 && planChecked.result.settled === 1
@@ -265,25 +264,16 @@ async function main() {
   let recovering = true;
   const running = recovery.checkAgain(project.id).finally(() => { recovering = false; });
   while (recovering) {
-    beside.push(coordinator.run(project.id, () => projects.findById(project.id).project_dir));
-    await new Promise((resolve) => { setImmediate(resolve); });
+    beside.push((await recovery.view(project.id)).entries.length);
   }
   const besideJob = await running;
-  check('other coordinated work of the project runs throughout a recovery job, and neither changes the other',
-    beside.length > 0 && beside.every((directory) => directory === dirName) && besideJob.state === 'succeeded'
+  check('the project is read throughout a recovery job, and neither changes the other',
+    beside.length > 0 && beside.every((listed) => listed === beside[0]) && besideJob.state === 'succeeded'
     && besideJob.result.operations === 2 && projects.findById(project.id).archived_at === null
     && fs.existsSync(path.join(projectDir, 'shared.png')), json([beside.length, besideJob.result]));
-  let releaseWork;
-  const work = coordinator.runAsync(project.id, () => new Promise((resolve) => { releaseWork = resolve; }));
-  await new Promise((resolve) => { setImmediate(resolve); });
-  const throughWork = await Promise.race([
-    recovery.checkAgain(project.id),
-    new Promise((resolve) => { setTimeout(() => resolve({ state: 'waited for the coordination' }), 20_000); }),
-  ]);
-  check('a recovery job settles while other work holds the project\'s coordination',
-    throughWork.state === 'succeeded' && coordinator.isActive(project.id), json(throughWork));
-  releaseWork();
-  await work;
+  const together = await Promise.all([recovery.checkAgain(project.id), recovery.checkAgain(unadmitted.id), recovery.checkAgain(project.id)]);
+  check('recovery jobs of one project and of another asked for at once each settle',
+    together.every(({ state }) => state === 'succeeded'), json(together.map(({ state }) => state)));
 
   console.log('== one session of the database at a time');
   const overlapping = await rejectionOf(recoverySession());
@@ -370,8 +360,7 @@ async function main() {
     && pending(legacyOp).every((item) => item.state === 'uncertain')
     && pending(nativeOp)[0].pending === 1, json([pending(legacyOp), pending(nativeOp)]));
   check('the catalogue reconciled out/a-wm.png and not the held shared.png',
-    assets.findByProjectIdAndPath(project.id, 'out/a-wm.png')?.is_present === 1
-    && !assets.findByProjectIdAndPath(project.id, 'shared.png'));
+    present(project.id, 'out/a-wm.png') && !present(project.id, 'shared.png'));
   const stale = await recovery.acceptCurrentSituation(project.id, legacyOp, { obligations: obligations.digest });
   check('the earlier confirmation is now stale and refused', stale.request.refused === true && stale.scan === null);
 
@@ -389,7 +378,7 @@ async function main() {
     && operation(legacyOp).outcome === 'accepted_unresolved', json(accepted.settlement));
   check('never restamped, never recorded as restored, and the catalogue reconciled shared.png',
     stamped() === original && pending(legacyOp).every((item) => item.state === 'uncertain' && item.pending === 0)
-    && assets.findByProjectIdAndPath(project.id, 'shared.png')?.is_present === 1);
+    && present(project.id, 'shared.png'));
 
   console.log('== archived restrictions at dispatch');
   db.prepare("UPDATE projects SET status = 'archived', archived_at = datetime('now') WHERE id = ?").run(project.id);

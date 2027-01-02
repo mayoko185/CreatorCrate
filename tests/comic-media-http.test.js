@@ -22,6 +22,7 @@ import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 // Every recover() on Windows reads the cache path's ACLs through Windows PowerShell.
 if (process.platform === 'win32') vi.setConfig({ testTimeout: 30_000, hookTimeout: 60_000 });
@@ -113,7 +114,7 @@ function makeHarness({ runtimeOptions, appOptions = () => ({}) } = {}) {
     previewService: null,
     async start() {
       await runtime.start();
-      h.previewService = createPreviewService({ db, projectsRoot, previewRoot });
+      h.previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot });
       h.app = h.buildApp();
       return h;
     },

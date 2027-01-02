@@ -143,7 +143,7 @@ mod oracle {
                     .map_err(|e| format!("archives[{index}]: {e}"))?;
                 match &publication.authorization {
                     generated::Authorization::Archive(_) => Ok(publication),
-                    generated::Authorization::Watermark(_) => {
+                    _ => {
                         Err(format!("archives[{index}]: \"authorization\" is not an Archive's"))
                     }
                 }

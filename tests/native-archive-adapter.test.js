@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import { encode as encodeBmp } from '@nktkas/bmp';
 import { afterEach, describe, expect, it } from 'vitest';
-import { renderArchiveImage } from '../src/services/asset-processing-service.js';
+import { renderArchiveImage } from '../src/services/archive-image.js';
 import { read7zArchiveEntries } from '../src/services/watermark-7z.js';
 import { read7zEntryNames } from './helpers/seven-zip.js';
 

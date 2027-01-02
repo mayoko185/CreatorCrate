@@ -6,6 +6,8 @@
  * returns with the file.
  */
 import { CatalogueChangeRefusal } from '../native/catalogue-changes.js';
+import { CatalogueReadError } from '../native/catalogue-client.js';
+import { refusesAuthority } from '../native/request-authority.js';
 import { WatermarkServiceError } from './watermark-service.js';
 
 function requireWatermarkId(value) {
@@ -18,7 +20,7 @@ function requireWatermarkId(value) {
  * @param {object} deps
  * @param {object} deps.reads - Core's processing reads (catalogue-client.js)
  * @param {object} deps.changes - Core's catalogue changes (catalogue-changes.js)
- * @param {{ readCurrent: (id: number) => object }} deps.watermarkService
+ * @param {{ readCurrent: (id: number) => Promise<object> }} deps.watermarkService
  */
 export function createWatermarkDefaultService({ reads, changes, watermarkService } = {}) {
   if (typeof reads?.defaultWatermark !== 'function' || typeof changes?.chooseWatermark !== 'function') {
@@ -33,16 +35,18 @@ export function createWatermarkDefaultService({ reads, changes, watermarkService
       const id = await reads.defaultWatermark();
       if (id === null) return null;
       try {
-        watermarkService.readCurrent(id);
+        await watermarkService.readCurrent(id);
         return id;
-      } catch {
+      } catch (error) {
+        // Only what is known of the Watermark says that it is unavailable.
+        if (error instanceof CatalogueReadError || refusesAuthority(error)) throw error;
         return null;
       }
     },
     /** `{ watermarkId, changed }`: whether that is another choice than before. */
     async setDefaultWatermarkId(watermarkId) {
       requireWatermarkId(watermarkId);
-      watermarkService.readCurrent(watermarkId);
+      await watermarkService.readCurrent(watermarkId);
       try {
         return { watermarkId, changed: await changes.chooseWatermark(watermarkId) };
       } catch (cause) {

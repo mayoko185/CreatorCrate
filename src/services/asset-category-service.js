@@ -1,6 +1,6 @@
 /**
- * The asset categories this process's own work reads: those of a project, for
- * processing.
+ * The asset categories this process's own processing reads while it runs:
+ * those of a project, which CreatorCrate Core alone reads and changes.
  */
 
 import { AssetCategoryValidationError, assertPositiveIntegerId } from './asset-category-validation.js';
@@ -15,11 +15,15 @@ export class AssetCategoryNotFoundError extends Error {
   }
 }
 
-export function createAssetCategoryService(repository) {
+/**
+ * @param {ReturnType<import('../native/catalogue-client.js').createCatalogueReads>['projects']} reads
+ */
+export function createAssetCategoryService(reads) {
   return {
-    listProjectCategories(projectId) {
+    /** The project's categories in their order, disabled ones included; none without the project. */
+    async listProjectCategories(projectId) {
       assertPositiveIntegerId(projectId, 'projectId');
-      return repository.listProjectCategories(projectId);
+      return (await reads.categories(projectId))?.categories ?? [];
     },
   };
 }

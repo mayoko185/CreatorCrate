@@ -116,11 +116,11 @@
 //! records only.
 
 use std::os::unix::fs::MetadataExt as _;
-use std::time::UNIX_EPOCH;
 
 use rustix::fs::Stat;
 
 use crate::durable::{DurableError, Scope};
+use crate::filesystem::birth;
 use crate::filesystem::read::EntryKind;
 #[cfg(test)]
 use crate::filesystem::workspace::Flow;
@@ -467,8 +467,8 @@ fn recorded_authority(meta: &HistoricalItem, item: &ItemRecord) -> Result<Record
 
 /// Whether the regular file a contained lookup opened is the recorded copy.
 fn verify(recorded: Recorded, file: InputFile) -> Result<(), String> {
+    let file = file.into_std();
     let metadata = file
-        .into_std()
         .metadata()
         .map_err(|error| format!("its identity could not be read: {error}"))?;
     if (metadata.dev(), metadata.ino()) != (recorded.dev, recorded.ino) {
@@ -477,15 +477,10 @@ fn verify(recorded: Recorded, file: InputFile) -> Result<(), String> {
     if metadata.len() != recorded.size {
         return Err(format!("it is not of its recorded size {}", recorded.size));
     }
-    if let Some(birth_ns) = recorded.birth_ns {
-        let found = metadata
-            .created()
-            .ok()
-            .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
-            .map(|since| since.as_nanos());
-        if found != Some(birth_ns) {
-            return Err("its recorded birth time does not match or cannot be read".to_owned());
-        }
+    // A device and inode name another file once theirs is gone, so a recorded
+    // birth that the storage does not confirm is never taken for a match.
+    if recorded.birth_ns.is_some() && birth::birth_ns(&file) != recorded.birth_ns {
+        return Err("its recorded birth time does not match or cannot be read".to_owned());
     }
     Ok(())
 }

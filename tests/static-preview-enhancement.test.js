@@ -738,7 +738,6 @@ describe('category enabled autosubmit enhancement', () => {
         " This category's folder is in use or awaiting recovery. Open Recovery Details for this project and use Check again."],
       [redirectedTo('category_native_busy'), ' CreatorCrate is busy; try again shortly.'],
       [redirectedTo('category_native_unavailable'), ' Category changes are unavailable right now.'],
-      [redirectedTo('category_project_busy'), ' Another project operation is already in progress; try again once it has finished.'],
       [redirectedTo('category_mutation_failed'), ''],
       [redirectedTo('category_create_unfinished'), 'Open Recovery Details for this project and use Check again.'],
       [async () => ({ ok: false, status: 409 }), ''], [async () => ({ ok: false, status: 403 }), ''],
@@ -757,7 +756,7 @@ describe('category enabled autosubmit enhancement', () => {
   it('shows a failed change to everyone and hides the message again once one is saved, in a project and in Settings', async () => {
     const lost = () => Promise.reject(new Error('offline'));
     for (const [make, saved, refused] of [
-      [managed, redirectedTo('category_enabled'), redirectedTo('category_project_busy')],
+      [managed, redirectedTo('category_enabled'), redirectedTo('category_native_busy')],
       [ofDefault, async () => ({ ok: true, redirected: true, url: 'http://creatorcrate.test/settings/asset-categories?notice=category_enabled' }), async () => ({ ok: false, status: 403 })],
     ]) {
       const fixture = make({ checked: false });

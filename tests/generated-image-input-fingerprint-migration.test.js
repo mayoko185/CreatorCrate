@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { closeDatabase } from '../src/db.js';
 import { buildRevisionToken, serializeMeta, parseMeta, compareFreshness } from '../src/storage/preview-cache.js';
-import { normalizeGeneratedImagePublication } from '../src/data/generated-image-publication-repository.js';
+import { normalizeGeneratedImagePublication } from '../src/services/generated-image-publication.js';
 import { migrateDatabase, openMigratedDatabase } from './helpers/database.js';
 
 const migrations = fileURLToPath(new URL('../migrations/', import.meta.url));

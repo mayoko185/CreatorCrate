@@ -268,7 +268,7 @@ async function main() {
   console.log(`  archive job: ${JSON.stringify(archiveJob.job).slice(0, 600)}`);
   check('Archive job succeeded through polling', ['succeeded', 'completed'].includes(archiveJob.job.status ?? archiveJob.job.state), `states seen ${archiveJob.seen.join(' > ')}`);
   const zips = files(root).filter((f) => f.endsWith('.zip'));
-  check('Archive output published by the existing Node path', zips.length === 1 && statSync(path.join(root, zips[0])).size > 0, zips.join(', '));
+  check('Archive output published by Core', zips.length === 1 && statSync(path.join(root, zips[0])).size > 0, zips.join(', '));
 
   // Watermark Preview (plan and preview image), Apply and job polling.
   const watermarkBody = { scope: { type: 'project' }, options: { mode: 'patreon', outputFormat: 'png', deleteSource: false, watermarkId, outputCategorySlug: 'final' } };
@@ -292,7 +292,8 @@ async function main() {
   console.log(`  watermark job: ${JSON.stringify(watermarkJob.job).slice(0, 600)}`);
   check('Watermark job succeeded through polling', ['succeeded', 'completed'].includes(watermarkJob.job.status ?? watermarkJob.job.state), `states seen ${watermarkJob.seen.join(' > ')}`);
   console.log(`  project files after processing: ${files(root).join(', ')}`);
-  await checkWatermarkOutputs(root, watermarkJob.job.result?.result?.generatedPaths, sharp);
+  const artifacts = await http('GET', `/processing/jobs/${watermarkApply.data.jobId}/report?section=artifacts`);
+  await checkWatermarkOutputs(root, artifacts.data.report?.items?.map((item) => item.path), sharp);
 
   const after = await http('GET', '/health');
   check('GET /health after processing', after.status === 200 && after.data.status === 'ok', JSON.stringify(after.data));

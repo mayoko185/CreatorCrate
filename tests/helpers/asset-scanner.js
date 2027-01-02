@@ -10,7 +10,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
-import { createAssetCategoryRepository } from '../../src/data/asset-category-repository.js';
 import { mimeFromExtension } from '../../src/services/asset-metadata.js';
 import { classifyAssetPath } from '../../src/services/asset-path-classification.js';
 import { createPreviewCategorySettingsService } from '../../src/services/preview-category-settings-service.js';
@@ -20,6 +19,7 @@ import { inspectSourceAnimation } from '../../src/services/source-animation.js';
 import { resolveProjectDir } from '../../src/storage/project-storage.js';
 import { storedPrimaryImages } from './project-primary-images.js';
 import { createAssetRepository } from './stored-assets.js';
+import { createAssetCategoryRepository } from './category-records.js';
 
 const UNINDEXED_NAMES = new Set(['project.json', '.DS_Store', 'Thumbs.db', 'desktop.ini']);
 const UNINDEXED_EXTENSIONS = new Set(['zip', '7z']);

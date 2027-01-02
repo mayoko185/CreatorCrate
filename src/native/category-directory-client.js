@@ -7,8 +7,7 @@
  * implementation to fall back to.
  *
  * Each is one retained operation (retained-operation.js) under the calling
- * request's own authority and CSRF evidence, asked for once, within the hold
- * the project's other actions of Core's share (project-hold.js). `project` is
+ * request's own authority and CSRF evidence, asked for once. `project` is
  * the project's record as the caller read it; Core binds the operation to the
  * project, its ownership and the category again before anything physical.
  */
@@ -43,12 +42,10 @@ const scopeOf = (project) => {
  * @param {object} deps
  * @param {object} [deps.connection] - the hosted worker connection
  * @param {() => object} [deps.channel] - its job channel (for tests)
- * @param {ReturnType<import('./project-hold.js').createProjectHold>} deps.hold
  */
 export function createCategoryDirectoryClient({
-  connection = null, channel = null, hold, pollMs,
+  connection = null, channel = null, pollMs,
 } = {}) {
-  if (typeof hold?.together !== 'function') throw new TypeError('createCategoryDirectoryClient requires the project hold.');
   const create = createRetainedOperation({
     connection, channel, kind: CATEGORY_CREATE_JOB_KIND, grant: (_, asked) => creationGrant(asked), paths: 1, pollMs,
   });
@@ -61,29 +58,20 @@ export function createCategoryDirectoryClient({
      * Each resolves with Core's summary of the operation, whatever became of it.
      *
      * @param {object} project
-     * @param {() => Error} busy - the error of a project this process itself still works on
      * @throws {import('./catalogue-changes.js').CatalogueChangeError} Core was not asked, or what it did is unknown
      */
-    add: (project, { displayName, slug }, busy) => hold.together(
-      project.id,
-      () => create({ scope: scopeOf(project), creation: { mode: 'add', display_name: displayName, slug } }, (told) => told.mode === 'add'),
-      busy,
+    add: (project, { displayName, slug }) => create(
+      { scope: scopeOf(project), creation: { mode: 'add', display_name: displayName, slug } }, (told) => told.mode === 'add',
     ),
 
     /** Core accepts an existing valid directory, or creates a missing one. */
-    enable: (project, { categoryId, slug }, busy) => hold.together(
-      project.id,
-      () => create(
-        { scope: scopeOf(project), creation: { mode: 'enable', category_id: categoryId, slug } },
-        (told) => told.mode === 'enable' && (told.category_id ?? categoryId) === categoryId,
-      ),
-      busy,
+    enable: (project, { categoryId, slug }) => create(
+      { scope: scopeOf(project), creation: { mode: 'enable', category_id: categoryId, slug } },
+      (told) => told.mode === 'enable' && (told.category_id ?? categoryId) === categoryId,
     ),
 
-    remove: (project, { categoryId, slug }, busy) => hold.together(
-      project.id,
-      () => remove({ scope: scopeOf(project), category: { id: categoryId, slug } }, (told) => told.category_id === categoryId),
-      busy,
+    remove: (project, { categoryId, slug }) => remove(
+      { scope: scopeOf(project), category: { id: categoryId, slug } }, (told) => told.category_id === categoryId,
     ),
   });
 }

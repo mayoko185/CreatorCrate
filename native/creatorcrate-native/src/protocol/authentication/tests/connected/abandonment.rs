@@ -11,16 +11,6 @@ fn waiting(world: &World, job: u64) -> String {
     crate::archive::tests::waiting_token(&world.engine, job)
 }
 
-/// The token of a legacy body the client may execute.
-fn executing(world: &World, job: u64) -> String {
-    let current = || match world.engine.status(job).unwrap().gate {
-        Some(GateView::Executing { token }) => Some(token),
-        _ => None,
-    };
-    wait_for("the legacy body may execute", || current().is_some());
-    current().unwrap()
-}
-
 fn state(world: &World, job: u64) -> JobState {
     world.engine.status(job).unwrap().state
 }
@@ -138,10 +128,9 @@ fn a_revoked_jobs_owner_abandons_it_and_accepted_execution_is_never_abandoned() 
         assert_eq!(peer.release(&proceeding, "consumed")["how"], "consumed");
         peer.logout(&login);
         assert_eq!(error(&peer.call(abandon(next, json!(next_owner)))), "execution_accepted");
-        let body = executing(&world, next);
+        wait_for("the accepted job executes", || world.engine.status(next).unwrap().gate == Some(GateView::Authorized));
         assert_eq!(error(&peer.call(abandon(next, json!(next_owner)))), "execution_accepted", "while executing");
-        let report = json!({ "type": "job_report", "job_id": next, "owner": next_owner, "token": body, "outcome": "succeeded" });
-        assert_eq!(peer.call(report)["type"], "job", "its owner settles it without authority");
+        crate::protocol::results_tests::finish(&world.engine, next);
         wait_for("the accepted job settles", || state(&world, next) == JobState::Succeeded);
         assert_eq!(error(&peer.call(abandon(next, json!(next_owner)))), "execution_accepted", "settled from execution");
         assert_eq!(peer.call(json!({ "type": "job_release", "job_id": next, "owner": next_owner }))["type"], "job");

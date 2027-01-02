@@ -1,13 +1,14 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { closeDatabase } from '../src/db.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
-import { GENERATED_IMAGE_REBUILD_KEY, InvalidGeneratedImageRebuildRecordError } from '../src/data/generated-image-rebuild-repository.js';
 import { backgroundRebuildWindow } from '../src/services/generated-image-rebuild-service.js';
 import { createManagedUploadTracker, managedUploadTracker } from '../src/services/managed-upload-tracker.js';
 import { createApplicationContext } from './helpers/app.js';
 import { openTestDatabase } from './helpers/database.js';
-import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
+import {
+  GENERATED_IMAGE_REBUILD_KEY, createQueuedRebuildService, imagePolicyOf, rebuildRecords, setImagePolicy,
+} from './helpers/rebuild-queue.js';
+import { InvalidGeneratedImageRebuildRecordError } from '../src/services/generated-image-rebuild-record.js';
 
 const base = {
   thumbnail: { format: 'webp', webpQuality: 80, maxDimension: 256 },
@@ -31,20 +32,22 @@ function fixture(preview, options = {}) {
   insert.run(4, 1, 'readme.txt', 'readme.txt', 'txt', 'text/plain', 1);
   for (const id of options.extraIds || []) insert.run(id, 1, `${id}.png`, `${id}.png`, 'png', 'image/png', 1);
   for (const row of options.extraRows || []) insert.run(...row);
-  const repository = createGeneratedImageRebuildRepository(db, createAppMetaRepository(db));
-  let policy = base;
+  const repository = rebuildRecords(db);
+  const readPolicy = () => imagePolicyOf(db);
   const imageSettings = {
-    getPolicy: () => policy,
+    getPolicy: options.policy ? options.policy(readPolicy) : readPolicy,
     getPresentationPolicy: () => ({ resolveAsset: (asset) => asset }),
   };
-  const activeRepository = {
+  // What Core reads and writes, one of which a test may have fail.
+  const store = {
     ...repository,
     ...(options.get ? { get: options.get(repository.get) } : {}),
     ...(options.page ? { page: options.page(repository.page) } : {}),
     ...(options.save ? { save: options.save(repository.save) } : {}),
   };
   const build = (ensureTargetGeneration) => createQueuedRebuildService({
-    repository: activeRepository, imageSettings, previewService: { ensureTargetGeneration },
+    store, publications: publicationsOf(db, { rebuilds: store }), imageSettings, previewService: { ensureTargetGeneration },
+    beforeRuns: options.beforeRuns,
     maintenanceState: options.maintenanceState || { active: false },
     managedUploadTracker: options.tracker || { begin: () => ({ complete() {} }) },
     applicationLogger: options.applicationLogger,
@@ -55,7 +58,7 @@ function fixture(preview, options = {}) {
     maxBackgroundWindow: 'maxBackgroundWindow' in options ? options.maxBackgroundWindow : Infinity,
   });
   const service = build(preview);
-  return { db, repository, service, build, setPolicy: (next) => { policy = next; } };
+  return { db, repository, service, build, setPolicy: (next) => setImagePolicy(db, next) };
 }
 
 afterEach(() => { for (const db of opened.splice(0)) closeDatabase(db); });
@@ -72,6 +75,7 @@ describe('generated-image rebuild', () => {
       db.prepare('INSERT INTO app_meta (key, value) VALUES (?, ?)').run(GENERATED_IMAGE_REBUILD_KEY, raw);
       expect(() => repository.get()).toThrow(InvalidGeneratedImageRebuildRecordError);
       service.recover();
+      await service.recovered();
       expect(repository.get()).toMatchObject({ version: 1, phase: 'queued', mode: 'automatic',
         previousPolicy: null, targetPolicy: changed, reconcileAll: true, cursor: 0,
         attempted: 0, succeeded: 0, failed: 0, skipped: 0, failures: [] });
@@ -82,13 +86,14 @@ describe('generated-image rebuild', () => {
     },
   );
 
-  it('replaces an incomplete version-one record instead of trusting its cursor', () => {
+  it('replaces an incomplete version-one record instead of trusting its cursor', async () => {
     const { db, repository, service, setPolicy } = fixture(async () => ({}));
     setPolicy(changed);
     db.prepare('INSERT INTO app_meta (key, value) VALUES (?, ?)').run(
       GENERATED_IMAGE_REBUILD_KEY, '{"version":1,"runId":"old","mode":"manual","phase":"running","cursor":2}',
     );
     service.recover();
+    await service.recovered();
     expect(repository.get()).toMatchObject({ mode: 'automatic', phase: 'queued',
       previousPolicy: null, targetPolicy: changed, reconcileAll: true, cursor: 0 });
     expect(repository.get().runId).not.toBe('old');
@@ -197,6 +202,7 @@ describe('generated-image rebuild', () => {
     const queued = repository.get();
     repository.save({ ...queued, phase: 'running', cursor: 1, attempted: 1, succeeded: 1 });
     service.recover();
+    await service.recovered();
     expect(repository.get()).toMatchObject({ phase: 'queued', cursor: 0, attempted: 0 });
     service.signal();
     await service.waitForIdle();
@@ -205,22 +211,24 @@ describe('generated-image rebuild', () => {
       attempted: 1, succeeded: 1 });
   });
 
-  it('keeps automatic progress when an auth graph is rebuilt without a process restart', () => {
+  it('keeps automatic progress when an auth graph is rebuilt without a process restart', async () => {
     const { service, repository, setPolicy } = fixture(async () => ({}));
     setPolicy(changed);
     service.queueAutomatic(base, changed);
     repository.save({ ...repository.get(), phase: 'running', cursor: 1, attempted: 1, succeeded: 1 });
     service.recover({ restartAutomatic: false });
+    await service.recovered();
     expect(repository.get()).toMatchObject({ phase: 'queued', cursor: 1, attempted: 1, succeeded: 1 });
   });
 
-  it('reconciles an obsolete durable target to the saved policy on startup', () => {
+  it('reconciles an obsolete durable target to the saved policy on startup', async () => {
     const { service, setPolicy, repository } = fixture(async () => ({}));
     setPolicy(changed);
     service.queueAutomatic(base, changed);
     const oldRunId = repository.get().runId;
     setPolicy(latest);
     service.recover();
+    await service.recovered();
     expect(repository.get()).toMatchObject({ phase: 'queued', mode: 'automatic',
       targetPolicy: latest, reconcileAll: true, cursor: 0 });
     expect(repository.get().runId).not.toBe(oldRunId);
@@ -410,11 +418,12 @@ describe('generated-image rebuild', () => {
     }
     expect(pages).toBe(4);
     expect(repository.get()).toMatchObject({ phase: 'failed', cursor: 1, succeeded: 1,
-      targetPolicy: changed, runnerError: 'Database temporarily unreadable' });
+      targetPolicy: changed, runnerError: expect.stringContaining('Database temporarily unreadable') });
     service.signal();
     await service.waitForIdle();
     expect(pages).toBe(4);
     service.recover();
+    await service.recovered();
     expect(repository.get()).toMatchObject({ phase: 'queued', cursor: 1, targetPolicy: changed });
   });
 
@@ -444,7 +453,7 @@ describe('generated-image rebuild', () => {
     expect(checkpointAttempts).toBe(4);
     expect(repository.get()).toMatchObject({ phase: 'failed', cursor: 1, attempted: 1,
       succeeded: 1, failed: 0, targetPolicy: changed, mode: 'automatic',
-      runnerError: 'Checkpoint unavailable' });
+      runnerError: expect.stringContaining('Checkpoint unavailable') });
     expect(scheduled).toHaveLength(0);
     service.signal();
     await service.waitForIdle();
@@ -879,6 +888,7 @@ describe('generated-image rebuild background window', () => {
       return published.has(id) ? { status: 'ready' } : { cacheState: 'regenerated' };
     });
     successor.recover({ restartAutomatic: false });
+    await successor.recovered();
     expect(repository.get()).toMatchObject({ phase: 'queued', cursor: 0 });
     successor.signal();
     await successor.waitForIdle();
@@ -989,10 +999,10 @@ describe('generated-image rebuild background window', () => {
     let armed = false;
     const { service, repository, setPolicy } = fixture(gated.preview, {
       extraIds: [9], processingConcurrency: 4,
-      // Lifetimes go to the runner, then assets 1 and 2; the first state
-      // read after asset 2 is admitted is its own authority check.
+      // Lifetimes go to the runner, then assets 1 and 2; the first read of the
+      // policy after asset 2 is admitted is its own authority check.
       tracker: { begin: () => { if (begins++ === 2) armed = true; return { complete() {} }; } },
-      get: (original) => () => {
+      policy: (original) => () => {
         if (armed) { armed = false; throw new Error('Rebuild state unavailable'); }
         return original();
       },
@@ -1053,7 +1063,7 @@ describe('generated-image rebuild background window', () => {
         return result;
       }, {
         extraIds: [9], processingConcurrency: 4,
-        get: (original) => () => {
+        policy: (original) => () => {
           if (armed) { armed = false; throw new Error('Rebuild state unavailable'); }
           return original();
         },
@@ -1097,7 +1107,7 @@ describe('generated-image rebuild background window', () => {
       return result;
     }, {
       extraIds: [9, 27, 30], processingConcurrency: 4,
-      get: (original) => () => {
+      policy: (original) => () => {
         if (armed) { armed = false; throw new Error('Rebuild state unavailable'); }
         return original();
       },
@@ -1179,7 +1189,7 @@ describe('generated-image rebuild background window', () => {
       return result;
     }, {
       extraIds: [9, 27], processingConcurrency: 4, tracker,
-      get: (original) => () => {
+      policy: (original) => () => {
         if (faults.length) throw faults.shift();
         return original();
       },
@@ -1431,7 +1441,7 @@ describe('generated-image rebuild runner lifetime', () => {
         await service.waitForIdle();
       }
       expect(delays).toEqual([250, 500, 1000]);
-      expect(repository.get()).toMatchObject({ phase: 'failed', runnerError: 'State write unavailable' });
+      expect(repository.get()).toMatchObject({ phase: 'failed', runnerError: expect.stringContaining('State write unavailable') });
       expect(probes.filter((probe) => faulty(probe))).toHaveLength(4);
       expect(probes.filter((probe) => probe.phase === 'fault')).toHaveLength(4);
       expect(probes.at(-1)).toMatchObject({ phase: 'failed' });
@@ -1506,9 +1516,9 @@ describe('generated-image rebuild runner lifetime', () => {
     expect(scheduled.map((item) => item.delay)).toEqual([250]);
     expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
     service.signal();
+    await service.waitForIdle();
     expect(completions).toEqual([1, 1]);
     expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
-    await tracker.waitForIdle();
     // The pending timer stays the only retry, and it still runs the run.
     expect(scheduled).toHaveLength(1);
     scheduled.shift().callback();
@@ -1527,6 +1537,7 @@ describe('generated-image rebuild runner lifetime', () => {
     await service.waitForIdle();
     service.signal();
     service.stop();
+    await service.waitForIdle();
     expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
     scheduled.shift().callback();
     await service.waitForIdle();
@@ -1536,7 +1547,7 @@ describe('generated-image rebuild runner lifetime', () => {
     expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
   });
 
-  it('releases the signal lifetime and rethrows when the pending-retry state read throws', async () => {
+  it('leaves the run to its pending retry when the signal cannot read the record', async () => {
     const { tracker, completions } = countingTracker();
     let readFault = null;
     const { service, repository, scheduled } = pendingRetryFixture(tracker, {
@@ -1545,9 +1556,8 @@ describe('generated-image rebuild runner lifetime', () => {
     service.signal();
     await service.waitForIdle();
     readFault = new Error('State read unavailable');
-    let thrown;
-    try { service.signal(); } catch (error) { thrown = error; }
-    expect(thrown).toBe(readFault);
+    service.signal();
+    await service.waitForIdle();
     expect(completions).toEqual([1, 1]);
     expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
     await tracker.waitForIdle();
@@ -1625,8 +1635,9 @@ describe('generated-image rebuild runner lifetime', () => {
     service.signal();
     await service.waitForIdle();
     expect(scheduled.map((item) => item.delay)).toEqual([250]);
-    expect(logs[0]).toMatchObject({ message: 'Generated-image rebuild paused.', error: pageFault });
-    expect(logs[1]).toMatchObject({ message: 'Could not read rebuild state after runner failure.', error: state.fault });
+    const fault = (error) => expect.objectContaining({ reason: 'unavailable', message: expect.stringContaining(error.message) });
+    expect(logs[0]).toMatchObject({ message: 'Generated-image rebuild paused.', error: fault(pageFault) });
+    expect(logs[1]).toMatchObject({ message: 'Could not read rebuild state after runner failure.', error: fault(state.fault) });
     expect(repository.get()).toMatchObject({ phase: 'running', cursor: 1, attempted: 1, succeeded: 1 });
     state.fault = null;
     scheduled.shift().callback();
@@ -1649,7 +1660,7 @@ describe('generated-image rebuild runner lifetime', () => {
     expect(scheduled).toHaveLength(0);
     expect(logs.filter((entry) => entry.message.includes('exhausted retries'))).toEqual([
       expect.objectContaining({ message: expect.stringContaining('could not read state to persist failed state'),
-        error: state.fault })]);
+        error: expect.objectContaining({ message: expect.stringContaining(state.fault.message) }) })]);
     expect(completions).toEqual([1, 1, 1, 1]);
     expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
     state.fault = null;
@@ -1713,9 +1724,8 @@ describe('generated-image rebuild runner lifetime', () => {
     state.fault = new Error('State unavailable');
     service.signal();
     await service.waitForIdle();
-    let thrown;
-    try { service.signal(); } catch (error) { thrown = error; }
-    expect(thrown).toBe(state.fault);
+    service.signal();
+    await service.waitForIdle();
     expect(completions).toEqual([1, 1]);
     expect(scheduled).toHaveLength(1);
     expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
@@ -1725,6 +1735,68 @@ describe('generated-image rebuild runner lifetime', () => {
     expect(repository.get()).toMatchObject({ phase: 'completed', cursor: 2, succeeded: 2 });
     expect(scheduled).toHaveLength(0);
     expect(completions.every((count) => count === 1)).toBe(true);
+  });
+
+  it('keeps a signal that arrives while a runner ends for its successor', async () => {
+    const { tracker } = countingTracker();
+    const scheduled = [];
+    let ending = null;
+    const { service, repository } = fixture(async () => ({ cacheState: 'regenerated' }), {
+      tracker,
+      // The runner has found nothing to do; a rebuild is asked for before it
+      // has ended, as a request does that runs beside it.
+      get: (original) => () => {
+        const record = original();
+        if (ending) { const queue = ending; ending = null; queue(); }
+        return record;
+      },
+      schedule: (callback, delay) => { scheduled.push({ callback, delay }); return { unref() {} }; },
+    });
+    ending = () => queueMicrotask(() => { service.queueManual(); service.signal(); });
+    service.signal();
+    while (repository.get()?.phase !== 'completed') {
+      await flush();
+      expect(scheduled).toEqual([]);
+    }
+    expect(repository.get()).toMatchObject({ mode: 'manual', succeeded: 2 });
+    await service.waitForIdle();
+    expect(ownershipProbe(tracker)).toEqual({ active: 0, replaceable: true });
+  });
+
+  it('takes up no run before the record is recovered and what comes before is done, and tries both again', async () => {
+    const scheduled = [];
+    const order = [];
+    let failures = 2;
+    const { service, repository, setPolicy } = fixture(async (_projectId, id) => { order.push(id); return { cacheState: 'regenerated' }; }, {
+      beforeRuns: async () => {
+        order.push(`before ${repository.get().phase}`);
+        if (failures-- > 0) throw new Error('not prepared yet');
+      },
+      schedule: (callback, delay) => { scheduled.push({ callback, delay }); return { unref() {} }; },
+    });
+    setPolicy(changed);
+    service.queueAutomatic(base, changed);
+    repository.save({ ...repository.get(), phase: 'failed', runnerError: 'earlier' });
+    service.recover();
+    expect(repository.get().phase).toBe('failed');
+    service.signal();
+    await service.waitForIdle();
+    for (const delay of [250, 500]) {
+      expect(scheduled.map((item) => item.delay)).toEqual([delay]);
+      scheduled.shift().callback();
+      await service.waitForIdle();
+    }
+    expect(order).toEqual(['before queued', 'before queued', 'before queued', 1, 2]);
+    expect(repository.get()).toMatchObject({ phase: 'completed', succeeded: 2 });
+    expect(repository.get()).not.toHaveProperty('runnerError');
+  });
+
+  it('keeps what a cut failure message still is as text', async () => {
+    const { service, repository } = fixture(async () => { throw new Error(`${'x'.repeat(179)}\u{1F600}`); });
+    service.queueManual();
+    service.signal();
+    await service.waitForIdle();
+    expect(repository.get().failures[0].message).toBe(`${'x'.repeat(179)}\uFFFD`);
   });
 
   it('hands a woken successor its lifetime before the predecessor releases, each exactly once', async () => {

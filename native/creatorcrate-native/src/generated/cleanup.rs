@@ -164,8 +164,8 @@
 //! replay, and nothing else: no registration, restoration, protection
 //! reconciliation, directory removal or settlement.
 //!
-//! The live entry ([`Cleanup::live`]) is not activated: no live composition
-//! submits it.
+//! Of the live compositions, the durable Archive submits the live entry
+//! ([`Cleanup::live`]; `crate::archive::resumable::create`).
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -343,7 +343,6 @@ pub struct Cleaned {
     /// over. Its receiver owns it with them, and since a field is dropped in
     /// declaration order, dropping the result frees what it covers first. An
     /// owned result keeps only its surviving part (`super::result::report`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "read by the live composition's result, which is not activated"))]
     pub structure: Option<Reservation>,
 }
 
@@ -998,10 +997,6 @@ fn copy_within(storage: &mut Option<String>, from: Option<&str>, limit: usize) {
 impl Cleanup {
     /// The cleanup after a live execution's registration: its operation's
     /// scope grant, directory and ownership, and its outputs' results.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the live Archive and Watermark composition that submits it is not activated")
-    )]
     pub fn live(registration: Registration, dispositions: Disposals, report: Report) -> Cleanup {
         let Registration {
             kind,

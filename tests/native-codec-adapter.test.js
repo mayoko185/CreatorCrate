@@ -474,8 +474,8 @@ describe('codec adapter operation selection', () => {
       expect(result.stdout.length).toBe(0);
       expect(result.stderr).toBe('usage: codec-adapter.js zip_encode <manifest-bytes> | zip_inspect <entries>'
         + ' | zip_verify [<entries>] | watermark_prepare <header-bytes> | watermark_render <header-bytes>'
-        + ' | image_inspect | archive_render'
-        + ' | sevenzip_encode <manifest-bytes> | krita_merged_probe <bytes>\n');
+        + ' | image_inspect | archive_render | convert_render <header-bytes>'
+        + ' | prompt_edit <header-bytes> | sevenzip_encode <manifest-bytes> | krita_merged_probe <bytes>\n');
     },
   );
 });

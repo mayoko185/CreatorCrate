@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import {
   createReleaseSignatureSettingsService,
   RELEASE_SIGNATURES_KEY,

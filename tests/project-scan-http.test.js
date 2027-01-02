@@ -9,11 +9,10 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { NativeJobError } from '../src/native/job-delivery.js';
 import { ProjectScanError } from '../src/native/scan-client.js';
 import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createApp, logsOf } from './helpers/app.js';
 import { archiveProjectRecord } from './helpers/catalogue-records.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -25,7 +24,6 @@ describe('project scans over HTTP', () => {
   let project;
   let dir;
   let assets;
-  let coordinator;
   let image;
   let projectsRoot;
 
@@ -34,9 +32,8 @@ describe('project scans over HTTP', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    coordinator = createProjectOperationCoordinator();
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-      appDataRoot: tmpDir, startGeneratedImageRebuild: false, projectOperationCoordinator: coordinator,
+      appDataRoot: tmpDir, startGeneratedImageRebuild: false,
     });
     project = app.locals.projectService.create({ title: 'Scanned', status: 'tbd', projectType: 'images' });
     dir = path.join(projectsRoot, project.project_dir);
@@ -79,29 +76,6 @@ describe('project scans over HTTP', () => {
       ['activity', { discoveredCount: 2, addedCount: 0, updatedCount: 1, missingCount: 1 }],
       ['activity', { discoveredCount: 2, addedCount: 2, updatedCount: 0, missingCount: 0 }],
     ]);
-  });
-
-  it('scans while other work of the project is under way, and is itself no obstacle to an action', async () => {
-    fs.writeFileSync(path.join(dir, 'a.png'), image);
-    let release;
-    const processing = coordinator.runAsync(project.id, () => new Promise((resolve) => { release = resolve; }));
-    await json().expect(200);
-    release();
-    await processing;
-
-    const asset = row('a.png');
-    const { scan } = app.locals.scanClient;
-    const actions = [];
-    vi.spyOn(app.locals.scanClient, 'scan').mockImplementation((...args) => {
-      const scanning = scan(...args);
-      // The project is being scanned: an action goes ahead all the same.
-      actions.push(app.locals.assetActionClient.renameAsset(project.id, asset.id, 'c.png'));
-      return scanning;
-    });
-    const scanned = await json().expect(200);
-    expect(await actions[0]).toMatchObject({ relative_path: 'c.png' });
-    expect(scanned.body.scan).toMatchObject({ missing: 0, total: 1 });
-    expect(row('c.png')).toMatchObject({ id: asset.id, is_present: 1 });
   });
 
   it('is carried out once, also where actions of the project took place meanwhile, which leave no other row', async () => {

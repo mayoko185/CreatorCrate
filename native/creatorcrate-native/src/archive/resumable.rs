@@ -3,14 +3,14 @@
 //! from its gate to the owned staging result ([`Staged`]) that the
 //! operation's publication receives as the job's next continuation.
 //!
-//! It stages exactly what [`super::run_create`] stages, with the same
-//! validation ([`CreateRequest::parse`]), inexpensive destination validation
-//! ([`generated::eligible`]), rendering, encoding and listing (the halves of
-//! `Render::member` and `encode_plan`), member order and names, workspaces
-//! and stage names, and the SHA-256 computed as the stage is written. What
-//! differs is how it waits: for its specification, its settlement capacity
-//! with its claims, every database command and every codec unit,
-//! it suspends as a typed continuation holding no worker; and that it holds
+//! Each plan is staged in its own workspace, in plan order: its members
+//! rendered in order (the two halves of `Render`), its container encoded
+//! and, for ZIP and CBZ, listed (`encode_plan`), the SHA-256 computed as the
+//! stage is written. A destination the inexpensive validation refuses
+//! ([`generated::eligible`]) is not rendered, and a plan whose staging fails
+//! is that archive's failure alone. For its specification, its settlement
+//! capacity with its claims, every database command and every codec unit it
+//! suspends as a typed continuation holding no worker, and it holds
 //! no project grant (below). Its specification arrives with the
 //! complete claim its job was selected with
 //! ([`StageArchives::specification_claim`]), so its decoding, in its first
@@ -68,8 +68,13 @@
 //! which takes over every owned value and ends at the operation's
 //! registration-ready boundary.
 //!
-//! It is not activated: no composition submits it, and
-//! [`super::run_create`] remains the production body.
+//! **The whole operation** ([`create`]) is what the production composition
+//! submits as `archive_create` (`crate::protocol`): staging, publication,
+//! the writer-owned registration of its round, the live cleanup, and the
+//! report that installs the complete result as the job's own. The job is
+//! therefore admitted bearing a result, and ends failed where an archive was
+//! refused or its round did not commit ([`result::settling`]), whatever else
+//! of it was published and registered.
 //!
 //! **Private staging.** The same steps also execute the private Archive
 //! staging of the gated `archive_staging` job ([`StagePrivately`]), which
@@ -77,11 +82,6 @@
 //! on any plan's failure, removes every workspace and publishes, records and
 //! registers nothing. The production composition submits it
 //! (`crate::protocol`).
-
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the resumable durable Archive staging is not activated until its registration consumes its result")
-)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -96,12 +96,13 @@ use crate::durable::{OperationSpec, Scope};
 use crate::filesystem::workspace::{
     CHUNK_BYTES, ContainedRoot, FsError, HeldWorkspace, Stage, Workspace, WorkspaceArea,
 };
+use crate::generated::cleanup::Cleanup;
 use crate::generated::resumable::{Batch, Candidate, Publish, Registrar};
-use crate::generated::{self, Destination, Unstaged};
+use crate::generated::{self, Destination, Unstaged, registration, result};
 use crate::jobs::authority;
 use crate::jobs::{
-    Binding, Class, Completion, Continuation, Decision, Declared, Engaged, Execution, Footprint, Identity, Need,
-    Next, Reservation, Resource, Specification, Wait, WriteClass, WriteOutcome, Written,
+    Binding, Completion, Continuation, Decision, Declared, Engaged, Execution, Footprint, Identity, Need,
+    Next, Reservation, Resource, Specification, Wait, WriteClass, WriteOutcome, Written, codec_unit,
 };
 use crate::persistence::PersistenceError;
 use crate::persistence::records::{Effect, OperationId, PendingObligation, Write};
@@ -121,7 +122,9 @@ pub type Successor = Box<dyn FnOnce(Staged) -> Box<dyn Continuation> + Send>;
 #[derive(Debug)]
 pub struct StagedOutput {
     pub path: String,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests of the staging"))]
     pub container: super::Container,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests of the staging"))]
     pub entries: usize,
     pub workspace: HeldWorkspace,
     pub stage: Stage,
@@ -218,6 +221,18 @@ impl Staged {
 /// ([`Staged::publication`]) as the job's next continuation.
 pub fn publishing(registrar: Registrar) -> Successor {
     Box::new(move |staged| Box::new(staged.publication(registrar)))
+}
+
+/// The durable Archive operation of project grant `grant`, whole (see the
+/// module documentation): each part hands its owned state to the next, a
+/// superseded incumbent's retained original is disposed of only once its
+/// replacement's registration committed ([`generated::disposition`]), and
+/// the last step installs the complete result.
+pub fn create(composition: Arc<Composition>, codec: Arc<Codec>, grant: String) -> StageArchives {
+    let cleaned: registration::Successor = Box::new(|registered| {
+        Box::new(Cleanup::live(registered, Arc::new(generated::disposition), result::settling()))
+    });
+    StageArchives::new(composition, codec, grant, publishing(registration::registering(cleaned)))
 }
 
 /// The validated specification of a durable Archive operation as its job's
@@ -429,8 +444,8 @@ enum Verified {
 /// Whether a pending effect on `path` (and `source`) of `effect` mutates an
 /// entry `footprint` reads, or one beneath an entry it vacates, compared as
 /// its binding compares names (EA-13).
-fn affects(footprint: &ArchiveSpecification, effect: Effect, path: &str, source: Option<&str>) -> bool {
-    let names = footprint.composition.names();
+pub(crate) fn affects(footprint: &dyn Footprint, effect: Effect, path: &str, source: Option<&str>) -> bool {
+    let names = footprint.binding().names;
     let mutates = |path: &str, vacates: bool| footprint.reads(path, vacates, names);
     match effect {
         Effect::Publish | Effect::Copy | Effect::Replace | Effect::CreateDirectory => mutates(path, false),
@@ -554,7 +569,7 @@ fn report_need(request: &CreateRequest) -> Need {
 /// authorization; the source is read as it then is. One prepared statement
 /// serves the whole selection, and a stop of the write is observed between
 /// sources, so the transaction rolls back within one lookup of it.
-pub(in crate::archive) fn selection_current(w: &Write<'_>, project: i64, sources: &super::Sources) -> Result<Result<(), String>, PersistenceError> {
+pub(crate) fn selection_current(w: &Write<'_>, project: i64, sources: &super::Sources) -> Result<Result<(), String>, PersistenceError> {
     let mut selected = w.catalogue_selected_assets()?;
     for index in 0..sources.len() {
         w.check_interrupted()?;
@@ -583,14 +598,6 @@ enum Waiting {
     Identify,
     Command(Command),
     Codec,
-}
-
-/// The codec unit one codec run waits for (`Resource::Codecs`).
-fn codec_unit() -> Wait {
-    Wait::Reserve {
-        class: Class::Ordinary,
-        needs: vec![(Resource::Codecs, Need::count(1))],
-    }
 }
 
 /// The plan being staged, held between its codec runs.
@@ -759,8 +766,8 @@ impl Step<'_, '_> {
     /// Plan `index` failed. Held privately, its failure fails the batch and
     /// its workspace is removed at once. Otherwise it failed alone: its
     /// workspace is removed, or left at its verified name as residue its
-    /// operation's directory accounts for; a workspace that cannot be
-    /// accounted for halts the batch, as the synchronous staging does.
+    /// operation's directory accounts for, which protects no public path; a
+    /// workspace that cannot be accounted for halts the batch.
     fn failed(&self, workspace: Workspace<'_>, index: usize, error: String) -> Stepped {
         if self.holding == Holding::Private {
             return Stepped::Abandoned(index, error, workspace.remove().err().map(|e| e.to_string()));
@@ -1330,8 +1337,8 @@ impl StageArchives {
         self.send(Waiting::Command(Command::Prepare))
     }
 
-    /// The preparation's directory was not created: the job fails as the
-    /// synchronous body does, with the record settled or left to recovery.
+    /// The preparation's directory was not created: the job fails, with the
+    /// record settled or left to recovery.
     fn failed_preparation(mut self: Box<Self>) -> Next {
         let error = self
             .unprepared

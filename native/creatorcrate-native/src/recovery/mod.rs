@@ -281,7 +281,8 @@ pub enum Condition {
     OtherGeneration(Presence),
     /// Nonessential private residue that could not be removed. It never
     /// keeps an operation from settling, except an interrupted preparation's
-    /// own staging, which stays unsettled for a later pass to remove.
+    /// own staging and the private directory of an asset batch, which stay
+    /// unsettled for a later pass to remove.
     Residue(String),
     /// The records refused the action.
     Refused(String),
@@ -387,7 +388,7 @@ pub fn recover(
 }
 
 /// [`recover`] over every unsettled native operation of `scope` except this
-/// database generation's generated operations (Archive and Watermark,
+/// database generation's generated operations (Archive, Watermark and Convert,
 /// `persistence::generated::registers_natively`), which "Check again"
 /// recovers through the shared registration and cleanup continuations
 /// instead (`job`'s native generated recovery): this pass never mutates

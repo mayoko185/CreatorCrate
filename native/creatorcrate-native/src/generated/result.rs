@@ -53,18 +53,13 @@
 //! The result is evidence for reporting: it holds no directory, ownership,
 //! write request, issue permit or registration authority.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the live generated compositions that install a result are not activated")
-)]
-
 use super::cleanup::{CONDITION_TEXT_BYTES, Cleaned, Cleanup, End, Report, SUCCESSOR_BYTES};
 use super::registration::{Ineligible, Register, Settlement};
 use super::{CreateOutcome, OutputResult};
 use crate::durable::RECORDED_ITEM_BYTES;
 use crate::jobs::{
     Completion, Continuation, Execution, Identity, MAX_FAILURE_BYTES, Need, Next, NotInstalled, Reservation, Resource,
-    ResultReader, Unrecorded, fail_stop,
+    Unrecorded, fail_stop,
 };
 use crate::persistence::records::ItemOutcome;
 use crate::specification::{allocation, string, vec};
@@ -354,8 +349,46 @@ pub fn report() -> Report {
     })
 }
 
+/// [`report`], after which the job ends as its operation did: failed where an
+/// output was refused or left uncertain, or its round did not commit, by the
+/// rules every generated body settles by ([`super::incomplete`]), and
+/// otherwise in order, or as its stop decides. What was established is the
+/// installed result's whichever way the job ends. Captures nothing, as
+/// [`report`].
+pub fn settling() -> Report {
+    Box::new(|execution, cleaned| {
+        let failure = unfinished(&cleaned, execution.stop_requested());
+        report()(execution, cleaned)?;
+        failure.map_or(Ok(()), Err)
+    })
+}
+
+/// Why the live execution `cleaned` tells of did not do what it was
+/// submitted for, within the engine's compact failure bound, or `None`. A
+/// registration that ended in an error comes before an output's refusal, as
+/// the error that ended the work does ([`crate::jobs::processing_failure`]).
+fn unfinished(cleaned: &Cleaned, stopped: bool) -> Option<String> {
+    let kind = cleaned.kind;
+    let (registered, refusal) = match &cleaned.registration {
+        Settlement::NotRequired => (None, None),
+        Settlement::Committed { .. } => (Some(true), None),
+        Settlement::Refused { reason, .. } => (Some(false), Some(reason.as_str())),
+        Settlement::Unresolved { detail, .. }
+        | Settlement::Uncertain { detail, .. }
+        | Settlement::Persistent { detail, .. }
+        | Settlement::Unauthorized { detail, .. }
+        | Settlement::Contradicted(detail) => {
+            return Some(compact(&format!("the registration of the published {} did not commit: {detail}", kind.outputs)));
+        }
+        Settlement::Unconfirmed | Settlement::Ineligible(_) | Settlement::Unreserved(_) => (Some(false), None),
+    };
+    let outputs = cleaned.outputs.as_deref().unwrap_or_default();
+    super::unfinished(kind, outputs, registered, refusal, stopped).map(|failure| compact(&failure))
+}
+
 /// The generated result `reader` holds, if it holds one.
-pub fn view(reader: &ResultReader) -> Option<&Generated> {
+#[cfg(test)]
+pub fn view(reader: &crate::jobs::ResultReader) -> Option<&Generated> {
     reader.payload()?.downcast_ref::<Generated>()
 }
 

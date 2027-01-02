@@ -184,6 +184,9 @@ pub(crate) struct Configuration<'a> {
     /// Whether the application's log keeps records of the level `debug`
     /// (`PERSIST_DEBUG_LOGS`).
     pub(crate) debug_logs: bool,
+    /// How often the session scans the Watermarks by itself
+    /// (`AUTO_SCAN_INTERVAL_MINUTES`), as the application does the projects.
+    pub(crate) scan_interval: Option<std::time::Duration>,
     /// The installation root's ownership, held since the deployment's storage
     /// preparation prepared the root (`elevation`): startup binds it instead
     /// of acquiring its own, so exclusion is continuous from preparation on.
@@ -409,6 +412,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         settings,
         backup_retention,
         debug_logs,
+        scan_interval,
         prepared,
         legacy_adoption,
     } = configuration;
@@ -538,7 +542,7 @@ pub(crate) fn serve<R: Read, W: Write + Send>(
         }
     }
     let authorities = Some((backups, Arc::clone(&restoration), Arc::clone(&covers)));
-    let composition = match crate::reserved_workspace(&mut store, database, projects, authorities, legacy_adoption, debug_logs) {
+    let composition = match crate::reserved_workspace(&mut store, database, projects, authorities, legacy_adoption, debug_logs, scan_interval) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");

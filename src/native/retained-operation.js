@@ -54,7 +54,6 @@ export function createRetainedOperation({
         told = await channel.follow(delivery, {
           projectId: null,
           jobId,
-          projectOperationCoordinator: null,
           prepare: async () => ({ text: JSON.stringify(specification), paths, ...(creation ? { creation } : {}) }),
           registration: null,
           pollMs,

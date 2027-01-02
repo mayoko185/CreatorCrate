@@ -6,13 +6,12 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { buildAutoRenamePlanRenderModel } from '../src/routes/assets.js';
 import { projectImagePolicyFingerprint, projectImagePresentationPolicy } from '../src/services/project-image-policy.js';
 import { AUTO_RENAME_ERROR_CODES, AutoRenameError } from '../src/native/auto-rename-client.js';
 import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
 import { WorkerErrorResponse } from '../src/native/worker-protocol.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { autoRenameClientOf } from './helpers/catalogue-changes-core.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
@@ -1457,17 +1456,22 @@ describe('category-scoped Auto Rename HTTP integration', () => {
 
       it('C: an earlier refusal never settles a later attempt whose POST has not run yet', async () => {
         const f = await fourAssetCategory('Attempt Refused Then Delayed');
-        const coordinator = createProjectOperationCoordinator();
-        const injected = await buildInjectedApp(autoRenameClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator }));
+        const client = autoRenameClientOf(db, projectsRoot);
+        let held = false;
+        const injected = await buildInjectedApp({
+          ...client,
+          applyPlan: async (...given) => {
+            if (held) throw new AutoRenameError('The category\'s files are in use.', { code: AUTO_RENAME_ERROR_CODES.PROJECT_BUSY });
+            return client.applyPlan(...given);
+          },
+        });
 
-        // A meets a genuine project operation in progress.
+        // A meets other work on its files.
         const attemptA = await injectedPreview(injected, f.id, f.category.id, order(f));
-        let release;
-        const held = coordinator.runAsync(f.id, () => new Promise((resolve) => { release = resolve; }));
+        held = true;
         const busy = await injectedApply(injected, f.id, attemptA).expect(409);
         expect(busy.body).toMatchObject({ code: AUTO_RENAME_ERROR_CODES.PROJECT_BUSY, outcome: 'refused' });
-        release();
-        await held;
+        held = false;
         expect((await stateRead(f.id, f.category.id, attemptA.attemptId, injected.agent).expect(200)).body.operation)
           .toMatchObject({ attemptId: attemptA.attemptId, state: 'completed', outcome: 'refused' });
 

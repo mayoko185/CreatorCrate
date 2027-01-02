@@ -4,12 +4,8 @@
 // responses at once. Nothing is admitted beyond it: no response is charged
 // less than it can own, and none is admitted because nothing else is charged.
 //
-// Which responses are inside the boundary is decided by the job's
-// presentation contract, never by a response's size (EA-10A): a permanent
-// report-bearing job's status in every state, and any job's bounded status
-// while it is queued or running. An outgoing job's terminal result
-// presentation (the legacy processing results and the deployed native
-// Archive and Watermark results) stays outside it until its replacement.
+// Every job's status is inside the boundary, in every state: it tells counts
+// and never a result whose size the job decides.
 //
 // Each admitted response is charged before anything of its body exists:
 // - a detail response, before the worker is asked, its largest size: the
@@ -38,8 +34,10 @@ export const RESPONSE_METADATA_BYTES = 8_192;
 export const REPORT_WRAPPER = Buffer.from('{"ok":true,"report":');
 export const REPORT_PAGE_RESPONSE_BYTES = REPORT_WRAPPER.length + 65_536 + 1 + RESPONSE_METADATA_BYTES;
 
-// The longest JSON text of one number ("-1.7976931348623157e+308").
-const NUMBER_TEXT_BYTES = 24;
+// The longest JSON text of one number: a sign, "0.00000" and 17 significant
+// digits ("-0.0000012345678901234567"), one byte more than the longest text
+// with an exponent ("-1.7976931348623157e+308").
+const NUMBER_TEXT_BYTES = 25;
 // How deep a bounded status value may nest; deeper is not a status.
 const MAX_DEPTH = 8;
 
@@ -74,13 +72,14 @@ export function jsonBound(value, depth = 0) {
 
 /**
  * The charge of a status response whose serialized body is at most `bound`
- * bytes: while it is sent, the serializer's working text and its final
- * string (each at most two bytes per UTF-16 unit, and a body has no more
- * units than bytes) and the UTF-8 Buffer handed to the socket may all be
- * alive, so 4 × bound covers the most alive at once, beside the metadata.
+ * bytes. Three copies of it may be alive at once: the serializer's working
+ * text, its final string, and the UTF-8 Buffer handed to the socket. A body
+ * has no more UTF-16 units than bytes, and the first two hold two bytes per
+ * unit as soon as one character of the body is outside Latin-1, so they take
+ * 2 × bound each and the Buffer 1 × bound, beside the metadata.
  */
 export function statusResponseBytes(bound) {
-  return 4 * bound + RESPONSE_METADATA_BYTES;
+  return (2 + 2 + 1) * bound + RESPONSE_METADATA_BYTES;
 }
 
 export function createResponseLedger({ bytes = RESPONSE_BYTES, readers = REPORT_READERS } = {}) {

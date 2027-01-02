@@ -65,6 +65,26 @@
 //   memory at once, inside a WebAssembly heap of at most 2 GiB per instance,
 //   and writes nothing until the container is complete.
 //
+// - convert_render <header-bytes>: a Watermark-style prepared input with one
+//   part, the source image; the header names "sourceExtension" (the lower-case
+//   extension of the source's name) and "options" {"format","quality"} as
+//   Convert takes them. Writes the length of a JSON object as a 4-byte
+//   big-endian integer, the object
+//   {"width","height","byte_size","mime_type","source_animated"}, and then the
+//   converted image (renderConvertedImage), which those facts are read back
+//   from. They come first, so the worker knows how many bytes must follow.
+//
+// - prompt_edit <header-bytes>: a Watermark-style prepared input with one part,
+//   the source PNG; the header's "options" are the rules of a Workflow Prompt,
+//   {"positive":[rules],"negative":[rules]}. Edits the prompt in the image's
+//   tEXt, zTXt or iTXt metadata as Workflow Prompt does
+//   (editWorkflowPromptsInPng), every other chunk kept byte for byte. Writes as
+//   convert_render does, first
+//   {"changed","metadata_key","positive_changed","negative_changed","width",
+//   "height","byte_size"}, and then the edited image; an image the rules do not
+//   change is not written, and its byte_size is 0. A refusal begins with the
+//   editor's own code.
+//
 // - krita_merged_probe <bytes>: standard input is a .kra document, opened by
 //   the worker for reading alone and exactly <bytes> long. Tells which image it
 //   holds, {"quality":"merged"|"thumbnail"|null}, by the application's own
@@ -78,9 +98,9 @@
 // does, so the decoder refuses an image whose header announces more pixels
 // before allocating for it. Every resize the renderer requests is checked
 // against the same limit before its pipeline runs, so no intermediate raster
-// exceeds it either. archive_render keeps the Archive renderer's own decoding:
-// Sharp's default pixel limit, and a BMP decoded whole by its JavaScript
-// decoder before Sharp sees it.
+// exceeds it either. archive_render and convert_render keep their renderers'
+// own decoding: Sharp's default pixel limit, and a BMP decoded whole by its
+// JavaScript decoder before Sharp sees it.
 //
 // Exit status: 0 done, 1 the operation failed (reason on standard error),
 // 2 usage error.
@@ -110,7 +130,8 @@ const SOURCE_PIXELS = 50_000_000;
 const SOURCE_SIDE = 16_384;
 const OUTPUT_BYTES = 8 * SOURCE_PIXELS + 16 * 1024 * 1024;
 // The header of an archive_render input, which names only a source extension
-// and member settings.
+// and member settings. convert_render and prompt_edit are told their header's
+// length instead.
 const MAX_HEADER_BYTES = 64 * 1024;
 // The renderers read a source whole and production sets no size bound on it;
 // what the worker prepares is the worker's to bound.
@@ -457,6 +478,16 @@ function emit(bytes) {
   });
 }
 
+// An image and, before it, what is told of it: the length of a JSON object as a
+// 4-byte big-endian integer, and the object.
+async function emitImage(told, image) {
+  const facts = Buffer.from(JSON.stringify(told));
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(facts.length);
+  await emit(Buffer.concat([length, facts]));
+  await emit(image);
+}
+
 async function watermarkPrepare(expectedHeaderBytes) {
   const { header, parts: [watermark] } = framedInput(1, expectedHeaderBytes);
   const { engine, bounded } = await imaging();
@@ -549,6 +580,56 @@ async function archiveRender() {
   await emit(rendered);
 }
 
+async function convertRender(expectedHeaderBytes) {
+  const { header, parts: [source] } = framedInput(1, expectedHeaderBytes);
+  const { sourceExtension, options } = header;
+  const { format, quality } = options;
+  if (typeof sourceExtension !== 'string' || Object.keys(options).length !== 2
+    || typeof format !== 'string' || !Number.isInteger(quality)) {
+    throw new CodecInputError('the prepared header has invalid Convert settings');
+  }
+  const [{ default: sharp }, { renderConvertedImage }] = await Promise.all([
+    import('sharp'), import('../services/conversion-image.js'),
+  ]);
+  sharp.concurrency(1);
+  sharp.cache(false);
+  const converted = await renderConvertedImage({
+    sourceBuffer: source, sourceExtension, format, quality, sharpImplementation: sharp,
+  });
+  await emitImage({
+    width: converted.width,
+    height: converted.height,
+    byte_size: converted.buffer.length,
+    mime_type: converted.mimeType,
+    source_animated: converted.sourceAnimated,
+  }, converted.buffer);
+}
+
+async function promptEdit(expectedHeaderBytes) {
+  const { header, parts: [source] } = framedInput(1, expectedHeaderBytes);
+  const { editWorkflowPromptsInPng, parsePngChunks, WorkflowPromptMetadataError } = await import('../services/workflow-prompt-editor.js');
+  let edited;
+  let ihdr;
+  try {
+    edited = editWorkflowPromptsInPng(source, header.options);
+    // What is written is checked whole; the first chunk of a PNG is its IHDR.
+    [{ data: ihdr }] = parsePngChunks(edited.buffer);
+  } catch (err) {
+    if (!(err instanceof WorkflowPromptMetadataError)) throw err;
+    throw new CodecInputError(`${err.code}: ${err.message}`, { cause: err.cause });
+  }
+  const image = edited.changed ? edited.buffer : Buffer.alloc(0);
+  await emitImage({
+    changed: edited.changed,
+    metadata_key: edited.metadataKey,
+    positive_changed: edited.positiveChanged,
+    negative_changed: edited.negativeChanged,
+    width: ihdr.readUInt32BE(0),
+    height: ihdr.readUInt32BE(4),
+    byte_size: image.length,
+  }, image);
+}
+
 async function sevenZipEncode(expectedManifestBytes) {
   const { create7zArchive } = await import('../services/watermark-7z.js');
   // The existing encoder takes every entry whole.
@@ -579,6 +660,8 @@ const OPERATIONS = Object.freeze({
   watermark_render: [watermarkRender, '<header-bytes>'],
   image_inspect: [imageInspect, null],
   archive_render: [archiveRender, null],
+  convert_render: [convertRender, '<header-bytes>'],
+  prompt_edit: [promptEdit, '<header-bytes>'],
   sevenzip_encode: [sevenZipEncode, '<manifest-bytes>'],
   krita_merged_probe: [kritaMergedProbe, '<bytes>'],
 });

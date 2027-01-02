@@ -10,6 +10,7 @@ import { createApplicationContext, enableAuthentication } from './helpers/app.js
 import { databaseGeneration, closeDatabase } from '../src/db.js';
 import { openTestDatabase } from './helpers/database.js';
 import { applicationLogsOf } from './helpers/application-logs.js';
+import { processingClientDouble } from './helpers/processing-client-double.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -424,9 +425,10 @@ describe('application logger database lifecycle', () => {
     const initialDb = open('initial.db');
     const replacementDb = open('replacement.db', { ownGeneration: true });
     const appContext = createApplicationContext({ appName: 'CreatorCrate', appOpts: {} }, initialDb);
+    const client = processingClientDouble({ applicationLogger: appContext.app.locals.applicationLogger });
     const run = async (db, operation) => {
-      const jobId = appContext.processingJobService.enqueue({ projectId: 1, operation, assetCount: 1, execute: () => ({ changedCount: 1 }) });
-      await turn();
+      const jobId = await client.submit({ projectId: 1, operation, assetCount: 1, plan: async () => null });
+      await client.waitForIdle();
       await appContext.app.locals.applicationLogger.waitForIdle();
       expect(db.prepare('SELECT event, correlation_id FROM application_logs ORDER BY id').all()).toEqual(
         ['queued', 'started', 'succeeded'].map((state) => ({ event: `processing.job.${state}`, correlation_id: jobId })),

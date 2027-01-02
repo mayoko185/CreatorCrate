@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { createApplicationContext } from './helpers/app.js';
 import { createConfig } from '../src/config.js';
 import { closeDatabase } from '../src/db.js';
-import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../src/db.js';
 import { createNotificationClient } from '../src/native/notification-client.js';
 import { effectiveTimeZone, formatLocalDate, formatLocalTime } from '../src/util/date.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';

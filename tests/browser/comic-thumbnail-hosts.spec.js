@@ -12,7 +12,7 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { createAssetRepository } from '../helpers/stored-assets.js';
-import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from '../helpers/app-meta.js';
 import { closeDatabase } from '../../src/db.js';
 import { createComicRuntime } from '../../src/services/comic-runtime.js';
 import { makeZip } from '../helpers/zip-fixture.js';
@@ -655,12 +655,13 @@ test('Release Manage Assets: pending hidden membership, role/order and selection
 
 test('generated CBZ uses the shared host contract; ordinary images/videos and Project Detail stay unchanged', async ({ page }) => {
   const f = fixture.create();
-  const generated = await fixture.app.locals.assetProcessingService.createArchives(f.project.id, [f.picture], {
-    archives: [{ archiveFormat: 'cbz', imageFormat: 'webp', baseName: 'generated' }],
-  });
-  expect(generated.status).toBe('completed');
+  // A comic as Core records one it made: its file and its artifact, and no asset before a scan.
+  const made = makeZip([{ name: 'picture.webp', data: await sharp({ create: { width: 48, height: 96, channels: 3, background: '#cf1973' } }).webp().toBuffer() }]);
+  fs.writeFileSync(path.join(f.dir, 'generated.cbz'), made);
+  fixture.db.prepare(`INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, sha256, size_bytes)
+    VALUES (?, 'generated.cbz', 'archive-cbz', 'archives', ?, ?)`).run(f.project.id, createHash('sha256').update(made).digest('hex'), made.length);
   await fixture.app.locals.assetScanner.scanProjectAssets(f.project.id, { kind: 'manual' });
-  const row = fixture.repo.findByProjectIdAndPath(f.project.id, generated.generatedPaths[0]);
+  const row = fixture.repo.findByProjectIdAndPath(f.project.id, 'generated.cbz');
   expect(row.extension).toBe('cbz');
   await open(page, 'project', f); await loaded(link(page, f, row.id));
   expect((await descriptor(link(page, f, row.id))).assetId).toBe(row.id);

@@ -20,6 +20,7 @@ describe('downloads — Open locally installer HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-downloads-'));
     downloadsRoot = path.join(tmpDir, 'downloads');
     fs.mkdirSync(downloadsRoot, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'projects'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
   });
 

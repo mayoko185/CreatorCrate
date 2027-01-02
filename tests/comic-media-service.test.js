@@ -12,6 +12,7 @@ import sharp from 'sharp';
 import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 const handles = vi.hoisted(() => ({ opened: [], closed: 0, beforeClose: null }));
 
@@ -106,7 +107,7 @@ function makeHarness(serviceOptions = {}) {
   const db = openTestDatabase(path.join(tmpDir, 'test.db'));
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
-  const previewService = createPreviewService({ db, projectsRoot, previewRoot });
+  const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot });
   const service = createComicMediaService({ previewService, projectsRoot, ...serviceOptions });
 
   function createProject(title) {

@@ -20,8 +20,6 @@ import {
   createNativeCategoryManagement, NativeCategoryOutcomeError, ProjectArchivedError, ProjectAssetCategoryError,
 } from '../src/services/native-category-management.js';
 import { categoryAddGrant, createCategoryDirectoryClient } from '../src/native/category-directory-client.js';
-import { createProjectHold } from '../src/native/project-hold.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { AssetCategoryNotFoundError } from '../src/services/asset-category-service.js';
 import { AssetCategoryValidationError } from '../src/services/asset-category-validation.js';
 import { ProjectNotFoundError } from '../src/services/project-service.js';
@@ -268,42 +266,41 @@ describe('native category management: deletions (category_delete)', () => {
 describe('the client of category directories', () => {
   const PROJECT = { id: 7, project_dir: '000007-p', status: 'tbd', archived_at: null };
   // A channel whose one job answers `told`; what it was asked is kept.
-  function over(told, coordinator = createProjectOperationCoordinator()) {
+  function over(told) {
     const asked = [];
     let end = null;
     const channel = {
       reserve: () => ({ release() {} }),
       admit: async (_, job) => { asked.push({ job }); return 1; },
-      async follow(delivery, { prepare, consume, projectOperationCoordinator }) {
-        Object.assign(asked.at(-1), await prepare(), { projectOperationCoordinator, held: coordinator.isActive(7) });
+      async follow(delivery, { prepare, consume }) {
+        Object.assign(asked.at(-1), await prepare());
         delivery.authorized = true;
         if (end) await new Promise((resolve) => { end.now = resolve; });
         return consume({ result: told });
       },
     };
-    const client = createCategoryDirectoryClient({ channel: () => channel, hold: createProjectHold(coordinator) });
-    return { client, asked, coordinator, pause: () => { end = {}; return () => end.now(); } };
+    const client = createCategoryDirectoryClient({ channel: () => channel });
+    return { client, asked, pause: () => { end = {}; return () => end.now(); } };
   }
   const busy = () => new Error('busy');
 
-  it('submits each kind under its own label, with the project as it was read, within the project\'s hold', async () => {
+  it('submits each kind under its own label, with the project as it was read', async () => {
     const create = over({ category_create: { mode: 'add', outcome: 'created' } });
-    expect(await create.client.add(PROJECT, { displayName: 'W', slug: 'wm' }, busy)).toEqual({ mode: 'add', outcome: 'created' });
+    expect(await create.client.add(PROJECT, { displayName: 'W', slug: 'wm' })).toEqual({ mode: 'add', outcome: 'created' });
     expect(create.asked).toEqual([{
-      job: { kind: 'category_create', project: categoryAddGrant(7, 'wm') }, paths: 1, projectOperationCoordinator: null, held: true,
+      job: { kind: 'category_create', project: categoryAddGrant(7, 'wm') }, paths: 1,
       text: JSON.stringify({ scope: { project_id: 7, directory: '000007-p', archived: false }, creation: { mode: 'add', display_name: 'W', slug: 'wm' } }),
     }]);
     const enable = over({ category_create: { mode: 'enable', category_id: 3, outcome: 'enabled' } });
-    await enable.client.enable({ ...PROJECT, status: 'archived' }, { categoryId: 3, slug: 'wm' }, busy);
+    await enable.client.enable({ ...PROJECT, status: 'archived' }, { categoryId: 3, slug: 'wm' });
     expect(enable.asked[0].job).toEqual({ kind: 'category_create', project: 'category-enable:7:3' });
     expect(JSON.parse(enable.asked[0].text)).toEqual({
       scope: { project_id: 7, directory: '000007-p', archived: true }, creation: { mode: 'enable', category_id: 3, slug: 'wm' },
     });
     const remove = over({ category_deletion: { category_id: 3, outcome: 'deleted' } });
-    expect(await remove.client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy)).toEqual({ category_id: 3, outcome: 'deleted' });
+    expect(await remove.client.remove(PROJECT, { categoryId: 3, slug: 'wm' })).toEqual({ category_id: 3, outcome: 'deleted' });
     expect(remove.asked[0].job).toEqual({ kind: 'category_delete', project: 'category:7:3' });
     expect(JSON.parse(remove.asked[0].text).category).toEqual({ id: 3, slug: 'wm' });
-    for (const { coordinator } of [create, enable, remove]) expect(coordinator.isActive(7)).toBe(false);
   });
 
   it('an outcome of another target, or none, tells nothing of this one', async () => {
@@ -318,26 +315,6 @@ describe('the client of category directories', () => {
     }
   });
 
-  it('is refused at once beside other work of this process, asking nothing; two of its own go on beside each other', async () => {
-    const { client, asked, coordinator, pause } = over({ category_deletion: { category_id: 3, outcome: 'deleted' } });
-    let done;
-    const running = coordinator.runAsync(7, () => new Promise((resolve) => { done = resolve; }));
-    expect((await rejection(client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy))).message).toBe('busy');
-    expect(asked).toEqual([]);
-    done();
-    await running;
-    await new Promise((resolve) => { setTimeout(resolve, 0); });
-    const end = pause();
-    const first = client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy);
-    await new Promise((resolve) => { setTimeout(resolve, 0); });
-    const second = client.remove(PROJECT, { categoryId: 3, slug: 'wm' }, busy);
-    await new Promise((resolve) => { setTimeout(resolve, 0); });
-    expect(asked).toHaveLength(2);
-    end();
-    await second;
-    expect(coordinator.isActive(7)).toBe(true);
-    void first;
-  });
 });
 
 describe('native category management: catalogue decisions (category_catalogue)', () => {

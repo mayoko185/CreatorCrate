@@ -635,7 +635,7 @@ impl Write<'_> {
 
     /// A record of the log beside what it is about, which is never undone for
     /// want of it.
-    fn log_asset(&self, level: &'static str, kind: &'static str, event: &str, message: &str, project: i64, context: &Value) {
+    pub(super) fn log_asset(&self, level: &'static str, kind: &'static str, event: &str, message: &str, project: i64, context: &Value) {
         let _ = self.append_log(&Record {
             occurred_at_ms: now_ms(),
             level,

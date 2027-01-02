@@ -84,6 +84,7 @@ impl Site {
             settings: Settings::default(),
             backup_retention: 10,
             debug_logs: false,
+            scan_interval: None,
             prepared: None,
             legacy_adoption: LegacyAdoption::Dormant,
         }
@@ -378,6 +379,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
             settings: Settings::default(),
             backup_retention: 10,
             debug_logs: false,
+            scan_interval: None,
             prepared: None,
             legacy_adoption: LegacyAdoption::Dormant,
         };
@@ -418,6 +420,7 @@ fn an_interrupted_initialization_is_completed_by_startup_and_then_served() {
                 settings: Settings::default(),
                 backup_retention: 10,
             debug_logs: false,
+            scan_interval: None,
                 prepared: None,
                 legacy_adoption: LegacyAdoption::Dormant,
             };
@@ -478,6 +481,7 @@ impl Fresh {
             settings: Settings::default(),
             backup_retention: 10,
             debug_logs: false,
+            scan_interval: None,
             prepared,
             legacy_adoption: LegacyAdoption::Dormant,
         };
@@ -1916,6 +1920,7 @@ fn connected_lifecycle_preserves_the_logical_database_identity_and_never_enrolls
                         settings: Settings::default(),
                         backup_retention: 10,
             debug_logs: false,
+            scan_interval: None,
                         prepared: None,
                         legacy_adoption: LegacyAdoption::Dormant,
                     };

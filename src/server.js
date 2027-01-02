@@ -72,55 +72,6 @@ export function createApplicationRequestHandler(appContext, viteServer = null) {
   return (req, res) => viteServer.middlewares(req, res, () => appContext.handleRequest(req, res));
 }
 
-export async function runInitialWatermarkScan(appContext, logger = console, applicationLogger = null) {
-  const watermarkService = appContext?.app?.locals?.watermarkService;
-  if (!watermarkService || typeof watermarkService.scanWatermarks !== 'function') {
-    throw new TypeError('Initial startup scan requires a global Watermark service.');
-  }
-
-  try {
-    const scan = await watermarkService.scanWatermarks();
-    logger.log(
-      `[CreatorCrate] Initial global Watermark scan completed: ` +
-      `${scan.total} present, ${scan.added} added, ${scan.updated} updated, ` +
-      `${scan.restored} restored, ${scan.removed} removed, ${scan.failed || 0} failed.`
-    );
-    try {
-      applicationLogger?.[scan.failed > 0 ? 'warn' : 'info']?.({
-        kind: 'diagnostic',
-        subsystem: 'runtime',
-        event: 'runtime.watermark.initial_scan.completed',
-        message: 'Initial global Watermark scan completed.',
-        context: {
-          total: scan.total,
-          added: scan.added,
-          updated: scan.updated,
-          restored: scan.restored,
-          removed: scan.removed,
-          failed: scan.failed || 0,
-        },
-      });
-    } catch {
-      // Runtime diagnostics must not change startup behavior.
-    }
-    return scan;
-  } catch (err) {
-    logger.error(`[CreatorCrate] Initial global Watermark scan failed: ${err instanceof Error ? err.message : String(err)}`);
-    try {
-      applicationLogger?.error?.({
-        kind: 'diagnostic',
-        subsystem: 'runtime',
-        event: 'runtime.watermark.initial_scan.failed',
-        message: 'Initial global Watermark scan failed.',
-        error: err,
-      });
-    } catch {
-      // Runtime diagnostics must not change startup behavior.
-    }
-    return null;
-  }
-}
-
 // The process tracker, not HTTP connection lifetime, owns upload resource safety.
 // Admission closes first; the database is retired only after the work admitted
 // before then, which outlives HTTP delivery, and the scheduler's issued cycle
@@ -129,7 +80,7 @@ export async function runInitialWatermarkScan(appContext, logger = console, appl
 // its drain is killed, never reported as settled.
 export function createShutdownHandler({
   appContext, server, viteServer, automaticProjectScanScheduler, releaseNotificationScheduler = null,
-  applicationLogger, retireDatabase = closeDatabase, exit = (code) => process.exit(code),
+  applicationLogger, retireDatabase = closeDatabase, endSession = async () => {}, exit = (code) => process.exit(code),
 }) {
   let shuttingDown = false;
   return async function shutdown() {
@@ -164,7 +115,7 @@ export function createShutdownHandler({
       await appContext.waitForAdmittedWork?.();
       await automaticProjectScanScheduler.waitForIdle?.();
       await managedUploadTracker.waitForIdle();
-      await appContext.processingJobService.waitForIdle();
+      await appContext.processingJobs.waitForIdle();
       await appContext.generatedImageRebuildService?.waitForIdle();
       await appContext.generatedImagePublicationLifecycle?.waitForIdle();
       await releaseNotificationScheduler?.waitForIdle();
@@ -181,6 +132,10 @@ export function createShutdownHandler({
       // Close whichever connection is currently active — a live restore may
       // have replaced the startup handle with a new one by now.
       retireDatabase(appContext.db);
+      // Something in the background may still have asked Core a question. Its
+      // answer, unread as this process ends, would reach Core as a broken
+      // session: ended in order, everything is read until Core closes it.
+      await endSession();
       exit(0);
     }
   };
@@ -456,7 +411,6 @@ export async function main() {
     });
   }
 
-  await runInitialWatermarkScan(appContext, console, applicationLogger);
   await settleLog();
 
   const server = http.createServer();
@@ -476,10 +430,7 @@ export async function main() {
     intervalMinutes: config.autoScanIntervalMinutes,
     applicationLogger: appContext.app.locals.applicationLogger,
     // Of one graph: a cycle keeps what it is given here to its end.
-    getScanDependencies: () => {
-      const { scheduledScans, watermarkService } = appContext.app.locals;
-      return { scheduledScans, watermarkService };
-    },
+    getScanDependencies: () => ({ scheduledScans: appContext.app.locals.scheduledScans }),
   });
   appContext.attachAutomaticProjectScans(automaticProjectScanScheduler);
 
@@ -506,6 +457,7 @@ export async function main() {
 
   const shutdown = createShutdownHandler({
     appContext, server, viteServer, automaticProjectScanScheduler, releaseNotificationScheduler, applicationLogger,
+    endSession: endHostSession,
   });
 
   process.on('SIGTERM', shutdown);

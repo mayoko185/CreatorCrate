@@ -31,7 +31,8 @@ use crate::durable::Scope;
 use crate::filesystem::workspace::tests::Scratch;
 use crate::generated;
 use crate::jobs::{
-    Completion, Continuation, Declared, Engine, Execution, Identity, JobState, Limits, Next, Snapshot, Work,
+    Class, Completion, Continuation, Declared, Engine, Execution, Identity, JobState, Limits, Need, Next, Resource,
+    Snapshot, Work, codec_unit,
 };
 use crate::persistence::tests::{GENERATION, application_database};
 use crate::recovery::job::Composition;
@@ -257,7 +258,7 @@ fn output(source: &str, path: &str, format: &str, max: Option<u64>) -> Value {
         "authorization": { "watermark": {
             "watermark": { "id": 3, "storage_key": WATERMARK },
             "mode": "custom", "variant": "unresized",
-            "source": { "id": 11, "path": source },
+            "source": { "id": 10 + source.bytes().map(u64::from).sum::<u64>(), "path": source },
             "category": null, "nested_path": "wm", "destination": null,
         }},
     })
@@ -287,6 +288,7 @@ fn watermark_request(outputs: Value) -> WatermarkRequest {
         "scale_map": { "default": 0.1 },
         "outputs": outputs,
     });
+    let specification = crate::watermark::production::tests::compact(&specification);
     WatermarkRequest::parse(specification.to_string().as_bytes(), "7").unwrap()
 }
 
@@ -423,10 +425,7 @@ impl Driver {
         let destinations = generated::eligible(
             scope.root(),
             &CREATE,
-            self.request
-                .outputs
-                .iter()
-                .map(|output| (output.path.as_str(), output.publication.incumbent.as_ref())),
+            self.request.destinations(),
             execution,
         );
         let destinations = match destinations {

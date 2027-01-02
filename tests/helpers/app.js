@@ -17,20 +17,24 @@
  * options are passed on unchanged. With `notifications` the application's own
  * notification work is served by a real Core as well, and with `observations`
  * what it logs and its health page. Managed covers are a stand-in's
- * (managed-cover-double.js), `app.locals.managedCovers.core`.
+ * (managed-cover-double.js), `app.locals.managedCovers.core`, and so is the
+ * index of generated images (generated-image-publications.js).
  *
  * `app.locals.assetScanner` is a test's own way to index files
  * (asset-scanner.js), and `create`, `update`, `deleteProject`, `findById`,
  * `findBySlug` and `repository` of `app.locals.projectService` its own way to
  * make, change and look up projects (project-records.js), and `listForReorder`
  * and `addWithDirectory` of `app.locals.projectAssetCategoryService` its own
- * way to look up their categories and to give them one (category-records.js);
+ * way to look up their categories and to give them one (category-records.js),
+ * and `setValue` of `app.locals.appMetaRepository` to store a setting
+ * (app-meta.js);
  * production's graph has none of these.
  */
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { createApp as createProductionApp } from '../../src/app.js';
 import { createApplicationContext as createProductionContext } from '../../src/app-context.js';
+import { createAppMetaRepository } from './app-meta.js';
 import { applicationLogsOf } from './application-logs.js';
 import { assetScannerOf } from './asset-scanner.js';
 import { bookRecords } from './book-records.js';
@@ -39,6 +43,7 @@ import { managedCoversOf } from './managed-cover-double.js';
 import { noteRecords } from './note-records.js';
 import { createProjectRecords } from './project-records.js';
 import { installationAuthentication, TEST_PASSWORD, TEST_USERNAME } from './native-authentication-double.js';
+import { publicationsOf } from './generated-image-publications.js';
 
 export { ASSET_MODES, resolveAssetMode } from '../../src/app.js';
 
@@ -51,6 +56,9 @@ const VISITOR = 'test-browser-visitor';
 const browsing = new WeakMap();
 const transitionsOf = new WeakMap();
 const databases = new WeakMap();
+// The stand-in connections, whose graphs have a stand-in of the index of
+// generated images too; over a real one it is Core's own.
+const standIns = new WeakSet();
 
 /** The Books and Chapters stored in the database of `app` (book-records.js). */
 export const shelfOf = (app) => bookRecords(databases.get(app));
@@ -75,6 +83,7 @@ function compose({
     ...opts,
   };
   if (!authentication && !opts.authConfig) browsing.set(composed.nativeAuthority, installation);
+  if (!opts.nativeConnection) standIns.add(composed.nativeConnection);
   return composed;
 }
 
@@ -102,9 +111,13 @@ function asBrowser(app, installation) {
 
 export function createApp(base, options = {}) {
   const opts = compose(options, () => base.db, base.projectsRoot);
-  const app = asBrowser(createProductionApp(base, opts), browsing.get(opts.nativeAuthority));
+  // Of this graph's own database: a graph built again may have another.
+  const index = standIns.has(opts.nativeConnection) && base.previewRoot ? { generatedImagePublications: publicationsOf(base.db) } : {};
+  const app = asBrowser(createProductionApp(base, { ...index, ...opts }), browsing.get(opts.nativeAuthority));
   databases.set(app, base.db);
   if (app.locals.projectService) Object.assign(app.locals.projectService, createProjectRecords(base.db, base.projectsRoot));
+  const settings = app.locals.appMetaRepository;
+  if (settings && Object.isExtensible(settings)) settings.setValue ??= createAppMetaRepository(base.db).setValue;
   const categories = app.locals.projectAssetCategoryService;
   if (categories && Object.isExtensible(categories)) {
     categories.listForReorder = (projectId) => categoryRecords(base.db).list(projectId);

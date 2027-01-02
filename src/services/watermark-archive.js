@@ -77,7 +77,8 @@ export function deriveWatermarkArchivePlans({ sources, options, projectSlug }) {
 
   const plans = [];
   const addPlan = ({ kind, format, quality, filename, target, extension }) => {
-    const entries = sources.flatMap((source) => selectedVariants(source.derivedOutput, options, target).map((output) => ({
+    const variantsOf = (source) => selectedVariants(source.derivedOutput, options, target);
+    const entries = sources.flatMap((source) => variantsOf(source).map((output) => ({
       name: entryFor(source.sourceRelativePath, output, extension),
       source,
       variant: output.variant,
@@ -98,6 +99,8 @@ export function deriveWatermarkArchivePlans({ sources, options, projectSlug }) {
       quality,
       relativePath: archiveRelativePath(options, filename),
       entries,
+      // The options alone decide the sizes, so every source is held in the same ones.
+      sizes: sources.slice(0, 1).flatMap(variantsOf).map(({ suffix, maxDimension }) => ({ suffix, maxDimension })),
       variants: [...new Set(entries.map((entry) => entry.variant))],
     });
   };

@@ -7,11 +7,12 @@ import { createHash } from 'node:crypto';
 import sharp from 'sharp';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { createGeneratedArtifactRepository } from './helpers/generated-artifacts.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
 import { makeZip } from './helpers/zip-fixture.js';
+import { servedProcessing } from './helpers/served-processing.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
 
@@ -21,6 +22,7 @@ describe('generated comic discovery through the manual HTTP scan', () => {
   let tmpDir;
   let db;
   let app;
+  let served;
   let agent;
   let project;
   let projectDir;
@@ -34,8 +36,9 @@ describe('generated comic discovery through the manual HTTP scan', () => {
     const projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
+    served = await servedProcessing(db, projectsRoot);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
-      appDataRoot: tmpDir, authentication: installationAuthentication(PEPPER), startGeneratedImageRebuild: false,
+      nativeRecoveryComposition: served.composition, appDataRoot: tmpDir, authentication: installationAuthentication(PEPPER), startGeneratedImageRebuild: false,
     });
     project = app.locals.projectService.create({ title: 'Generated Comics', status: 'tbd', projectType: 'images' });
     projectDir = path.join(projectsRoot, project.project_dir);
@@ -50,18 +53,37 @@ describe('generated comic discovery through the manual HTTP scan', () => {
     cbz = makeZip([{ name: '01.webp', data: page }, { name: '02.webp', data: page }]);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await served.close();
     closeDatabase(db);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  // An artifact as Core records one it made: its file, its row, and no asset before a scan.
   function generated(relativePath, bytes = cbz) {
     fs.writeFileSync(path.join(projectDir, relativePath), bytes);
-    return assetRepository.applyAssetWatermarks(project.id, { artifactOutputs: [{
-      relativePath, kind: 'archive-cbz', generatedBy: 'archives', generatedMode: 'standalone',
-      sha256: createHash('sha256').update(bytes).digest('hex'), sizeBytes: bytes.length,
-      outputProvenance: 'v1:1:2:3',
-    }] }).artifactOutputs[0];
+    db.prepare(`INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, generated_mode, sha256, size_bytes, output_provenance)
+      VALUES (?, ?, 'archive-cbz', 'archives', 'standalone', ?, ?, 'v1:1:2:3')`)
+      .run(project.id, relativePath, createHash('sha256').update(bytes).digest('hex'), bytes.length);
+    return artifactRepository.findByProjectIdAndPath(project.id, relativePath);
+  }
+
+  const applyArchives = (assetIds, options) => agent.post(`/projects/${project.id}/assets/processing/archive/apply`)
+    .set('X-CSRF-Token', csrf).send({ scope: { type: 'selected', assetIds }, options });
+  async function archived(assetIds, options) {
+    const { body: { jobId } } = await applyArchives(assetIds, options).expect(202);
+    for (;;) {
+      // eslint-disable-next-line no-await-in-loop
+      const { body: { job } } = await agent.get(`/processing/jobs/${jobId}`).expect(200);
+      if (['succeeded', 'failed', 'cancelled'].includes(job.state)) {
+        expect(job).toMatchObject({ state: 'succeeded', report: { state: 'published' } });
+        // eslint-disable-next-line no-await-in-loop
+        const { body: { report } } = await agent.get(`/processing/jobs/${jobId}/report?section=artifacts`).expect(200);
+        return report.items.map((item) => item.path);
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise((resolve) => { setTimeout(resolve, 10); });
+    }
   }
 
   const scan = () => agent.post(`/projects/${project.id}/scan/manual`)
@@ -74,9 +96,7 @@ describe('generated comic discovery through the manual HTTP scan', () => {
     await scan();
     const source = assetRepository.findByProjectIdAndPath(project.id, 'source.png');
     const options = { archives: [{ archiveFormat: 'cbz', imageFormat: 'webp', baseName: 'generated' }] };
-    const processing = app.locals.assetProcessingService;
-    const first = await processing.createArchives(project.id, [source.id], options);
-    const relativePath = first.generatedPaths[0];
+    const [relativePath] = await archived([source.id], options);
     const artifact = artifactRepository.findByProjectIdAndPath(project.id, relativePath);
     expect(artifact).toBeTruthy();
     expect(assetRepository.findByProjectIdAndPath(project.id, relativePath)).toBeUndefined();
@@ -84,9 +104,8 @@ describe('generated comic discovery through the manual HTTP scan', () => {
     const comic = assetRepository.findByProjectIdAndPath(project.id, relativePath);
     expect(comic).toMatchObject({ extension: 'cbz', source_generation: 0 });
     expect((await scan()).body.scan).toEqual({ added: 0, updated: 0, missing: 0, total: 2 });
-    await expect(processing.createArchives(project.id, [source.id], options))
-      .rejects.toMatchObject({ code: 'ARCHIVE_DESTINATION_CONFLICT' });
-    await processing.createArchives(project.id, [source.id], { ...options, replaceExistingArchives: true });
+    expect((await applyArchives([source.id], options).expect(409)).body.error.code).toBe('ARCHIVE_DESTINATION_CONFLICT');
+    await archived([source.id], { ...options, replaceExistingArchives: true });
     const updated = assetRepository.findById(comic.id);
     const stats = fs.statSync(path.join(projectDir, relativePath));
     expect(updated).toMatchObject({ id: comic.id, size_bytes: stats.size,

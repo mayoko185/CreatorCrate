@@ -10,7 +10,7 @@ import yauzl from 'yauzl';
 import { build } from 'vite';
 import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
-import { createAssetRepository } from '../../src/data/asset-repository.js';
+import { createAssetRepository } from '../helpers/stored-assets.js';
 import { createGeneratedArtifactRepository } from '../helpers/generated-artifacts.js';
 import { closeDatabase } from '../../src/db.js';
 import { defaultComicPreparationCacheRoot } from '../../src/services/comic-preparation-cache.js';
@@ -19,7 +19,9 @@ import { createPreviewService, buildAssetRevisionToken } from '../../src/service
 import { createProcessingConcurrencyService } from '../../src/services/processing-concurrency-service.js';
 import { AUTH_CONFIG, extractCsrfToken, TEST_PASSWORD, TEST_USERNAME } from '../helpers/auth.js';
 import { makeZip } from '../helpers/zip-fixture.js';
+import { servedProcessing } from '../helpers/served-processing.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { publicationsOf } from '../helpers/generated-image-publications.js';
 
 const DIALOG = '#unified-viewer-dialog';
 const POSITION = `${DIALOG} [data-unified-viewer-position]`;
@@ -41,6 +43,7 @@ async function createFixture({ previewHooks, concurrency = 4 } = {}) {
   let server;
   let comicMediaService;
   let app;
+  let served;
   const close = async () => {
     try {
       if (server) {
@@ -55,6 +58,7 @@ async function createFixture({ previewHooks, concurrency = 4 } = {}) {
           owner?.stop(); await owner?.waitForIdle();
         }
         await runtime?.close();
+        await served?.close();
       } finally {
         if (db) closeDatabase(db);
         try {
@@ -76,10 +80,12 @@ async function createFixture({ previewHooks, concurrency = 4 } = {}) {
     runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 },
       renditionOptions: { hooks: { spawned: ({ pid }) => renditionSpawns.push(pid) } } });
     await runtime.start();
-    const previewService = createPreviewService({ db, projectsRoot, previewRoot,
+    const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot,
       comicSourceProvider: () => app.locals.comicMediaService, comicAdmissionLimits: runtime.admission.limits,
       processingConcurrencyService: processing, _hooks: previewHooks });
+    served = await servedProcessing(db, projectsRoot);
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
+      nativeRecoveryComposition: served.composition,
       appDataRoot, authConfig: AUTH_CONFIG, comicRuntime: runtime, previewService,
       processingConcurrencyService: processing,
       startGeneratedImageRebuild: false, useViteAssets: true, viteDistRoot,
@@ -110,7 +116,7 @@ async function createFixture({ previewHooks, concurrency = 4 } = {}) {
   }
 }
 
-// Inspect bytes published by the actual Archives service, independently of the reader.
+// Inspect bytes published by Core, independently of the reader.
 function readZipEntries(filename) {
   return new Promise((resolve, reject) => {
     yauzl.open(filename, { lazyEntries: true }, (error, zip) => {
@@ -198,10 +204,11 @@ test('generated WebP comics enter both asset browsers only through manual scanni
   };
   const artifactFor = (relativePath) => artifacts.findByProjectIdAndPath(project.id, relativePath);
   const rowFor = (relativePath) => assets.findByProjectIdAndPath(project.id, relativePath);
+  const applyArchives = (assetIds, options) => page.request.post(`${f.baseURL}/projects/${project.id}/assets/processing/archive/apply`, {
+    headers: { 'X-CSRF-Token': csrf }, data: { scope: { type: 'selected', assetIds }, options },
+  });
   const generate = async (assetIds, options) => {
-    const response = await page.request.post(`${f.baseURL}/projects/${project.id}/assets/processing/archive/apply`, {
-      headers: { 'X-CSRF-Token': csrf }, data: { scope: { type: 'selected', assetIds }, options },
-    });
+    const response = await applyArchives(assetIds, options);
     expect(response.status()).toBe(202);
     const { jobId } = await response.json();
     let job;
@@ -211,7 +218,10 @@ test('generated WebP comics enter both asset browsers only through manual scanni
       job = (await status.json()).job;
       return job.state;
     }).toBe('succeeded');
-    return job.result.result;
+    expect(job.report.state).toBe('published');
+    const report = await page.request.get(`${f.baseURL}/processing/jobs/${jobId}/report?section=artifacts`);
+    const { report: { items } } = await report.json();
+    return { status: job.report.summary.registered ? 'completed' : 'incomplete', generatedPaths: items.map((item) => item.path) };
   };
   const cover = async (link, asset) => {
     const image = link.locator('[data-preview-image]');
@@ -269,7 +279,7 @@ test('generated WebP comics enter both asset browsers only through manual scanni
     expect(deniedGeneration.status()).toBe(403);
     expect(artifacts.listByProjectId(project.id)).toEqual([]);
     const generated = await generate(sources.map(({ id }) => id), options);
-    expect(generated).toMatchObject({ status: 'completed', generatedCount: 2, sourceCount: 3 });
+    expect(generated).toMatchObject({ status: 'completed', generatedPaths: [expect.any(String), expect.any(String)] });
     const comicPath = generated.generatedPaths.find((name) => name.endsWith('.cbz'));
     const zipPath = generated.generatedPaths.find((name) => name.endsWith('.zip'));
     const entries = await readZipEntries(path.join(f.projectDir, comicPath));
@@ -428,8 +438,8 @@ test('generated WebP comics enter both asset browsers only through manual scanni
     await page.keyboard.press('Escape');
 
     const replacementOptions = { archives: [options.archives[0]] };
-    await expect(app.locals.assetProcessingService.createArchives(project.id, sources.map(({ id }) => id), replacementOptions))
-      .rejects.toMatchObject({ code: 'ARCHIVE_DESTINATION_CONFLICT' });
+    const refused = await applyArchives(sources.map(({ id }) => id), replacementOptions);
+    expect([refused.status(), (await refused.json()).error.code]).toEqual([409, 'ARCHIVE_DESTINATION_CONFLICT']);
     const originalRow = assertCatalogue(comicPath, comic.id);
     const previousGeneratedRevision = f.db.prepare('SELECT revision FROM generated_image_publications WHERE asset_id = ?').get(comic.id).revision;
     await generate(sources.slice(1).map(({ id }) => id), {

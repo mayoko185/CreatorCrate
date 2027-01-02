@@ -41,6 +41,9 @@ export function withCatalogueReads(repository, db) {
 
   return {
     ...repository,
+    async findProjectAssetsByCategoryInBrowserOrder(projectId, categoryId, options) {
+      return (await reads.assets.category(await projectOf(projectId), categoryId, options)).rows.map(rowOf);
+    },
     async findProjectAssetPage(projectId, filters = {}) {
       return (await paged(projectId, filters)).rows.map(rowOf);
     },

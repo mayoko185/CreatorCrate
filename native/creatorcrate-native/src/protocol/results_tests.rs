@@ -40,6 +40,10 @@ use crate::recovery::{Condition, Presence};
 
 /// The verification job kind that bears an owned result.
 pub(super) const BEARING_KIND: &str = "test_result_bearing";
+/// The job kind of a synchronous body, which is selected with its project's grant,
+/// takes no specification and bears no result: once authorized it goes on until
+/// it is stopped or [`finish`] ends it.
+pub(super) const HELD_KIND: &str = "test_held_body";
 
 const IDENTITY: Identity = Identity {
     name: "creatorcrate-native-worker",
@@ -87,6 +91,24 @@ pub(super) fn bearing(project: &str) -> Work {
         None => Produce::new(None, Ok(())),
     };
     Work::Continuation(Box::new(produce))
+}
+
+/// The held bodies that are to end, by their session and job.
+static FINISHED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// Ends the held body of `job` in the session of `engine`.
+pub(super) fn finish(engine: &Engine, job: u64) {
+    FINISHED.lock().unwrap_or_else(PoisonError::into_inner).push((engine.session(), job));
+}
+
+pub(super) fn held() -> Work {
+    Work::Test(Box::new(|execution| {
+        let this = (execution.session(), execution.id());
+        while !execution.stop_requested() && !FINISHED.lock().unwrap_or_else(PoisonError::into_inner).contains(&this) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }))
 }
 
 impl Continuation for Produce {
@@ -1617,10 +1639,10 @@ fn compact_status_follows_every_result_disposition() {
 
         // A job that bears no result.
         let submission = peer.next + 1;
-        let legacy = peer.call(json!({
-            "type": "job_submit", "submission": submission, "job": { "kind": "legacy_convert", "project": "p" },
+        let plain = peer.call(json!({
+            "type": "job_submit", "submission": submission, "job": { "kind": HELD_KIND, "project": "p" },
         }));
-        let status = peer.status(legacy["job_id"].as_u64().unwrap());
+        let status = peer.status(plain["job_id"].as_u64().unwrap());
         assert_eq!(status["result"], Value::Null);
         // Identities never issued.
         assert_eq!(peer.status(9_999)["code"], "unknown_job");
@@ -1841,6 +1863,47 @@ fn result_identities_are_exact_and_validated_before_service() {
     });
     assert_eq!(code, 0);
     engine.join();
+}
+
+/// A report is published once its result was read through: the traversal's
+/// cursor, which keeps the result's one reader between pages, gives it up
+/// when it is complete. One under way keeps both its reader and its place,
+/// and the publication is refused meanwhile. (The job here reserved no
+/// report, so a publication that is served answers that there is none.)
+#[test]
+fn a_complete_traversal_gives_its_reader_to_the_publication_and_one_under_way_does_not() {
+    let engine = Engine::new(Limits::production()).unwrap();
+    let jobs = gated(&engine);
+    register("traversed", Produce::new(Some(interrupted(outputs(1600, true), None, false)), Ok(())));
+    let (code, ..) = session(&jobs, |mut peer| {
+        let (job, active) = peer.submit("traversed");
+        let status = peer.run(job, &active);
+        let result = identity_of(&status);
+        let owner = peer.release(job, &active)["owner"].as_str().unwrap().to_owned();
+        let publish = |peer: &mut Peer| {
+            peer.call(json!({ "type": "result_publish_report", "job_id": job, "result": result, "owner": owner }))["code"].clone()
+        };
+        let (mut page, _) = peer.read(job, &result, &owner, None);
+        let mut pages = 1;
+        while page["complete"] == false {
+            // The worker may still be putting the cursor back.
+            assert_eq!(publish(&mut peer), "result_reading");
+            let next = page["next"].as_str().unwrap().to_owned();
+            (page, _) = peer.read(job, &result, &owner, Some(&next));
+            assert_eq!(page["type"], "result_page", "the traversal goes on where it was: {page}");
+            pages += 1;
+        }
+        assert!(pages > 2, "{pages} pages");
+        let mut answer = Value::Null;
+        wait_until("the complete traversal's cursor was put back", || {
+            answer = publish(&mut peer);
+            answer != "result_reading"
+        });
+        assert_eq!(answer, "report_absent");
+        assert_eq!(peer.release_result(job, &result, &owner, "acknowledged")["type"], "result_released");
+    });
+    assert_eq!(code, 0);
+    assert_eq!(engine.result_slots_taken(), 0);
 }
 
 /// B2 (D3-2-B-R1): a result request whose owner has ended, or names

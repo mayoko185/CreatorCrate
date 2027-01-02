@@ -24,6 +24,8 @@
 //! does not withdraw an admitted output. The incumbent's bytes are checked
 //! separately, once, at the capture ([`super::replacement_authority`]).
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use crate::persistence::PersistenceError;
@@ -83,9 +85,15 @@ const COMIC_TYPES: [&str; 3] = ["cbz", "cbr", "cb7"];
 pub enum Authorization {
     Archive(ArchiveAuthorization),
     Watermark(WatermarkAuthorization),
+    /// Never of a specification's `"authorization"` member: Core makes it
+    /// from the selection (`crate::convert`).
+    Convert(ConvertAuthorization),
+    /// An edited PNG in the place of its source, which Core makes too.
+    Prompts(ConvertAuthorization),
 }
 
-/// A standalone Archive output: `{ "archive": { "kind", "artifact", "comic"? } }`.
+/// An archive, a standalone one or, with `watermark`, one of watermarked images:
+/// `{ "archive": { "kind", "artifact", "comic"?, "watermark"? } }`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveAuthorization {
     pub kind: String,
@@ -96,6 +104,19 @@ pub struct ArchiveAuthorization {
     /// row at the destination, whose source facts the publication updates in
     /// the same transaction, or `None` when planning found none.
     pub comic: Option<i64>,
+    /// What the members of a Watermark's archive are rendered with, which its
+    /// row records; `None` for a standalone archive.
+    pub watermark: Option<Rendered>,
+}
+
+/// The managed Watermark and the mode an archive's members are rendered with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rendered {
+    /// Its registry row's identifier and unique storage key, as
+    /// [`WatermarkAuthorization::watermark`].
+    pub id: i64,
+    pub storage_key: String,
+    pub mode: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +144,37 @@ pub struct WatermarkAuthorization {
     pub destination: Option<RecordedOutput>,
 }
 
+/// A converted image: `{ "convert": { "source": { "id", "path" }, "in_place" } }`;
+/// that of a prompt edit names its source alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertAuthorization {
+    /// The selected source asset row and its path, which the plan of the
+    /// conversion holds too.
+    pub source: (i64, Arc<str>),
+    /// Whether the image takes the source's place, whose row it then updates;
+    /// otherwise it gets a new row, so none may exist at its destination.
+    pub in_place: bool,
+}
+
+impl ConvertAuthorization {
+    fn check(&self, w: &Write<'_>, project_id: i64, path: &str) -> Result<Result<(), String>, PersistenceError> {
+        match w.catalogue_selected_assets()?.get(project_id, self.source.0)? {
+            Some((current, true)) if current.replace('\\', "/") == *self.source.1 => {}
+            _ => return Ok(Err("its source asset is no longer recorded at its path".to_owned())),
+        }
+        if self.in_place {
+            return Ok(match w.catalogue_asset(project_id, self.source.0)? {
+                Some(source) => advances(&source, "its source asset"),
+                None => Err("its source asset no longer exists".to_owned()),
+            });
+        }
+        Ok(match w.catalogue_asset_at(project_id, path)? {
+            None => Ok(()),
+            Some(_) => Err("an asset is now recorded at the destination".to_owned()),
+        })
+    }
+}
+
 impl Authorization {
     /// The heap this authorization holds, by the allocation model of
     /// `crate::specification`.
@@ -135,6 +187,7 @@ impl Authorization {
                     + archive.artifact.as_ref().map_or(0, |artifact| {
                         string(&artifact.sha256) + optional(&artifact.output_provenance)
                     })
+                    + archive.watermark.as_ref().map_or(0, |watermark| string(&watermark.storage_key) + string(&watermark.mode))
             }
             Authorization::Watermark(watermark) => {
                 string(&watermark.watermark.1)
@@ -150,6 +203,8 @@ impl Authorization {
                             + optional(&destination.provenance)
                     })
             }
+            // Counted with the plan that shares it.
+            Authorization::Convert(_) | Authorization::Prompts(_) => 0,
         }
     }
 }
@@ -238,6 +293,7 @@ impl Authorization {
                     Shape::Object(&[("id", Shape::Leaf), ("sha256", Shape::Leaf), ("output_provenance", Shape::Leaf)]),
                 ),
                 ("comic", Shape::Leaf),
+                ("watermark", Shape::Object(&[("id", Shape::Leaf), ("storage_key", Shape::Leaf), ("mode", Shape::Leaf)])),
             ]),
         ),
         (
@@ -283,6 +339,7 @@ impl Authorization {
         let recorded = match &authorization {
             Authorization::Archive(archive) => archive.artifact.as_ref().map(|artifact| &artifact.sha256),
             Authorization::Watermark(watermark) => watermark.destination.as_ref().map(|output| &output.sha256),
+            Authorization::Convert(_) | Authorization::Prompts(_) => None,
         };
         if let Some(incumbent) = incumbent {
             let Some(recorded) = recorded else {
@@ -300,15 +357,21 @@ impl Authorization {
     /// (`crate::persistence::generated`).
     pub fn to_json(&self) -> Value {
         match self {
-            Authorization::Archive(archive) => json!({ "archive": {
-                "kind": archive.kind,
-                "artifact": archive.artifact.as_ref().map(|artifact| json!({
-                    "id": artifact.id,
-                    "sha256": artifact.sha256,
-                    "output_provenance": artifact.output_provenance,
-                })),
-                "comic": archive.comic,
-            }}),
+            Authorization::Archive(archive) => {
+                let mut authorized = json!({
+                    "kind": archive.kind,
+                    "artifact": archive.artifact.as_ref().map(|artifact| json!({
+                        "id": artifact.id,
+                        "sha256": artifact.sha256,
+                        "output_provenance": artifact.output_provenance,
+                    })),
+                    "comic": archive.comic,
+                });
+                if let Some(watermark) = &archive.watermark {
+                    authorized["watermark"] = json!({ "id": watermark.id, "storage_key": watermark.storage_key, "mode": watermark.mode });
+                }
+                json!({ "archive": authorized })
+            }
             Authorization::Watermark(watermark) => json!({ "watermark": {
                 "watermark": { "id": watermark.watermark.0, "storage_key": watermark.watermark.1 },
                 "mode": watermark.mode,
@@ -327,6 +390,13 @@ impl Authorization {
                     "generated_output_provenance": output.provenance,
                 })),
             }}),
+            Authorization::Convert(convert) => json!({ "convert": {
+                "source": { "id": convert.source.0, "path": &*convert.source.1 },
+                "in_place": convert.in_place,
+            }}),
+            Authorization::Prompts(edit) => json!({ "workflow_prompt": {
+                "source": { "id": edit.source.0, "path": &*edit.source.1 },
+            }}),
         }
     }
 
@@ -337,6 +407,7 @@ impl Authorization {
         match self {
             Authorization::Archive(archive) => archive.check(w, project_id, path),
             Authorization::Watermark(watermark) => watermark.check(w, project_id, path),
+            Authorization::Convert(convert) | Authorization::Prompts(convert) => convert.check(w, project_id, path),
         }
     }
 }
@@ -360,10 +431,23 @@ impl ArchiveAuthorization {
             (None, None | Some(Value::Null)) => None,
             (None, Some(_)) => return Err("\"archive.comic\" applies only to a comic destination".to_owned()),
         };
-        Ok(ArchiveAuthorization { kind, artifact, comic })
+        let watermark = match value.get("watermark") {
+            None => None,
+            Some(watermark) => Some(Rendered {
+                id: positive(watermark.get("id"), "\"archive.watermark.id\"")?,
+                storage_key: text(watermark.get("storage_key"), "\"archive.watermark.storage_key\"")?,
+                mode: text(watermark.get("mode"), "\"archive.watermark.mode\"")?,
+            }),
+        };
+        Ok(ArchiveAuthorization { kind, artifact, comic, watermark })
     }
 
     fn check(&self, w: &Write<'_>, project_id: i64, path: &str) -> Result<Result<(), String>, PersistenceError> {
+        if let Some(watermark) = &self.watermark
+            && !w.watermark_identity_exists(watermark.id, &watermark.storage_key)?
+        {
+            return Ok(Err("the managed Watermark it was rendered with was deleted".to_owned()));
+        }
         let current = w.catalogue_artifact_at(project_id, path)?;
         let artifact = match (&self.artifact, current) {
             (None, None) => Ok(()),
@@ -389,12 +473,17 @@ impl ArchiveAuthorization {
         })
     }
 
+    /// What its artifact row names as its producer.
+    pub(crate) fn producer(&self) -> &'static str {
+        if self.watermark.is_some() { WATERMARK_PRODUCER } else { ARCHIVE_PRODUCER }
+    }
+
     fn owns(&self, expected: &RecordedArtifact, current: &CatalogueArtifact) -> Result<(), String> {
         if current.id != expected.id
             || current.kind != self.kind
-            || current.generated_by != ARCHIVE_PRODUCER
+            || current.generated_by != self.producer()
             || current.sha256 != expected.sha256
-            || current.generated_watermark_id.is_some()
+            || current.generated_watermark_id != self.watermark.as_ref().map(|watermark| watermark.id)
             || current.output_provenance != expected.output_provenance
         {
             return Err("the generated artifact at the destination is no longer the one planned".to_owned());

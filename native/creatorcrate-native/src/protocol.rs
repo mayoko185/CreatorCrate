@@ -95,11 +95,18 @@
 //! as that specification and stages every planned archive privately, as
 //! continuation steps that wait for codec capacity holding no worker; it
 //! publishes nothing. Its `archive_create` kind receives the
-//! same plans, with registration context and replacement authority, and
+//! same plans, with registration context and replacement authority, or the
+//! selection they all hold, named once, and
 //! performs Archive as one durable native operation: staging, publication
-//! or authorized replacement, registration and cleanup; its
-//! `watermark_create` kind performs Watermark the same way. Their replies
-//! carry the retained outcome as `result` (`crate::generated::summary`).
+//! or authorized replacement, registration and cleanup, as continuation
+//! steps too. Where the session owns deliveries the job bears an owned
+//! result, never carried by its replies and published as its report. The
+//! `watermark_create` kind performs Watermark the same way: the planned images
+//! and archives of them in one operation, registered in one transaction, with
+//! the deletion of their sources where the specification names any. So do
+//! `convert_create`, with what becomes of its originals, and
+//! `workflow_prompt_edit`, which rewrites images in their own places
+//! (`crate::convert`).
 //!
 //! A running job that needs a registration round registered by Node.js, in
 //! any composition with jobs, reports `gate` as `registration`, naming the
@@ -110,16 +117,6 @@
 //! receipt, never from the report. Once presented, the attempt stays
 //! authorized, and the job keeps its grants, until it is reported: a stop
 //! does not end the wait, only the end of the session does.
-//!
-//! The production composition also admits the transitional legacy-body
-//! kinds `legacy_convert` and `legacy_workflow_prompt` (`{ "kind",
-//! "project" }`, see `crate::jobs`), which carry no specification and are
-//! authorized by one empty `job_proceed` page. Once its body is executing,
-//! such a job reports `gate` as `executing` under the gate's `token`, and
-//! only then may Node.js start the legacy body. `job_report` (`{ "job_id",
-//! "token", "progress"?: { "completed", "total" }, "outcome"?: "succeeded" |
-//! "failed" }`) reports its progress and, once it has finished, its outcome,
-//! after which the gate reports `reported` until the job settles from it.
 //!
 //! **Retirement.** `engine_shutdown` (`{ "budget_ms"? }`) is the connected
 //! beginning of the session's one retirement (`crate::jobs`): `budget_ms` is
@@ -183,8 +180,8 @@ use crate::codec::Codec;
 #[cfg(target_os = "linux")]
 use crate::authentication::admission::{Action, Authorization, Binding, Owner, Refused as AdmissionRefused, Target};
 use crate::jobs::{
-    AbandonRefused, AdmissionError, Bound as JobBound, SpecificationAuthority, Attempt, Declared, Engine, GateView, JobState, LegacyOperation, LegacyOutcome, OwnedView,
-    Passing, ProceedError, Progress, Released, ResultId, ResultRefused, Snapshot, Summary, UnknownJob, Work,
+    AbandonRefused, AdmissionError, Bound as JobBound, SpecificationAuthority, Attempt, Declared, Engine, GateView, JobState, OwnedView,
+    Passing, ProceedError, Released, ResultId, ResultRefused, Snapshot, Summary, UnknownJob, Work,
     WriteView,
 };
 #[cfg(target_os = "linux")]
@@ -566,8 +563,10 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                     .or_else(|| crate::helper::summary(result))
                     .or_else(|| crate::notifications::summary(result))
                     .or_else(|| crate::observations::summary(result))
+                    .or_else(|| crate::publications::summary(result))
                     .or_else(|| crate::scan::summary(result))
                     .or_else(|| crate::ownership::recovery::summary(result))
+                    .or_else(|| crate::watermark::scan::summary(result))
                     .or_else(|| crate::projects::summary(result))
                     .or_else(|| crate::assets::summary(result))
                     .or_else(|| crate::covers::summary(result))
@@ -575,15 +574,6 @@ fn encode_reply(reply: Reply, session: &Session, backing: &mut Backing) {
                     .or_else(|| crate::scan::scheduled::summary(result))
                 {
                     envelope["result"] = summary;
-                } else if let Some(summary) = crate::generated::summary_view(result)
-                    && let Value::Object(members) = &envelope
-                {
-                    let streamed = WithMember {
-                        members,
-                        name: "result",
-                        value: &summary,
-                    };
-                    return encode::frame(backing, &streamed, Some(id));
                 }
             }
             encode::frame(backing, &envelope, Some(id));
@@ -771,8 +761,6 @@ fn gate_reply(gate: &GateView) -> Value {
             "permit_token": registration.permit_token,
         }),
         GateView::Attempted => json!({ "state": "attempted" }),
-        GateView::Executing { token } => json!({ "state": "executing", "token": token }),
-        GateView::Reported => json!({ "state": "reported" }),
     }
 }
 
@@ -968,16 +956,15 @@ fn archive_job(job: &Map<String, Value>) -> Result<ArchiveJob, String> {
 ///
 /// - `recovery`, only with the granted `recovery` capability (see
 ///   `recovery::parse`);
-/// - `legacy_convert` and `legacy_workflow_prompt`: `{ "kind", "project" }`,
-///   only in a gated session, whose gate orders the legacy body after the
-///   job's grants;
 /// - `archive_staging`: `{ "kind", "project" }`, only in the production
 ///   composition; its plans are the specification delivered at its gate
 ///   (`crate::archive::StagingRequest`).
 /// - `archive_create`: likewise; its specification is a
 ///   `crate::archive::CreateRequest`.
 /// - `watermark_create`: likewise; its specification is a
-///   `crate::watermark::production::WatermarkRequest`.
+///   `crate::watermark::production::specification::WatermarkRequest`.
+/// - `convert_create` and `workflow_prompt_edit`: likewise; the specification of
+///   each is the one its `crate::convert::Work` decodes.
 /// - `category_delete`: likewise; its specification is a
 ///   `crate::category::Deletion`.
 /// - `category_catalogue`: likewise, under the grant
@@ -1032,9 +1019,8 @@ fn submitted_work(
             .ok_or_else(|| malformed("a job requires a string \"project\""))?;
         return Ok((project.to_owned(), results_tests::bearing(project)));
     }
-    if let Some(operation) = LegacyOperation::from_kind(kind) {
-        // Ungated, the legacy body could start before the client holds the
-        // coordination the grant must precede.
+    #[cfg(all(test, target_os = "linux"))]
+    if kind == results_tests::HELD_KIND {
         if !jobs.gated {
             return unsupported();
         }
@@ -1042,10 +1028,10 @@ fn submitted_work(
             .get("project")
             .and_then(Value::as_str)
             .ok_or_else(|| malformed("a job requires a string \"project\""))?;
-        return Ok((project.to_owned(), Work::LegacyBody(operation)));
+        return Ok((project.to_owned(), results_tests::held()));
     }
     #[cfg(target_os = "linux")]
-    if ["archive_staging", "archive_create", "watermark_create"].contains(&kind) {
+    if ["archive_staging", "archive_create", "watermark_create", "convert_create", "workflow_prompt_edit"].contains(&kind) {
         // Its plans arrive at the gate, so only the production composition,
         // which gates every job and grants the roots and the codec, has it.
         let (true, Some(codec), Some(recovery)) = (jobs.gated, jobs.codec, &jobs.recovery) else {
@@ -1060,30 +1046,16 @@ fn submitted_work(
             Arc::clone(codec),
             project.to_owned(),
         );
-        // `archive_create` and `watermark_create` are still the outgoing
-        // synchronous bodies, which keep their workers while they wait for a
-        // codec unit; this composition is not to be accepted or activated
-        // with them beside codec continuations (see `crate::jobs`).
-        let work = if kind == "archive_create" {
-            Work::ArchiveCreate {
-                composition,
-                codec,
-                project: grant,
-            }
-        } else if kind == "watermark_create" {
-            Work::WatermarkCreate {
-                composition,
-                codec,
-                project: grant,
-            }
-        } else {
-            Work::Continuation(Box::new(crate::archive::resumable::StagePrivately::new(
-                composition,
-                codec,
-                grant,
-            )))
+        // Each waits for its codec units as a continuation, holding no worker,
+        // as everything that shares them must (see `crate::jobs`).
+        let work: Box<dyn crate::jobs::Continuation> = match kind {
+            "archive_create" => Box::new(crate::archive::resumable::create(composition, codec, grant)),
+            "watermark_create" => Box::new(crate::watermark::production::create(composition, codec, grant)),
+            "convert_create" => Box::new(crate::convert::create::<crate::convert::Conversions>(composition, codec, grant)),
+            "workflow_prompt_edit" => Box::new(crate::convert::create::<crate::convert::prompts::Prompts>(composition, codec, grant)),
+            _ => Box::new(crate::archive::resumable::StagePrivately::new(composition, codec, grant)),
         };
-        return Ok((project.to_owned(), work));
+        return Ok((project.to_owned(), Work::Continuation(work)));
     }
     #[cfg(target_os = "linux")]
     if kind == "category_delete" {
@@ -1189,6 +1161,20 @@ fn submitted_work(
         let grant = crate::scan::grant(asked.project);
         let work = Work::Continuation(Box::new(crate::scan::Scanning::new(Arc::clone(recovery.composition), asked)));
         return Ok((grant, work));
+    }
+    #[cfg(target_os = "linux")]
+    if kind == crate::watermark::scan::KIND {
+        // It names nothing, and runs under a grant that only these scans take.
+        let Some(recovery) = &jobs.recovery else {
+            return unsupported();
+        };
+        if job.get("project").and_then(Value::as_str) != Some(crate::watermark::scan::GRANT) {
+            return Err(malformed("a scan of the Watermarks is submitted only under its own grant"));
+        }
+        let composition = Arc::clone(recovery.composition);
+        let generation = composition.generation().into();
+        let scanning = crate::watermark::scan::Scanning::new(composition, generation, crate::watermark::scan::Origin::Operator);
+        return Ok((crate::watermark::scan::GRANT.to_owned(), Work::Continuation(Box::new(scanning))));
     }
     #[cfg(target_os = "linux")]
     if kind == crate::ownership::recovery::KIND {
@@ -1330,13 +1316,26 @@ fn submitted_work(
 }
 
 /// Whether `work` is admitted result-bearing ([`Engine::submit_result_bearing`]):
-/// its complete result is then owned until acknowledged or surrendered, and
-/// delivered by the result cursor. No activated kind bears one: the live
-/// generated compositions are not activated. Verification admits its own.
+/// its complete result is then owned until acknowledged or surrendered,
+/// delivered by the result cursor and published as its report. Every durable
+/// generated operation does, whose last step installs it
+/// (`crate::archive::resumable::create`, `crate::watermark::production::create`,
+/// `crate::convert::create`).
+/// Verification admits its own.
 fn bears_result(work: &Work) -> bool {
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     if let Work::Continuation(continuation) = work {
-        return continuation.kind() == results_tests::BEARING_KIND;
+        #[cfg(test)]
+        if continuation.kind() == results_tests::BEARING_KIND {
+            return true;
+        }
+        return [
+            crate::archive::CREATE.operation,
+            crate::watermark::production::CREATE.operation,
+            crate::convert::CONVERT.operation,
+            crate::convert::prompts::PROMPTS.operation,
+        ]
+        .contains(&continuation.kind());
     }
     let _ = work;
     false
@@ -1355,14 +1354,13 @@ fn unknown_job(job_id: u64, unknown: UnknownJob) -> (&'static str, String) {
 
 /// The transitions of one job, which a correlated session keeps in arrival
 /// order and, for a job with a delivery owner, serves only to that owner.
-const JOB_TRANSITIONS: [&str; 8] = [
+const JOB_TRANSITIONS: [&str; 7] = [
     "job_proceed",
     "notification_proceed",
     "scan_proceed",
     "job_cancel",
     "job_abandon",
     "job_registration",
-    "job_report",
     "job_release",
 ];
 /// The retrieval and release of one job's retained result, which a
@@ -1370,17 +1368,15 @@ const JOB_TRANSITIONS: [&str; 8] = [
 /// and serves only to the result's owner.
 const RESULT_REQUESTS: [&str; 3] = ["result_read", "result_release", "result_publish_report"];
 /// Protected control: an owner's gate progression, queued cancellation,
-/// abandonment of its own unaccepted job, registration reports, legacy
-/// reports, a result's report publication (D3-DEC15) and its
+/// abandonment of its own unaccepted job, registration reports, a result's report publication (D3-DEC15) and its
 /// acknowledgement or surrender.
-const CONTROL_REQUESTS: [&str; 9] = [
+const CONTROL_REQUESTS: [&str; 8] = [
     "job_proceed",
     "notification_proceed",
     "scan_proceed",
     "job_cancel",
     "job_abandon",
     "job_registration",
-    "job_report",
     "result_release",
     "result_publish_report",
 ];
@@ -1627,14 +1623,15 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
     };
     let snapshot = |job: Snapshot| Reply::Job { id, job, owner: None };
     // A creation ticket is a credential for its derived owner, a
-    // notification operation may tell a claim's token, and an observation and
-    // the application's own scans are no request's to see: a job that retains
+    // notification operation may tell a claim's token, and an observation, a
+    // change of the generated images' index and the application's own scans are
+    // no request's to see: a job that retains
     // one is queried, transitioned and released only by the exact live delivery
     // owner of that job, never under an ordinary query's authorization, and
     // never in a session without delivery ownership.
     #[cfg(target_os = "linux")]
     let bears_ticket = |job: u64| {
-        let kinds = [crate::issuance::KIND, crate::notifications::KIND, crate::observations::KIND];
+        let kinds = [crate::issuance::KIND, crate::notifications::KIND, crate::observations::KIND, crate::publications::KIND];
         jobs.engine.status(job).is_ok_and(|job| kinds.contains(&job.kind) || crate::scan::scheduled::is_scheduled(job.kind))
     };
     #[cfg(not(target_os = "linux"))]
@@ -1703,7 +1700,10 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
                     ))
                 })?),
             };
-            let admitted = if bears_result(&work) {
+            // Without delivery ownership nobody could ever release the
+            // result, which would keep its slot for the whole session: the
+            // job then reports its outcome by its state alone.
+            let admitted = if session.owners.is_some() && bears_result(&work) {
                 jobs.engine.submit_result_bearing(submission, &project, work)
             } else if jobs.gated {
                 jobs.engine.submit_gated(submission, &project, work)
@@ -1927,7 +1927,7 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
         #[cfg(target_os = "linux")]
         "result_publish_report" => {
             let job_id = job_id()?;
-            let (_, result) = match owned_result(object, session, job_id) {
+            let (token, result) = match owned_result(object, session, job_id) {
                 Ok(owned) => owned,
                 Err(refused @ ("owner_unknown", _)) => {
                     let refused = match ended_owner(object, jobs.engine, job_id, refused) {
@@ -1949,6 +1949,20 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
                 reply["result"] = result_reply(result);
                 Reply::Tree(reply)
             };
+            // Between pages the descriptor's cursor keeps the result's one
+            // reader, which the publication needs. A complete traversal is
+            // done with it; one under way keeps its place, and the
+            // publication is refused as beside any other reader.
+            if let Some(owners) = session.owners
+                && let Some(checked) = owners.take_cursor(token)
+            {
+                // Dropped with no lock held, as for a page.
+                drop(checked.stale);
+                match checked.cursor {
+                    Some(cursor) if !cursor.complete() => drop(owners.put_cursor(token, cursor)),
+                    done => drop(done),
+                }
+            }
             match jobs.engine.publish_report(job_id, result) {
                 Ok(crate::jobs::Published::Published(summary)) => Ok(published(&summary, false)),
                 Ok(crate::jobs::Published::Replayed(summary)) => Ok(published(&summary, true)),
@@ -2125,7 +2139,7 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
             }
             if page.declaration.is_some_and(|d| d != Declared::default())
                 && let Some(kind) = kind
-                && (matches!(kind, "recovery" | "project_scan" | crate::ownership::recovery::KIND) || LegacyOperation::from_kind(kind).is_some())
+                && matches!(kind, "recovery" | "project_scan" | crate::ownership::recovery::KIND)
             {
                 return Err(fail((
                     "malformed_message",
@@ -2166,25 +2180,6 @@ fn job_request(kind: &str, object: &dyn Fields, id: u64, session: &Session, admi
                 Err(ProceedError::Mismatch) => Err(fail((
                     "gate_mismatch",
                     format!("the report does not name the registration job {job_id} waits for"),
-                ))),
-                Err(refused) => Err(fail(refused_page(job_id, refused))),
-            }
-        }
-        "job_report" => {
-            let job_id = job_id()?;
-            let report = legacy_report(object).map_err(|message| fail(("malformed_message", message)))?;
-            match jobs
-                .engine
-                .report(job_id, report.token, report.progress, report.outcome)
-            {
-                Ok(job) => Ok(snapshot(job)),
-                Err(ProceedError::NotWaiting) => Err(fail((
-                    "gate_unavailable",
-                    format!("job {job_id} is not executing a legacy body"),
-                ))),
-                Err(ProceedError::Mismatch) => Err(fail((
-                    "gate_mismatch",
-                    format!("the token does not name the executing gate of job {job_id}"),
                 ))),
                 Err(refused) => Err(fail(refused_page(job_id, refused))),
             }
@@ -2313,53 +2308,6 @@ fn registration_report(object: &dyn Fields) -> Result<RegistrationReport<'_>, St
     })
 }
 
-/// One `job_report` of a legacy body: `{ "job_id", "token", "progress"?: {
-/// "completed", "total" }, "outcome"?: "succeeded" | "failed" }`, reporting
-/// at least one of them.
-struct LegacyReport<'a> {
-    token: &'a str,
-    progress: Option<Progress>,
-    outcome: Option<LegacyOutcome>,
-}
-
-fn legacy_report(object: &dyn Fields) -> Result<LegacyReport<'_>, String> {
-    let token = object
-        .text("token")
-        .ok_or("\"job_report\" requires the string \"token\" of the job's gate")?;
-    let progress = match object.field("progress") {
-        Field::Absent => None,
-        Field::Object(progress) => {
-            let count = |name| integer_field(progress, name);
-            match (count("completed"), count("total")) {
-                (Some(completed), Some(total)) if completed <= total => {
-                    Some(Progress { completed, total })
-                }
-                _ => {
-                    return Err(
-                        "\"progress\" must be { \"completed\", \"total\" } with completed within total"
-                            .into(),
-                    );
-                }
-            }
-        }
-        _ => return Err("\"progress\" must be an object".into()),
-    };
-    let outcome = match object.field("outcome") {
-        Field::Absent => None,
-        Field::Text("succeeded") => Some(LegacyOutcome::Succeeded),
-        Field::Text("failed") => Some(LegacyOutcome::Failed),
-        _ => return Err("\"outcome\" must be \"succeeded\" or \"failed\"".into()),
-    };
-    if progress.is_none() && outcome.is_none() {
-        return Err("\"job_report\" requires \"progress\" or \"outcome\"".into());
-    }
-    Ok(LegacyReport {
-        token,
-        progress,
-        outcome,
-    })
-}
-
 fn refused_page(job_id: u64, refused: ProceedError) -> (&'static str, String) {
     match refused {
         ProceedError::Unknown(unknown) => unknown_job(job_id, unknown),
@@ -2405,7 +2353,7 @@ fn refused_page(job_id: u64, refused: ProceedError) -> (&'static str, String) {
     }
 }
 
-const JOB_REQUESTS: [&str; 19] = [
+const JOB_REQUESTS: [&str; 18] = [
     "job_submit",
     "job_query",
     "job_status",
@@ -2421,7 +2369,6 @@ const JOB_REQUESTS: [&str; 19] = [
     "notification_proceed",
     "scan_proceed",
     "job_registration",
-    "job_report",
     "engine_query",
     "engine_drain",
     "engine_shutdown",
@@ -2753,15 +2700,16 @@ fn authentication_request(object: &dyn Fields, payload: &[u8], session: &Session
 }
 
 /// A request that acts for no web request and takes its members borrowed from
-/// its frame: the application's observations (`crate::observations`) and the
-/// question whether the database answers (`crate::health`); `None` for any
-/// other request. Neither is an action, so neither is ever admitted for want
-/// of an authority, and either is refused with one.
+/// its frame: the application's observations (`crate::observations`), its
+/// index of generated images (`crate::publications`) and the question whether
+/// the database answers (`crate::health`); `None` for any other request. None
+/// is an action, so none is ever admitted for want of an authority, and each
+/// is refused with one.
 #[cfg(target_os = "linux")]
 fn unbound_request(object: &dyn Fields, payload: &[u8], session: &Session) -> Option<Result<Reply, Failure>> {
     let kind = object
         .text("type")
-        .filter(|kind| *kind == crate::health::READ || crate::observations::REQUESTS.contains(kind))?;
+        .filter(|kind| *kind == crate::health::READ || crate::observations::REQUESTS.contains(kind) || crate::publications::REQUESTS.contains(kind))?;
     let id = request_id(object);
     let fail = |(code, message): (&'static str, String)| Failure { code, message, id };
     Some((|| {
@@ -2786,8 +2734,15 @@ fn unbound_request(object: &dyn Fields, payload: &[u8], session: &Session) -> Op
         let Some(owners) = session.owners else {
             return Err(fail(("unsupported_message", format!("\"{kind}\" requires the negotiated \"{CORRELATED_CAPABILITY}\" capability"))));
         };
+        if kind == crate::publications::READ {
+            return accept_read(recovery.reads, Accepted::Database(crate::publications::read(payload, recovery.composition).map_err(fail)?), id, session);
+        }
         let submission = integer_field(object, "submission")
             .ok_or_else(|| fail(("malformed_message", format!("\"{kind}\" requires an integer \"submission\" from 0 to 2^53-1"))))?;
+        if kind == crate::publications::CHANGE {
+            let publishing = crate::publications::Publishing::accept(payload, recovery.composition, jobs.engine.resources()).map_err(fail)?;
+            return owned_phased_job(submission, crate::publications::GRANT, Work::Continuation(Box::new(publishing)), id, jobs.engine, owners);
+        }
         let observing = crate::observations::Observing::accept(kind, payload, recovery.composition, jobs.engine.resources()).map_err(fail)?;
         owned_phased_job(submission, crate::observations::GRANT, Work::Continuation(Box::new(observing)), id, jobs.engine, owners)
     })())
@@ -3483,7 +3438,8 @@ fn classify(payload: &[u8], session: &Session) -> Head {
     #[cfg(target_os = "linux")]
     let issuing = crate::issuance::REQUESTS.contains(&kind)
         || crate::observations::REQUESTS.contains(&kind)
-        || [crate::creations::CLOSE, crate::helper::CHANGE, crate::notifications::SUBMIT, crate::scan::scheduled::SUBMIT].contains(&kind);
+        || [crate::creations::CLOSE, crate::helper::CHANGE, crate::notifications::SUBMIT, crate::publications::CHANGE, crate::scan::scheduled::SUBMIT]
+            .contains(&kind);
     #[cfg(not(target_os = "linux"))]
     let issuing = false;
     let key = match kind {
@@ -4625,64 +4581,83 @@ mod tests {
         );
     }
 
-    /// The wire form of a legacy body: admitted only gated, and its report.
+    /// Everything the production composition admits that runs a codec is a
+    /// continuation, which waits for its codec units holding no worker: a
+    /// synchronous body beside them could keep every worker from the one a unit
+    /// was granted to. Every generated operation bears its own result.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_legacy_body_is_admitted_only_gated_and_reported_by_job_report() {
-        let engine = Engine::new(Limits {
-            execution_threads: 0,
-            ..Limits::QUALIFICATION
-        })
-        .unwrap();
-        let jobs = |gated| Jobs {
+    fn every_production_job_that_runs_a_codec_waits_for_it_as_a_continuation() {
+        use crate::persistence::tests::{GENERATION, application_database};
+        let scratch = crate::filesystem::workspace::tests::Scratch::new();
+        let database = application_database(&scratch, "app.db", Some(include_str!("../schema/effects.sql")));
+        let (projects, native) = (scratch.subdir("projects"), scratch.subdir("native"));
+        let composition = Arc::new(recovery::Composition::open(&database, GENERATION, &projects, &native, "projects").unwrap());
+        let engine = Engine::new(Limits { execution_threads: 0, ..Limits::QUALIFICATION }).unwrap();
+        let reads = Reads::start(&database, GENERATION, Arc::clone(engine.resources())).unwrap();
+        let codec = codec();
+        let jobs = Jobs {
             engine: &engine,
             staging: None,
-            codec: None,
-            recovery: None,
-            gated,
+            codec: Some(&codec),
+            recovery: Some(Recovery { reads: &reads, composition: &composition }),
+            gated: true,
             retires: false,
         };
-        let submitted = |gated, job: Value| {
-            let request = json!({ "job": job });
-            submitted_work(request.as_object().unwrap(), &jobs(gated), Granted::default())
-                .map(|(project, work)| (project, work.kind()))
+        let submitted = |kind: &str, project: &str| {
+            let request = json!({ "job": { "kind": kind, "project": project } });
+            submitted_work(request.as_object().unwrap(), &jobs, Granted::default())
         };
-        let convert = json!({ "kind": "legacy_convert", "project": "7" });
-        assert_eq!(submitted(false, convert.clone()).unwrap_err().0, "unsupported_job");
-        assert_eq!(
-            submitted(true, convert).unwrap(),
-            ("7".to_owned(), "legacy_convert")
-        );
-        assert_eq!(
-            submitted(true, json!({ "kind": "legacy_workflow_prompt", "project": "7" })).unwrap(),
-            ("7".to_owned(), "legacy_workflow_prompt")
-        );
-        assert_eq!(
-            submitted(true, json!({ "kind": "legacy_archive", "project": "7" })).unwrap_err().0,
-            "unsupported_job"
-        );
-
-        let report = |fields: Value| {
-            legacy_report(fields.as_object().unwrap())
-                .map(|report| (report.token.to_owned(), report.progress, report.outcome))
-        };
-        assert_eq!(
-            report(json!({ "token": "t", "progress": { "completed": 1, "total": 2 } })),
-            Ok(("t".to_owned(), Some(Progress { completed: 1, total: 2 }), None))
-        );
-        assert_eq!(
-            report(json!({ "token": "t", "outcome": "failed" })),
-            Ok(("t".to_owned(), None, Some(LegacyOutcome::Failed)))
-        );
-        for malformed in [
-            json!({ "token": "t" }),
-            json!({ "progress": { "completed": 1, "total": 2 } }),
-            json!({ "token": "t", "progress": { "completed": 3, "total": 2 } }),
-            json!({ "token": "t", "outcome": "cancelled" }),
+        for (kind, project, bears) in [
+            ("archive_staging", "7", false),
+            ("archive_create", "7", true),
+            ("watermark_create", "7", true),
+            ("convert_create", "7", true),
+            ("workflow_prompt_edit", "7", true),
+            (crate::krita::KIND, crate::krita::GRANT, false),
         ] {
-            assert!(report(malformed).is_err());
+            let (grant, work) = submitted(kind, project).unwrap();
+            assert_eq!((grant.as_str(), work.kind(), bears_result(&work)), (project, kind, bears));
+            assert!(matches!(work, Work::Continuation(_)), "{kind} runs synchronously");
         }
-        engine.join();
+        // The synchronous workloads belong to the qualification alone, and no
+        // body of the application runs outside Core.
+        for kind in ["archive", "watermark", "stage_file", "legacy_convert", "legacy_workflow_prompt"] {
+            assert_eq!(submitted(kind, "7").err().unwrap().0, "unsupported_job", "{kind}");
+        }
+    }
+
+    /// Without a gate, a codec or the granted roots there is nothing a generated
+    /// operation could be specified, rendered or placed with.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_generated_operation_is_admitted_by_the_production_composition_alone() {
+        use crate::persistence::tests::{GENERATION, application_database};
+        let scratch = crate::filesystem::workspace::tests::Scratch::new();
+        let database = application_database(&scratch, "app.db", Some(include_str!("../schema/effects.sql")));
+        let (projects, native) = (scratch.subdir("projects"), scratch.subdir("native"));
+        let composition = Arc::new(recovery::Composition::open(&database, GENERATION, &projects, &native, "projects").unwrap());
+        let engine = Engine::new(Limits { execution_threads: 0, ..Limits::QUALIFICATION }).unwrap();
+        let reads = Reads::start(&database, GENERATION, Arc::clone(engine.resources())).unwrap();
+        let codec = codec();
+        let whole = || Jobs {
+            engine: &engine,
+            staging: None,
+            codec: Some(&codec),
+            recovery: Some(Recovery { reads: &reads, composition: &composition }),
+            gated: true,
+            retires: false,
+        };
+        for kind in ["archive_create", "watermark_create", "convert_create", "workflow_prompt_edit"] {
+            let request = json!({ "job": { "kind": kind, "project": "7" } });
+            let submitted = |jobs: Jobs<'_>| submitted_work(request.as_object().unwrap(), &jobs, Granted::default()).map(|_| ());
+            assert_eq!(submitted(whole()), Ok(()), "{kind}");
+            for lacking in [Jobs { gated: false, ..whole() }, Jobs { codec: None, ..whole() }, Jobs { recovery: None, ..whole() }] {
+                assert_eq!(submitted(lacking).unwrap_err().0, "unsupported_job", "{kind}");
+            }
+            let unnamed = json!({ "job": { "kind": kind } });
+            assert_eq!(submitted_work(unnamed.as_object().unwrap(), &whole(), Granted::default()).err().unwrap().0, "malformed_message");
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -4846,7 +4821,7 @@ mod tests {
         // proportion to a full frame, which the chains cannot fill exactly.
         let allowance = super::transport::ORDINARY_DECODING_BYTES;
         let read = [
-            ("job_submit job", chained(r#"{"type":"job_submit","id":1,"submission":1,"job":{"kind":"legacy_convert","project":"p","junk":["#, "]}}", 3)),
+            ("job_submit job", chained(r#"{"type":"job_submit","id":1,"submission":1,"job":{"kind":"convert_create","project":"p","junk":["#, "]}}", 3)),
             ("recovery_view scope", chained(r#"{"type":"recovery_view","id":1,"scope":{"junk":["#, "]}}", 3)),
         ];
         for (shape, payload) in &read {

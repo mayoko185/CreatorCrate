@@ -19,12 +19,12 @@ function channel({ reserve = () => {}, admit = async () => 7, end = () => {}, su
     seen,
     reserve() { reserve(); return { release() { seen.released += 1; } }; },
     async admit(project, spec) { seen.admitted.push([project, spec]); return admit(); },
-    async follow(delivery, { prepare, consume, projectId, projectOperationCoordinator }) {
+    async follow(delivery, { prepare, consume, projectId }) {
       const { text, creation } = await prepare();
       const specification = JSON.parse(text);
       seen.specifications.push(specification);
       if (creation) seen.creations.push(creation);
-      expect([projectId, projectOperationCoordinator]).toEqual([null, null]);
+      expect(projectId).toBeNull();
       delivery.authorized = true;
       end(delivery);
       return consume({ result: { catalogue_change: summary(specification) } });

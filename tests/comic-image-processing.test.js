@@ -11,8 +11,8 @@ import http from 'node:http';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createGeneratedImagePublicationRepository, normalizeGeneratedImagePublication } from '../src/data/generated-image-publication-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
+import { normalizeGeneratedImagePublication } from '../src/services/generated-image-publication.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { createPreviewService, buildAssetRevisionToken, _lockCountForTests } from '../src/services/preview-service.js';
@@ -23,11 +23,8 @@ import { createComicRenditionSupervisor } from '../src/services/comic-rendition-
 import { createMediaService } from '../src/services/media-service.js';
 import { createMediaRouter } from '../src/routes/media.js';
 import { createApp } from './helpers/app.js';
-import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
-import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
-import { createGeneratedImagePublicationLifecycleRepository } from '../src/data/generated-image-publication-lifecycle-repository.js';
+import { createQueuedRebuildService, rebuildRecords } from './helpers/rebuild-queue.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
-import { createNativePendingPaths } from '../src/native/pending-paths.js';
 import { getCacheDir, readCurrentPointer } from '../src/storage/preview-cache.js';
 import { randomBytes } from 'node:crypto';
 import { createManagedUploadTracker } from '../src/services/managed-upload-tracker.js';
@@ -37,6 +34,7 @@ import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
+import { publicationsOf, lifecycleRecords } from './helpers/generated-image-publications.js';
 
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve }; };
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -64,11 +62,11 @@ beforeEach(async () => {
   const native = createComicRenditionSupervisor();
   const renditions = { ...native, run: vi.fn(native.run) };
   const hooks = {}, sourceHooks = {};
-  const publications = createGeneratedImagePublicationRepository(db);
+  const publications = { ...publicationsOf(db, { rootLabel: 'project' }) };
   let comic;
   const preview = createPreviewService({ db, projectsRoot, previewRoot,
     projectImageSettingsService: settings, processingConcurrencyService: pool,
-    generatedImagePublicationRepository: publications, comicSourceProvider: () => comic,
+    generatedImagePublications: publications, comicSourceProvider: () => comic,
     comicAdmissionLimits: admission.limits, _hooks: hooks });
   const source = createComicMediaService({ previewService: preview, projectsRoot, admission, renditions, _hooks: sourceHooks });
   comic = { ...source, startComicCoverSource: vi.fn(source.startComicCoverSource) };
@@ -113,6 +111,11 @@ afterEach(async () => {
 });
 const get = (asset, kind = 'preview', options) => h.preview[kind === 'thumbnail' ? 'getThumbnail' : 'getPreview'](h.project.id, asset.id, undefined, options);
 const url = (asset, kind = 'preview') => `/projects/${h.project.id}/assets/${asset.id}/${kind}`;
+// This process published another one: what its client of the index tells of
+// every publication it had read before.
+function superseded(asset) {
+  vi.spyOn(h.publications, 'unchangedSince').mockImplementation((_moment, { assetId }) => assetId !== asset.id);
+}
 const counts = () => ['assets', 'generated_artifacts', 'generated_image_publications', 'generated_image_derivatives']
   .map(table => h.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n);
 
@@ -209,7 +212,7 @@ describe('existing comic derivative processing', () => {
     const bytes = fs.readFileSync(fileURLToPath(new URL(`./fixtures/comic-archives/${name}`, import.meta.url)));
     const { asset } = h.add(bytes, 'cbr');
     expect(await sharp((await get(asset)).path).metadata()).toMatchObject({ width: 48, height: 64 });
-    expect(h.publications.findPublication(h.project.id, asset.id).sourceInputFingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect((await h.publications.findPublication(h.project.id, asset.id)).sourceInputFingerprint).toMatch(/^[a-f0-9]{64}$/);
   });
   it.each(['webp', 'png'])('uses configured distinct %s outputs and a complete normal publication', async format => {
     h.appMeta.setValue('images.thumbnail.format', format);
@@ -223,7 +226,7 @@ describe('existing comic derivative processing', () => {
     const pixel = await sharp(preview.path).raw().toBuffer();
     expect(pixel[0]).toBeGreaterThan(200);
     expect(pixel[1]).toBeLessThan(40);
-    const publication = h.publications.findPublication(h.project.id, asset.id);
+    const publication = await h.publications.findPublication(h.project.id, asset.id);
     expect(publication.sourceInputFingerprint).toMatch(/^[a-f0-9]{64}$/);
     for (const invalid of ['invalid', 'A'.repeat(64), ['a'.repeat(64)], 123]) {
       expect(() => normalizeGeneratedImagePublication({ ...publication, sourceInputFingerprint: invalid })).toThrow('sourceInputFingerprint');
@@ -339,15 +342,15 @@ describe('existing comic derivative processing', () => {
     if (fault === 'sqlite') h.db.exec(`CREATE TRIGGER reject_publication BEFORE UPDATE ON generated_image_publications BEGIN SELECT RAISE(ABORT,'finalization failure'); END;`);
     await expect(get(asset)).rejects.toThrow();
     await h.pool.run(() => {});
-    expect(h.publications.findPublication(h.project.id, asset.id).revision).toBe(first.revision);
+    expect((await h.publications.findPublication(h.project.id, asset.id)).revision).toBe(first.revision);
     if (fault === 'sqlite') {
       h.db.exec('DROP TRIGGER reject_publication');
-      const repository = createGeneratedImagePublicationLifecycleRepository(h.db);
-      const lifecycle = createGeneratedImagePublicationLifecycleService({ repository, publications: h.publications,
+      const repository = lifecycleRecords(h.db);
+      const lifecycle = createGeneratedImagePublicationLifecycleService({ publications: h.publications,
         previewService: h.preview, managedUploadTracker: createManagedUploadTracker() });
       lifecycle.prepare(); lifecycle.signal(); await lifecycle.waitForIdle(); lifecycle.stop();
-      expect(h.publications.findIntent(h.project.id, asset.id)).toBeNull();
-      expect(h.publications.findPublication(h.project.id, asset.id).revision).not.toBe(first.revision);
+      expect((await h.publications.findIntent(h.project.id, asset.id))).toBeNull();
+      expect((await h.publications.findPublication(h.project.id, asset.id)).revision).not.toBe(first.revision);
     } else {
       delete h.hooks.beforeMetaWrite; delete h.hooks.beforePointerWrite;
       expect((await get(asset)).revision).not.toBe(first.revision);
@@ -356,9 +359,6 @@ describe('existing comic derivative processing', () => {
   });
   // Native pending-path protection over the candidate schema; only operations
   // recorded for this project and root label protect its asset paths.
-  const nativeFence = () => {
-    return createNativePendingPaths(h.db, { rootLabel: 'project' });
-  };
   const protect = (relativePath) => {
     const id = randomBytes(16).toString('hex'), now = Date.now();
     h.db.prepare(`INSERT INTO native_operations (operation_id, generation, label, project_id, root_label, private_dir,
@@ -377,19 +377,18 @@ describe('existing comic derivative processing', () => {
     h.db.exec('DROP TRIGGER reject_publication');
     return first;
   };
-  it.each(['without', 'with'])('abandons an interrupted candidate after source replacement during actual lifecycle recovery %s a native fence', async fenced => {
+  it.each(['without', 'with'])('abandons an interrupted candidate after source replacement during actual lifecycle recovery %s another protected path', async fenced => {
     const { asset } = h.add();
     const first = await interruptedFinalization(asset);
     // An unrelated protected path never protects this asset's source.
-    const nativePendingPaths = fenced === 'with' ? nativeFence() : null;
-    if (nativePendingPaths) protect('other.cbz');
+    if (fenced === 'with') protect('other.cbz');
     h.db.prepare('UPDATE assets SET source_generation = 1 WHERE id = ?').run(asset.id);
-    const repository = createGeneratedImagePublicationLifecycleRepository(h.db);
-    const lifecycle = createGeneratedImagePublicationLifecycleService({ repository, publications: h.publications,
-      previewService: h.preview, managedUploadTracker: createManagedUploadTracker(), nativePendingPaths });
+    const repository = lifecycleRecords(h.db);
+    const lifecycle = createGeneratedImagePublicationLifecycleService({ publications: h.publications,
+      previewService: h.preview, managedUploadTracker: createManagedUploadTracker() });
     lifecycle.prepare(); lifecycle.signal(); await lifecycle.waitForIdle(); lifecycle.stop();
-    expect(h.publications.findIntent(h.project.id, asset.id)).toBeNull();
-    expect(h.publications.findPublication(h.project.id, asset.id).revision).toBe(first.revision);
+    expect((await h.publications.findIntent(h.project.id, asset.id))).toBeNull();
+    expect((await h.publications.findPublication(h.project.id, asset.id)).revision).toBe(first.revision);
   });
   // 'absent' withholds the unchanged file from the source open; 'moved' really
   // moves it away and back, which changes its identity (ctime) and so the
@@ -398,17 +397,16 @@ describe('existing comic derivative processing', () => {
     'retains a recovered comic candidate whose protected source is %s, protection beginning %s', async (absence, when) => {
     const { asset, full } = h.add();
     const first = await interruptedFinalization(asset);
-    const intent = h.publications.findIntent(h.project.id, asset.id);
+    const intent = await h.publications.findIntent(h.project.id, asset.id);
     const cacheDir = getCacheDir(h.previewRoot, h.project.id, asset.id);
     const pointer = () => readCurrentPointer(h.previewRoot, h.project.id, asset.id).pointer.dir;
     const candidateFiles = () => Object.fromEntries(fs.readdirSync(path.join(cacheDir, intent.candidateDirectoryName))
       .map(name => [name, fs.readFileSync(path.join(cacheDir, intent.candidateDirectoryName, name)).toString('base64')]));
     expect(pointer()).toBe(intent.candidateDirectoryName);
-    const committed = h.publications.findPublication(h.project.id, asset.id);
+    const committed = await h.publications.findPublication(h.project.id, asset.id);
     const candidate = candidateFiles();
 
     // The native operation has taken the source away and not yet restored it.
-    const nativePendingPaths = nativeFence();
     const away = path.join(h.root, 'away.cbz');
     let withheld = absence === 'absent';
     if (absence === 'moved') fs.renameSync(full, away);
@@ -429,38 +427,38 @@ describe('existing comic derivative processing', () => {
       }
     } };
     const lifecycle = createGeneratedImagePublicationLifecycleService({
-      repository: createGeneratedImagePublicationLifecycleRepository(h.db), publications: h.publications,
-      previewService, managedUploadTracker: createManagedUploadTracker(), nativePendingPaths, schedule: () => null });
+      publications: h.publications,
+      previewService, managedUploadTracker: createManagedUploadTracker(), schedule: () => null });
     try {
       lifecycle.prepare(); lifecycle.signal(); await lifecycle.waitForIdle();
       expect(sourceFailures).toEqual([404]);
-      expect(lifecycle.readiness().recovery.retained).toEqual([{ assetId: asset.id, reason: 'native-pending' }]);
+      expect((await lifecycle.readiness()).recovery.retained).toEqual([{ assetId: asset.id, reason: 'native-pending' }]);
       expect(lifecycle.isAssetRecoverySettled(asset.id)).toBe(false);
-      expect(h.publications.findIntent(h.project.id, asset.id)).toEqual(intent);
-      expect(h.publications.findPublication(h.project.id, asset.id)).toEqual(committed);
+      expect((await h.publications.findIntent(h.project.id, asset.id))).toEqual(intent);
+      expect((await h.publications.findPublication(h.project.id, asset.id))).toEqual(committed);
       expect(committed.revision).toBe(first.revision);
       expect(pointer()).toBe(intent.candidateDirectoryName);
       expect(candidateFiles()).toEqual(candidate);
-      expect(lifecycle.readiness().backfill.repairRequired).toBe(false);
+      expect((await lifecycle.readiness()).backfill.repairRequired).toBe(false);
 
       // Restored and settled: the next ordinary lifecycle signal decides it.
       withheld = false;
       if (absence === 'moved') fs.renameSync(away, full);
       release();
       lifecycle.signal(); await lifecycle.waitForIdle();
-      expect(lifecycle.readiness().recovery).toEqual({ unresolvedAssetIds: [], retained: [] });
-      expect(h.publications.findIntent(h.project.id, asset.id)).toBeNull();
+      expect((await lifecycle.readiness()).recovery).toEqual({ unresolvedAssetIds: [], retained: [] });
+      expect((await h.publications.findIntent(h.project.id, asset.id))).toBeNull();
       if (absence === 'absent') {
         expect(sourceFailures).toEqual([404]);
-        expect(h.publications.findPublication(h.project.id, asset.id).directoryName).toBe(intent.candidateDirectoryName);
-        expect(h.publications.findPublication(h.project.id, asset.id).revision).not.toBe(first.revision);
-        expect(lifecycle.readiness().backfill.repairRequired).toBe(false);
+        expect((await h.publications.findPublication(h.project.id, asset.id)).directoryName).toBe(intent.candidateDirectoryName);
+        expect((await h.publications.findPublication(h.project.id, asset.id)).revision).not.toBe(first.revision);
+        expect((await lifecycle.readiness()).backfill.repairRequired).toBe(false);
       } else {
         // A changed source is a genuine, now unprotected mismatch: the
         // existing settlement abandons the candidate and records repair.
         expect(sourceFailures).toEqual([404, 409]);
-        expect(h.publications.findPublication(h.project.id, asset.id)).toEqual(committed);
-        expect(lifecycle.readiness().backfill.repairRequired).toBe(true);
+        expect((await h.publications.findPublication(h.project.id, asset.id))).toEqual(committed);
+        expect((await lifecycle.readiness()).backfill.repairRequired).toBe(true);
       }
       expect(pointer()).toBe(intent.candidateDirectoryName);
     } finally { lifecycle.stop(); }
@@ -507,7 +505,7 @@ describe('existing comic derivative processing', () => {
     await h.pool.run(() => {});
     delete h.hooks.beforeThumbTransform;
     expect((await get(asset)).status).toBe('ready');
-    expect(h.publications.findPublication(h.project.id, asset.id).sourceGeneration).toBe(1);
+    expect((await h.publications.findPublication(h.project.id, asset.id)).sourceGeneration).toBe(1);
     expect(counts()).toEqual([1, 0, 1, 2]);
   });
   it('keeps equal filenames in different projects bound to distinct page pixels and publications', async () => {
@@ -666,12 +664,12 @@ describe('existing comic derivative processing', () => {
     const image = h.add(h.png, 'png', 'art.png').asset;
     h.add(h.archive(), 'zip', 'generic.zip');
     h.add(h.archive(), '7z', 'generic.7z');
-    const repository = createGeneratedImageRebuildRepository(h.db, h.appMeta);
+    const repository = rebuildRecords(h.db);
     expect(repository.page(0, 999).map(asset => asset.id)).toEqual([comic.id, image.id]);
     const rebuilt = await h.preview.ensureTargetGeneration(h.project.id, comic.id, h.settings.getPolicy());
     expect(rebuilt.cacheState).toBe('regenerated');
     resetRestoredPublications(h.db);
-    expect(h.publications.findPublication(h.project.id, comic.id)).toBeNull();
+    expect((await h.publications.findPublication(h.project.id, comic.id))).toBeNull();
     expect((await get(comic)).cacheState).toBe('regenerated');
   });
   it('rebuilds through the existing FIFO when shared processing is busy', async () => {
@@ -679,8 +677,8 @@ describe('existing comic derivative processing', () => {
     const occupied = h.pool.run(() => gate.promise);
     const run = h.pool.run.getMockImplementation();
     h.pool.run.mockImplementation(task => { const pending = run(task); proven.resolve(); return pending; });
-    const repository = createGeneratedImageRebuildRepository(h.db, h.appMeta);
-    const rebuild = createQueuedRebuildService({ repository, imageSettings: h.settings,
+    const repository = rebuildRecords(h.db);
+    const rebuild = createQueuedRebuildService({ store: repository, publications: h.publications, imageSettings: h.settings,
       previewService: h.preview, maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker() });
     try {
       rebuild.queueManual(); rebuild.signal();
@@ -689,7 +687,7 @@ describe('existing comic derivative processing', () => {
       expect(h.renditions.run).not.toHaveBeenCalled();
       gate.resolve(); await occupied; await rebuild.waitForIdle();
       expect(repository.get()).toMatchObject({ phase: 'completed', succeeded: 1, failed: 0 });
-      expect(h.publications.findPublication(h.project.id, asset.id)).not.toBeNull();
+      expect((await h.publications.findPublication(h.project.id, asset.id))).not.toBeNull();
     } finally { gate.resolve(); rebuild.stop(); await occupied; }
   });
 });
@@ -708,7 +706,7 @@ describe('final comic derivative authority', () => {
       const maintenance = h.comic.pauseForMaintenance();
       maintenance.release();
     }
-    if (change === 'publication') h.db.prepare('DELETE FROM generated_image_publications WHERE asset_id = ?').run(asset.id);
+    if (change === 'publication') superseded(asset);
     if (change === 'same-tuple' || change === 'catalogue') {
       const full = path.join(h.directory, asset.relative_path), stat = fs.statSync(full);
       if (change === 'same-tuple') {
@@ -860,7 +858,7 @@ describe('final comic derivative authority', () => {
     const { asset, full } = h.add(); await get(asset);
     const prepared = await h.media.prepareDerivativeResponse('preview', h.project.id, asset.id);
     try {
-      if (change === 'publication') h.db.prepare('DELETE FROM generated_image_publications WHERE asset_id = ?').run(asset.id);
+      if (change === 'publication') superseded(asset);
       else {
         const stat = fs.statSync(full);
         const bytes = fs.readFileSync(full);
@@ -1031,7 +1029,7 @@ describe('public comic settlement and graph proof ownership', () => {
         if (change === 'pause') h.comic.pauseForMaintenance().release();
         if (change === 'cancel') controller.abort();
         if (change === 'deadline') vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 31_000);
-        if (change === 'supersession') h.db.prepare('DELETE FROM generated_image_publications WHERE asset_id = ?').run(asset.id);
+        if (change === 'supersession') superseded(asset);
         if (change === 'target') current = false;
         changed = true;
       });

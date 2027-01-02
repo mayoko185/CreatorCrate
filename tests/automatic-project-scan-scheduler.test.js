@@ -175,16 +175,6 @@ describe('automatic project scan scheduler', () => {
     expect(logger.error.mock.calls).toEqual([['[CreatorCrate] Automatic scan timing persistence failed: no room']]);
   });
 
-  it('scans the global Watermark source once, before the projects, whatever becomes of it', async () => {
-    const events = [];
-    const logger = makeLogger();
-    const watermarkService = { scanWatermarks: vi.fn(async () => { events.push('watermarks'); throw new Error('unreadable'); }) };
-    const scans = scansOf([1, 2], async (projectId) => { events.push(projectId); return COUNTS; });
-    await schedulerOf(scans, { graph: { watermarkService }, logger }).runCycle();
-    expect(events).toEqual(['watermarks', 1, 2]);
-    expect(logger.error).toHaveBeenCalledWith('[CreatorCrate] Automatic global Watermark scan failed: unreadable');
-  });
-
   it('defers the projects while the first ownership adoption pass is not over', async () => {
     const scans = scansOf([1]);
     // Core names no project until then.
@@ -200,8 +190,8 @@ describe('automatic project scan scheduler', () => {
   });
 
   it('keeps to the graph a cycle began in, and takes the serving one for the next', async () => {
-    const second = { scheduledScans: scansOf([9]), watermarkService: { scanWatermarks: vi.fn() } };
-    const first = { scheduledScans: scansOf([1, 2, 3], async () => { serving = second; return COUNTS; }), watermarkService: { scanWatermarks: vi.fn() } };
+    const second = { scheduledScans: scansOf([9]) };
+    const first = { scheduledScans: scansOf([1, 2, 3], async () => { serving = second; return COUNTS; }) };
     let serving = first;
     const getScanDependencies = vi.fn(() => serving);
     const scheduler = createAutomaticProjectScanScheduler({ intervalMinutes: 15, getScanDependencies, logger: makeLogger(), now: at() });
@@ -216,8 +206,6 @@ describe('automatic project scan scheduler', () => {
     await scheduler.runCycle();
     expect(second.scheduledScans.scanned()).toEqual([9]);
     expect(first.scheduledScans.scanned()).toEqual([1, 2, 3]);
-    expect(first.watermarkService.scanWatermarks).toHaveBeenCalledOnce();
-    expect(second.watermarkService.scanWatermarks).toHaveBeenCalledOnce();
   });
 
   it('ends a cycle whose graph was closed or replaced, without a diagnostic or a time', async () => {

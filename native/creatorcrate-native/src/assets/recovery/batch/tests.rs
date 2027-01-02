@@ -3,9 +3,10 @@
 
 use std::sync::Arc;
 
-use super::super::tests::recover;
+use super::super::tests::{attempts, recover};
 use super::*;
 use crate::assets::batch::ordered;
+use crate::assets::numbering::{APPLY, REVIEW};
 use crate::assets::storage::{Copying, Found, Moved, look, relocate, set_aside};
 use crate::assets::tests::{Fixture, PROJECT, ended, rename};
 use crate::filesystem::workspace::ContainedRoot;
@@ -295,6 +296,117 @@ fn what_storage_does_not_tell_is_looked_at_again() {
     recover(&left.fx, 1);
     assert_eq!((left.fx.files(), left.fx.rows()), left.before);
     assert_eq!(left.fx.operations(), ["settled compensated 1"]);
+}
+
+const CIRCLE: [&str; 4] = ["art/c.png=art/c.png", "art/x-art-01.png=art/x-art-01.png", "art/x-art-02.png=art/x-art-02.png", "art/x-art-03.png=new"];
+
+/// An Auto Rename that went once around a circle and was taken back, since a name
+/// was taken meanwhile. Every file has its old name and none is protected, but the
+/// storage does not let the empty private directory go: that is told.
+fn circled() -> (Fixture, std::path::PathBuf) {
+    let fx = Fixture::new();
+    for (id, path) in (1..).zip(["art/x-art-02.png", "art/x-art-01.png", "art/c.png"]) {
+        fx.asset(id, path);
+    }
+    let mut asked = serde_json::json!({ "operation": REVIEW, "project": PROJECT, "category": 3, "assets": [1, 2, 3] });
+    asked["reviewed"] = fx.run(&asked)["numbered"]["review"].clone();
+    asked["operation"] = APPLY.into();
+    let (taken, rows) = (fx.root().join("art/x-art-03.png"), fx.rows());
+    fx.once("moved", move || std::fs::write(taken, "new").unwrap());
+    fault::arm(&fx.root(), "clear", |_| true);
+    assert_eq!(ended(&fx.run(&asked)), ("refused", Some("STALE_PLAN")));
+    let aside = std::fs::read_dir(fx.root()).unwrap().map(|entry| entry.unwrap().path());
+    let aside: Vec<_> = aside.filter(|path| path.file_name().unwrap().to_string_lossy().starts_with(".creatorcrate-rename-")).collect();
+    let [aside] = &aside[..] else { panic!("{aside:?}") };
+    assert_eq!(std::fs::read_dir(aside).unwrap().count(), 0);
+    assert_eq!((fx.rows(), fx.files()), (rows, CIRCLE.map(str::to_owned).to_vec()));
+    let aside = aside.clone();
+    (fx, aside)
+}
+
+/// The circle is undone and all that is left of it is its directory.
+fn only_its_directory_is_left(fx: &Fixture) {
+    assert_eq!(fx.operations(), ["attention - 0"]);
+    assert_eq!(fx.db.number("SELECT count(*) FROM native_operation_items WHERE pending = 1 OR state <> 'not_applied'"), 0);
+}
+
+fn resolved(fx: &Fixture) -> usize {
+    fx.events().iter().filter(|event| event.contains("asset.interruption.resolved")).count()
+}
+
+/// "Check again", as a client asks for it: what it says of each operation it
+/// looked at.
+fn checked(fx: &Fixture, submission: u64) -> Vec<String> {
+    let project = PROJECT.to_string();
+    let asked = serde_json::json!({
+        "kind": "recovery", "project": project, "action": "check",
+        "scope": { "project_id": PROJECT, "directory": "000020-x", "archived": false },
+    });
+    let request = crate::recovery::job::parse(asked.as_object().unwrap(), &project, &fx.engine).unwrap();
+    let job = fx.engine.submit(submission, &project, crate::recovery::job::work(&fx.composition, request)).unwrap().id;
+    let ended = crate::category::tests::terminal(&fx.engine, job);
+    match ended.result.as_ref().unwrap().0.downcast_ref() {
+        Some(crate::recovery::job::Outcome::Checked { reports, .. }) => reports.iter().map(|report| format!("{:?} {:?}", report.phase, report.conditions)).collect(),
+        _ => panic!("{:?}", ended.state),
+    }
+}
+
+/// A refusal that passes: the same session takes the directory away, and nothing
+/// is told to be resolved before.
+#[test]
+fn a_directory_the_storage_kept_for_a_moment_goes_by_itself() {
+    let (fx, aside) = circled();
+    only_its_directory_is_left(&fx);
+    fault::clear(&fx.root());
+    let mut refusals = 1;
+    fault::arm(&fx.root(), "clear", move |_| {
+        refusals -= 1;
+        refusals >= 0
+    });
+    recover(&fx, 1);
+    only_its_directory_is_left(&fx);
+    assert!(aside.exists() && resolved(&fx) == 0);
+    recover(&fx, 1);
+    assert_eq!((fx.operations(), aside.exists(), resolved(&fx)), (vec!["settled compensated 1".to_owned()], false, 1));
+    assert_eq!(fx.files(), CIRCLE);
+    fx.idle();
+}
+
+/// One that lasts is tried a few times, holds up nothing and is told as what it
+/// is; "Check again" ends it once it has passed.
+#[test]
+fn a_directory_the_storage_keeps_is_not_tried_without_an_end() {
+    let (fx, aside) = circled();
+    fault::clear(&fx.root());
+    std::fs::write(aside.join("theirs.txt"), "theirs").unwrap();
+    assert_eq!(attempts(&fx, 7), 3);
+    only_its_directory_is_left(&fx);
+    let name = aside.file_name().unwrap().to_string_lossy();
+    let why = format!("Attention [Residue(\"{name}: the private directory could not be taken away; no file of the project waits for it\")]");
+    assert_eq!(ended(&fx.run(&rename(3, "d.png"))), ("done", None), "nothing of it is protected");
+    assert_eq!((checked(&fx, 900), resolved(&fx)), (vec![why], 0));
+    assert_eq!(fx.operations(), ["attention - 0", "settled completed 1"]);
+    assert_eq!(std::fs::read_to_string(aside.join("theirs.txt")).unwrap(), "theirs");
+
+    std::fs::remove_file(aside.join("theirs.txt")).unwrap();
+    assert_eq!(checked(&fx, 901), ["Settled []"]);
+    assert_eq!((&fx.operations()[0][..], aside.exists(), resolved(&fx)), ("settled compensated 1", false, 1));
+}
+
+/// Storage that does not tell is waited for however long that lasts.
+#[test]
+fn a_directory_the_storage_does_not_tell_of_is_waited_for() {
+    let (fx, aside) = circled();
+    fault::clear(&fx.root());
+    let other = aside.join("theirs.txt");
+    std::fs::write(&other, "theirs").unwrap();
+    fault::arm(&fx.root(), "look", |name| name.starts_with(".creatorcrate-rename-"));
+    assert_eq!(attempts(&fx, 6), 6);
+    only_its_directory_is_left(&fx);
+    fault::clear(&fx.root());
+    std::fs::remove_file(other).unwrap();
+    recover(&fx, 1);
+    assert_eq!((fx.operations(), aside.exists()), (vec!["settled compensated 1".to_owned()], false));
 }
 
 /// Has a project scan of `fx` run, and tells how many files it added.

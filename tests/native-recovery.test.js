@@ -69,10 +69,10 @@ function scriptedWorker(script) {
   };
 }
 
-const EMPTY_PAGE = Object.freeze({ processing_restricted: false, entries: [], next: null });
+const EMPTY_PAGE = Object.freeze({ processing_restricted: false, unadopted_legacy: { groups: 0, files: 0, gated: false }, entries: [], next: null });
 
 function client(worker, {
-  project = {}, scan, generation = GENERATION, owned = () => {}, registration, adopted = false,
+  project = {}, scan, generation = GENERATION, owned = () => {}, registration,
 } = {}) {
   const scans = [];
   const recovery = createNativeRecovery({
@@ -86,10 +86,7 @@ function client(worker, {
         return { added: 0, updated: 0, removed: 0, total: 0, reconciliation: await scan(options) };
       },
     },
-    pendingPaths: {
-      generation: () => (typeof generation === 'function' ? generation() : generation),
-      hasUnsettledAdopted: () => adopted,
-    },
+    currentGeneration: () => (typeof generation === 'function' ? generation() : generation),
     registration,
     pollMs: 1,
   });
@@ -244,7 +241,7 @@ describe('native recovery client', () => {
       const status = await nativeJobChannel(worker).request('job_query', { job_id: 1 });
       order.push('status');
       expect(status.write).toEqual({ state: 'deferred', reason: 'contention', uncertain: false });
-      expect(await viewing).toEqual({ processing_restricted: false, entries: [], next: null });
+      expect(await viewing).toEqual(EMPTY_PAGE);
       expect(order).toEqual(['status', 'read']);
       await vi.waitFor(() => expect(worker.diagnostics().stderr).toContain('fixture: read 1 released'));
     } finally {
@@ -296,6 +293,9 @@ describe('native recovery client', () => {
     expect(await client(view.worker, { owned: () => { throw mismatch; } }).recovery.view(7)).toEqual(EMPTY_PAGE);
     // The read was accepted, retrieved and released.
     expect(view.sent.map((request) => request.type)).toEqual(['recovery_view', 'read_query', 'read_release']);
+    // What recovery has not taken over is told as the worker counted it.
+    const counted = scriptedWorker({ recovery_view: [{ page: { ...EMPTY_PAGE, unadopted_legacy: { groups: 3, files: 4, gated: true } } }] });
+    expect((await client(counted.worker).recovery.view(7)).unadopted_legacy).toEqual({ groups: 3, files: 4, gated: true });
     expect(view.results.size).toBe(0);
   });
 
@@ -328,25 +328,6 @@ describe('native recovery client', () => {
     await expect(recovery.keep(7, OP)).rejects.toMatchObject({ code: 'project_not_owned', cause: mismatch });
     expect(sent.filter((request) => request.type === 'job_proceed')).toHaveLength(1);
     expect(sent.find((request) => request.type === 'job_cancel')).toEqual({ type: 'job_cancel', job_id: 2 });
-  });
-
-  it.each([['gated', true], ['ungated', false]])('hands a finished writer\'s evidence over in a %s session without its storage', async (_, gated) => {
-    const token = 'ef'.repeat(16);
-    const waiting = job(1, 'running', { gate: { state: 'waiting', token, bytes: 0, paths: 0, received: 0 } });
-    const adopted = { status: 'adopted', complete: true, groups: 1, gates: 0, carried_gates: 1, historical: 0, left: 0, left_because: null };
-    const { worker, sent } = scriptedWorker({
-      job_submit: [job(1, 'queued')],
-      job_query: [...(gated ? [waiting, waiting] : []), job(1, 'succeeded', { result: adopted })],
-      job_proceed: [job(1, 'running', { gate: { state: 'authorized' } })],
-    });
-    worker.gated = gated;
-    const owned = vi.fn();
-    const { recovery } = client(worker, { owned });
-    expect(await recovery.adoptLegacyRecords(7, { hold: 'writer' })).toMatchObject({ state: 'succeeded', result: adopted });
-    expect(sent[0].job).toEqual({
-      kind: 'recovery', project: '7', scope: { project_id: 7, directory: '7-p', archived: false }, action: 'adopt_legacy', hold: 'writer',
-    });
-    expect(owned).not.toHaveBeenCalled();
   });
 
   it('acknowledges archived history without storage while physical actions still require ownership', async () => {
@@ -382,7 +363,7 @@ describe('native recovery client', () => {
     const actions = (recovery) => [
       () => recovery.view(7), () => recovery.obligations(7, OP, 'keep'), () => recovery.checkAgain(7), () => recovery.keep(7, OP),
       () => recovery.acknowledge(7, OP), () => recovery.dispose(7, OP, { ordinal: 0, mode: 'file' }), () => recovery.reconcile(7, OP),
-      () => recovery.acceptCurrentSituation(7, OP, { obligations: 'c'.repeat(32) }), () => recovery.adoptLegacyRecords(7, { hold: 'h' }),
+      () => recovery.acceptCurrentSituation(7, OP, { obligations: 'c'.repeat(32) }),
       () => recovery.processingRestricted(7),
     ];
     for (const generation of ['e'.repeat(32), () => { throw new TypeError('The database connection is not open'); }]) {
@@ -405,17 +386,25 @@ describe('native recovery client', () => {
     expect(sent.some((request) => request.type === 'job_cancel')).toBe(true);
   });
 
-  it('names its database opaquely, and asks whether processing is restricted only about unsettled adopted records', async () => {
-    const free = scriptedWorker({});
-    const { recovery } = client(free.worker);
+  it('names its database opaquely, and tells whether processing is restricted only as Core tells it', async () => {
+    const quiet = scriptedWorker({});
+    const { recovery } = client(quiet.worker);
     expect(recovery.database).toMatch(/^[0-9a-f]{32}$/);
     expect(recovery.database).not.toBe(GENERATION);
-    expect(await recovery.processingRestricted(7)).toBe(false);
-    expect(free.sent).toEqual([]);
-    for (const restricted of [true, false]) {
-      const asked = scriptedWorker({ recovery_view: [{ page: { ...EMPTY_PAGE, processing_restricted: restricted } }] });
-      expect(await client(asked.worker, { adopted: true }).recovery.processingRestricted(7)).toBe(restricted);
+    expect(quiet.sent).toEqual([]);
+    // Closed by recovery itself, or by a former writer's gate nobody took over.
+    for (const [page, restricted] of [
+      [{}, false],
+      [{ processing_restricted: true }, true],
+      [{ unadopted_legacy: { groups: 0, files: 0, gated: true } }, true],
+      [{ unadopted_legacy: { groups: 2, files: 3, gated: false } }, false],
+    ]) {
+      const asked = scriptedWorker({ recovery_view: [{ page: { ...EMPTY_PAGE, ...page } }] });
+      // eslint-disable-next-line no-await-in-loop
+      expect(await client(asked.worker).recovery.processingRestricted(7)).toBe(restricted);
     }
+    // What cannot be told is no permission.
+    await expect(client(scriptedWorker({}).worker).recovery.processingRestricted(7)).rejects.toThrow();
   });
 
   it('has the retained request scanned by the worker and settles exactly what that scan established', async () => {

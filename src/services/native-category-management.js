@@ -120,15 +120,10 @@ const unsettledCreation = (outcome) => new NativeCategoryOutcomeError({
 // delivered specification: deterministic, and nothing was admitted or
 // executed, so nothing changed and the worker is not unavailable.
 const REJECTED_REQUESTS = new Set([
-  'malformed_message', 'unsupported_job', 'invalid_request', 'duplicate_submission', 'coordination_held',
+  'malformed_message', 'unsupported_job', 'invalid_request', 'duplicate_submission',
   'gate_mismatch', 'limit_exceeded', 'specification_declared', 'specification_undeclared',
   'specification_out_of_order', 'specification_too_large', 'specification_incomplete',
 ]);
-
-// This process itself still works on the project's files (native/project-hold.js).
-const projectBusy = () => new NativeCategoryOutcomeError({
-  notice: 'category_project_busy', status: 409, message: 'Another project operation is already in progress.',
-});
 
 // A change without an answer (native/retained-operation.js). A refusal of the
 // request's own authority stays what it is.
@@ -388,7 +383,7 @@ export function createNativeCategoryManagement({
     async add(projectId, { displayName, directorySlug }) {
       const { project } = await changeable(projectId);
       const summary = await create(projectId, null, () => directories.add(
-        project, { displayName: wellFormed(displayName), slug: wellFormed(directorySlug) }, projectBusy,
+        project, { displayName: wellFormed(displayName), slug: wellFormed(directorySlug) },
       ));
       logActivity('asset_category.created', projectId, { categoryId: summary.category_id, enabled: true });
       return { categoryId: summary.category_id };
@@ -401,7 +396,7 @@ export function createNativeCategoryManagement({
      */
     async enable(projectId, categoryId) {
       const { project, slug } = await targeted(projectId, categoryId);
-      const summary = await create(projectId, categoryId, () => directories.enable(project, { categoryId, slug }, projectBusy));
+      const summary = await create(projectId, categoryId, () => directories.enable(project, { categoryId, slug }));
       if (summary.changed === true) logActivity('asset_category.enabled', projectId, { categoryId, enabled: true });
       return { changed: summary.changed === true };
     },
@@ -415,7 +410,7 @@ export function createNativeCategoryManagement({
       const { project, slug } = await targeted(projectId, categoryId);
       let summary;
       try {
-        summary = await answered(() => directories.remove(project, { categoryId, slug }, projectBusy));
+        summary = await answered(() => directories.remove(project, { categoryId, slug }));
       } catch (error) {
         throw undecided(error);
       }

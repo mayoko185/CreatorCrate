@@ -333,7 +333,7 @@ fn every_condition_has_one_typed_standing() {
         (Condition::Retained { ordinal: 0, path: text() }, Final(Ended::Decision)),
         (Condition::KeptStage { ordinal: 0, path: text() }, Final(Ended::Decision)),
         (Condition::PrivateDataMissing, Final(Ended::Decision)),
-        (Condition::Residue(text()), Final(Ended::Decision)),
+        (Condition::Residue(text()), Deferred(Cause::Refused)),
         (Condition::AcceptanceRequired, Final(Ended::Decision)),
     ] {
         let shown = format!("{condition:?}");

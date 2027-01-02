@@ -204,11 +204,6 @@ fn every_change_of_saved_defaults_settings_and_default_categories_is_told_with_w
     assert_eq!(fx.run(&json!({ "operation": "set_open_locally" }))["applied"], json!({ "changed": true }));
     assert_eq!(fx.run(&json!({ "operation": "set_browser_default", "value": "wip" }))["applied"], json!({ "changed": true }));
     assert_eq!(fx.run(&json!({ "operation": "set_preview_category", "value": "wip" }))["applied"], json!({ "changed": true }));
-    let preference = |project: i64, value: &str| json!({ "operation": "set_project_browser_default", "project": project, "value": value });
-    assert_eq!(fx.run(&preference(9, "all"))["applied"], json!({ "mode": "all", "category_id": null }));
-    let refused = fx.run(&preference(9, "category:5"));
-    assert_eq!((told(&refused), &refused["fields"]["categoryId"]), (("refused", Some("SETTING_INVALID")), &json!("Category must exist and belong to this project.")));
-    assert_eq!(told(&fx.run(&preference(8, "all"))), ("refused", Some("project_archived")));
 
     let category = fx.db.number("SELECT id FROM asset_category_defaults WHERE directory_slug = 'wip'");
     let edit = json!({
@@ -546,7 +541,6 @@ fn the_processing_configuration_is_changed_one_decision_at_a_time() {
         .conn()
         .execute("INSERT INTO watermarks (id, display_name, storage_key, sha256, width, height) VALUES (5, 'w', 'w', ?1, 1, 1)", ["a".repeat(64)])
         .unwrap();
-    assert_eq!(told(&fx.run(&json!({ "operation": "rename_watermark", "watermark": 5, "name": "Logo" }))), ("committed", None));
     assert_eq!(fx.run(&json!({ "operation": "choose_watermark", "watermark": 5 }))["applied"], json!({ "changed": true }));
     assert_eq!(told(&fx.run(&json!({ "operation": "choose_watermark", "watermark": 6 }))), ("refused", Some("WATERMARK_NOT_FOUND")));
     assert_eq!(fx.run(&json!({ "operation": "choose_watermark" }))["applied"], json!({ "changed": true }));

@@ -1017,7 +1017,7 @@ fn two_stagings_of_one_project_progress_together_in_either_order() {
 
 /// An engine accepting specifications of at most `limit` bytes, whose
 /// specification capacity holds `ordinary` bytes for the claims gated
-/// selections reserve and `protected` bytes that no reservation uses.
+/// jobs reserve and `protected` bytes for the buffers of larger ones.
 fn engine_with_specifications(fx: &Staging7, limit: usize, ordinary: u64, protected: u64) -> Arc<Engine> {
     engine_with(fx, limit, ordinary, protected, 2)
 }

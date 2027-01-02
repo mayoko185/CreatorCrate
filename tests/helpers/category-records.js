@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createAssetCategoryRepository as createProductionRepository } from '../../src/data/asset-category-repository.js';
+import { createAssetCategoryService } from '../../src/services/asset-category-service.js';
 
 /**
  * A test's own way to look at and prepare the categories of a project, without
@@ -39,14 +39,19 @@ export function categoryRecords(db) {
   return records;
 }
 
-/** What the application still reads of a project's categories itself, with a test's own ways to prepare them. */
+/** The application's service of what its processing reads of categories, over a test's own records instead of a worker. */
+export const assetCategoriesOf = (db) => createAssetCategoryService({
+  categories: async (projectId) => ({ categories: categoryRecords(db).list(projectId) }),
+});
+
+/** A project's categories under the names tests prepare and look at them with. */
 export function createAssetCategoryRepository(db) {
   const find = (projectId, categoryId) => {
     const found = categoryRecords(db).find(categoryId);
     return found?.project_id === projectId ? found : undefined;
   };
   return {
-    ...createProductionRepository(db),
+    listProjectCategories: (projectId) => categoryRecords(db).list(projectId),
     findProjectCategoryById: find,
     addProjectCategory({ projectId, displayName, directorySlug, displayOrder, enabled }) {
       const { lastInsertRowid } = db.prepare(`INSERT INTO project_asset_categories (project_id, display_name, directory_slug, display_order, enabled)

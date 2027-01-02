@@ -10,8 +10,8 @@ import http from 'node:http';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createGeneratedImagePublicationRepository, normalizeGeneratedImagePublication } from '../src/data/generated-image-publication-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
+import { normalizeGeneratedImagePublication } from '../src/services/generated-image-publication.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { createPreviewService, _lockCountForTests } from '../src/services/preview-service.js';
@@ -21,15 +21,14 @@ import { createComicRenditionSupervisor } from '../src/services/comic-rendition-
 import { createMediaService } from '../src/services/media-service.js';
 import { createMediaRouter } from '../src/routes/media.js';
 import { createApp } from './helpers/app.js';
-import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
 import { createGeneratedImageRebuildService } from '../src/services/generated-image-rebuild-service.js';
-import { createGeneratedImagePublicationLifecycleRepository } from '../src/data/generated-image-publication-lifecycle-repository.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
 import { createManagedUploadTracker } from '../src/services/managed-upload-tracker.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve }; };
 const turn = () => new Promise(resolve => setImmediate(resolve));
@@ -57,11 +56,11 @@ beforeEach(async () => {
   const native = createComicRenditionSupervisor();
   const renditions = { ...native, run: vi.fn(native.run) };
   const hooks = {}, sourceHooks = {};
-  const publications = createGeneratedImagePublicationRepository(db);
+  const publications = publicationsOf(db);
   let comic;
   const preview = createPreviewService({ db, projectsRoot, previewRoot,
     projectImageSettingsService: settings, processingConcurrencyService: pool,
-    generatedImagePublicationRepository: publications, comicSourceProvider: () => comic,
+    generatedImagePublications: publications, comicSourceProvider: () => comic,
     comicAdmissionLimits: admission.limits, _hooks: hooks });
   const source = createComicMediaService({ previewService: preview, projectsRoot, admission, renditions, _hooks: sourceHooks });
   comic = { ...source, startComicCoverSource: vi.fn(source.startComicCoverSource) };
@@ -141,9 +140,9 @@ describe('ordinary lifecycle comic input', () => {
     const publication = asset => h.publications.findPublication(h.project.id, asset.id);
     const normalize = value => { const { assetId, revision, directoryName, generatedAt, sourceRelativePath,
       sourceSizeBytes, sourceMtime, sourceInputFingerprint, ...rest } = value; return rest; };
-    expect(normalize(publication(comic.asset))).toEqual(normalize(publication(ordinary.asset)));
-    expect(publication(comic.asset).sourceInputFingerprint).toMatch(/^[a-f0-9]{64}$/);
-    expect(publication(ordinary.asset).sourceInputFingerprint).toBeNull();
+    expect(normalize(await publication(comic.asset))).toEqual(normalize(await publication(ordinary.asset)));
+    expect((await publication(comic.asset)).sourceInputFingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect((await publication(ordinary.asset)).sourceInputFingerprint).toBeNull();
     expect(counts()).toEqual([2, 0, 2, 4]);
   });
 

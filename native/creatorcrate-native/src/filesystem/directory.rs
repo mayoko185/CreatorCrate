@@ -179,7 +179,11 @@ pub fn create_exclusive(
         return Exclusive::Stopped;
     }
     match rustix::fs::mkdirat(&root.dir, name, Mode::from_raw_mode(DIRECTORY_MODE)) {
-        Ok(()) => Exclusive::Created,
+        Ok(()) => {
+            #[cfg(test)]
+            crate::allocations::issued(name);
+            Exclusive::Created
+        }
         Err(Errno::EXIST) => {
             let kind = match rustix::fs::statat(&root.dir, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) if rustix::fs::FileType::from_raw_mode(stat.st_mode) == rustix::fs::FileType::Symlink => {

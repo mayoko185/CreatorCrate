@@ -34,7 +34,7 @@ export class PreviewCacheError extends Error {
 //                                      complete set; removed on failure.
 //
 // Normal runtime readers do NOT read current.json or meta.json: they resolve
-// the committed SQLite publication (generated-image-publication-repository)
+// the committed SQLite publication (native/generated-image-publication-client.js)
 // and derive the revision directory from its recorded directory name. The
 // JSON files remain the durable filesystem publication witness and the
 // immutable generation description used by publication itself, intent

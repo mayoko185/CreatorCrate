@@ -34,6 +34,8 @@ fn every_read_is_accepted_with_its_subject_and_only_its_own_members() {
         ("catalogue_assets", "category", Some(&project), json!({ "category": 4, "order": "desc" })),
         ("catalogue_assets", "ids", Some(&project), json!({})),
         ("catalogue_assets", "named", None, json!({ "assets": [9, 10] })),
+        ("catalogue_assets", "processing_scope", Some(&project), json!({ "assets": [9], "directories": [["Final", true], ["", false]] })),
+        ("catalogue_assets", "processing_destinations", Some(&project), json!({ "paths": ["Final/a.png"], "assets": [9] })),
         ("catalogue_assets", "asset_presence", Some(&project), json!({ "asset": 9 })),
         ("catalogue_library", "context", None, json!({ "projects": [], "types": ["images"] })),
         ("catalogue_library", "extensions", None, json!({ "include_archived": true })),

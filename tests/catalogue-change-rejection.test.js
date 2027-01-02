@@ -401,6 +401,7 @@ describe('a catalogue change without an answer', () => {
     ];
     beforeEach(() => {
       const root = path.join(tmpDir, 'projects', 'watermarks');
+      fs.mkdirSync(root, { recursive: true });
       fs.writeFileSync(path.join(root, 'mark.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
       db.prepare(`INSERT INTO watermarks (id, display_name, storage_key, sha256, width, height, source_relative_path, source_present)
         VALUES (1, 'mark', 'mark', ?, 1, 1, 'mark.png', 1)`).run('a'.repeat(64));

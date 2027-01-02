@@ -14,12 +14,13 @@
 //! refused ([`SOURCE_CHANGED`]). The transaction decides everything the records
 //! tell once more, and asks no storage.
 //!
-//! **What it holds up.** Nothing. It takes no grant and claims no name. It waits
+//! **What it holds up.** Nothing. It takes no grant and claims no name. All it
+//! ever holds of [`Resource::Structures`] is reserved before it opens anything
+//! and asked for once: a job that asked for more of it while holding some could
+//! wait behind an older waiter that waits for what the job holds. It waits
 //! for a codec unit without a worker, and gives that back as soon as the
-//! adapter was reaped. There may be as many codec units as execution slots, and
-//! a run keeps its slot, so it also takes one of the units that never cover
-//! every slot ([`Resource::StagedValidations`]): however many documents are
-//! read, a slot is left for other changes. It holds no database request unit
+//! adapter was reaped. However many documents are read, an execution slot is
+//! left for other changes ([`codec_unit`]). It holds no database request unit
 //! before it has something to write, and no transaction is open while a
 //! document is read.
 //!
@@ -43,7 +44,7 @@ use crate::codec::{Codec, Operation, Ran};
 use crate::filesystem::workspace::CHUNK_BYTES;
 use crate::jobs::{
     Bound, Class, Completion, Continuation, Decision, Declared, Disposition, Execution, Identity, Need, Next, Reservation, Resource, Retained,
-    Specification, SpecificationAuthority, Wait, WriteClass, WriteOutcome, Written,
+    Specification, SpecificationAuthority, Wait, WriteClass, WriteOutcome, Written, codec_unit,
 };
 use crate::persistence::PersistenceError;
 use crate::persistence::assets::{Facts, NAME_BYTES, PATH_BYTES};
@@ -68,12 +69,13 @@ pub const GRANT: &str = "krita-selection";
 const ANSWER_BYTES: usize = 64;
 /// What a file is read by to compare its content.
 const COMPARED_BYTES: usize = 64 * 1024;
-/// What a job holds for as long as it runs, but for the cover it expects:
-/// itself, the document as planned, kept and decided again, a buffer to compare
-/// by, and statements.
+/// What a job holds for as long as it runs, but for the cover it expects and
+/// [`RUN_BYTES`]: itself, the document as planned, kept and decided again, a
+/// buffer to compare by, and statements.
 const FIXED_BYTES: u64 =
     (size_of::<Selecting>() + 4 * (PATH_BYTES + 3 * NAME_BYTES) + COMPARED_BYTES + 64 * 1024) as u64 + 16 * ALLOCATION_OVERHEAD;
-/// What one run of the adapter holds here beside its process.
+/// What one run of the adapter holds here beside its process, reserved with
+/// [`FIXED_BYTES`] and kept as long.
 const RUN_BYTES: u64 = (CHUNK_BYTES + crate::codec::DIAGNOSTIC_BYTES + ANSWER_BYTES) as u64 + 4 * ALLOCATION_OVERHEAD;
 
 fn parse(bytes: &[u8], admission: &SpecificationAuthority) -> Result<(&'static str, Selection), String> {
@@ -237,7 +239,7 @@ impl Selecting {
         };
         self.outcome.operation = operation;
         self.outcome.asset = Some(selection.asset());
-        let need = FIXED_BYTES + expected_bytes(&selection);
+        let need = (FIXED_BYTES + RUN_BYTES).saturating_add(expected_bytes(&selection));
         self.selection = Some(selection);
         drop((bytes, reservation));
         Next::Await(self, Wait::Reserve { class: Class::Ordinary, needs: vec![(Resource::Structures, Need::new(0, need))] })
@@ -265,9 +267,12 @@ impl Selecting {
                 return self.refuse(execution, if moved { SOURCE_CHANGED } else { ASSET_UNSUPPORTED });
             }
         }
+        #[cfg(test)]
+        if let Some(opened) = &self.opened {
+            fault::at(&opened.root.directory, "opened", &opened.document.path);
+        }
         self.step = Step::Probe;
-        let needs = vec![(Resource::Codecs, Need::count(1)), (Resource::StagedValidations, Need::count(1)), (Resource::Structures, Need::new(0, RUN_BYTES))];
-        Next::Await(self, Wait::Reserve { class: Class::Ordinary, needs })
+        Next::Await(self, codec_unit())
     }
 
     /// Has the adapter tell whether the document holds a merged image: `None`

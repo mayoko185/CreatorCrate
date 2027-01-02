@@ -52,7 +52,7 @@ use serde_json::{Map, Value, json};
 
 use crate::durable::DurableError;
 use crate::persistence::records::{
-    Effect, ItemRecord, ItemState, OperationId, OperationRecord, Origin, Phase, RetainedKind,
+    Effect, ItemRecord, ItemState, OperationId, OperationRecord, Origin, Phase, RetainedKind, UnadoptedLegacy,
 };
 use crate::persistence::{PersistenceError, Store};
 
@@ -79,7 +79,7 @@ const UNSETTLED_BATCH: u32 = 32;
 const MESSAGES: usize = 8;
 const MESSAGE_BYTES: usize = 256;
 /// Conservative allowances for what an encoding adds around the strings.
-const PAGE_OVERHEAD: usize = 256;
+const PAGE_OVERHEAD: usize = 320;
 const ENTRY_OVERHEAD: usize = 512;
 const ITEM_OVERHEAD: usize = 288;
 const PART_OVERHEAD: usize = 48;
@@ -213,7 +213,8 @@ pub struct ItemView {
     pub critical: bool,
     /// Whether its protection awaits the scanner's reconciliation.
     pub awaiting_scan: bool,
-    /// Whether "Check again" would attempt to restore it.
+    /// Whether "Check again" would attempt to restore it: never what the pass
+    /// reported here could not confirm as CreatorCrate's own.
     pub restorable: bool,
     /// Whether an explicit disposal may discard it.
     pub disposable: bool,
@@ -268,6 +269,9 @@ pub struct Cursor {
 pub struct Page {
     /// Whether an unsettled record restricts the project's processing.
     pub processing_restricted: bool,
+    /// What of the former writers' records recovery has not taken over, which
+    /// are no entries here.
+    pub unadopted_legacy: UnadoptedLegacy,
     pub entries: Vec<Entry>,
     pub next: Option<Cursor>,
 }
@@ -299,6 +303,7 @@ pub fn project(
         spent: PAGE_OVERHEAD,
         page: Page {
             processing_restricted: legacy::processing_restricted(store, project_id, root_label)?,
+            unadopted_legacy: store.unadopted_legacy(project_id)?,
             entries: Vec::new(),
             next: None,
         },
@@ -563,7 +568,10 @@ impl Builder<'_> {
             role,
             critical,
             awaiting_scan,
-            restorable: eligibility.restore.contains(&item.ordinal),
+            // What the last pass could not confirm as its own it does not put
+            // back either, although the records alone would have it do so.
+            restorable: eligibility.restore.contains(&item.ordinal)
+                && !conditions.contains(&ItemCondition::Unauthorized),
             disposable,
             retained_kind: item.retained_kind.filter(|_| disposable),
             conditions,
@@ -810,6 +818,11 @@ impl Page {
     pub fn to_json(&self) -> Value {
         json!({
             "processing_restricted": self.processing_restricted,
+            "unadopted_legacy": {
+                "groups": self.unadopted_legacy.groups,
+                "files": self.unadopted_legacy.files,
+                "gated": self.unadopted_legacy.gated,
+            },
             "entries": self.entries.iter().map(Entry::to_json).collect::<Vec<_>>(),
             "next": self.next.as_ref().map(Cursor::to_json),
         })
@@ -1135,6 +1148,7 @@ mod tests {
         continued.items.push(item(4096));
         let page = Page {
             processing_restricted: false,
+            unadopted_legacy: UnadoptedLegacy { groups: u64::MAX, files: u64::MAX, gated: false },
             entries: vec![continued],
             next: Some(Cursor {
                 section: Section::History,
@@ -1147,6 +1161,9 @@ mod tests {
         let estimate =
             PAGE_OVERHEAD + entry_cost(&page.entries[0]) + item_cost(&page.entries[0].items[0]);
         assert!(encoded(&result) <= estimate, "{} > {estimate}", encoded(&result));
+        // What a page carries around its entries stays within its own allowance.
+        let around = json!({ "type": "recovery_view", "page": Page { entries: Vec::new(), ..page }.to_json() });
+        assert!(encoded(&around) <= PAGE_OVERHEAD, "{}", encoded(&around));
         assert!(
             estimate as u64 <= crate::jobs::resources::READ_RESULT_BYTES,
             "{estimate}"

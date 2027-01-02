@@ -12,7 +12,7 @@ import { createManagedMediaService, MANAGED_DERIVATIVE_CACHE_AUTHORITY_VERSION,
 import { DERIVATIVE_CONFIG_VERSION } from '../src/storage/preview-cache.js';
 import { buildDerivativePipeline, IMAGE_DERIVATIVE_CONFIG } from '../src/services/preview-service.js';
 import { createApp } from './helpers/app.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { makeAnimatedWebp, makeSolidAnimatedWebp, webpChunks } from './helpers/animated-webp.js';
 import { openTestDatabase } from './helpers/database.js';
 

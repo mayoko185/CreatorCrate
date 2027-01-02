@@ -8,10 +8,7 @@ import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from './helpers/category-records.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
-import { requireRecovery } from './helpers/processing-recovery-evidence.js';
-import { createAutomaticProjectScanScheduler } from '../src/services/automatic-project-scan-scheduler.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
 import { releaseRecords } from './helpers/release-records.js';
@@ -6661,119 +6658,6 @@ describe('asset browser HTTP workflow', () => {
     });
   });
 
-  describe('processing recovery gate', () => {
-    const CONVERT = { format: 'webp', quality: 85, originalHandling: 'keep' };
-
-    async function createScannedProject(title) {
-      const res = await createProject(title);
-      const id = Number(res.headers.location.replace('/projects/', ''));
-      fs.writeFileSync(path.join(getProjectDir(title), 'art.png'), await makePng(16, 16));
-      await agent.post(`/projects/${id}/scan`).type('form').send({ _csrf: csrfToken }).expect(302);
-      const [asset] = app.locals.assetScanner.repository.findByProjectId(id);
-      return { id, assetId: asset.id, body: { scope: { type: 'selected', assetIds: [asset.id] }, options: CONVERT } };
-    }
-
-    function processing(id, mode, body) {
-      return agent.post(`/projects/${id}/assets/processing/convert/${mode}`)
-        .set('Accept', 'application/json')
-        .set('X-CSRF-Token', csrfToken)
-        .send(body);
-    }
-
-    async function waitForJob(jobId) {
-      for (let attempt = 0; attempt < 200; attempt += 1) {
-        const { body } = await agent.get(`/processing/jobs/${jobId}`).set('Accept', 'application/json').expect(200);
-        if (!['queued', 'running'].includes(body.job.state)) return body.job;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      throw new Error('Processing job did not finish.');
-    }
-
-    const RECOVERY_REQUIRED = {
-      ok: false,
-      error: {
-        code: 'PROCESSING_RECOVERY_REQUIRED',
-        message: 'Recovery required. CreatorCrate could not confirm the state of this project\'s files. Review Recovery Details, then run Preview again before applying.',
-      },
-    };
-
-    it('keeps the gate of its own project through Preview, Apply and every scan, the user\'s included', async () => {
-      const gate = createProcessingRecoveryGateRepository(db);
-      const a = await createScannedProject('Recovery Gate A');
-      const b = await createScannedProject('Recovery Gate B');
-      requireRecovery(db, a.id);
-      requireRecovery(db, b.id);
-
-      expect((await processing(a.id, 'plan', a.body).expect(409)).body).toEqual(RECOVERY_REQUIRED);
-      expect((await processing(a.id, 'apply', a.body).expect(409)).body).toEqual(RECOVERY_REQUIRED);
-      expect(gate.isRecoveryRequired(a.id)).toBe(true);
-
-      // A scheduled cycle scans every eligible project successfully.
-      const scheduler = createAutomaticProjectScanScheduler({
-        intervalMinutes: 5,
-        getScanDependencies: () => ({
-          projectService: app.locals.projectService,
-          assetScanner: app.locals.assetScanner,
-          appMetaRepository: createAppMetaRepository(db),
-        }),
-        logger: { log() {}, error() {} },
-      });
-      expect(await scheduler.runCycle()).toMatchObject({ scanned: 2, failed: 0 });
-      expect(gate.isRecoveryRequired(a.id)).toBe(true);
-      expect(gate.isRecoveryRequired(b.id)).toBe(true);
-      await processing(a.id, 'plan', a.body).expect(409);
-
-      // Scans only synchronize the index: whatever a request says, the gate
-      // is recovery's to settle.
-      await agent.post(`/projects/${a.id}/scan`)
-        .set('Accept', 'application/json')
-        .set('X-CSRF-Token', csrfToken)
-        .send({ trigger: 'processing-refresh' })
-        .expect(200);
-      await agent.post(`/projects/${a.id}/scan`)
-        .set('Accept', 'application/json')
-        .set('X-CSRF-Token', csrfToken)
-        .send({})
-        .expect(200);
-      await agent.post(`/projects/${a.id}/scan`)
-        .set('Accept', 'application/json')
-        .set('X-CSRF-Token', csrfToken)
-        .send({ trigger: 'manual' })
-        .expect(200);
-      await agent.post(`/projects/${a.id}/scan`).type('form').send({ _csrf: csrfToken }).expect(302);
-      await agent.post(`/projects/${a.id}/scan/manual`).type('form').send({ _csrf: csrfToken }).expect(302);
-      expect(gate.isRecoveryRequired(a.id)).toBe(true);
-      await processing(a.id, 'plan', a.body).expect(409);
-
-      // Taken over by recovery, a gate that carried nothing restricts nothing:
-      // a fresh Preview is possible and Apply proceeds normally.
-      db.prepare("DELETE FROM app_meta WHERE key = 'processing.recovery_required.v1.project.' || ?").run(String(a.id));
-      await processing(b.id, 'plan', b.body).expect(409);
-      const preview = await processing(a.id, 'plan', a.body).expect(200);
-      expect(preview.body.plan.assetIds).toEqual([a.assetId]);
-      const applied = await processing(a.id, 'apply', a.body).expect(202);
-      expect(await waitForJob(applied.body.jobId)).toMatchObject({ state: 'succeeded' });
-    });
-
-    it('leaves the gate active when the manual scan fails', async () => {
-      const gate = createProcessingRecoveryGateRepository(db);
-      const a = await createScannedProject('Recovery Gate Failed Scan');
-      requireRecovery(db, a.id);
-      // Another project's marker at the root makes the scan fail before reconciliation.
-      fs.writeFileSync(path.join(getProjectDir('Recovery Gate Failed Scan'), '.creatorcrate-owner'), `creatorcrate-owner/1 ${'c'.repeat(64)}
-`);
-
-      const form = await agent.post(`/projects/${a.id}/scan/manual`).type('form').send({ _csrf: csrfToken }).expect(302);
-      expect(new URL(form.headers.location, 'http://localhost').searchParams.get('scan_error')).toBe('filesystem');
-      await agent.post(`/projects/${a.id}/scan/manual`)
-        .set('Accept', 'application/json')
-        .type('form')
-        .send({ _csrf: csrfToken })
-        .expect(409);
-      expect(gate.isRecoveryRequired(a.id)).toBe(true);
-    });
-  });
-
   describe('manual scan context preservation and result notices', () => {
     it('scan form carries normalized browser context as hidden fields', async () => {
       const res = await createProject('Scan Context Form');
@@ -6927,8 +6811,9 @@ describe('asset browser HTTP workflow', () => {
           appDataRoot: appDataRootLocal,
           authentication,
           assetActionClient: {
+            renameJob: vi.fn(),
             removeMissingAssets: unexpected, renameAsset: unexpected, renameAssetBasename: unexpected, moveAsset: unexpected,
-            moveAssets: unexpected, copyAssets: unexpected, deleteAssets: unexpected, inspectRenames: unexpected, renameAssets: unexpected,
+            moveAssets: unexpected, copyAssets: unexpected, deleteAssets: unexpected, inspectRenames: unexpected,
             ...actionServiceStub,
           },
         }
@@ -7889,7 +7774,7 @@ describe('asset browser HTTP workflow', () => {
         await agent.post(`/projects/${id}/assets/${asset.id}/rename`).send({ filename: 'new.png', _csrf: 'invalid-token' }).type('form').expect(403);
       });
 
-      it('returns a controlled 409 when the project operation coordinator is busy', async () => {
+      it('returns a controlled 409 when other work holds the project', async () => {
         const stub = {
           renameAsset: () => { throw new AssetActionError('busy', { code: 'PROJECT_BUSY' }); },
           moveAsset: () => { throw new AssetActionError('busy', { code: 'PROJECT_BUSY' }); },

@@ -783,9 +783,9 @@ describe('native worker supervisor job requests', () => {
     // A records-only read is accepted, then retrieved by its number.
     const accepted = '{"type":"read","id":$ID,"read_id":1,"state":"pending"}';
     expect(await worker.jobRequest('recovery_view', { scope: {}, reply: accepted })).toEqual({ read_id: 1, state: 'pending' });
-    const page = '{"type":"read","id":$ID,"read_id":1,"state":"completed","result":{"type":"recovery_view","page":{"processing_restricted":false,"entries":[],"next":null}}}';
+    const page = '{"type":"read","id":$ID,"read_id":1,"state":"completed","result":{"type":"recovery_view","page":{"processing_restricted":false,"unadopted_legacy":{"groups":0,"files":0,"gated":false},"entries":[],"next":null}}}';
     expect((await worker.jobRequest('read_query', { read_id: 1, reply: page })).result)
-      .toEqual({ type: 'recovery_view', page: { processing_restricted: false, entries: [], next: null } });
+      .toEqual({ type: 'recovery_view', page: { processing_restricted: false, unadopted_legacy: { groups: 0, files: 0, gated: false }, entries: [], next: null } });
     await worker.close();
 
     // A job session without the recovery composition never sends recovery requests.

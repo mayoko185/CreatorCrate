@@ -1,7 +1,6 @@
-// Which callers of the real application graph take the native pending-path
-// protection once native recovery is composed without native processing, what
-// each does at a protected path, and that everything else of the same project
-// goes on. Records are seeded as the native owner writes them.
+// What each caller of the application graph does at a path recovery protects,
+// and that everything else of the same project goes on. Records are seeded as
+// CreatorCrate Core writes them.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -17,33 +16,23 @@ import { installationAuthentication } from './helpers/native-authentication-doub
 import { openTestDatabase } from './helpers/database.js';
 import { activeEvidence } from './helpers/processing-recovery-evidence.js';
 import { closeDatabase } from '../src/db.js';
-import { createNativePendingPaths } from '../src/native/pending-paths.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 
 const ROOT_LABEL = 'projects';
 
 describe('native protection in the application graph', () => {
   let tmpDir;
   let db;
-  let coordinator;
   let app;
   let agent;
   let csrf;
   let project;
   let root;
 
-  // `permanent` is the application's own composition.
-  async function start({ permanent = false } = {}) {
-    const composition = {
-      pendingPaths: createNativePendingPaths(db, { rootLabel: ROOT_LABEL }),
-      createRecovery: () => ({ view: async () => ({ entries: [], next: null }), processingRestricted: async () => false }),
-    };
+  async function start() {
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects'), previewRoot: path.join(tmpDir, 'preview') }, {
       appDataRoot: path.join(tmpDir, 'app'),
       authConfig: AUTH_CONFIG,
       authentication: installationAuthentication('9'.repeat(64)),
-      projectOperationCoordinator: coordinator,
-      ...(permanent ? {} : { nativeRecoveryComposition: composition }),
     });
     ({ agent, csrfToken: csrf } = await authenticate(app));
   }
@@ -93,7 +82,6 @@ describe('native protection in the application graph', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-native-crossing-'));
     for (const name of ['app', 'projects', 'preview']) fs.mkdirSync(path.join(tmpDir, name));
     db = openTestDatabase(path.join(tmpDir, 'app', 'creatorcrate.db'));
-    coordinator = createProjectOperationCoordinator();
     await start();
     const created = await post('/projects', { title: 'Crossing', status: 'tbd', priority: 'normal' }).expect(302);
     project = app.locals.projectService.findById(Number(created.headers.location.replace('/projects/', '')));
@@ -155,27 +143,6 @@ describe('native protection in the application graph', () => {
       expect(noticeOf(await post(at(`/${extras.id}/delete`)))).toBe('category_deleted');
     });
 
-    it('is refused at once beside this process\'s own work on the project, asking Core for nothing, and gives the project back', async () => {
-      const extras = category('extras');
-      const before = categories();
-      let end;
-      const running = coordinator.runAsync(project.id, () => new Promise((resolve) => { end = resolve; }));
-      const json = (url, body) => agent.post(url).set('Accept', 'application/json').type('form').send({ _csrf: csrf, ...body });
-      for (const [url, body] of [[at(), { displayName: 'New', directorySlug: 'new' }], [at(`/${extras.id}/delete`), {}]]) {
-        const res = await json(url, body);
-        expect([res.status, res.body.status, res.body.message]).toEqual([409, 'error', expect.stringContaining('Another project operation is already in progress. Nothing was changed')]);
-        expect(res.body).not.toHaveProperty('native');
-      }
-      expect(noticeOf(await post(at(`/${extras.id}/enabled`), { enabled: '1' }))).toBe('category_project_busy');
-      expect([categories(), exists('extras'), exists('new')]).toEqual([before, true, false]);
-      expect(db.prepare('SELECT COUNT(*) FROM native_operations').pluck().get()).toBe(0);
-      end();
-      await running;
-      while (coordinator.isActive(project.id)) await new Promise((resolve) => { setTimeout(resolve, 1); });
-
-      expect(noticeOf(await post(at(), { displayName: 'New', directorySlug: 'new' }))).toBe('category_added');
-      expect(coordinator.isActive(project.id)).toBe(false);
-    });
   });
 
   it('refuses asset actions only at an exact, ancestor or descendant path of a hold', async () => {
@@ -183,7 +150,7 @@ describe('native protection in the application graph', () => {
     for (const name of ['held.png', 'deep.png', 'free.png', 'gone.png']) write(`${first.directory_slug}/${name}`);
     await coreScan();
     const at = (name) => asset(`${first.directory_slug}/${name}`);
-    const core = assetActionClientOf(db, path.join(tmpDir, 'projects'), { projectOperationCoordinator: coordinator });
+    const core = assetActionClientOf(db, path.join(tmpDir, 'projects'));
     const settle = hold([
       { path: `${first.directory_slug}/held.png` },
       { path: `${first.directory_slug}/deep.png/inner` },
@@ -215,7 +182,7 @@ describe('native protection in the application graph', () => {
     await coreScan();
     const members = (slug) => ['a.png', 'b.png', 'c.png'].map((name) => asset(`${slug}/${name}`).id);
     hold([{ path: `${first.directory_slug}/b.png` }]);
-    const client = autoRenameClientOf(db, path.join(tmpDir, 'projects'), { projectOperationCoordinator: coordinator });
+    const client = autoRenameClientOf(db, path.join(tmpDir, 'projects'));
     const apply = async (row, orderedAssetIds) => {
       const { token } = await client.buildPlan({ projectId: project.id, categoryId: row.id, orderedAssetIds });
       return client.applyPlan(project.id, token);
@@ -233,7 +200,7 @@ describe('native protection in the application graph', () => {
     expect(exists(`${second.directory_slug}/a.png`)).toBe(false);
   });
 
-  it('keeps a preview from rewriting the row of a held source, and refuses none for other project work', async () => {
+  it('makes no preview of a held source until it is settled, and refuses none of another', async () => {
     await png('held.png', '#204060');
     await png('free.png', '#604020');
     await png('steady.png', '#206040');
@@ -245,28 +212,24 @@ describe('native protection in the application graph', () => {
     await png('held.png', '#ffffff');
     await png('free.png', '#eeeeee');
 
-    // Unrelated work holds the project's coordination throughout.
-    let release;
-    const working = coordinator.runAsync(project.id, () => new Promise((resolve) => { release = resolve; }));
-    try {
-      const previews = app.locals.previewService;
-      await expect(previews.getPreview(project.id, held.id)).rejects.toThrow('Source changed since inspection.');
-      expect(assets().findById(held.id)).toEqual(held);
-      await previews.getPreview(project.id, free.id);
-      expect(assets().findById(free.id).source_generation).toBe(free.source_generation + 1);
-      // A held source that still is the one its row describes keeps its preview.
-      await expect(previews.getPreview(project.id, asset('steady.png').id)).resolves.toMatchObject({ revision: expect.any(String) });
-    } finally {
-      release();
-      await working;
-    }
+    const previews = app.locals.previewService;
+    const unsettled = { code: 'NATIVE_PATH_PENDING', name: 'PreviewGenerationError' };
+    await expect(previews.getPreview(project.id, held.id)).rejects.toMatchObject(unsettled);
+    expect(assets().findById(held.id)).toEqual(held);
+    await previews.getPreview(project.id, free.id);
+    expect(assets().findById(free.id).source_generation).toBe(free.source_generation + 1);
+    // Nor of one that still is what its row describes: that is not settled either.
+    const steady = asset('steady.png');
+    await expect(previews.getPreview(project.id, steady.id)).rejects.toMatchObject(unsettled);
+    expect(db.prepare('SELECT asset_id FROM generated_image_publications ORDER BY asset_id').pluck().all()).toEqual([free.id]);
+    db.prepare("UPDATE native_operations SET phase = 'settled', outcome = 'resolved'").run();
+    await expect(previews.getPreview(project.id, steady.id)).resolves.toMatchObject({ revision: expect.any(String) });
   });
 
-  it('protects held paths in the application\'s own composition', async () => {
+  it('protects held paths at every route', async () => {
     write('held.png');
     await coreScan();
     hold([{ path: 'held.png' }, { path: 'planned' }]);
-    await start({ permanent: true });
     expect((await post(`/projects/${project.id}/asset-categories`, { displayName: 'Planned', directorySlug: 'planned' })).status).toBe(409);
     expect(category('planned')).toBeUndefined();
     expect((await post(`/projects/${project.id}/assets/${asset('held.png').id}/rename`, { origin: 'assets', filename: 'renamed' })).status).toBe(409);

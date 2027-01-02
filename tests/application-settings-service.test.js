@@ -5,7 +5,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { closeDatabase } from '../src/db.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createGeneratedImageRebuildRepository, GENERATED_IMAGE_REBUILD_KEY } from '../src/data/generated-image-rebuild-repository.js';
 import { ApplicationSettingsValidationError, createApplicationSettingsService } from '../src/services/application-settings-service.js';
 import { NOTE_REVISION_RETENTION_KEY, NoteRevisionSettingsValidationError } from '../src/services/note-revision-settings-service.js';
 import { createNsfwFilterSettingsService } from '../src/services/nsfw-filter-settings-service.js';
@@ -25,7 +24,7 @@ import {
 } from '../src/services/preview-category-settings-service.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 import { openTestDatabase } from './helpers/database.js';
-import { rebuildQueue } from './helpers/rebuild-queue.js';
+import { rebuildQueue, rebuildRecords, GENERATED_IMAGE_REBUILD_KEY } from './helpers/rebuild-queue.js';
 import { categoryDefaultsOf, savedSettingsOf, storedSettings } from './helpers/saved-settings.js';
 
 describe('settings changed through CreatorCrate Core', () => {
@@ -121,7 +120,7 @@ describe('settings changed through CreatorCrate Core', () => {
         version: 1, runId: 'earlier', mode: 'automatic', phase: 'queued', previousPolicy: BEFORE, targetPolicy: BEFORE, reconcileAll: false,
         cursor: 0, upperBound: 9, total: 9, attempted: 0, succeeded: 0, failed: 0, skipped: 0, failures: [], ...record,
       });
-      const repository = createGeneratedImageRebuildRepository(db, meta);
+      const repository = rebuildRecords(db);
       const current = () => {
         const record = repository.get();
         return record && { ...record, runId: record.runId === 'earlier' ? 'earlier' : 'its own' };

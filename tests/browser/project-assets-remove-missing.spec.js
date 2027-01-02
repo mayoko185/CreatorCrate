@@ -10,7 +10,6 @@ import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
 import { createAssetActionClient } from '../../src/native/asset-action-client.js';
-import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { catalogueChangesOf } from '../helpers/catalogue-changes-core.js';
 import { openTestDatabase } from '../helpers/database.js';
 
@@ -54,14 +53,13 @@ test.beforeAll(async () => {
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
   db = openTestDatabase(path.join(root, 'test.db'));
   const authentication = installationAuthentication(appDataRoot);
-  const projectOperationCoordinator = createProjectOperationCoordinator();
-  const client = createAssetActionClient({ changes: catalogueChangesOf(db), projectOperationCoordinator });
+  const client = createAssetActionClient({ changes: catalogueChangesOf(db) });
   // Counts how often Core is asked, whatever the browser saw: by the route as
   // well as by a test that stands in for another tab.
   core = { ...client, removeMissingAssets(projectId) { serviceCalls += 1; return client.removeMissingAssets(projectId); } };
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
     assetActionClient: core,
-    projectOperationCoordinator, appDataRoot, authentication, useViteAssets: true, viteDistRoot,
+    appDataRoot, authentication, useViteAssets: true, viteDistRoot,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });

@@ -17,7 +17,7 @@ import {
   projectImagePresentationPolicy,
 } from './project-image-policy.js';
 import { createSourceAnimationService } from './source-animation-service.js';
-import { ProjectOperationError } from './project-operation-coordinator.js';
+import { InvalidGeneratedImagePublicationError, normalizeGeneratedImagePublication } from './generated-image-publication.js';
 import { createProjectDirectoryOwnershipRepository } from '../data/project-directory-ownership-repository.js';
 import { inspectSourceAnimation } from './source-animation.js';
 import { openAssetFile, closeAssetFile, resolveContainedAssetPath } from '../storage/asset-file.js';
@@ -498,11 +498,14 @@ function metaRevision(meta) {
  * @property {string} previewRoot
  * @property {Object} [processingConcurrencyService] - the shared processing
  *   pool; only actual derivative generation acquires a permit from it.
- * @property {Object} [generatedImagePublicationRepository] - the runtime
- *   publication authority: its committed snapshot is what every normal
- *   reader resolves, and it journals each publication (intent before
- *   promotion, finalization after current.json); defaults to one bound to `db`.
- * @property {() => boolean} [publicationIndexReady] - whether the one-time
+ * @property {Object} generatedImagePublications - the runtime publication
+ *   authority, CreatorCrate Core's index of generated images
+ *   (src/native/generated-image-publication-client.js): its committed snapshot
+ *   is what every normal reader resolves, and it journals each publication
+ *   (intent before promotion, finalization after current.json). It refuses an
+ *   intent and a finalization while a native operation has not settled the
+ *   asset's own source, and for no other work of the project.
+ * @property {() => boolean|Promise<boolean>} [publicationIndexReady] - whether the one-time
  *   publication backfill has completed (the lifecycle record); until then a
  *   presentation request for an asset without a committed publication is
  *   refused as not ready (PreviewPublicationNotReadyError) instead of being
@@ -516,14 +519,8 @@ function metaRevision(meta) {
  *   reconciliation). Normal generated Thumbnail/Preview serving never reads
  *   the ownership marker. Defaults to one bound to `db`.
  * @property {Object} [sourceAnimationService] - the application's source
- *   reconciliation, the only catalogue writer here, under the native
- *   protection the application gave it; without one, this service makes its own.
- * @property {Object} [nativePendingPaths] - persisted native pending-path
- *   protection (src/native/pending-paths.js). Requires
- *   `projectOperationCoordinator`: the final pointer-and-index publication
- *   checks it inside the project's coordinated section.
- * @property {Object} [projectOperationCoordinator] - the application's
- *   per-project coordinator, used only with `nativePendingPaths`.
+ *   reconciliation, the only catalogue writer here; without one, this service
+ *   makes its own.
  * @property {Object} [_hooks] - Test-only injection points. Never set in
  *   production. Each hook may throw to simulate a failure at that stage, or
  *   return a Promise to gate generation timing for deterministic concurrency
@@ -541,22 +538,22 @@ function metaRevision(meta) {
  * @param {PreviewServiceDeps} deps
  */
 export function createPreviewService({ db, projectsRoot, previewRoot, projectImageSettingsService,
-  processingConcurrencyService, generatedImagePublicationRepository,
+  processingConcurrencyService, generatedImagePublications,
   publicationIndexReady = () => true, onPublicationUnresolved = null,
   projectDirectoryOwnershipRepository, comicSourceProvider, comicAdmissionLimits,
-  sourceAnimationService = null, nativePendingPaths = null, projectOperationCoordinator = null, _hooks } = {}) {
+  sourceAnimationService = null, _hooks } = {}) {
   // Actual derivative generation is admitted through the shared processing
   // pool; direct callers without one still receive a service-owned pool.
   const processingPool = processingConcurrencyService || createProcessingConcurrencyService();
   if (typeof processingPool.run !== 'function') {
     throw new TypeError('createPreviewService requires a processing pool with run().');
   }
-  if (nativePendingPaths && typeof projectOperationCoordinator?.run !== 'function') {
-    throw new TypeError('createPreviewService requires the project operation coordinator with native pending-path protection.');
+  if (!generatedImagePublications) {
+    throw new TypeError('createPreviewService requires the index of generated images.');
   }
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
-  const publications = generatedImagePublicationRepository || createGeneratedImagePublicationRepository(db);
+  const publications = generatedImagePublications;
   const hooks = _hooks || {};
   const comicLockOwner = {};
   const comicDerivativeAuthorities = new WeakMap();
@@ -567,7 +564,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     || createProjectDirectoryOwnershipRepository(db);
   const sourceAnimation = sourceAnimationService || createSourceAnimationService({
     assetRepository: assetRepo, projectRepository: projectRepo, projectsRoot,
-    projectDirectoryOwnershipRepository: ownershipRepository, nativePendingPaths,
+    projectDirectoryOwnershipRepository: ownershipRepository,
   });
   const imageSettings = projectImageSettingsService || createProjectImageSettingsService({
     settings: createAppMetaRepository(db),
@@ -778,31 +775,43 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     }
   }
 
-  // A committed row the repository refuses to normalize (only possible by
-  // tampering; the writer and the backfill validate before writing) is no
-  // trustworthy publication: it reads as none, so it is republished.
-  function findCommittedRow(projectId, assetId) {
+  // What kept the index from an answer, in this service's terms: nothing is
+  // known of the asset, so it is unavailable rather than missing or broken.
+  function indexError(err) {
+    if (err?.reason === undefined) return err;
+    const unavailable = new PreviewGenerationError(err.reason === 'protected'
+      ? 'A native operation has not settled this source yet.'
+      : 'The index of generated images is unavailable.');
+    unavailable.code = err.reason === 'protected' ? 'NATIVE_PATH_PENDING' : 'PUBLICATION_INDEX_UNAVAILABLE';
+    unavailable.cause = err;
+    return unavailable;
+  }
+
+  // A committed row the index refuses to normalize (only possible by
+  // tampering; every writer validates before writing) is no trustworthy
+  // publication: it reads as none, so it is republished.
+  async function findCommittedRow(projectId, assetId) {
     try {
-      return publications.findPublication(projectId, assetId);
+      return await publications.findPublication(projectId, assetId);
     } catch (err) {
       if (err instanceof InvalidGeneratedImagePublicationError) return null;
-      throw err;
+      throw indexError(err);
     }
   }
 
   /**
    * The asset's committed generated-image publication: the normal runtime
-   * authority. One SQLite read returns the parent row and both derivatives
+   * authority. One read of the index returns the parent row and both derivatives
    * from one snapshot; a pending publication intent never hides it. The
    * revision directory is derived from the configured preview root, the IDs,
    * and the validated committed `directory_name` — current.json and
    * meta.json are never consulted. Returns null when the asset has no
    * committed publication.
    *
-   * @returns {{ publication: object, meta: object, dir: string }|null}
+   * @returns {Promise<{ publication: object, meta: object, dir: string }|null>}
    */
-  function committedPublication(projectId, assetId) {
-    const publication = findCommittedRow(projectId, assetId);
+  async function committedPublication(projectId, assetId) {
+    const publication = await findCommittedRow(projectId, assetId);
     if (!publication) return null;
     return {
       publication,
@@ -836,11 +845,11 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
    * @param {object} currentCtx      - sourceContext(asset)
    * @param {'thumbnail'|'preview'} kind
    * @param {boolean} [allowPolicyFallback]
-   * @param {object|null} [committed] - a snapshot already loaded by the caller
+   * @param {object|null} [given] - a snapshot already loaded by the caller
    *   (so paired probes evaluate one publication); loaded when omitted.
    */
-  async function probeCacheEntry(projectId, assetId, currentCtx, kind, allowPolicyFallback = false,
-    committed = committedPublication(projectId, assetId)) {
+  async function probeCacheEntry(projectId, assetId, currentCtx, kind, allowPolicyFallback = false, given = undefined) {
+    const committed = given === undefined ? await committedPublication(projectId, assetId) : given;
     if (!committed) {
       return { state: 'absent' };
     }
@@ -1190,9 +1199,9 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
    *     format and filename match the target's effective generated output.
    * Callers prove the raster source or comic input fingerprint inside the asset lock.
    */
-  function findReusableDerivatives(projectId, assetId, ctx, policy, targetIdentities, sourceAnimated) {
+  async function findReusableDerivatives(projectId, assetId, ctx, policy, targetIdentities, sourceAnimated) {
     const reusable = { thumbnail: null, preview: null };
-    const committed = committedPublication(projectId, assetId);
+    const committed = await committedPublication(projectId, assetId);
     if (!committed || !committedPairPresent(committed)) return reusable;
     const { meta, dir, publication } = committed;
     const freshness = compareFreshness(meta, ctx);
@@ -1361,42 +1370,25 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
   // Conditional on the owning ID, so a newer intent is never cleared. A
   // failed clear leaves the intent for recovery rather than masking the
   // publication failure being reported.
-  function releaseIntent(intent) {
+  async function releaseIntent(intent) {
     try {
-      publications.clearIntent(intent.projectId, intent.assetId, intent.intentId);
+      await publications.clearIntent(intent.projectId, intent.assetId, intent.intentId);
     } catch { /* retained for recovery */ }
   }
 
-  function nativeWithheldError(code, cause) {
-    const err = new PreviewGenerationError(code === 'NATIVE_PATH_PENDING'
-      ? 'A native operation has not settled this source yet.'
-      : 'Another operation is in progress for this project.');
-    err.code = code;
-    if (cause !== undefined) err.cause = cause;
-    return err;
-  }
-
-  // The final pointer-and-index publication under native protection. Native
-  // admission runs under the project coordinator and records its pending
-  // paths before its first mutation, so no hold can begin between this check
-  // and the publication it guards. `run` fails fast rather than queueing: a
-  // waiting publisher would hold its processing permit and asset lock behind
-  // project work that may itself need processing permits.
-  function publishUnlessNativePending(projectId, relativePaths, publish) {
-    if (!nativePendingPaths) return publish();
+  // Derivatives of a source an unsettled native operation protects describe no
+  // settled revision. The index refuses their intent and their finalization in
+  // the transaction that would write; asked before the work that leads to
+  // either, it spares that work, and a refusal still finds the candidate
+  // unpublished.
+  async function assertSourceSettled(projectId, assetId) {
+    let held;
     try {
-      return projectOperationCoordinator.run(projectId, () => {
-        if (nativePendingPaths.conflicts(projectId, relativePaths).length > 0) {
-          throw nativeWithheldError('NATIVE_PATH_PENDING');
-        }
-        return publish();
-      });
+      held = await publications.isSourceProtected(projectId, assetId);
     } catch (err) {
-      if (err instanceof ProjectOperationError && err.code === 'PROJECT_OPERATION_IN_PROGRESS') {
-        throw nativeWithheldError(err.code, err);
-      }
-      throw err;
+      throw indexError(err);
     }
+    if (held) throw indexError({ reason: 'protected' });
   }
 
   function generateAndPublish(projectId, assetId, targetPolicy, isTargetAuthoritative, options = {}) {
@@ -1417,16 +1409,20 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
           candidate = await generateAndPublishAdmitted(projectId, assetId, targetPolicy,
             isTargetAuthoritative, { ...options, queuedSource: null, comicInput: input,
               recheckFresh: null, deferPublication: true });
-          return await input.acceptCurrent(() => {
+          // The acceptance proves the source in the turn the pointer is
+          // switched in, so nothing may be awaited inside it.
+          await input.acceptCurrent(() => {
             options.assertCurrent?.();
-            return candidate.commit();
+            candidate.switchPointer();
           });
-        } finally { candidate?.discard(); }
+          return await candidate.finalize();
+        } finally { await candidate?.discard(); }
       });
-    }).catch((err) => {
+    }).catch(async (err) => {
       // An intent left behind (or one blocking this writer) is handed to
       // background recovery; this caller still receives its own error.
-      if (err instanceof PreviewPublicationJournalError || publications.findIntent(projectId, assetId)) {
+      if (err instanceof PreviewPublicationJournalError
+        || await publications.findIntent(projectId, assetId).catch(() => null)) {
         try { onPublicationUnresolved?.({ projectId, assetId, state: err.state }); } catch { /* best effort */ }
       }
       throw err;
@@ -1512,6 +1508,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         }
       }
 
+      await assertSourceSettled(projectId, assetId);
       const parentDir = ensureCacheDir(previewRoot, projectId, assetId);
       const staging = makeStagingDir(parentDir);
       await runHook('onStagingCreated', staging.dirName);
@@ -1562,7 +1559,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         // reconciliation retry never inherits an earlier reuse decision.
         const generationIdentities = projectImageGenerationIdentities(policy, sourceAnimated);
         const reusable = reuseAllowed && (ordinarySource || comicInput)
-          ? findReusableDerivatives(projectId, assetId, ctxNow, policy, generationIdentities, sourceAnimated)
+          ? await findReusableDerivatives(projectId, assetId, ctxNow, policy, generationIdentities, sourceAnimated)
           : { thumbnail: null, preview: null };
 
         // Thumbnail: copy when proven reusable, else generate, write, validate
@@ -1689,23 +1686,17 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         // in this process, so an existing intent is an unresolved earlier
         // publication; it is never overwritten or cleared here.
         const previousPointer = readCurrentPointer(previewRoot, projectId, assetId);
-        const acquire = () => publications.acquireIntent({
-          projectId,
-          assetId,
-          candidateDirectoryName: finalDirName,
-          stagingDirectoryName: staging.dirName,
-          expectedRevision: revNow,
-          previousDirectoryName: previousPointer.ok ? previousPointer.pointer.dir : null,
-        });
-        // Derivatives of a source an unsettled native operation protects
-        // describe no settled revision. A native operation that begins later
-        // is refused again at the final publication boundary (commit).
-        if (nativePendingPaths) {
-          const journaled = nativePendingPaths.writeIfClear(projectId, [loadedAsset.relative_path], acquire);
-          if (!journaled.written) throw nativeWithheldError('NATIVE_PATH_PENDING');
-          intent = journaled.value;
-        } else {
-          intent = acquire();
+        try {
+          intent = await publications.acquireIntent({
+            projectId,
+            assetId,
+            candidateDirectoryName: finalDirName,
+            stagingDirectoryName: staging.dirName,
+            expectedRevision: revNow,
+            previousDirectoryName: previousPointer.ok ? previousPointer.pointer.dir : null,
+          });
+        } catch (err) {
+          throw indexError(err);
         }
         if (!intent) {
           throw new PreviewPublicationJournalError(
@@ -1721,11 +1712,12 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         renamedTo = finalDir;
 
         await runHook('beforePointerWrite');
+        await assertSourceSettled(projectId, assetId);
         assertTargetCurrent();
         sourceMoved = ordinarySource && !sourceMatches(project, asset, source.stat);
         if (currentRevisionFor(assetId, ctxNow.inputFingerprint) !== revNow || sourceMoved) {
           removeDirTree(finalDir);
-          releaseIntent(intent);
+          await releaseIntent(intent);
           if (sourceMoved) {
             reuseAllowed = false;
             if (attempt === 0 && !reconcileMovedSource(asset, revNow)) {
@@ -1734,7 +1726,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
           }
           continue;
         }
-        const publish = () => {
+        const switchPointer = () => {
           assertTargetCurrent();
           try {
             writeCurrentPointer(parentDir, {
@@ -1756,10 +1748,11 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
           // current.json names the candidate: it is durably published on the
           // filesystem and must never again be treated as removable output.
           candidateRetained = true;
-
+        };
+        const finalize = async () => {
           let finalized;
           try {
-            finalized = publications.finalizePublication(intent.intentId, snapshot);
+            finalized = await publications.finalizePublication(intent.intentId, snapshot);
           } catch (err) {
             throw new PreviewPublicationJournalError(
               'Generated-image publication was not finalized.',
@@ -1778,17 +1771,14 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
             revision: revNow,
           };
         };
-        // Refused before current.json is written, so the candidate is known
-        // unpublished and the previous publication is untouched.
-        const commit = () => publishUnlessNativePending(projectId,
-          [loadedAsset.relative_path, assetRepo.findById(assetId)?.relative_path].filter(Boolean), publish);
         if (deferPublication) return {
-          meta, revision: revNow, commit,
-          discard: () => {
-            if (!candidateRetained) { removeDirTree(renamedTo || staging.dir); releaseIntent(intent); }
+          meta, revision: revNow, switchPointer, finalize,
+          discard: async () => {
+            if (!candidateRetained) { removeDirTree(renamedTo || staging.dir); await releaseIntent(intent); }
           },
         };
-        return commit();
+        switchPointer();
+        return await finalize();
       } catch (err) {
         // Once current.json names (or may name) the candidate, its bytes are
         // published: keep the directory and the intent for recovery.
@@ -1800,7 +1790,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         // untouched in either case. The candidate is then known unpublished,
         // so this attempt's own intent is released.
         removeDirTree(renamedTo || staging.dir);
-        if (intent) releaseIntent(intent);
+        if (intent) await releaseIntent(intent);
         throw err;
       }
     }
@@ -1848,13 +1838,16 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     }
   }
 
-  function comicDerivativeAuthority(projectId, assetId, { stamp, snapshot, signature, graphAuthorities, assertRequestCurrent }) {
+  // Asked where nothing may be awaited any more, so the publication is
+  // compared with what this process, its only writer, knows it to be.
+  function comicDerivativeAuthority(projectId, assetId,
+    { stamp, moment, publication, signature, graphAuthorities, assertRequestCurrent }) {
     return () => {
       assertRequestCurrent();
       if (graphAuthorities.some(token => !token.isLive())) throw new MediaUnavailableError('Preview unavailable');
       if (comicRequestIdentity(projectId, assetId, currentPolicy()) !== signature
         || comicSourceStamp(projectId, assetId) !== stamp
-        || JSON.stringify(findCommittedRow(projectId, assetId)) !== snapshot) {
+        || !publications.unchangedSince(moment, publication)) {
         throw new MediaRevisionConflictError();
       }
     };
@@ -2058,21 +2051,21 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     }
     if (options.force) return {};
     const pinned = comic ? null : pinSourceStat(project, asset);
-    const probed = await probeCacheEntry(projectId, assetId, target.context, kind, !comic && animation.allowPolicyFallback);
+    const moment = publications.moment();
+    const committed = await committedPublication(projectId, assetId);
+    const probed = await probeCacheEntry(projectId, assetId, target.context, kind, !comic && animation.allowPolicyFallback, committed);
     if (probed.state !== 'fresh' && probed.state !== 'prior-policy') return {};
     if (comic) {
       await runHook('beforePresentationSourceProof', kind);
       return options.sourceInput.acceptCurrent(() => {
         options.request.check();
-        const publication = committedPublication(projectId, assetId);
-        if (!publication || publication.publication.revision !== target.revision
-          || publication.meta.source.inputFingerprint !== target.context.inputFingerprint
-          || path.join(publication.dir, publication.meta[kind].filename) !== probed.filePath) {
+        const { publication } = committed;
+        if (!publications.unchangedSince(moment, publication) || publication.revision !== target.revision) {
           throw new MediaRevisionConflictError();
         }
         const derivative = readyDerivative(kind, probed, target.revision, 'fresh');
         const authority = comicDerivativeAuthority(projectId, assetId, {
-          stamp: comicSourceStamp(projectId, assetId), snapshot: JSON.stringify(publication.publication),
+          stamp: comicSourceStamp(projectId, assetId), moment, publication,
           signature: options.request.signature,
           graphAuthorities: [options.graphAuthority, ...(options.record?.graphAuthorities || [])],
           assertRequestCurrent: options.request.check,
@@ -2270,7 +2263,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
    * nothing about the previous generation.
    */
   async function inspectPublicationIntent(intent) {
-    const owned = publications.findIntent(intent.projectId, intent.assetId);
+    const owned = await publications.findIntent(intent.projectId, intent.assetId);
     if (!owned || owned.intentId !== intent.intentId) return { action: 'superseded' };
     const pointer = readPointerForMaintenance(owned.projectId, owned.assetId);
     if (!pointer.ok) {
@@ -2301,13 +2294,13 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
    * this asset's cache root), and only while current.json still names the
    * intent's previous directory: a directory current.json or the committed
    * publication names, or the previous one, is never removed.
-   * @returns {string[]} the removed directory names
+   * @returns {Promise<string[]>} the removed directory names
    */
-  function removeIntentRemnants(intent) {
+  async function removeIntentRemnants(intent) {
+    const committed = await publications.findPublication(intent.projectId, intent.assetId);
     const pointer = readCurrentPointer(previewRoot, intent.projectId, intent.assetId);
     if (!pointer.ok || intent.previousDirectoryName === null
       || pointer.pointer.dir !== intent.previousDirectoryName) return [];
-    const committed = publications.findPublication(intent.projectId, intent.assetId);
     const parentDir = getCacheDir(previewRoot, intent.projectId, intent.assetId);
     const removed = [];
     for (const name of [intent.candidateDirectoryName, intent.stagingDirectoryName]) {
@@ -2321,8 +2314,8 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
     return removed;
   }
 
-  function indexReady() {
-    try { return Boolean(publicationIndexReady()); } catch { return false; }
+  async function indexReady() {
+    try { return Boolean(await publicationIndexReady()); } catch { return false; }
   }
 
   // ── Public: getThumbnail / getPreview ───────────────────────────────
@@ -2414,7 +2407,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         // publication may only mean "not imported yet": refuse (retryably)
         // rather than trust the partial index, read legacy JSON, or generate.
         // Once ready, a missing row is an unpublished asset and is generated.
-        if (!indexReady() && !findCommittedRow(projectId, assetId)) {
+        if (!await indexReady() && !await findCommittedRow(projectId, assetId)) {
           throw new PreviewPublicationNotReadyError();
         }
 
@@ -2573,7 +2566,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         // (never published, restore reset, not imported yet) the asset is
         // published here through the journal (reuse allowed), so SQLite
         // gains a trustworthy snapshot; legacy JSON is never consulted.
-        const committed = force ? null : committedPublication(projectId, assetId);
+        const committed = force ? null : await committedPublication(projectId, assetId);
         const thumbnail = force ? null
           : await probeCacheEntry(projectId, assetId, revision.context, 'thumbnail', false, committed);
         const preview = force ? null
@@ -2590,7 +2583,7 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         const generated = await generateAndPublish(projectId, assetId, target, isTargetAuthoritative, {
           allowReuse: !force,
           recheckFresh: force ? null : async (ctxNow, revNow) => {
-            const committedNow = committedPublication(projectId, assetId);
+            const committedNow = await committedPublication(projectId, assetId);
             const thumb = await probeCacheEntry(projectId, assetId, ctxNow, 'thumbnail', false, committedNow);
             const prev = await probeCacheEntry(projectId, assetId, ctxNow, 'preview', false, committedNow);
             if (JSON.stringify(currentPolicy()) !== JSON.stringify(target) || !isTargetAuthoritative()) {
@@ -2621,15 +2614,16 @@ export function createPreviewService({ db, projectsRoot, previewRoot, projectIma
         return accept();
       }
       if (!snapshot.sourceInputFingerprint) throw new MediaRevisionConflictError();
-      return withSourceInput(intent.projectId, intent.assetId, {}, input =>
-        input.acceptCurrent(() => {
+      return withSourceInput(intent.projectId, intent.assetId, {}, async input => {
+        await input.acceptCurrent(() => {
           const { asset: current } = loadProjectAndAsset(intent.projectId, intent.assetId);
           const ctx = { ...sourceContext(current, projectImagePolicyFingerprint(currentPolicy(), current)),
             inputFingerprint: comicFingerprint(input) };
           if (ctx.inputFingerprint !== snapshot.sourceInputFingerprint
             || buildRevisionToken(ctx) !== snapshot.revision) throw new MediaRevisionConflictError();
-          return accept();
-        }));
+        });
+        return accept();
+      });
     },
     // Publication maintenance (lifecycle service only; never a request path).
     // The inspect helpers must run inside `withPublicationLock` for the asset.
@@ -2675,8 +2669,3 @@ export {
 // them. They are imported once, lazily, on first service construction.
 import { createProjectRepository } from '../data/project-repository.js';
 import { createAssetRepository } from '../data/asset-repository.js';
-import {
-  createGeneratedImagePublicationRepository,
-  InvalidGeneratedImagePublicationError,
-  normalizeGeneratedImagePublication,
-} from '../data/generated-image-publication-repository.js';

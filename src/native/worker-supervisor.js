@@ -162,7 +162,7 @@ const SENSITIVE = new Set(AUTHENTICATION_REQUESTS);
 const RAW_PAGES = new Map([['result_read', 'result_page'], ['report_read', 'report_page']]);
 // Requests a correlated session keeps in order with the job or read they name.
 const JOB_KEYED = new Set(['job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon',
-  'job_registration', 'job_report', 'job_release', 'result_read', 'result_release', 'result_publish_report', 'report_read',
+  'job_registration', 'job_release', 'result_read', 'result_release', 'result_publish_report', 'report_read',
   'report_release']);
 const READ_KEYED = new Set(['read_query', 'read_page', 'read_release']);
 const AUTH_KEYED = new Set(['auth_input', 'auth_query', 'auth_release', 'auth_resolve']);
@@ -532,7 +532,7 @@ class NativeWorkerConnection {
   /**
    * Carries one request (`job_submit`, `job_query`, `job_status`,
    * `job_cancel`, `job_abandon`, `job_release`, `job_proceed`, `job_registration`,
-   * `job_report`, `result_read`, `result_release`, `engine_query`,
+   * `result_read`, `result_release`, `engine_query`,
    * `engine_drain` or `engine_shutdown`; with the recovery capability also
    * `recovery_view`, `recovery_obligations`, `recovery_result`, `read_query`
    * and `read_release`) and resolves with what `consume` returns for the

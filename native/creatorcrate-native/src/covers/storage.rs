@@ -201,7 +201,7 @@ fn area(root: &ContainedRoot, name: &str) -> io::Result<ContainedRoot> {
 }
 
 /// A version 4 UUID.
-fn uuid() -> io::Result<String> {
+pub(crate) fn uuid() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     fill_random(&mut bytes).map_err(|_| io::Error::other("no random bytes could be had"))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;

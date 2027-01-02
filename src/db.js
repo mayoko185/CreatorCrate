@@ -23,6 +23,28 @@ function migrationFilenames(migrationsDir) {
  */
 export const JS_LOWER_SQL_FUNCTION = 'cc_js_lower';
 
+/**
+ * SQL name of the function that tells whether two root-relative paths overlap
+ * on whole path segments (one is the other, beneath it or above it), names
+ * compared as native admission compares them (`Names::Folded` in
+ * native/creatorcrate-native/src/durable/admission.rs): folded beyond ASCII,
+ * which SQLite's LOWER() is not, since storage that ignores case may be served.
+ * The empty path is the whole root; a null path overlaps nothing.
+ */
+export const PATHS_OVERLAP_SQL_FUNCTION = 'cc_paths_overlap';
+
+function pathKey(value) {
+  const normalized = String(value).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  // Per character, so that a sigma folds alike wherever it stands in a name.
+  return Array.from(normalized, (character) => character.toLowerCase()).join('').replaceAll('ς', 'σ');
+}
+
+function pathsOverlap(left, right) {
+  if (left === null || right === null) return 0;
+  const [a, b] = [pathKey(left), pathKey(right)];
+  return Number(a === '' || b === '' || a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`));
+}
+
 // Connections that already carry the application SQL functions. Keyed weakly
 // by connection so closed connections are released; it holds no query state.
 const sqlFunctionConnections = new WeakSet();
@@ -43,6 +65,7 @@ export function registerSqlFunctions(db) {
     { deterministic: true },
     (value) => (value === null || value === undefined ? null : String(value).toLowerCase()),
   );
+  db.function(PATHS_OVERLAP_SQL_FUNCTION, { deterministic: true }, pathsOverlap);
   sqlFunctionConnections.add(db);
   return db;
 }

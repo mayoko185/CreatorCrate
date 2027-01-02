@@ -94,7 +94,7 @@ test.afterAll(async () => {
     }
     appContext?.releaseNotificationRuntime.stop();
     await appContext?.releaseNotificationRuntime.waitForIdle();
-    await appContext?.processingJobService.waitForIdle();
+    await appContext?.processingJobs.waitForIdle();
     if (app) {
       const comicPause = app.locals.comicMediaService?.pauseForMaintenance();
       const services = ['generatedImageRebuildService', 'generatedImagePublicationLifecycle'];

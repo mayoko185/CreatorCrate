@@ -6,6 +6,9 @@ use std::sync::Arc;
 use super::*;
 use crate::assets::storage::{Found, look};
 use crate::assets::tests::{Fixture, PROJECT, ended, into, rename};
+use crate::jobs::Refusal;
+use crate::jobs::writer::Fault;
+use crate::persistence::Failure;
 use crate::persistence::assets::{Asked, Change, Planned};
 use crate::persistence::tests::GENERATION;
 use crate::projects::storage::fault;
@@ -164,6 +167,64 @@ fn a_file_that_could_not_go_back_goes_back_once_its_name_is_free() {
     std::fs::remove_file(fx.root().join("a.png")).unwrap();
     recover(&fx, 1);
     assert_eq!((fx.files(), fx.operations()), (vec!["a.png=a.png".to_owned()], vec!["settled compensated 1".to_owned()]));
+}
+
+#[test]
+fn what_was_not_recorded_may_pass_only_where_its_failure_may() {
+    let every = [
+        Failure::Contention,
+        Failure::Locked,
+        Failure::Io,
+        Failure::Wal,
+        Failure::Capacity,
+        Failure::Interrupted,
+        Failure::Persistent,
+        Failure::Configuration,
+        Failure::ReadOnly,
+        Failure::Corruption,
+        Failure::Conflict,
+        Failure::Generation,
+        Failure::Panicked,
+    ];
+    let told = |outcome| match not_recorded(outcome) {
+        Condition::DatabaseFailure { failure: "unrecorded", recoverable, detail } => (recoverable, detail),
+        condition => panic!("{condition:?}"),
+    };
+    for class in every {
+        for uncertain in [false, true] {
+            let fault = || Fault { class, uncertain, detail: "why".to_owned(), earlier: None };
+            let may = matches!(class, Failure::Contention | Failure::Io | Failure::Wal | Failure::Capacity | Failure::Interrupted);
+            assert_eq!(told(WriteOutcome::Failed(fault())), (may, "why".to_owned()), "{class:?}");
+            assert_eq!(told(WriteOutcome::Unsettled(fault())), (may, "why".to_owned()), "{class:?}");
+        }
+    }
+    // What was not attempted says nothing of whether it can be recorded.
+    for refusal in [Refusal::Retired, Refusal::NoWriter, Refusal::Unavailable("gone".to_owned())] {
+        assert!(told(WriteOutcome::NotAttempted(refusal)).0);
+    }
+}
+
+/// How often a schedule of its own attempts what `fx` has left in `looks` looks.
+pub(super) fn attempts(fx: &Fixture, looks: u32) -> usize {
+    let reads = Arc::new(crate::reads::Reads::start(&fx.db.path, GENERATION, Arc::clone(fx.engine.resources())).unwrap());
+    let mut driven = Driven::new(&fx.engine, &reads, &fx.composition);
+    driven.rest(looks);
+    driven.entered().len()
+}
+
+/// A change whose registration the records refuse for good is not tried without
+/// an end, and stays protected; the next session registers it once they take it.
+#[test]
+fn a_change_the_records_refuse_for_good_is_tried_once() {
+    let mut fx = prepared();
+    admitted(&mut fx);
+    std::fs::rename(fx.root().join("a.png"), fx.root().join("art/a.png")).unwrap();
+    fx.sql("CREATE TRIGGER refuse BEFORE UPDATE ON assets BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    assert_eq!(attempts(&fx, 5), 1);
+    assert_eq!((fx.operations(), fx.files()), (vec!["executing - 0 pending".to_owned()], vec!["art/a.png=a.png".to_owned()]));
+    fx.sql("DROP TRIGGER refuse");
+    recover(&fx, 1);
+    assert_eq!((fx.operations(), &fx.rows()[0][..]), (vec!["settled completed 1".to_owned()], "1 art/a.png 3 1"));
 }
 
 /// A live change is owned by its job, so the schedule leaves it alone.

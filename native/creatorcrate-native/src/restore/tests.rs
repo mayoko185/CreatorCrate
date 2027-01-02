@@ -860,11 +860,11 @@ fn installation_is_refused_while_other_work_is_accepted() {
     let backup = fx.backup();
     let token = prepare(&fx, &backup)["token"].as_str().unwrap().to_owned();
     // The installation is selected and waits at its gate; another Backup
-    // job is accepted behind it.
+    // job is accepted and waits at its own.
     let (installing, gate) = gated(&fx);
     let work = Work::Continuation(Box::new(Backing::new(Arc::clone(&fx.composition), GRANT.to_owned())));
     let waiting = fx.engine.submit_gated(fx.engine_submission(), GRANT, work).unwrap().id;
-    assert_eq!(fx.engine.status(waiting).unwrap().state, crate::jobs::JobState::Queued);
+    waiting_token(&fx.engine, waiting);
     let refused = outcome(&terminal(&fx.engine, deliver(&fx, installing, &gate, json!({ "operation": "restore_install", "token": token }))));
     assert_eq!((refused["outcome"].as_str(), refused["refusal"].as_str()), (Some("refused"), Some("conflict")), "{refused}");
     assert_eq!(fx.engine.exclusion(), Exclusion::None);
@@ -1286,6 +1286,75 @@ fn replacement_exclusion_is_decided_with_admission_and_held_through_adoption() {
     fx.finish();
 }
 
+/// The index of generated images across a Restore: a change accepted before it
+/// ends first, none is accepted and nothing is read while the database is
+/// being replaced, and what was asked about the database before is refused in
+/// the one that replaced it, where it arrives and in the transaction alike.
+#[test]
+fn the_index_of_generated_images_belongs_to_one_database() {
+    use crate::publications::{CHANGE, GRANT, KIND, Publishing, READ};
+    let fx = Fixture::new();
+    let backup = fx.backup();
+    let request = |generation: &str| {
+        json!({ "type": CHANGE, "id": 1, "submission": 1, "generation": generation, "operation": "clear_intent", "project_id": 1, "asset_id": 1, "intent_id": "x" })
+            .to_string()
+            .into_bytes()
+    };
+    let asked = |generation: &str| Publishing::accept(&request(generation), &fx.composition, fx.engine.resources());
+    let work = |publishing| Work::Continuation(Box::new(publishing));
+    let told = |id| crate::publications::summary(terminal(&fx.engine, id).result.as_ref().unwrap()).unwrap()[KIND].clone();
+
+    let token = prepare(&fx, &backup)["token"].as_str().unwrap().to_owned();
+    let (during, after) = (asked(&fx.generation).unwrap(), asked(&fx.generation).unwrap());
+    let before = fx.engine.submit_issuance(fx.engine_submission(), GRANT, work(asked(&fx.generation).unwrap())).unwrap().id;
+    assert_eq!(told(before)["applied"], json!({ "cleared": false }));
+    fx.engine.release(before).unwrap();
+
+    let release = hold_read(&fx);
+    let installing = submit(&fx, json!({ "operation": "restore_install", "token": token }));
+    eventually("the installation excludes new work", || fx.engine.exclusion() == Exclusion::Replacing);
+    assert_eq!(fx.engine.submit_issuance(fx.engine_submission(), GRANT, work(during)).unwrap_err(), crate::jobs::AdmissionError::Excluded);
+    drop(release);
+    let installed = outcome(&terminal(&fx.engine, installing));
+    assert_eq!(installed["outcome"], "installed", "{installed}");
+    assert_eq!(settle(&fx, &token)["outcome"], "settled");
+
+    assert_eq!(asked(&fx.generation).unwrap_err().0, "generation_changed");
+    let read = json!({ "type": READ, "id": 1, "generation": fx.generation, "operation": "intents" }).to_string();
+    assert_eq!(crate::publications::read(read.as_bytes(), &fx.composition).err().unwrap().0, "generation_changed");
+    let stale = fx.engine.submit_issuance(fx.engine_submission(), GRANT, work(after)).unwrap().id;
+    assert_eq!(told(stale)["refusal"], "generation_changed");
+    fx.engine.release(stale).unwrap();
+    let adopted = generation_of(&installed);
+    let current = fx.engine.submit_issuance(fx.engine_submission(), GRANT, work(asked(&adopted).unwrap())).unwrap().id;
+    assert_eq!(told(current)["outcome"], "committed");
+    fx.engine.release(current).unwrap();
+
+    // The record the Restore left is one the index's own steps go on from:
+    // nothing is imported, and every image is made again.
+    let step = |generation: &str, more: Value| {
+        let mut request = json!({ "type": CHANGE, "id": 1, "submission": 1, "generation": generation });
+        for (name, value) in more.as_object().unwrap() {
+            request[name] = value.clone();
+        }
+        Publishing::accept(request.to_string().as_bytes(), &fx.composition, fx.engine.resources())
+    };
+    let run = |more: Value| {
+        let id = fx.engine.submit_issuance(fx.engine_submission(), GRANT, work(step(&adopted, more).unwrap())).unwrap().id;
+        let told = told(id);
+        fx.engine.release(id).unwrap();
+        told["applied"].clone()
+    };
+    assert_eq!(step(&fx.generation, json!({ "operation": "admit_repair" })).unwrap_err().0, "generation_changed");
+    let left = meta(&fx.database, "images.publication_lifecycle.v1").unwrap();
+    assert_eq!(run(json!({ "operation": "initialize_lifecycle" }))["lifecycle"], json!(left));
+    assert_eq!(run(json!({ "operation": "import", "asset_id": 1, "outcome": "missing" }))["decided"], json!(null));
+    assert_eq!(run(json!({ "operation": "admit_repair" })), json!({ "admission": "queued" }));
+    let rebuild: Value = serde_json::from_str(&meta(&fx.database, "images.project_rebuild.v1").unwrap()).unwrap();
+    assert_eq!((&rebuild["reason"], &rebuild["phase"]), (&json!("publication-repair"), &json!("queued")));
+    fx.finish();
+}
+
 /// R1-F01: under concurrent submissions, every submission that begins once
 /// the exclusion is confirmed is refused, and the exclusion is confirmed
 /// only while nothing else is queued or running.
@@ -1438,6 +1507,53 @@ fn the_adoption_of_projects_begins_again_in_the_database_a_restore_serves() {
     fx.finish();
 }
 
+/// The Watermarks too are of the database that is served: a Restore stops the
+/// scan that is under way, nothing is scanned while it is not settled, and the
+/// restored database is then told what is there now.
+#[test]
+fn the_watermarks_are_scanned_again_for_the_database_a_restore_serves() {
+    use crate::ownership::background::tests::Driven;
+    let fx = Fixture::production();
+    let place = fx.scratch.path.join("projects/watermarks");
+    fs::create_dir(&place).unwrap();
+    fs::write(place.join("kept.png"), crate::archive::tests::png(2, 1)).unwrap();
+    let recorded = || {
+        let sql = "SELECT coalesce(group_concat(display_name || ' ' || source_relative_path || ' ' || source_present, '|'), '')
+                   FROM (SELECT * FROM watermarks ORDER BY source_relative_path)";
+        connection(&fx.database).query_row(sql, [], |row| row.get::<_, String>(0)).unwrap()
+    };
+    let older = fx.derived("creatorcrate-2026-01-01T000000Z.sqlite", |conn| {
+        conn.execute_batch(&format!(
+            "INSERT INTO watermarks (display_name, storage_key, sha256, width, height, source_relative_path, source_present)
+             VALUES ('Given', 's', '{0}', 1, 1, 'kept.png', 1), ('Gone', 't', '{0}', 1, 1, 'gone.png', 1)",
+            "a".repeat(64)
+        ))
+        .unwrap();
+    });
+    let mut driven = Driven::new(&fx.engine, &fx.composition);
+    driven.until("it is scanned", || recorded().ends_with("kept.png 1"));
+    // The next scan has long to go.
+    for n in 0..4 {
+        fs::File::create(place.join(format!("huge-{n}.png"))).unwrap().set_len(i32::MAX as u64).unwrap();
+    }
+    driven.rescan();
+    let prepared = prepare(&fx, &older);
+    assert_eq!(prepared["outcome"], "prepared", "{prepared}");
+    let held = prepared["token"].as_str().unwrap();
+    assert_eq!(install(&fx, held)["outcome"], "installed");
+    for n in 0..4 {
+        fs::remove_file(place.join(format!("huge-{n}.png"))).unwrap();
+    }
+    for _ in 0..20 {
+        driven.later(Duration::from_secs(3_600));
+        assert!(driven.turn());
+    }
+    assert_eq!(recorded(), "Gone gone.png 1|Given kept.png 1", "not before it is adopted");
+    assert_eq!(settle(&fx, held)["outcome"], "settled");
+    driven.until("it is scanned again", || recorded() == "Gone gone.png 0|Given kept.png 1");
+    fx.finish();
+}
+
 /// Background work that cannot stop, such as a physical call on storage that
 /// does not return, is met as any accepted work is: the installation is
 /// refused after a bounded wait and changes nothing.
@@ -1510,8 +1626,8 @@ fn a_lost_preparation_is_discarded_and_restore_stays_available() {
     assert_eq!(discard(&fx, &lost)["outcome"], "discarded");
     assert_eq!(observe(&fx)["held"], "none");
 
-    // 5. Preparation B, with a first discard of A already admitted: it is
-    // queued while B's job waits at its gate, and its specification, delayed,
+    // 5. Preparation B, with a first discard of A already admitted: it waits
+    // at its gate as B's job does at its own, and its specification, delayed,
     // is delivered only once B exists.
     let (preparing, prepare_gate) = gated(&fx);
     let delayed = fx
@@ -1519,7 +1635,7 @@ fn a_lost_preparation_is_discarded_and_restore_stays_available() {
         .submit_gated(fx.engine_submission(), GRANT, Work::Continuation(Box::new(Backing::new(Arc::clone(&fx.composition), GRANT.to_owned()))))
         .unwrap()
         .id;
-    assert_eq!(fx.engine.status(delayed).unwrap().state, crate::jobs::JobState::Queued);
+    waiting_token(&fx.engine, delayed);
     let b_prepared = outcome(&terminal(&fx.engine, deliver(&fx, preparing, &prepare_gate, json!({ "operation": "restore_prepare", "filename": backup }))));
     let token = b_prepared["token"].as_str().unwrap_or_else(|| panic!("{b_prepared}")).to_owned();
     let second = fx.restore_directories();

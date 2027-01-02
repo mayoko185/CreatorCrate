@@ -33,6 +33,7 @@ describe('Edit Release Release-link guard HTTP', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-edit-link-guard-'));
     const appDataRoot = path.join(tmpDir, 'app');
     fs.mkdirSync(appDataRoot, { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'projects'));
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     projectId = Number(db.prepare(`INSERT INTO projects
       (title, slug, project_dir, description, notes, status, project_type, patreon_url)

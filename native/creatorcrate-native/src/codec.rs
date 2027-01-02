@@ -3,12 +3,14 @@
 //!
 //! The composition names the trusted program and its fixed leading arguments
 //! (the Node.js executable and the codec adapter script); a caller chooses only
-//! an `Operation`, for an encoder or listing the one number it expects, the
-//! private file the child reads as its standard input, and the sink that
-//! receives its standard output. Nothing a job request supplies
-//! can select a program, a script, an argument or a filesystem root, and no
-//! shell is involved. The child gets an empty environment and `/` as its
-//! working directory.
+//! an `Operation`, where the operation takes one the number it expects of the
+//! input, the file the child reads as its standard input, and the sink that
+//! receives its standard output. That file is a private stage, or a source
+//! document itself, opened for reading only: the child gets the open
+//! descriptor, never a path, and has no access to the database. Nothing a job
+//! request supplies can select a program, a script, an argument or a
+//! filesystem root, and no shell is involved. The child gets an empty
+//! environment and `/` as its working directory.
 //!
 //! Two threads share one invocation. A supervision thread spawns the child and
 //! is its only lifetime owner: it watches for exit, collects a bounded tail of
@@ -50,8 +52,9 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
 use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
+use serde_json::Value;
 
-use crate::filesystem::workspace::{self, CHUNK_BYTES, Flow, FsError};
+use crate::filesystem::workspace::{self, CHUNK_BYTES, Flow, FsError, FsErrorKind};
 
 /// How often the supervision thread checks for exit, stop and deadline.
 const POLL: Duration = Duration::from_millis(10);
@@ -66,8 +69,11 @@ pub const DIAGNOSTIC_BYTES: usize = 4096;
 /// bounds again.
 const QUOTED_DIAGNOSTIC_BYTES: usize = 240;
 
-/// The fixed codec operations. The name is the adapter's first argument;
-/// [`Codec::run_expecting`] adds the one value an encoder or listing expects.
+/// The fixed codec operations. Each reads its whole input from the descriptor
+/// it is given as standard input: a container, an image, a document, or what
+/// Rust prepared of them, which ends with a manifest or a header. The name is
+/// the adapter's first argument; [`Codec::run_expecting`] adds the one value
+/// some operations check that input against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     /// Encodes the entries of a prepared input file as a ZIP container.
@@ -86,6 +92,14 @@ pub enum Operation {
     /// Renders one Archive member from a prepared source image with the
     /// existing Archive renderer, as JPEG, WebP or PNG.
     ArchiveRender,
+    /// Converts a prepared source image with the existing Convert renderer, to
+    /// PNG, JPEG, BMP, GIF or WebP, and tells of the image it wrote
+    /// ([`Codec::convert`]).
+    ConvertRender,
+    /// Edits the prompt in the textual metadata of a prepared source PNG as
+    /// Workflow Prompt does, every other chunk kept, and tells what it changed
+    /// ([`Codec::edit_prompts`]).
+    PromptEdit,
     /// Encodes the entries of a prepared input file as a 7z container with
     /// the existing 7z encoder. It holds the whole container in memory and
     /// writes nothing until the container is complete.
@@ -106,6 +120,8 @@ impl Operation {
             Operation::WatermarkRender => "watermark_render",
             Operation::ImageInspect => "image_inspect",
             Operation::ArchiveRender => "archive_render",
+            Operation::ConvertRender => "convert_render",
+            Operation::PromptEdit => "prompt_edit",
             Operation::SevenZipEncode => "sevenzip_encode",
             Operation::KritaMergedProbe => "krita_merged_probe",
         }
@@ -150,6 +166,159 @@ pub enum Ran {
     /// successfully before the kill took effect; the output is not complete.
     #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
     Stopped(Report),
+}
+
+/// The most bytes the codec may tell of an image it wrote: several times what
+/// the facts of a conversion take, and more than those of a prompt edit do with
+/// the longest metadata keyword, every byte of it escaped.
+const FACTS_BYTES: usize = 1024;
+
+/// What the codec tells of an image before it writes it.
+trait Facts: Sized {
+    /// What they are of, and what they are not where they cannot be read.
+    const OF: (&'static str, &'static str);
+
+    fn parse(facts: &[u8]) -> Option<Self>;
+
+    /// How many bytes of the image follow them.
+    fn image_bytes(&self) -> u64;
+}
+
+/// What `convert_render` tells of the image it wrote, read back from that
+/// image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conversion {
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: u64,
+    pub mime_type: String,
+    /// The classification a scan makes of the image (`crate::scan`): whether a
+    /// GIF or WebP is animated, and nothing for any other format.
+    pub source_animated: Option<bool>,
+}
+
+impl Facts for Conversion {
+    const OF: (&'static str, &'static str) = ("conversion", "they are not the five of an image");
+
+    fn image_bytes(&self) -> u64 {
+        self.byte_size
+    }
+
+    fn parse(facts: &[u8]) -> Option<Conversion> {
+        let facts: Value = serde_json::from_slice(facts).ok()?;
+        let side = |name: &str| facts.get(name)?.as_u64().and_then(|side| u32::try_from(side).ok()).filter(|side| *side > 0);
+        Some(Conversion {
+            width: side("width")?,
+            height: side("height")?,
+            byte_size: facts.get("byte_size")?.as_u64().filter(|bytes| *bytes > 0)?,
+            mime_type: facts.get("mime_type")?.as_str()?.to_owned(),
+            source_animated: match facts.get("source_animated")? {
+                Value::Null => None,
+                Value::Bool(animated) => Some(*animated),
+                _ => return None,
+            },
+        })
+    }
+}
+
+/// What `prompt_edit` tells of the PNG it read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edit {
+    /// The keyword of the metadata that holds the prompt; `None` where the
+    /// image has no prompt that can be edited.
+    pub metadata_key: Option<String>,
+    /// The edited image, which the codec wrote; `None` where the rules change
+    /// nothing, and nothing was written.
+    pub image: Option<EditedImage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditedImage {
+    pub byte_size: u64,
+    /// As its header says, which an edit never changes and nobody checks.
+    pub width: u32,
+    pub height: u32,
+    /// Whether the positive and the negative prompt changed: one did.
+    pub changed: (bool, bool),
+}
+
+impl Facts for Edit {
+    const OF: (&'static str, &'static str) = ("prompt edit", "they are not those of an edit");
+
+    fn image_bytes(&self) -> u64 {
+        self.image.map_or(0, |image| image.byte_size)
+    }
+
+    fn parse(facts: &[u8]) -> Option<Edit> {
+        let facts: Value = serde_json::from_slice(facts).ok()?;
+        let flag = |name: &str| facts.get(name)?.as_bool();
+        let number = |name: &str| facts.get(name)?.as_u64();
+        let metadata_key = match facts.get("metadata_key")? {
+            Value::Null => None,
+            Value::String(key) => Some(key.clone()),
+            _ => return None,
+        };
+        let changed = (flag("positive_changed")?, flag("negative_changed")?);
+        let edited = flag("changed")?;
+        let image = EditedImage {
+            byte_size: number("byte_size")?,
+            width: u32::try_from(number("width")?).ok()?,
+            height: u32::try_from(number("height")?).ok()?,
+            changed,
+        };
+        // A change is of a prompt, of one of its sides, and has an image; and
+        // nothing else has any of them.
+        let whole = edited == (changed.0 || changed.1) && edited == (image.byte_size > 0) && (!edited || metadata_key.is_some());
+        whole.then(|| Edit { metadata_key, image: edited.then_some(image) })
+    }
+}
+
+/// The output of an operation that tells of the image it writes, taken apart as
+/// it arrives: the length of its facts, the facts, and exactly as many bytes of
+/// the image as they say, which alone are passed on.
+struct ImageOutput<F> {
+    /// What arrived before the facts were complete.
+    head: Vec<u8>,
+    facts: Option<F>,
+    image_bytes: u64,
+}
+
+impl<F: Facts> ImageOutput<F> {
+    fn new() -> ImageOutput<F> {
+        ImageOutput { head: Vec::new(), facts: None, image_bytes: 0 }
+    }
+
+    fn take(&mut self, mut chunk: &[u8], sink: &mut dyn FnMut(&[u8]) -> Result<(), FsError>) -> Result<(), FsError> {
+        let malformed = |what: &str| FsError::new(FsErrorKind::Io, format!("read {} facts: {what}", F::OF.0));
+        while self.facts.is_none() {
+            let length = match self.head.first_chunk::<4>() {
+                None => None,
+                Some(length) => Some(u32::from_be_bytes(*length) as usize),
+            };
+            if length.is_some_and(|length| length > FACTS_BYTES) {
+                return Err(malformed("they are longer than any the adapter writes"));
+            }
+            let missing = length.map_or(4, |length| 4 + length) - self.head.len();
+            if missing == 0 {
+                self.facts = Some(F::parse(&self.head[4..]).ok_or_else(|| malformed(F::OF.1))?);
+                break;
+            }
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            let (taken, rest) = chunk.split_at(missing.min(chunk.len()));
+            self.head.extend_from_slice(taken);
+            chunk = rest;
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.image_bytes += chunk.len() as u64;
+        if self.facts.as_ref().is_some_and(|facts| self.image_bytes > facts.image_bytes()) {
+            return Err(FsError::new(FsErrorKind::LimitExceeded, format!("read the image of a {}: more bytes than its facts say", F::OF.0)));
+        }
+        sink(chunk)
+    }
 }
 
 /// Why supervision kills a child, in increasing precedence.
@@ -246,10 +415,13 @@ impl Codec {
     }
 
     /// As [`Codec::run`], with `expected` passed after the operation name:
-    /// the manifest length of an encoder's prepared input, or the entry count
-    /// of a listed archive, both known from the input Rust produced. The
-    /// adapter refuses an input that disagrees with it before allocating for
-    /// that input's manifest or entries.
+    /// what the caller knows of the input it hands over as the child's
+    /// standard input. That is the length of the manifest of a container's
+    /// prepared input or of the header of a prepared Watermark, Convert or
+    /// Workflow Prompt image, the entry count of a listed archive, or the size of a document
+    /// the child reads from its own descriptor (Krita). The adapter refuses an
+    /// input that disagrees with it before allocating for what the input
+    /// claims of itself.
     pub fn run_expecting(
         &self,
         operation: Operation,
@@ -260,6 +432,60 @@ impl Codec {
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Ran, String> {
         self.run_with(operation, Some(expected), input, output_limit, sink, stop)
+    }
+
+    /// Converts the prepared source image `input`, whose header has
+    /// `header_bytes` bytes ([`Operation::ConvertRender`]), and passes the
+    /// converted image to `sink`, as [`Codec::run`] passes an output. Returns
+    /// what the codec told of the image, all of which has then arrived, or
+    /// `None` once a stop ended the run.
+    pub fn convert(
+        &self,
+        header_bytes: u64,
+        input: File,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Conversion>, String> {
+        self.run_told(Operation::ConvertRender, header_bytes, input, sink, stop)
+    }
+
+    /// Edits the prompt of the prepared source PNG `input`
+    /// ([`Operation::PromptEdit`]) as [`Codec::convert`] converts an image. One
+    /// whose prompt the rules do not change passes nothing to `sink`.
+    pub fn edit_prompts(
+        &self,
+        header_bytes: u64,
+        input: File,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Edit>, String> {
+        self.run_told(Operation::PromptEdit, header_bytes, input, sink, stop)
+    }
+
+    fn run_told<F: Facts>(
+        &self,
+        operation: Operation,
+        header_bytes: u64,
+        input: File,
+        sink: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<F>, String> {
+        let mut output = ImageOutput::<F>::new();
+        // The facts bound the image, and nothing but the storage bounds them.
+        let ran = self.run_expecting(operation, header_bytes, input, u64::MAX, &mut |chunk| output.take(chunk, sink), stop)?;
+        let Ran::Completed(_) = ran else {
+            return Ok(None);
+        };
+        match output.facts {
+            Some(facts) if facts.image_bytes() == output.image_bytes => Ok(Some(facts)),
+            Some(facts) => Err(format!(
+                "codec {}: wrote {} of the {} bytes its facts say",
+                operation.name(),
+                output.image_bytes,
+                facts.image_bytes()
+            )),
+            None => Err(format!("codec {}: told nothing of an image", operation.name())),
+        }
     }
 
     fn run_with(
@@ -714,6 +940,151 @@ pub(crate) mod tests {
             assert!(reaped(report.pid));
             assert!(started.elapsed() < Duration::from_secs(5));
         }
+    }
+
+    /// The output `convert_render` writes for `image` and `facts`.
+    pub(crate) fn conversion_output(facts: &str, image: &[u8]) -> Vec<u8> {
+        [&(facts.len() as u32).to_be_bytes()[..], facts.as_bytes(), image].concat()
+    }
+
+    fn facts(bytes: usize, animated: &str) -> String {
+        format!(r#"{{"width":3,"height":2,"byte_size":{bytes},"mime_type":"image/webp","source_animated":{animated}}}"#)
+    }
+
+    /// Runs `convert_render` with a codec that writes `output`.
+    fn converted(output: &[u8]) -> (Result<Option<Conversion>, String>, Vec<u8>) {
+        let codec = script(r#"[ "$1 $2 $#" = "convert_render 41 2" ] || exit 9; cat"#, LONG);
+        let mut image = Vec::new();
+        let result = codec.convert(
+            41,
+            input(output),
+            &mut |chunk| {
+                image.extend_from_slice(chunk);
+                Ok(())
+            },
+            &never,
+        );
+        (result, image)
+    }
+
+    #[test]
+    fn a_conversion_is_its_image_and_what_the_codec_told_of_it() {
+        let image = vec![7u8; 3 * CHUNK_BYTES + 5];
+        for (animated, expected) in [("false", Some(false)), ("true", Some(true)), ("null", None)] {
+            let (result, written) = converted(&conversion_output(&facts(image.len(), animated), &image));
+            assert_eq!(
+                result,
+                Ok(Some(Conversion {
+                    width: 3,
+                    height: 2,
+                    byte_size: image.len() as u64,
+                    mime_type: "image/webp".to_owned(),
+                    source_animated: expected,
+                }))
+            );
+            assert_eq!(written, image, "the image alone, not the facts before it");
+        }
+    }
+
+    /// However the output is cut into chunks, the facts are read whole first.
+    #[test]
+    fn the_facts_of_a_conversion_may_arrive_in_any_pieces() {
+        let whole = conversion_output(&facts(5, "false"), b"image");
+        for size in 1..=whole.len() {
+            let (mut output, mut image) = (ImageOutput::<Conversion>::new(), Vec::new());
+            for chunk in whole.chunks(size) {
+                output
+                    .take(chunk, &mut |bytes| {
+                        image.extend_from_slice(bytes);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            assert_eq!((image.as_slice(), output.image_bytes), (&b"image"[..], 5), "in chunks of {size}");
+            assert_eq!(output.facts.unwrap().source_animated, Some(false));
+        }
+    }
+
+    #[test]
+    fn a_conversion_that_contradicts_its_facts_is_a_failure() {
+        for (output, expected, written) in [
+            (Vec::new(), "told nothing of an image", 0),
+            (vec![0, 0], "told nothing of an image", 0),
+            (conversion_output(&facts(5, "false"), b"imag"), "wrote 4 of the 5 bytes its facts say", 4),
+            (conversion_output(&facts(5, "false"), b"images"), "more bytes than its facts say", 0),
+            (conversion_output(&facts(0, "false"), b""), "not the five of an image", 0),
+            (conversion_output(&facts(5, "0"), b"image"), "not the five of an image", 0),
+            (conversion_output(&facts(5, "null").replace("\"width\":3", "\"width\":0"), b"image"), "not the five of an image", 0),
+            (conversion_output(r#"{"width":3}"#, b"image"), "not the five of an image", 0),
+            (conversion_output("no JSON", b"image"), "not the five of an image", 0),
+            (u32::MAX.to_be_bytes().to_vec(), "longer than any the adapter writes", 0),
+        ] {
+            let (result, image) = converted(&output);
+            let error = result.unwrap_err();
+            assert!(error.starts_with("codec convert_render: ") && error.contains(expected), "{error}");
+            assert_eq!(image.len(), written, "{error}");
+        }
+    }
+
+    fn edit_facts(changed: bool, key: &str, sides: (bool, bool), bytes: usize) -> String {
+        let (positive, negative) = sides;
+        format!(
+            r#"{{"changed":{changed},"metadata_key":{key},"positive_changed":{positive},"negative_changed":{negative},"width":3,"height":0,"byte_size":{bytes}}}"#
+        )
+    }
+
+    /// An edit is its image and what the codec told of it, and one that changes
+    /// nothing has no image; what contradicts itself is neither.
+    #[test]
+    fn a_prompt_edit_is_an_image_or_says_why_there_is_none() {
+        let edited = |output: &[u8]| {
+            let mut image = Vec::new();
+            let codec = script(r#"[ "$1 $2 $#" = "prompt_edit 41 2" ] || exit 9; cat"#, LONG);
+            let result = codec.edit_prompts(41, input(output), &mut |chunk| { image.extend_from_slice(chunk); Ok(()) }, &never);
+            (result, image)
+        };
+        let png = vec![9u8; 2 * CHUNK_BYTES + 3];
+        for sides in [(true, false), (false, true), (true, true)] {
+            let (result, image) = edited(&conversion_output(&edit_facts(true, r#""prompt""#, sides, png.len()), &png));
+            let told = EditedImage { byte_size: png.len() as u64, width: 3, height: 0, changed: sides };
+            assert_eq!(result, Ok(Some(Edit { metadata_key: Some("prompt".to_owned()), image: Some(told) })));
+            assert_eq!(image, png);
+        }
+        for (key, expected) in [("null", None), (r#""workflow""#, Some("workflow".to_owned()))] {
+            let (result, image) = edited(&conversion_output(&edit_facts(false, key, (false, false), 0), b""));
+            assert_eq!((result, image.len()), (Ok(Some(Edit { metadata_key: expected, image: None })), 0));
+        }
+        let longest = format!("\"{}\"", "\\u0001".repeat(79));
+        assert!(edited(&conversion_output(&edit_facts(false, &longest, (false, false), 0), b"")).0.is_ok(), "the longest keyword, escaped");
+        for (facts, image, expected) in [
+            (edit_facts(true, r#""prompt""#, (true, false), 5), &b"imag"[..], "wrote 4 of the 5 bytes its facts say"),
+            (edit_facts(true, r#""prompt""#, (true, false), 5), b"images", "read the image of a prompt edit: more bytes than its facts say"),
+            (edit_facts(false, "null", (false, false), 0), b"image", "more bytes than its facts say"),
+            (edit_facts(false, "null", (false, false), 5), b"image", "not those of an edit"),
+            (edit_facts(false, r#""prompt""#, (true, false), 0), b"", "not those of an edit"),
+            (edit_facts(true, r#""prompt""#, (false, false), 5), b"image", "not those of an edit"),
+            (edit_facts(true, "null", (true, false), 5), b"image", "not those of an edit"),
+            (edit_facts(true, r#""prompt""#, (true, false), 0), b"", "not those of an edit"),
+            (edit_facts(true, "7", (true, false), 5), b"image", "not those of an edit"),
+            ("{}".to_owned(), b"", "not those of an edit"),
+        ] {
+            let error = edited(&conversion_output(&facts, image)).0.unwrap_err();
+            assert!(error.starts_with("codec prompt_edit: ") && error.contains(expected), "{error}");
+        }
+        let stopped = script("exec sleep 30", LONG).edit_prompts(1, input(b""), &mut |_| Ok(()), &|| true);
+        assert_eq!(stopped, Ok(None));
+        let failed = script("echo 'INVALID_PNG_CRC: no' >&2; exit 1", LONG).edit_prompts(1, input(b""), &mut |_| Ok(()), &never);
+        assert_eq!(failed, Err("codec prompt_edit: exited with status 1; stderr: INVALID_PNG_CRC: no".to_owned()));
+    }
+
+    #[test]
+    fn a_stop_kills_a_conversion_and_an_error_of_it_is_reported() {
+        let started = Instant::now();
+        let stopped = script("exec sleep 30", LONG).convert(1, input(b""), &mut |_| Ok(()), &|| true);
+        assert_eq!(stopped, Ok(None));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let failed = script("echo 'not an image' >&2; exit 1", LONG).convert(1, input(b""), &mut |_| Ok(()), &never);
+        assert_eq!(failed, Err("codec convert_render: exited with status 1; stderr: not an image".to_owned()));
     }
 
     #[test]

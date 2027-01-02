@@ -142,8 +142,8 @@
 //! it as a share-bounded child (`recovery::generated`), and "Retry
 //! registration" hands its job over to it. That check uses its own child
 //! entry, bounded by the protected share (REC-01), rather than [`enter`],
-//! which no activated caller uses. The live registration is not activated:
-//! no composition submits the live Archive or Watermark execution.
+//! which no activated caller uses. Of the live executions, the durable
+//! Archive registers its round here (`crate::archive::resumable::create`).
 
 
 use std::sync::Arc;
@@ -327,7 +327,6 @@ pub type Successor = Box<dyn FnOnce(Registration) -> Box<dyn Continuation> + Sen
 
 /// The registration-ready state's successor: the registration of its round,
 /// handing its result to `successor`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the live Archive and Watermark composition is not activated"))]
 pub fn registering(successor: Successor) -> Registrar {
     Box::new(move |ready| Box::new(Register::new(ready, successor)))
 }
@@ -784,7 +783,6 @@ pub type RecoveredSuccessor = Box<dyn FnOnce(Recovered) -> Box<dyn Continuation>
 /// Where the registration's round and owned state come from.
 enum Subject {
     /// The physical execution's registration-ready state.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the live Archive and Watermark composition is not activated"))]
     Live {
         operation: Operation,
         physical: Physical,
@@ -1113,7 +1111,6 @@ pub struct Register {
 }
 
 impl Register {
-    #[cfg_attr(not(test), expect(dead_code, reason = "the live Archive and Watermark composition is not activated"))]
     pub fn new(ready: Ready, successor: Successor) -> Register {
         let Ready {
             kind,
@@ -1754,19 +1751,25 @@ impl Continuation for Register {
                 other => Decided::Standing(other),
             }
         };
-        // REG-05: a round this transaction committed, or read committed, has
-        // its identities read in it, under the same authority, so a live
-        // registration and its replay after a lost reply deliver the same.
-        let committed = matches!(
-            decided,
-            Decided::Registered(Registered::Committed { .. }) | Decided::Standing(Standing::Committed(_))
-        );
-        let identities = match self.capture {
-            Some(limit) if committed => Some(w.captured_identities(&request.operation_id, request.round, limit)?),
-            _ => None,
-        };
-        Ok(Decision::new(Capturing { decided, identities }))
+        capturing(w, request, decided, self.capture)
     }
+}
+
+/// The decision of a registration write that decided `decided` of the round
+/// `request`. REG-05: a round this transaction committed, or read committed, has
+/// its identities read in it, at most `capture` of them, under the same
+/// authority, so a live registration and its replay after a lost reply deliver
+/// the same.
+pub(crate) fn capturing(w: &Write<'_>, request: &RegistrationRequest, decided: Decided, capture: Option<u32>) -> Result<Decision, PersistenceError> {
+    let committed = matches!(
+        decided,
+        Decided::Registered(Registered::Committed { .. }) | Decided::Standing(Standing::Committed(_))
+    );
+    let identities = match capture {
+        Some(limit) if committed => Some(w.captured_identities(&request.operation_id, request.round, limit)?),
+        _ => None,
+    };
+    Ok(Decision::new(Capturing { decided, identities }))
 }
 
 /// A registration write's decision with the identities it read (REG-05).
@@ -1778,7 +1781,7 @@ struct Capturing {
 /// `outcome` with its decision unwrapped for [`settle`] and [`reconcile`],
 /// and the identities it read, if any. A committed write always carries a
 /// [`Capturing`] decision; anything else is passed on as it is.
-fn captured(outcome: WriteOutcome) -> (WriteOutcome, Option<Captured>) {
+pub(crate) fn captured(outcome: WriteOutcome) -> (WriteOutcome, Option<Captured>) {
     match outcome {
         WriteOutcome::Committed(decision) => match decision.take::<Capturing>() {
             Some(Capturing { decided, identities }) => (WriteOutcome::Committed(Decision::new(decided)), identities),
@@ -1791,7 +1794,7 @@ fn captured(outcome: WriteOutcome) -> (WriteOutcome, Option<Captured>) {
 /// Hands a committed round's identities to the job's report ownership;
 /// identities read by a write whose round did not settle committed are
 /// dropped.
-fn deliver(execution: &Execution<'_>, settlement: &Settlement, identities: Option<Captured>) {
+pub(crate) fn deliver(execution: &Execution<'_>, settlement: &Settlement, identities: Option<Captured>) {
     let Some(identities) = identities else {
         return;
     };

@@ -11,9 +11,10 @@ function hasWebpImagePayload(bytes, start, length, type) {
 }
 
 // Only GIF and WebP can take the animated Preview-PNG exception.
-export function inspectSourceAnimation(filePathOrDescriptor, extension) {
+// `source` is a path, an open descriptor or the bytes themselves.
+export function inspectSourceAnimation(source, extension) {
   if (extension !== 'gif' && extension !== 'webp') return null;
-  const bytes = fs.readFileSync(filePathOrDescriptor);
+  const bytes = Buffer.isBuffer(source) ? source : fs.readFileSync(source);
   if (extension === 'webp') {
     if (bytes.length < 20 || bytes.toString('ascii', 0, 4) !== 'RIFF'
       || bytes.toString('ascii', 8, 12) !== 'WEBP') return null;

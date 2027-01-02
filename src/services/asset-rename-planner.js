@@ -9,6 +9,7 @@ import { CatalogueChangeError } from '../native/catalogue-changes.js';
 import { validateAssetFilename } from './asset-filename-validation.js';
 import { deriveExtensionFromFilename } from './asset-metadata.js';
 import { baseItem, completePlan, itemConflict, itemError, plannerError } from './asset-processing-planner.js';
+import { PROCESSING_PATH_PENDING_UNCHANGED_FAILURE } from './processing-job-contract.js';
 
 const PLAN_ERRORS = Object.freeze({
   PROJECT_NOT_FOUND: 'Project not found.',
@@ -27,7 +28,7 @@ const ITEM_REASONS = Object.freeze({
   SOURCE_NOT_REGULAR: 'Source path does not point to a regular file.',
   DESTINATION_DIRECTORY_UNSAFE: 'Destination path is unsafe.',
   DESTINATION_CONFLICT: 'Destination path already exists.',
-  NATIVE_PATH_PENDING: 'A native operation has not settled the affected files yet. Try again once it has.',
+  NATIVE_PATH_PENDING: PROCESSING_PATH_PENDING_UNCHANGED_FAILURE.message,
 });
 const DUPLICATE = 'INTRA_BATCH_DESTINATION_CONFLICT';
 const DUPLICATE_REASON = 'Two or more selected assets would have the same Rename destination.';
@@ -101,7 +102,7 @@ export function createAssetRenamePlanner({ scopeService, inspectRenames } = {}) 
         throw plannerError('Rename requires an explicit selected asset scope.', 'RENAME_REQUIRES_SELECTED_SCOPE');
       }
       const names = submittedNames(rawOptions);
-      const resolved = scopeService.resolveAssetProcessingScope(projectId, scope);
+      const resolved = await scopeService.resolveAssetProcessingScope(projectId, scope);
       const missingId = resolved.assetIds.find((assetId) => !names.has(assetId));
       const extraId = [...names.keys()].find((assetId) => !resolved.assetIds.includes(assetId));
       if (missingId !== undefined || extraId !== undefined) {

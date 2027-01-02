@@ -11,6 +11,7 @@
  * state (projectId/assetIds/categoryId/directory/recursive/scope).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { reportSummary } from './helpers/processing-client-double.js';
 import { decorateWatermarkDropdownOptions, enhanceProcessingDialogs, syncWatermarkFormatSettings } from '../src/static/processing.js';
 import { enhanceAppDialogs, enhanceNumberInputs } from '../src/static/creatorcrate.js';
 
@@ -2224,11 +2225,11 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
   let applyOverrides;
 
   const ok = (body, status = 200) => ({ ok: true, status, json: async () => body });
-  const jobPayload = (id, state, { progress = null, result = null, error = null } = {}) => ({
-    ok: true, job: { id, state, progress, result, error },
+  const jobPayload = (id, state, { progress = null, result = null, error = null, summary } = {}) => ({
+    ok: true, job: { id, state, progress, result, error, ...(summary ? { report: { state: 'published', summary, detail: 'available' } } : {}) },
   });
   const succeeded = (id, changedCount) => jobPayload(id, 'succeeded', {
-    result: { result: { changedCount, unchangedCount: 0 }, refreshUrl: '/projects/1/assets' },
+    summary: reportSummary('workflow_prompt_edit', { replaced: changedCount }),
   });
 
   beforeEach(() => {
@@ -2358,7 +2359,7 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
 
     // A reached terminal success: the dialog is still open and ready again.
     expect(fixture.footer.status.textContent).toBe('Applied.');
-    expect(fixture.resultBody.children.map((p) => p.textContent)).toEqual(['Changed: 1']);
+    expect(fixture.resultBody.children.filter((p) => p.tagName === 'P').map((p) => p.textContent)).toEqual(['Changed: 1']);
     expectIdleAndReady(fixture);
     expect(fixture.root.__ccPreviewValid).toBe(false);
     expect(fixture.footer.applyBtn.disabled).toBe(true);
@@ -2380,7 +2381,7 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
     await settle();
 
     expect(fixture.footer.status.textContent).toBe('Applied.');
-    expect(fixture.resultBody.children.map((p) => p.textContent)).toEqual(['Changed: 2']);
+    expect(fixture.resultBody.children.filter((p) => p.tagName === 'P').map((p) => p.textContent)).toEqual(['Changed: 2']);
     expectIdleAndReady(fixture);
     expect(pollsFor('job-a')).toBe(jobAPolls);
     expect(pollsFor('job-b')).toBe(2);
@@ -2472,7 +2473,7 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
     expect(fixture.footer.error.hidden).toBe(true);
     await click(fixture.footer.applyBtn);
     expect(fixture.footer.status.textContent).toBe('Applied.');
-    expect(fixture.resultBody.children.map((p) => p.textContent)).toEqual(['Changed: 3']);
+    expect(fixture.resultBody.children.filter((p) => p.tagName === 'P').map((p) => p.textContent)).toEqual(['Changed: 3']);
     expect(fixture.footer.error.hidden).toBe(true);
     expectIdleAndReady(fixture);
 
@@ -2522,6 +2523,30 @@ describe('consecutive Workflow Prompt runs in one open dialog', () => {
     expect(pollsFor('job-a')).toBe(1);
     expect(pollsFor('job-b')).toBe(1);
     expect(fixture.closeEvents).toBe(0);
+  });
+
+  it('Workflow Prompt shows where to look when its job is refused for pending recovery, and can be applied again', async () => {
+    const fixture = buildFixture();
+    const message = 'One or more affected files have pending recovery, so nothing was changed. Check Recovery Details for this project first, then try again.';
+    applyJobIds.push('job-a', 'job-b');
+    jobResponses.set('job-a', [jobPayload('job-a', 'failed', { error: { code: 'NATIVE_PATH_PENDING', message } })]);
+    jobResponses.set('job-b', [succeeded('job-b', 1)]);
+    await openOnce(fixture);
+    await selectPreset(fixture, PRESET_A.id);
+    await click(fixture.footer.previewBtn);
+    await click(fixture.footer.applyBtn);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+    expectIdleAndReady(fixture);
+    expect(fixture.footer.error.hidden).toBe(false);
+    expect(fixture.footer.errorText.textContent).toBe(message);
+    expect(fixture.footer.status.textContent).toBe('');
+
+    await click(fixture.footer.applyBtn);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await settle();
+    expect(fixture.footer.status.textContent).toBe('Applied.');
+    expect(fixture.footer.error.hidden).toBe(true);
   });
 
   it('consecutive Workflow Prompt recovery required failure keeps Apply blocked until a manual scan and a fresh Preview', async () => {

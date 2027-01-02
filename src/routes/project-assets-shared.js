@@ -220,10 +220,6 @@ export const PROJECT_ASSET_CATEGORY_NOTICES = Object.freeze({
     variant: 'warning',
     text: 'Whether this category was deleted could not be confirmed. Its folder stays protected; open Recovery Details for this project and use Check again before trying again.',
   },
-  category_project_busy: {
-    variant: 'warning',
-    text: 'Another project operation is already in progress. Nothing was changed; try again once it has finished.',
-  },
   category_native_busy: { variant: 'warning', text: 'CreatorCrate is busy. Nothing was changed; try again shortly.' },
   category_native_unavailable: { variant: 'error', text: 'Category changes are unavailable right now. Nothing was changed.' },
 });

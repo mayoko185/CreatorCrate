@@ -10,7 +10,7 @@ import { MANIFEST_FILENAME } from './helpers/legacy-manifest.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
 import { createAssetCategoryRepository } from './helpers/category-records.js';
 import { buildAssetRevisionToken } from '../src/services/preview-service.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';

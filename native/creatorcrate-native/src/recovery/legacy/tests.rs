@@ -13,6 +13,7 @@ mod adoption;
 mod settling;
 
 use super::*;
+use crate::filesystem::birth::tests::birth_of;
 use crate::filesystem::workspace::{ContainedRoot, WorkspaceArea};
 use crate::filesystem::workspace::tests::Scratch;
 use crate::persistence::legacy::METADATA_BYTES;
@@ -93,6 +94,9 @@ enum Ident<'a> {
     ZeroBirth(&'a str),
     /// That file's device and inode, its optional birth time never recorded.
     NoBirth(&'a str),
+    /// That file's device and inode with a birth one nanosecond later, as a
+    /// file that was given a dead file's inode has another.
+    OtherBirth(&'a str),
     /// An identity no file in the fixture has.
     Foreign,
 }
@@ -198,15 +202,11 @@ impl Fixture {
             Ident::Foreign => (Some("2049".into()), Some("918273".into()), None),
             Ident::Of(path) => {
                 let metadata = std::fs::metadata(self.root_path(project).join(path)).unwrap();
-                let birth = metadata
-                    .created()
-                    .ok()
-                    .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
-                    .map(|since| since.as_nanos().to_string());
+                let birth = birth_of(&self.root_path(project).join(path));
                 (
                     Some(metadata.dev().to_string()),
                     Some(metadata.ino().to_string()),
-                    birth,
+                    Some(birth.to_string()),
                 )
             }
             Ident::ZeroInode(path) => {
@@ -220,6 +220,10 @@ impl Fixture {
             Ident::NoBirth(path) => {
                 let (dev, ino, _) = self.identity(project, Ident::Of(path));
                 (dev, ino, None)
+            }
+            Ident::OtherBirth(path) => {
+                let (dev, ino, birth) = self.identity(project, Ident::Of(path));
+                (dev, ino, birth.map(|birth| (birth.parse::<u128>().unwrap() + 1).to_string()))
             }
         }
     }
@@ -1331,6 +1335,35 @@ fn unavailable_storage_is_never_confirmed_absence_and_missing_originals_stay_unc
         keepable(&store, &id),
         Err(DurableError::Refused(_))
     ));
+}
+
+/// The recorded birth decides with the device, the inode and the size: the
+/// one the storage tells confirms the copy, another does not, and neither
+/// does a recorded birth the storage cannot confirm, as procfs, which tells
+/// none. Without a recorded birth the rest decides alone, as before.
+#[test]
+fn a_copy_is_confirmed_by_its_recorded_birth_or_not_at_all() {
+    let scratch = Scratch::new();
+    std::fs::write(scratch.path.join("copy"), b"orig").unwrap();
+    let born = birth_of(&scratch.path.join("copy"));
+    let verified = |root: &Path, name: &str, birth_ns: Option<u128>| {
+        let metadata = std::fs::metadata(root.join(name)).unwrap();
+        let recorded = Recorded { dev: metadata.dev(), ino: metadata.ino(), birth_ns, size: metadata.len() };
+        verify(recorded, ContainedRoot::open_ambient(root).unwrap().open_regular_file(name).unwrap())
+    };
+    assert_eq!(verified(&scratch.path, "copy", Some(born)), Ok(()));
+    assert_eq!(verified(&scratch.path, "copy", None), Ok(()));
+    let refused = Err("its recorded birth time does not match or cannot be read".to_owned());
+    for other in [born + 1, born - 1, 0] {
+        assert_eq!(verified(&scratch.path, "copy", Some(other)), refused, "{other} for {born}");
+    }
+
+    let proc = Path::new("/proc/self");
+    assert_eq!(birth::birth_ns(std::fs::File::open(proc.join("status")).unwrap()), None, "procfs tells no birth");
+    assert_eq!(verified(proc, "status", None), Ok(()));
+    for recorded in [born, 0] {
+        assert_eq!(verified(proc, "status", Some(recorded)), refused);
+    }
 }
 
 #[test]
@@ -2494,6 +2527,70 @@ mod details {
         adopted(adoption, &format!("{GATE_PREFIX}{project}"))
             .operation_id
             .clone()
+    }
+
+    /// What recovery has not taken over is counted, never listed: all of it
+    /// before the adoption, and only what no adoption may take after it.
+    #[test]
+    fn the_groups_recovery_has_not_taken_over_are_counted_on_every_page() {
+        let mut fx = Fixture::new();
+        let (p, q) = (fx.project("p"), fx.project("q"));
+        fx.group(p, "convert", Some("replace"), BEFORE);
+        fx.group(p, "convert", Some("replace"), LATER);
+        fx.group(p, "archive", None, LATER);
+        let counted = |store: &Store, project| {
+            let page = details(store, project, Access::default(), &[], None, DEFAULT_BUDGET);
+            assert_eq!(page.to_json()["unadopted_legacy"]["groups"], page.unadopted_legacy.groups);
+            (page.unadopted_legacy.groups, page.entries.len())
+        };
+        let mut store = fx.store();
+        assert_eq!((counted(&store, p), counted(&store, q)), ((3, 0), (0, 0)));
+        transfer(&mut store, ROOT_LABEL, FROZEN_AT).unwrap();
+        assert_eq!((counted(&store, p), counted(&store, q)), ((2, 1), (0, 0)));
+        assert_eq!(fx.count("SELECT count(*) FROM processing_recovery_mutation_groups"), 2, "reading them changes none");
+    }
+
+    /// Two originals the records alone would have put back, one of which is
+    /// another file than the one recorded: the pass restores the first and
+    /// reports the second as not its own, and what it reports so is not told
+    /// as one CreatorCrate puts back by itself.
+    #[test]
+    fn a_copy_a_pass_could_not_confirm_is_not_told_as_one_it_puts_back() {
+        let mut fx = Fixture::new();
+        let p = fx.project("p");
+        let group = fx.group(p, "watermark", None, BEFORE);
+        for (n, name) in [(40u8, "a.png"), (41, "b.png")] {
+            let original = format!("{WATERMARK}/{}", staged(n, "0.original"));
+            fx.file(p, &original, "orig");
+            fx.evidence(
+                p,
+                &group,
+                "staged-original",
+                "watermark-restoration-failed",
+                &original,
+                (Some(name), None),
+                Some(4),
+                if n == 40 { Ident::Of(&original) } else { Ident::OtherBirth(&original) },
+                "recovery-critical",
+                "present",
+            );
+        }
+        let mut store = fx.store();
+        transfer(&mut store, ROOT_LABEL, FROZEN_AT).unwrap();
+        let restorable = |page: &Page| -> Vec<bool> { page.entries[0].items.iter().map(|item| item.restorable).collect() };
+        let records = details(&store, p, Access::default(), &[], None, DEFAULT_BUDGET);
+        assert_eq!(restorable(&records), [true, true], "the records alone");
+
+        let reports = pass(&mut store, &fx.scope(p), Access::default());
+        assert_eq!(fx.read(p, "a.png").as_deref(), Some("orig"), "the confirmed copy is put back");
+        assert_eq!(fx.read(p, "b.png"), None);
+        assert_eq!(fx.read(p, &format!("{WATERMARK}/{}", staged(41, "0.original"))).as_deref(), Some("orig"), "the other is kept");
+        let told = details(&store, p, Access::default(), &reports, None, DEFAULT_BUDGET);
+        let unconfirmed = &told.entries[0].items[1];
+        assert_eq!(unconfirmed.conditions, [ItemCondition::Unauthorized]);
+        assert!(!unconfirmed.restorable);
+        assert_eq!(told.to_json()["entries"][0]["items"][1]["restorable"], false);
+        assert_eq!(targets(&store, &operation_id(&group), Access::default()).unwrap().restore, [1], "the records still hold it");
     }
 
     #[test]

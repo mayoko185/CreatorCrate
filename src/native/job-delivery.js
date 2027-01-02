@@ -2,42 +2,25 @@
  * Delivery of native jobs over one worker connection, shared by the thin
  * Node.js clients of that connection (src/native/processing-client.js and
  * src/native/recovery.js). The worker decides admission, ordering, execution,
- * project grants and outcomes; this module only relays requests, observes
- * the worker's snapshots and takes the Node.js coordination a selected job
- * needs. It keeps no job state beyond what one delivery needs to communicate.
+ * what each job may touch, and outcomes; this module only relays requests and
+ * observes the worker's snapshots. It keeps no job state beyond what one
+ * delivery needs to communicate, and it holds no project: whatever keeps a
+ * client from going on keeps nothing from other work.
  *
  * Order. In a gated session (the production composition) a job is submitted
- * and waits in the worker's queue without any Node.js coordination. Once the
- * worker selects it, the job holds its execution slot and project grant at
- * its execution gate; only then is the project's existing operation
- * coordination (`runAsync`) taken, and inside it the caller's `prepare`
- * validates the project and builds the specification from the application's
- * current state. Its actual size and affected paths are declared to the gate
- * with the first `job_proceed` page, the worker validating them against its
- * limits, and the specification is delivered in pages under that declaration,
- * the last authorizing execution. Registration rounds the job presents are
- * attempted inside that same coordination. The coordination is released once
- * the job is seen terminal (and any result it held released), or once the
- * worker's exit is confirmed: never on a timeout or a lost reply alone, and
- * never while the delivery's own Node.js work is still running. Every native
- * grant is taken before the Node.js coordination, so the two cannot deadlock.
- * A category deletion takes no coordination at all: its durable admission
- * alone keeps it apart from every conflicting effect, so it neither waits for
- * nor holds up the project's processing.
- *
- * A transitional legacy body (Conversion or Workflow Prompt, until their
- * migration) is a gated job like any other, authorized with an empty
- * specification. It is started here, inside the same coordination, only once
- * the worker reports its job executing at its gate, so a stop the worker
- * accepted before that keeps it from starting. Once started it runs to
- * completion: nothing here interrupts it, and the coordination is not
- * released before it has finished, whatever happens to the worker session.
- * Its progress and its own outcome are then reported for the worker to
- * settle the job from; a worker exit is never taken for that outcome.
+ * and waits in the worker's queue. Once the worker selects it, the job waits
+ * at its execution gate; only then does the caller's `prepare` validate the
+ * project and build the specification from the application's current state.
+ * Its actual size and affected paths are declared to the gate with the first
+ * `job_proceed` page, the worker validating them against its limits, and the
+ * specification is delivered in pages under that declaration, the last
+ * authorizing execution. Only then does the job ask for its grant, or for the
+ * claims of exactly the paths it concerns. A delivery ends once the job is seen
+ * terminal (and any result it held released), or once the worker's exit is
+ * confirmed: never on a timeout or a lost reply alone.
  *
  * An ungated session (the recovery qualification composition) has no gate to
- * wait at: there the caller takes the coordination before submitting, as such
- * a job runs as soon as it is selected.
+ * wait at: a job runs as soon as it is selected.
  *
  * The worker alone limits admission; reservations account for the
  * deliveries outstanding, from before submission until they finish.
@@ -115,8 +98,7 @@
  * awaited, escalating to signals, by the shutdown's deadline. The shutdown
  * reports what it established: whether the exit was confirmed, whether and
  * how the worker answered its retirement, and every delivery still
- * outstanding, which keeps its coordination until the exit is confirmed,
- * however late.
+ * outstanding.
  *
  * Failure. A worker refusal of a submission admitted nothing, nor did a
  * request refused before it was written (`sent: false`). A job record the
@@ -131,9 +113,8 @@
  * execution path; once retired, the connection refuses every further
  * delivery.
  */
-import { AsyncLocalStorage } from 'node:async_hooks';
 import {
-  ADMISSIONS, HELPER_CHANGE, ISSUANCE_REQUESTS, NOTIFICATION_PROCEED, NOTIFICATION_SUBMIT, OBSERVATIONS, READ_REQUESTS, SCAN_PROCEED, SCAN_SUBMIT, isOwnershipRead,
+  ADMISSIONS, HELPER_CHANGE, ISSUANCE_REQUESTS, NOTIFICATION_PROCEED, NOTIFICATION_SUBMIT, OBSERVATIONS, PUBLICATION_CHANGE, READ_REQUESTS, SCAN_PROCEED, SCAN_SUBMIT, isOwnershipRead,
   WorkerErrorResponse, readPagedResult, readReadResult,
 } from './worker-protocol.js';
 import { authorityAction, authorityTarget, currentRequestAuthority } from './request-authority.js';
@@ -280,7 +261,7 @@ const PAGE_REFUSALS = new Set([
 ]);
 // Requests about one job that its delivery owner presents its token with.
 const OWNED_JOB_REQUESTS = new Set([
-  'job_query', 'job_status', 'job_proceed', NOTIFICATION_PROCEED, SCAN_PROCEED, 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
+  'job_query', 'job_status', 'job_proceed', NOTIFICATION_PROCEED, SCAN_PROCEED, 'job_cancel', 'job_abandon', 'job_registration',
   'job_release', 'recovery_result',
 ]);
 const OWNED_READ_REQUESTS = new Set(['read_query', 'read_page', 'read_release']);
@@ -294,10 +275,6 @@ export class NativeJobError extends Error {
   }
 }
 
-// The projects whose coordination the current asynchronous context holds for
-// a selected job. A submission from inside it would wait for a selection that
-// needs the coordination its caller holds.
-const held = new AsyncLocalStorage();
 const channels = new WeakMap();
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
@@ -641,7 +618,7 @@ function createChannel(worker) {
     }
     // It has no authorization to wait for, but earlier submissions may, and
     // the worker refuses one that a later one overtook.
-    if (type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT || OBSERVATIONS.has(type)) {
+    if (type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT || type === PUBLICATION_CHANGE || OBSERVATIONS.has(type)) {
       return submitInOrder((queued) => writeRequest(type, fields, { owner, consume, raw, onWrite, queued }));
     }
     return writeRequest(type, fields, { owner, consume, raw, onWrite });
@@ -1007,12 +984,6 @@ function createChannel(worker) {
       members = job === null ? {} : { job },
       admitted = (reply) => reply.job_id,
     } = submit;
-    if (held.getStore()?.has(projectId)) {
-      throw new NativeJobError(
-        'coordination_held',
-        `A native job of project ${projectId} cannot be submitted while its coordination is held for another.`,
-      );
-    }
     if (!available()) throw unavailable();
     let number;
     try {
@@ -1108,7 +1079,6 @@ function createChannel(worker) {
       return await follow(delivery, {
         projectId: null,
         jobId,
-        projectOperationCoordinator: null,
         prepare: async () => ({ text: specification, paths: 0 }),
         proceed: NOTIFICATION_PROCEED,
         registration: null,
@@ -1134,6 +1104,16 @@ function createChannel(worker) {
     const told = reply.result?.[kind];
     return { outcome: told && typeof told === 'object' ? { ...told } : null };
   }, { patient: false }).then(({ outcome }) => outcome);
+
+  /**
+   * One change of the index of generated images (`publication_change`):
+   * resolves with its retained outcome, or null for a job that ended without
+   * one. It has no authority behind it, whatever web request it runs beside.
+   */
+  const changePublication = (fields) => ownJob(PUBLICATION_CHANGE, fields, (reply) => {
+    const told = reply.result?.publication;
+    return { outcome: told && typeof told === 'object' ? structuredClone(told) : null };
+  }).then(({ outcome }) => outcome);
 
   // One request whose acceptance admits its own job, followed to `outcomeOf`
   // its terminal reply. Unless `patient`, a refusal for want of room is final.
@@ -1294,83 +1274,6 @@ function createChannel(worker) {
     }
   }
 
-  // Relays a running legacy body's progress under its executing gate
-  // `token`: the latest update at most once at a time, in order. A failure to
-  // report is kept for after the body has finished, never thrown into it.
-  function progressReporter(jobId, token) {
-    let last = null;
-    let pending = null;
-    let sending = null;
-    let failure;
-    // Started only with an update pending and no failure, so it always
-    // yields before it ends and clears `sending` only after it was set.
-    async function pump() {
-      while (pending !== null && failure === undefined) {
-        const progress = pending;
-        pending = null;
-        try {
-          await request('job_report', { job_id: jobId, token, progress }, () => undefined);
-        } catch (err) {
-          failure = err;
-        }
-      }
-      sending = null;
-    }
-    return {
-      // `{ completed, total }`, validated by the caller. Completed work never
-      // decreases: an update below the last is ignored and returns false.
-      update({ completed, total }) {
-        if (last !== null && completed < last.completed) return false;
-        last = { completed, total };
-        pending = last;
-        if (sending === null && failure === undefined) sending = pump();
-        return true;
-      },
-      async flush() {
-        while (sending !== null) await sending;
-        if (failure !== undefined) throw failure;
-      },
-    };
-  }
-
-  // Runs the legacy body `execute` once the worker reports the authorized
-  // job executing at its gate, and reports its outcome; returns the
-  // worker's last reply held. A job the worker stopped before then settles
-  // without it. Once started, the body is awaited before anything else can fail.
-  async function runLegacyBody(delivery, jobId, execute, pollMs) {
-    let current = null;
-    try {
-      for (;;) {
-        current = await hold('job_query', { job_id: jobId });
-        if (TERMINAL.has(current.reply.state) || current.reply.gate?.state !== 'authorized') break;
-        current.release();
-        current = null;
-        await sleep(pollMs);
-      }
-      if (current.reply.state !== 'running' || current.reply.gate?.state !== 'executing') {
-        const last = current;
-        current = null;
-        return last;
-      }
-      const { token } = current.reply.gate;
-      current.release();
-      current = null;
-      const progress = progressReporter(jobId, token);
-      delivery.onStarted?.();
-      try {
-        delivery.outcome = { failed: false, value: await execute(progress.update) };
-      } catch (error) {
-        delivery.outcome = { failed: true, error };
-      }
-      await progress.flush();
-      return await hold('job_report', {
-        job_id: jobId, token, outcome: delivery.outcome.failed ? 'failed' : 'succeeded',
-      });
-    } finally {
-      current?.release();
-    }
-  }
-
   // Ends the delivery's ownership of a terminal job's record; a result the
   // job bears passes to this channel's retained ownership, never dropped.
   async function releaseRecord(jobId) {
@@ -1408,10 +1311,9 @@ function createChannel(worker) {
     }
   }
 
-  // Inside the project's coordination: validates and delivers, or abandons
-  // the job, runs its legacy body if it has one, then follows it to its
+  // Validates and delivers, or abandons the job, then follows it to its
   // terminal state. Returns the terminal reply held.
-  async function serveJob(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs, observe }) {
+  async function serveJob(delivery, jobId, { prepare, proceed, proceedWith, registration, pollMs, observe }) {
     let current = await hold('job_query', { job_id: jobId });
     try {
       const first = current.reply;
@@ -1433,11 +1335,6 @@ function createChannel(worker) {
             delivery.onAuthorized?.();
             current.release();
             current = delivered.held;
-            if (execute) {
-              current.release();
-              current = null;
-              current = await runLegacyBody(delivery, jobId, execute, pollMs);
-            }
           }
         }
         // A refusal is why the job did not run only if it came before any
@@ -1456,11 +1353,6 @@ function createChannel(worker) {
           delivery.authorized = true;
           delivery.refusal = undefined;
           delivery.onAuthorized?.();
-          if (execute) {
-            current.release();
-            current = null;
-            current = await runLegacyBody(delivery, jobId, execute, pollMs);
-          }
         } else {
           current.release();
           current = ending.held;
@@ -1468,6 +1360,9 @@ function createChannel(worker) {
       }
       const terminal = await settle(jobId, current, { registration, pollMs, observe });
       current = terminal;
+      // Accepted, but stopped while it waited for its project's grant: a gate
+      // is only ever closed on a job none of whose steps has run.
+      if (terminal.reply.state === 'cancelled' && terminal.reply.gate?.state === 'closed') delivery.authorized = false;
       // The record's hold ends once the result was consumed with this reply;
       // a held record is never pruned, so one already gone held nothing. A
       // delivery owner ends with it, or passes to the result the job bears.
@@ -1509,35 +1404,25 @@ function createChannel(worker) {
   }
 
   /**
-   * Follows an admitted job of a gated session through selection, the
-   * project's coordination, delivery and settlement; resolves with what
+   * Follows an admitted job of a gated session through selection, delivery
+   * and settlement; resolves with what
    * `consume` returns for its terminal reply, which stays charged until
    * `consume` has finished. `delivery` carries the transient bookkeeping a
    * client shares with it: `cancelRequested`, set by the client once a
    * cancellation is requested, before it asks the worker to stop the job;
    * `authorizing` (null until the authorizing page is enqueued, then
    * resolving with whether the worker accepted it), `authorized` and
-   * `refusal`, set here; `outcome` of a legacy body, set here; `result`, the
-   * RetainedResult the released job bore, or null, set here; `release`,
-   * `onAuthorized` and `onStarted`, read here.
+   * `refusal`, set here; `result`, the RetainedResult the released job bore,
+   * or null, set here; `release` and `onAuthorized`, read here.
    *
    * @param {object} delivery
    * @param {object} options
    * @param {number} options.projectId
    * @param {number} options.jobId
-   * @param {object|null} options.projectOperationCoordinator - null for a job
-   *   that takes no project coordination: one whose every effect its durable
-   *   admission keeps apart, so it must neither wait for nor hold up the
-   *   project's other work (a category deletion)
    * @param {() => Promise<{ text: string, paths: number }>} options.prepare -
-   *   runs inside the coordination: validates the project, builds the
-   *   specification from the current state and returns it as well-formed
-   *   `text` with the number of `paths` it may affect, or throws a refusal
-   * @param {(updateProgress: Function) => Promise<any>} [options.execute] -
-   *   the legacy body of a legacy-body job, run inside the coordination once
-   *   the worker reports the job executing; its outcome is kept as
-   *   `delivery.outcome` (`{ failed, value | error }`) and `delivery.onStarted`
-   *   is called as it starts
+   *   validates the project, builds the specification from the current state
+   *   and returns it as well-formed `text` with the number of `paths` it may
+   *   affect, or throws a refusal
    * @param {string} [options.proceed] - the request type of its pages
    * @param {object} [options.proceedWith] - what each of them carries beside
    * @param {Function|null} options.registration
@@ -1558,11 +1443,10 @@ function createChannel(worker) {
   }
 
   async function followSelected(delivery, {
-    projectId, jobId, projectOperationCoordinator, prepare, proceed = 'job_proceed', proceedWith = {}, execute = null, registration, pollMs, observe,
+    jobId, prepare, proceed = 'job_proceed', proceedWith = {}, registration, pollMs, observe,
   }) {
     let queued = null;
     try {
-      // Queued: no Node.js coordination is held.
       for (;;) {
         queued = await hold('job_query', { job_id: jobId });
         if (queued.reply.state !== 'queued') break;
@@ -1593,25 +1477,19 @@ function createChannel(worker) {
       return queued;
     }
     queued.release();
-    const serveSelected = async () => {
-      try {
-        return await serve(delivery, jobId, { prepare, proceed, proceedWith, execute, registration, pollMs, observe });
-      } catch (err) {
-        if (err instanceof NativeJobError) throw err;
-        // Released only once the worker's exit is confirmed.
-        await retire();
-        throw interrupted(jobId, err);
-      }
-    };
-    if (projectOperationCoordinator === null) return serveSelected();
-    const holding = new Set([...(held.getStore() ?? []), projectId]);
-    return projectOperationCoordinator.runAsync(projectId, () => held.run(holding, serveSelected));
+    try {
+      return await serve(delivery, jobId, { prepare, proceed, proceedWith, registration, pollMs, observe });
+    } catch (err) {
+      if (err instanceof NativeJobError) throw err;
+      // Told only once the worker's exit is confirmed.
+      await retire();
+      throw interrupted(jobId, err);
+    }
   }
 
   /**
-   * Follows an admitted job of an ungated session, inside the coordination
-   * its caller took before submitting, until the worker reports it terminal;
-   * resolves with what `consume` returns for its terminal reply.
+   * Follows an admitted job of an ungated session until the worker reports it
+   * terminal; resolves with what `consume` returns for its terminal reply.
    */
   async function followUngated(jobId, { registration, pollMs, projectId = null, consume = identity }) {
     following.set(jobId, projectId);
@@ -1966,6 +1844,7 @@ function createChannel(worker) {
     changeForHelper,
     operate,
     recordObservation,
+    changePublication,
     follow,
     followUngated,
     followResult,

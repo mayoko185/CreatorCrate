@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { PAGE_DEFAULT_DEFINITIONS } from '../src/services/page-defaults-service.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 import { openTestDatabase } from './helpers/database.js';

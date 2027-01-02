@@ -1,8 +1,7 @@
 import { managedUploadTracker, beginReplacementMaintenance } from './services/managed-upload-tracker.js';
 import { createApp } from './app.js';
 import { closeDatabase, databaseGeneration } from './db.js';
-import { createProjectOperationCoordinator } from './services/project-operation-coordinator.js';
-import { createProcessingJobService } from './services/processing-job-service.js';
+import { createProcessingJobs } from './native/processing-client.js';
 import { createProcessingConcurrencyService } from './services/processing-concurrency-service.js';
 import { createApplicationLogger } from './services/application-logger.js';
 import { createLoggingClient } from './native/logging-client.js';
@@ -65,15 +64,6 @@ export function createApplicationContext(
   // after that candidate has already been proven to build successfully.
   let activeAppOpts = { ...appOpts };
 
-  // Phase: asset actions chunk 3 — constructed exactly once per application
-  // context (i.e. once per process, since server.js creates exactly one
-  // context) and threaded through every buildApp call below, including
-  // replaceDatabase and replaceAuthentication rebuilds. This is what makes
-  // processing and the actions of CreatorCrate Core share one lock across a live
-  // database restore: buildApp always places it after `...opts`, so even a
-  // stray same-named key in `opts` can never shadow the shared instance
-  // with an independent one — exactly like onDatabaseReplaced below.
-  const projectOperationCoordinator = createProjectOperationCoordinator();
   // This logger deliberately outlives an individual app graph. It serves one
   // database at a time, which this context alone names (`bind`): the initial
   // one here, a replacement as its graph is built, and the previous one again
@@ -87,11 +77,11 @@ export function createApplicationContext(
   });
   applicationLogger.bind?.(databaseGeneration(initialDb));
   applicationLogger.prune?.();
-  // Processing jobs outlive a single app build: database and auth-context
-  // reconstruction must keep routing to this same lifecycle service and logger.
-  const processingJobService = createProcessingJobService({ projectOperationCoordinator, applicationLogger });
+  // Processing jobs outlive a single app build: after a database or
+  // authentication replacement the next graph still tells of them.
+  const processingJobs = createProcessingJobs();
   // Like processing jobs, the pool must survive every app-graph rebuild so
-  // later processing operations across projects share one process-wide cap.
+  // everything this process renders shares one process-wide cap.
   const processingConcurrencyService = activeAppOpts.processingConcurrencyService
     || createProcessingConcurrencyService({ concurrency: activeAppOpts.processingConcurrency });
   // A3.3c-1: one comic admission and one preparation cache for the whole application, shared
@@ -120,7 +110,7 @@ export function createApplicationContext(
   let automaticProjectScans = null;
 
   function assertNoActiveProcessingJobs() {
-    if (processingJobService.hasActiveJobs()) {
+    if (processingJobs.hasActiveJobs()) {
       throw new Error('Cannot replace the application context while processing jobs are active.');
     }
   }
@@ -155,8 +145,7 @@ export function createApplicationContext(
         nativeSecurityTransitions,
         applicationUnavailable: () => blocked,
         blockApplication: (reason) => { blocked ??= reason; },
-        projectOperationCoordinator,
-        processingJobService,
+        processingJobs,
         processingConcurrencyService,
         releaseNotificationChannels: releaseNotificationRuntime.settings,
         comicRuntime,
@@ -379,8 +368,8 @@ export function createApplicationContext(
     get app() {
       return current.app;
     },
-    get processingJobService() {
-      return processingJobService;
+    get processingJobs() {
+      return processingJobs;
     },
     get processingConcurrencyService() {
       return processingConcurrencyService;

@@ -22,12 +22,7 @@ import { installationAuthentication } from './helpers/native-authentication-doub
 import { openDatabase, closeDatabase } from '../src/db.js';
 import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
-import {
-  createGeneratedImagePublicationLifecycleRepository,
-  GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY,
-} from '../src/data/generated-image-publication-lifecycle-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { resetRestoredPublications } from './helpers/native-restore-double.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
@@ -47,6 +42,7 @@ import {
   buildRevisionDirName,
 } from '../src/storage/preview-cache.js';
 import { openTestDatabase } from './helpers/database.js';
+import { publicationsOf, lifecycleRecords, GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY } from './helpers/generated-image-publications.js';
 
 const PUBLICATION_JSON = new Set([CURRENT_POINTER_FILENAME, META_FILENAME]);
 
@@ -153,8 +149,8 @@ function makeHarness() {
       h.projectRepo = createProjectRepository(db);
       h.assetRepo = createAssetRepository(db);
       h.appMeta = createAppMetaRepository(db);
-      h.lifecycleRepo = createGeneratedImagePublicationLifecycleRepository(db);
-      h.publications = createGeneratedImagePublicationRepository(db);
+      h.lifecycleRepo = lifecycleRecords(db);
+      h.publications = publicationsOf(db);
       h.imageSettings = createProjectImageSettingsService({ settings: h.appMeta });
       h.preview = h.makePreview();
     },
@@ -162,8 +158,8 @@ function makeHarness() {
       return createPreviewService({
         db, projectsRoot, previewRoot,
         projectImageSettingsService: h.imageSettings,
-        generatedImagePublicationRepository: h.publications,
-        publicationIndexReady: h.lifecycleRepo.isPublicationIndexReady,
+        generatedImagePublications: h.publications,
+        publicationIndexReady: h.publications.isIndexComplete,
         ...overrides,
       });
     },
@@ -212,7 +208,7 @@ async function published(h, name = 'art.png', color) {
   const ctx = h.createProject(`Runtime ${name} ${crypto.randomBytes(3).toString('hex')}`);
   const asset = await h.addAsset(ctx, name, color);
   await h.preview.getPreview(ctx.project.id, asset.id);
-  const committed = h.publications.findPublication(ctx.project.id, asset.id);
+  const committed = await h.publications.findPublication(ctx.project.id, asset.id);
   const root = getCacheDir(h.previewRoot, ctx.project.id, asset.id);
   return { project: ctx.project, asset, committed, root, dir: path.join(root, committed.directoryName) };
 }
@@ -223,10 +219,9 @@ function revisionDirs(root) {
 
 function makeLifecycle(h) {
   return createGeneratedImagePublicationLifecycleService({
-    repository: h.lifecycleRepo,
     publications: h.publications,
     previewService: h.preview,
-    rebuildService: { queueRepair: vi.fn(() => 'queued'), signal: vi.fn() },
+    rebuildService: { signal: vi.fn() },
     managedUploadTracker: createManagedUploadTracker(),
     schedule: () => null,
   });
@@ -302,7 +297,7 @@ describe('GI-4 runtime publication authority — normal serving', () => {
     // (with its own meta.json), and journaled as an unresolved intent.
     const candidate = buildRevisionDirName(state.committed.revision);
     fs.cpSync(state.dir, path.join(state.root, candidate), { recursive: true });
-    h.publications.acquireIntent({
+    await h.publications.acquireIntent({
       projectId: state.project.id, assetId: state.asset.id,
       candidateDirectoryName: candidate, stagingDirectoryName: 'tmp-abcdef012345',
       expectedRevision: state.committed.revision, previousDirectoryName: state.committed.directoryName,
@@ -328,7 +323,7 @@ describe('GI-4 runtime publication authority — normal serving', () => {
     }
     expect(recorder.jsonOps()).toEqual([]);
     expect(recorder.touching(path.join(state.root, candidate))).toEqual([]);
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).not.toBeNull();
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).not.toBeNull();
   });
 
   it('F/G: after current.json names candidate B but before finalization A is served; finalization switches to B', async () => {
@@ -336,10 +331,10 @@ describe('GI-4 runtime publication authority — normal serving', () => {
     // A force rebuild of the same source publishes B (same revision token,
     // new directory) and switches current.json, but SQLite finalization fails.
     const failing = { ...h.publications, finalizePublication: () => { throw new Error('database busy'); } };
-    const writer = h.makePreview({ generatedImagePublicationRepository: failing });
+    const writer = h.makePreview({ generatedImagePublications: failing });
     await expect(writer.ensureTargetGeneration(state.project.id, state.asset.id, h.imageSettings.getPolicy(),
       () => true, { force: true })).rejects.toBeInstanceOf(PreviewPublicationJournalError);
-    const intent = h.publications.findIntent(state.project.id, state.asset.id);
+    const intent = await h.publications.findIntent(state.project.id, state.asset.id);
     expect(intent.expectedRevision).toBe(state.committed.revision);
     expect(intent.candidateDirectoryName).not.toBe(state.committed.directoryName);
     expect(readCurrentPointer(h.previewRoot, state.project.id, state.asset.id).pointer.dir)
@@ -361,8 +356,8 @@ describe('GI-4 runtime publication authority — normal serving', () => {
     lifecycle.prepare();
     lifecycle.signal();
     await lifecycle.waitForIdle();
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
-    expect(h.publications.findPublication(state.project.id, state.asset.id).directoryName)
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id)).directoryName)
       .toBe(intent.candidateDirectoryName);
 
     recorder.phase = 'after-finalization';
@@ -381,7 +376,7 @@ describe('GI-4 runtime publication authority — normal serving', () => {
     const rebuilt = await h.preview.ensureTargetGeneration(state.project.id, state.asset.id,
       h.imageSettings.getPolicy(), () => true, { force: true });
     expect(rebuilt).toMatchObject({ cacheState: 'regenerated', revision: state.committed.revision });
-    const committed = h.publications.findPublication(state.project.id, state.asset.id);
+    const committed = await h.publications.findPublication(state.project.id, state.asset.id);
     expect(committed.directoryName).not.toBe(state.committed.directoryName);
     h.restart();
 
@@ -429,7 +424,7 @@ describe('GI-4 runtime publication authority — normal serving', () => {
     await first.locals.generatedImagePublicationLifecycle.waitForIdle();
     await request(first).get(url).expect(200);
     await stop(first);
-    const committed = h.publications.findPublication(ctx.project.id, asset.id);
+    const committed = await h.publications.findPublication(ctx.project.id, asset.id);
     h.restart();
 
     const restarted = build();
@@ -533,7 +528,7 @@ describe('GI-4 runtime publication authority — prior-policy fallback', () => {
       sizeBytes: stat.size, modifiedAt: stat.mtime.toISOString(), sourceAnimated: false,
     });
     await h.preview.getPreview(ctx.project.id, asset.id);
-    const committed = h.publications.findPublication(ctx.project.id, asset.id);
+    const committed = await h.publications.findPublication(ctx.project.id, asset.id);
     h.db.prepare('UPDATE assets SET source_animated = NULL WHERE id = ?').run(asset.id);
     h.set('images.thumbnail.format', 'png');
 
@@ -571,7 +566,7 @@ describe('GI-4 runtime publication authority — missing or damaged publication 
     // Republished through the journal, not served from the legacy directory.
     expect(result.cacheState).toBe('regenerated');
     expect(path.dirname(result.path)).not.toBe(state.dir);
-    expect(h.publications.findPublication(state.project.id, state.asset.id).directoryName)
+    expect((await h.publications.findPublication(state.project.id, state.asset.id)).directoryName)
       .toBe(path.basename(path.dirname(result.path)));
     expect(recorder.jsonOps(['request'])).toEqual([]);
     expect(recorder.touching(legacyMeta)).toEqual([]);
@@ -615,7 +610,7 @@ describe('GI-4 runtime publication authority — missing or damaged publication 
 
     expect(result.cacheState).toBe('regenerated');
     expect(fs.existsSync(result.path)).toBe(true);
-    expect(h.publications.findPublication(state.project.id, state.asset.id).directoryName)
+    expect((await h.publications.findPublication(state.project.id, state.asset.id)).directoryName)
       .toBe(path.basename(path.dirname(result.path)));
     expect(recorder.jsonOps(['request'])).toEqual([]);
   });
@@ -654,7 +649,7 @@ describe('GI-4 runtime publication authority — index readiness', () => {
   function upgradeRunning() {
     h.db.prepare('DELETE FROM app_meta WHERE key = ?').run(GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY);
     h.lifecycleRepo.initialize();
-    expect(h.lifecycleRepo.isPublicationIndexReady()).toBe(false);
+    expect(h.lifecycleRepo.get().phase).toBe('running');
   }
 
   it('N: refuses a row-less asset as not ready, without JSON fallback or generation', async () => {
@@ -680,7 +675,7 @@ describe('GI-4 runtime publication authority — index readiness', () => {
     expect(recorder.jsonOps()).toEqual([]);
     expect(recorder.touching(state.dir)).toEqual([]);
     expect(revisionDirs(state.root)).toEqual([state.committed.directoryName]);
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toBeNull();
   });
 
   it('N: serves an already committed publication while the backfill is still running', async () => {
@@ -781,7 +776,7 @@ describe('GI-4 runtime publication authority — rebuild', () => {
 
     recorder = recordFilesystem();
     recorder.phase = 'force';
-    const writer = h.makePreview({ generatedImagePublicationRepository: counting, _hooks: {
+    const writer = h.makePreview({ generatedImagePublications: counting, _hooks: {
       beforePublishRename: async () => { reachedRename(); await gate.promise; },
     } });
     const forced = writer.ensureTargetGeneration(state.project.id, state.asset.id,
@@ -802,7 +797,7 @@ describe('GI-4 runtime publication authority — rebuild', () => {
     expect(finds).not.toHaveBeenCalled();
     expect(recorder.touching(state.dir, ['force'])).toEqual([]);
     expect(recorder.jsonOps(['presentation'])).toEqual([]);
-    const committed = h.publications.findPublication(state.project.id, state.asset.id);
+    const committed = await h.publications.findPublication(state.project.id, state.asset.id);
     expect(committed.directoryName).not.toBe(state.committed.directoryName);
     // Filesystem publication witness written as before by the journaling writer.
     expect(readCurrentPointer(h.previewRoot, state.project.id, state.asset.id).pointer.dir)

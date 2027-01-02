@@ -20,45 +20,20 @@
 
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension as _, params};
-use serde_json::{Map, Value, json};
 
+use crate::persistence::publications::lifecycle::{Lifecycle, Mode};
 use crate::persistence::{GENERATION_KEY, PUBLICATION_LIFECYCLE_KEY, WORKSPACE_TOKEN_KEY, storage_class as storage};
 use crate::specification::ALLOCATION_OVERHEAD;
 
-/// `BACKFILL_OUTCOMES`, in the application's order.
-const BACKFILL_OUTCOMES: [&str; 11] = [
-    "imported",
-    "alreadyPublished",
-    "recoveryPending",
-    "gone",
-    "missing",
-    "malformed",
-    "unreadable",
-    "invalid",
-    "incomplete",
-    "stale",
-    "unnormalizable",
-];
-
 /// `resetGeneratedImagePublicationsForRestore`: every committed publication,
 /// derivative and intent is removed and the database is marked for
-/// regeneration (`regenerationRecord('restore', now)`), never for the legacy
-/// cache import. The generated cache directories are not touched.
+/// regeneration, never for the legacy cache import. The generated cache
+/// directories are not touched.
 pub(super) fn reset_generated_images(conn: &Connection, now: &str) -> rusqlite::Result<()> {
     conn.execute("DELETE FROM generated_image_derivatives", [])?;
     conn.execute("DELETE FROM generated_image_publications", [])?;
     conn.execute("DELETE FROM generated_image_publication_intents", [])?;
-    let counts: Map<String, Value> = BACKFILL_OUTCOMES.iter().map(|outcome| ((*outcome).to_owned(), json!(0))).collect();
-    let mut record = Map::new();
-    record.insert("version".into(), json!(1));
-    record.insert("mode".into(), json!("restore"));
-    record.insert("phase".into(), json!("completed"));
-    record.insert("cursor".into(), json!(0));
-    record.insert("upperBound".into(), json!(0));
-    record.insert("repairRequired".into(), json!(true));
-    record.insert("counts".into(), Value::Object(counts));
-    record.insert("updatedAt".into(), json!(now));
-    set_meta(conn, PUBLICATION_LIFECYCLE_KEY, &Value::Object(record).to_string())
+    set_meta(conn, PUBLICATION_LIFECYCLE_KEY, &Lifecycle::regeneration(Mode::Restore).json(now))
 }
 
 /// `invalidateNoteDeletionSnapshotsForRestore`: every page deletion Undo

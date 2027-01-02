@@ -25,7 +25,7 @@ const DEADLINE: i64 = T0 + 60_000;
 
 /// New work of submission 1: a state change.
 fn for_write() -> Binding {
-    Binding::of(Action::JobSubmit, &Target::Submission { submission: 1, kind: Some("legacy_convert"), project: Some("p") })
+    Binding::of(Action::JobSubmit, &Target::Submission { submission: 1, kind: Some("convert_create"), project: Some("p") })
 }
 
 /// Job 1's status: a read.

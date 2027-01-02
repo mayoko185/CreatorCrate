@@ -1,6 +1,4 @@
 import fs from 'node:fs';
-import { createAssetRepository } from '../data/asset-repository.js';
-import { createProjectRepository } from '../data/project-repository.js';
 import {
   closeAssetFile,
   closeAssetFileAsync,
@@ -280,30 +278,27 @@ async function readImageDimensions(handle, size, extension) {
  * Storage, read, and PNG parser failures deliberately propagate: callers must
  * distinguish an inspected asset with no workflow from an inspection failure.
  *
- * @param {{ db: import('better-sqlite3').Database, projectsRoot: string }} deps
+ * @param {{ catalogueReads: ReturnType<import('../native/catalogue-client.js').createCatalogueReads>, projectsRoot: string }} deps
  */
-export function createAssetWorkflowMetadataService({ db, projectsRoot } = {}) {
-  if (!db) {
-    throw new Error('createAssetWorkflowMetadataService requires a db dependency.');
+export function createAssetWorkflowMetadataService({ catalogueReads, projectsRoot } = {}) {
+  if (!catalogueReads?.assets || !catalogueReads.projects) {
+    throw new Error('createAssetWorkflowMetadataService requires the catalogue reads of CreatorCrate Core.');
   }
   if (!projectsRoot) {
     throw new Error('createAssetWorkflowMetadataService requires a projectsRoot dependency.');
   }
 
-  const projectRepository = createProjectRepository(db);
-  const assetRepository = createAssetRepository(db);
-
-  function requireAssetAndProject(assetId) {
+  async function requireAssetAndProject(assetId) {
     assertPositiveAssetId(assetId);
 
-    const asset = assetRepository.findById(assetId);
+    const [asset] = await catalogueReads.assets.named([assetId]);
     if (!asset) {
       throw new AssetWorkflowMetadataError('Asset not found.', {
         code: 'ASSET_NOT_FOUND',
       });
     }
 
-    const project = projectRepository.findById(asset.project_id);
+    const project = await catalogueReads.projects.find(asset.project_id);
     if (!project || !project.project_dir) {
       throw new AssetWorkflowMetadataError('Asset project is not available for inspection.', {
         code: 'PROJECT_NOT_AVAILABLE',
@@ -316,10 +311,10 @@ export function createAssetWorkflowMetadataService({ db, projectsRoot } = {}) {
   return {
     /**
      * @param {number} assetId
-     * @returns {{ metadataKey: string, workflow: object }|null}
+     * @returns {Promise<{ metadataKey: string, workflow: object }|null>}
      */
-    getWorkflowMetadata(assetId) {
-      const { asset, project } = requireAssetAndProject(assetId);
+    async getWorkflowMetadata(assetId) {
+      const { asset, project } = await requireAssetAndProject(assetId);
 
       // The extractor only supports PNG textual metadata. Avoid opening or
       // parsing a source that cannot contain it.
@@ -364,7 +359,7 @@ export function createAssetWorkflowMetadataService({ db, projectsRoot } = {}) {
               : null
           ),
         }
-        : requireAssetAndProject(assetOrId);
+        : await requireAssetAndProject(assetOrId);
 
       if (!supportsImageDimensionInspection(asset)) return null;
       if (!project?.project_dir) {

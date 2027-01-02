@@ -14,7 +14,7 @@ import { storedPrimaryImages } from './helpers/project-primary-images.js';
 import { releaseRecords } from './helpers/release-records.js';
 import { socialPrepRecords } from './helpers/social-prep-records.js';
 import { buildRevisionToken } from '../src/storage/preview-cache.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';

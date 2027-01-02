@@ -30,6 +30,12 @@
 //! holders ever wait for each other's claims. Reads are requested only with
 //! the job's execution capacity, by a job holding no authority.
 //!
+//! **Order.** What is held decides who may go on; who waited longer decides
+//! only between requests that concern each other. A waiter is passed at most
+//! once by a newer request that keeps it waiting; from then on such requests
+//! wait behind it, and no others do ("Bounded progression" in the engine's
+//! documentation).
+//!
 //! **Names.** A binding that is case-sensitive compares components byte for
 //! byte. One that is case-insensitive or not established compares them
 //! after Unicode lowercase mapping of each character, with a final sigma
@@ -204,6 +210,26 @@ pub(super) fn conflict(held: &dyn Footprint, requested: &dyn Footprint) -> bool 
     let names = a.names(&b);
     held.writes(&mut |path, vacates| requested.reads(path, vacates, names))
         || requested.writes(&mut |path, vacates| held.reads(path, vacates, names))
+}
+
+/// Whether a write `planner` plans would exclude a read of `reader` once it is
+/// claimed. [`conflict`] tells what is held; this looks ahead of it, for a
+/// request that is to be kept behind an older reader before it holds anything.
+/// Costs one lookup in the reader's index for each planned write.
+pub(super) fn plans_against(planner: &dyn Footprint, reader: &dyn Footprint) -> bool {
+    let (a, b) = (planner.binding(), reader.binding());
+    if !a.same(&b) {
+        return false;
+    }
+    let names = a.names(&b);
+    let mut index = 0;
+    while let Some((path, vacates)) = planner.planned(index) {
+        if reader.reads(path, vacates, names) {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Whether `other`, another job's footprint, excludes the write of `path`

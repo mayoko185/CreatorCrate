@@ -9,7 +9,7 @@
 //! was is the value in effect in that transaction.
 //!
 //! **The rebuild record** (`images.project_rebuild.v1`) is what the
-//! application's rebuild worker reads and advances. Queuing one replaces the
+//! application's rebuild worker advances ([`rebuild`]). Queuing one replaces the
 //! record under a new run id, which ends the authority of the run before it. A
 //! successor of an unfinished run compares with the policy that run began
 //! from, and visits every image if that run may already have made some. No
@@ -19,8 +19,8 @@
 //! those no longer valid: a page shows them as such and nothing repairs them
 //! silently.
 
-use rusqlite::params;
 use rusqlite::types::ValueRef;
+use rusqlite::{Connection, OptionalExtension, params};
 use rustix::rand::{GetRandomFlags, getrandom};
 use serde_json::Value;
 
@@ -30,6 +30,9 @@ use super::defaults::{Page, Submitted, Values};
 use super::records::Write;
 use super::{PersistenceError, Store};
 use crate::reads::snapshot::{Halt, Snapshot};
+
+pub mod rebuild;
+use rebuild::Rebuild;
 
 pub const CLOCK_FORMAT_KEY: &str = "display.clock_format";
 pub const NOTE_REVISIONS_KEY: &str = "notes.revision_retention_count";
@@ -231,15 +234,21 @@ enum Source {
     Krita,
 }
 
-/// The images a rebuild visits: present, of a project with a directory, and
-/// of a kind that has previews.
-const REBUILT: &str = "a.is_present = 1 AND p.project_dir IS NOT NULL AND p.project_dir <> ''
-    AND ((LOWER(a.extension) = 'png' AND LOWER(a.mime_type) = 'image/png'
-        OR LOWER(a.extension) IN ('jpg', 'jpeg') AND LOWER(a.mime_type) = 'image/jpeg'
-        OR LOWER(a.extension) = 'webp' AND LOWER(a.mime_type) = 'image/webp'
-        OR LOWER(a.extension) = 'gif' AND LOWER(a.mime_type) = 'image/gif'
-        OR LOWER(a.extension) IN ('kra', 'krz') AND LOWER(a.mime_type) = 'application/x-krita')
-      OR LOWER(a.extension) IN ('cbz', 'cbr', 'cb7'))";
+/// The images (`a`) whose extension and recorded type both have previews.
+const PREVIEWABLE: &str = "(LOWER(a.extension) = 'png' AND LOWER(a.mime_type) = 'image/png'
+    OR LOWER(a.extension) IN ('jpg', 'jpeg') AND LOWER(a.mime_type) = 'image/jpeg'
+    OR LOWER(a.extension) = 'webp' AND LOWER(a.mime_type) = 'image/webp'
+    OR LOWER(a.extension) = 'gif' AND LOWER(a.mime_type) = 'image/gif'
+    OR LOWER(a.extension) IN ('kra', 'krz') AND LOWER(a.mime_type) = 'application/x-krita')";
+
+/// The images a rebuild visits: present, of a project (`p`) with a directory,
+/// and of a kind that has previews, comics among them.
+fn rebuilt() -> String {
+    format!(
+        "a.is_present = 1 AND p.project_dir IS NOT NULL AND p.project_dir <> ''
+         AND ({PREVIEWABLE} OR LOWER(a.extension) IN ('cbz', 'cbr', 'cb7'))"
+    )
+}
 
 /// A complete Settings save.
 #[derive(Debug)]
@@ -343,41 +352,21 @@ pub(super) fn random_id() -> Result<String, PersistenceError> {
     Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
 }
 
-/// A run to record.
-struct Run<'a> {
-    mode: &'static str,
-    previous: Option<&'a Policy>,
-    target: &'a Policy,
-    reconcile_all: bool,
+/// The image settings in effect: each stored one, or its default while it is
+/// none or not valid.
+fn image_values(conn: &Connection) -> Result<[String; IMAGES], PersistenceError> {
+    let mut values = <[String; IMAGES]>::default();
+    let mut statement = conn.prepare("SELECT value FROM app_meta WHERE key = ?1")?;
+    for (value, setting) in values.iter_mut().zip(&IMAGE_SETTINGS) {
+        let stored: Option<String> = statement.query_row([setting.key], |row| row.get(0)).optional()?;
+        *value = stored.and_then(|stored| setting.accepts(&stored)).unwrap_or_else(|| setting.default.to_owned());
+    }
+    Ok(values)
 }
 
 impl Write<'_> {
-    /// The image settings in effect: each stored one, or its default while it
-    /// is none or not valid.
     fn image_values(&self) -> Result<[String; IMAGES], PersistenceError> {
-        let mut values = <[String; IMAGES]>::default();
-        for (value, setting) in values.iter_mut().zip(&IMAGE_SETTINGS) {
-            let stored = self.meta(setting.key)?;
-            *value = stored.and_then(|stored| setting.accepts(&stored)).unwrap_or_else(|| setting.default.to_owned());
-        }
-        Ok(values)
-    }
-
-    fn record_run(&self, run: &Run<'_>) -> Result<(), PersistenceError> {
-        let (total, upper): (i64, i64) = self.conn.query_row(
-            &format!("SELECT COUNT(*), COALESCE(MAX(a.id), 0) FROM assets a JOIN projects p ON p.id = a.project_id WHERE {REBUILT}"),
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let record = format!(
-            r#"{{"version":1,"runId":"{}","mode":"{}","phase":"queued","previousPolicy":{},"targetPolicy":{},"reconcileAll":{},"cursor":0,"upperBound":{upper},"total":{total},"attempted":0,"succeeded":0,"failed":0,"skipped":0,"failures":[]}}"#,
-            random_id()?,
-            run.mode,
-            run.previous.map_or_else(|| "null".to_owned(), Policy::json),
-            run.target.json(),
-            run.reconcile_all,
-        );
-        self.set_meta(REBUILD_KEY, &record)
+        image_values(self.conn)
     }
 
     /// The rebuild record; one that is not a record fails the transaction.
@@ -405,7 +394,7 @@ impl Write<'_> {
             if !previous.differs_from(target) {
                 return Ok(false);
             }
-            self.record_run(&Run { mode: "automatic", previous: Some(previous), target, reconcile_all: false })?;
+            self.record_run(Rebuild::AUTOMATIC, Some(previous.clone()), target.clone(), false, false)?;
             return Ok(true);
         };
         // Images already made by a manual run are not of the policy before it.
@@ -415,14 +404,14 @@ impl Write<'_> {
             || prior["started"] == true
             || number(prior, "cursor") > 0.0
             || baseline.is_none();
-        self.record_run(&Run { mode: "automatic", previous: baseline.as_ref(), target, reconcile_all: started })?;
+        self.record_run(Rebuild::AUTOMATIC, baseline, target.clone(), started, false)?;
         Ok(true)
     }
 
     /// Records a rebuild of every image under the policy in effect.
     pub fn queue_rebuild(&self) -> Result<Decided<()>, PersistenceError> {
         let policy = Policy::of(&self.image_values()?);
-        self.record_run(&Run { mode: "manual", previous: None, target: &policy, reconcile_all: false })?;
+        self.record_run(Rebuild::MANUAL, None, policy, false, false)?;
         Ok(Ok(()))
     }
 

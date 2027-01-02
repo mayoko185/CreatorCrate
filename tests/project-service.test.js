@@ -7,17 +7,16 @@ import { pageDefaultsOf } from './helpers/saved-settings.js';
 import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
 import { applicationLogsOf } from './helpers/application-logs.js';
 import { createPageDefaultsService } from '../src/services/page-defaults-service.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import {
   createProjectService,
-  ProjectConflictError,
+  
   ProjectNotFoundError,
   ProjectValidationError,
 } from '../src/services/project-service.js';
 import { createProjectRepository } from '../src/data/project-repository.js';
 import { MANIFEST_FILENAME, formatManifestJson, serializeManifest } from './helpers/legacy-manifest.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
-import { resolveProjectDir, verifyProjectDirOwnership } from '../src/storage/project-storage.js';
+import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { formatProjectDirName } from './helpers/project-records.js';
 import { openTestDatabase } from './helpers/database.js';
 import { catalogueChangesOf, projectClientOf } from './helpers/catalogue-changes-core.js';
@@ -31,7 +30,6 @@ const BUILT_IN_PROJECT_TYPES = ['images', 'comic', 'animation', 'wallpaper'];
 // storage or of a transaction leads to is tested where the fault can be made
 // (native/creatorcrate-native/src/projects/tests.rs and below it).
 describe('project service', () => {
-  let projectOperationCoordinator;
   let tmpDir;
   let db;
   let service;
@@ -50,10 +48,9 @@ describe('project service', () => {
       settings: createAppMetaRepository(db),
       projectOptionCatalogueService,
     });
-    projectOperationCoordinator = createProjectOperationCoordinator();
     service = {
-      ...createProjectService({ catalogueReads: catalogueReadsOf(db), catalogueChanges: catalogueChangesOf(db), projectOperationCoordinator }),
-      ...projectClientOf(db, projectsRoot, { projectOperationCoordinator }),
+      ...createProjectService({ catalogueReads: catalogueReadsOf(db), catalogueChanges: catalogueChangesOf(db) }),
+      ...projectClientOf(db, projectsRoot),
       findById: (id) => createProjectRepository(db).findById(id),
     };
   });
@@ -442,28 +439,6 @@ describe('project service', () => {
 
   it('throws ProjectNotFoundError when archiving a missing project', async () => {
     await expect(service.archive(999)).rejects.toThrow(ProjectNotFoundError);
-  });
-
-  it('refuses rename, archive and deletion at once while an operation of this process has the project', async () => {
-    const project = await service.create(validInput({ title: 'Coordinated' }));
-    let finish;
-    const active = projectOperationCoordinator.runAsync(project.id, () => new Promise((resolve) => { finish = resolve; }));
-    await expect(service.update(project.id, validInput({ title: 'Renamed' }))).rejects.toThrow(ProjectConflictError);
-    await expect(service.deleteProject(project.id)).rejects.toMatchObject({ code: 'PROJECT_BUSY', status: 409 });
-    await expect(service.archive(project.id)).rejects.toMatchObject({ code: 'PROJECT_OPERATION_IN_PROGRESS' });
-    // A change that leaves the folder's name alone needs nothing of its files.
-    expect((await service.update(project.id, validInput({ title: 'Coordinated', status: 'in-progress' }))).status).toBe('in-progress');
-    const unchanged = service.findById(project.id);
-    expect([unchanged.title, unchanged.project_dir, unchanged.archived_at]).toEqual(['Coordinated', project.project_dir, null]);
-    expect(fs.existsSync(path.join(projectsRoot, project.project_dir))).toBe(true);
-
-    finish();
-    await active;
-    await vi.waitFor(() => expect(projectOperationCoordinator.isActive(project.id)).toBe(false));
-    expect((await service.update(project.id, validInput({ title: 'Renamed' }))).project_dir).not.toBe(project.project_dir);
-    expect((await service.archive(project.id)).archived_at).toBeTruthy();
-    expect(await service.deleteProject(project.id)).toEqual({ id: project.id, title: 'Renamed' });
-    expect(projectOperationCoordinator.isActive(project.id)).toBe(false);
   });
 
   // ─── Filesystem creation flow ────────────────────────────────────────

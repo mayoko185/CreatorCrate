@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import yauzl from 'yauzl';
 import { encode as encodeBmp } from '@nktkas/bmp';
 import { deriveArchivePlans, normalizeArchiveOptions, writeArchiveFile } from '../src/services/archive-processing.js';
-import { renderArchiveImage } from '../src/services/asset-processing-service.js';
+import { renderArchiveImage } from '../src/services/archive-image.js';
 import { read7zArchiveEntries } from '../src/services/watermark-7z.js';
 import { read7zEntryNames } from './helpers/seven-zip.js';
 

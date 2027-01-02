@@ -12,7 +12,7 @@ import path from 'node:path';
 import { createApp } from './helpers/app.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { createAssetCategoryRepository } from './helpers/category-records.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { closeDatabase } from '../src/db.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';

@@ -5,7 +5,7 @@
  * them for each request through CreatorCrate Core, which alone checks and
  * writes a change; a test of a change goes through the application.
  */
-import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './app-meta.js';
 import { runWithRequestSettings } from '../../src/native/request-settings.js';
 import { createClockFormatSettingsService } from '../../src/services/clock-format-settings-service.js';
 import { createNoteRevisionSettingsService } from '../../src/services/note-revision-settings-service.js';

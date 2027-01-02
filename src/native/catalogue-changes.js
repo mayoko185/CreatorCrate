@@ -167,7 +167,6 @@ export function createCatalogueChanges({ connection = null, channel: given = nul
         summary = await channel.follow(delivery, {
           projectId: null,
           jobId,
-          projectOperationCoordinator: null,
           prepare: async () => ({ text: JSON.stringify(specification), paths: 0, ...(creation ? { creation } : {}) }),
           registration: null,
           pollMs,
@@ -320,7 +319,6 @@ export function createCatalogueChanges({ connection = null, channel: given = nul
 
     async deleteScaleMap(map) { await change('delete_scale_map', { map }); },
 
-    async renameWatermark(watermark, name) { await change('rename_watermark', { watermark, name: wellFormed(name) }); },
 
     /** Chooses the default Watermark, or with null none; whether that is another choice. */
     chooseWatermark: async (watermark) => (

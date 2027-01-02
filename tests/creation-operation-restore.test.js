@@ -9,7 +9,7 @@ import Database from 'better-sqlite3';
 import { closeDatabase } from '../src/db.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { createApplicationContext } from './helpers/app.js';
-import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../src/db.js';
 import { createCreationOperationRepository } from './helpers/creation-ledger.js';
 import { encodeFingerprintFields } from '../src/services/creation-operation-service.js';
 import { createCreationServiceDouble, installationAuthentication } from './helpers/native-authentication-double.js';

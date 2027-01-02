@@ -70,14 +70,9 @@ export class ProjectDeletionError extends Error {
  * @param {ReturnType<import('../native/catalogue-client.js').createCatalogueReads>} deps.catalogueReads
  * @param {ReturnType<import('../native/catalogue-changes.js').createCatalogueChanges>} deps.catalogueChanges
  * @param {object} [deps.applicationLogger]
- * @param {ReturnType<import('./project-operation-coordinator.js').createProjectOperationCoordinator>} [deps.projectOperationCoordinator]
- *   When given, archiving holds the project's operation coordination and
- *   refuses while another coordinated operation of it, such as a native
- *   recovery job, is active, so that the archived status stays true while it
- *   runs. The native recovery composition supplies it.
  */
 export function createProjectService({
-  catalogueReads, catalogueChanges, applicationLogger = null, projectOperationCoordinator = null,
+  catalogueReads, catalogueChanges, applicationLogger = null,
 } = {}) {
   if (!catalogueReads) throw new Error('createProjectService requires a catalogueReads dependency.');
   if (!catalogueChanges) throw new Error('createProjectService requires a catalogueChanges dependency.');
@@ -121,12 +116,7 @@ export function createProjectService({
      * CreatorCrate Core. The project's directory is never inspected, moved or
      * renamed, and may be missing. Resolves with what changed of the record.
      */
-    async archive(id) {
-      if (!projectOperationCoordinator) return archive(id);
-      // It refuses an active project instead of waiting for it.
-      if (projectOperationCoordinator.isActive(id)) return projectOperationCoordinator.run(id, () => null);
-      return projectOperationCoordinator.runAsync(id, () => archive(id));
-    },
+    archive,
 
     /** One project's record, or null (`projects.find` in src/native/catalogue-client.js). */
     find: (id) => catalogueReads.projects.find(id),

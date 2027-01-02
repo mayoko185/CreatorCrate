@@ -17,7 +17,8 @@
 //! takes no project's grant. It claims the writes of its two names
 //! ([`Both`]), at once or not at all ([`BUSY`]): only work on the whole
 //! directory, such as its renaming, or a live reader of either name excludes
-//! it. Whether another change concerns a name is decided by the one transaction
+//! it, and a job under the grant of the whole project, which begins only once
+//! no such claim is held. Whether another change concerns a name is decided by the one transaction
 //! that admits it ([`crate::persistence::assets::PATH_PENDING`]), so changes of
 //! other files of the project go on beside it. A scan leaves both names alone
 //! from the admission on.

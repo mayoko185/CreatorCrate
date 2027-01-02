@@ -435,6 +435,25 @@ pub fn read(kind: &str, request: &Map<String, Value>, deleted: DeletedPages) -> 
             let assets = query.ids("assets")?.unwrap_or_default();
             Box::new(move |store, out| store.browse_named_assets(out, &assets))
         }
+        ("catalogue_assets", "processing_scope") => {
+            let project = project()?;
+            query.only(&["assets", "directories"])?;
+            let assets = query.ids("assets")?.unwrap_or_default();
+            let directory = |item: &Value| match item.as_array()?.as_slice() {
+                [Value::String(path), Value::Bool(beneath)] => Some((path.clone(), *beneath)),
+                _ => None,
+            };
+            let directories = query
+                .list("directories", "a list of directories, each with whether what is beneath it counts too, as", directory)?
+                .unwrap_or_default();
+            Box::new(move |store, out| store.browse_processing_scope(out, project, &assets, &directories))
+        }
+        ("catalogue_assets", "processing_destinations") => {
+            let project = project()?;
+            query.only(&["paths", "assets"])?;
+            let (paths, assets) = (query.texts("paths")?.unwrap_or_default(), query.ids("assets")?.unwrap_or_default());
+            Box::new(move |store, out| store.browse_processing_destinations(out, project, &paths, &assets))
+        }
         ("catalogue_assets", "asset_presence") => {
             let project = project()?;
             query.only(&["asset"])?;

@@ -27,8 +27,8 @@ fn the_catalogue_is_what_the_last_scan_found_and_one_is_told_whatever_it_is() {
     assert_eq!(
         records(|out| db.store.browse_watermarks(out, None)),
         [
-            json!([tag::WATERMARK, 4, "source:4", 9, 9, "c", "u", "B/a.png", 1]),
-            json!([tag::WATERMARK, 2, "source:2", 5, 6, "c", "u", "b/logo.png", 1])
+            json!([tag::WATERMARK, 4, "source:4", 9, 9, "c", "u", "B/a.png", 1, "s-4", "a".repeat(64)]),
+            json!([tag::WATERMARK, 2, "source:2", 5, 6, "c", "u", "b/logo.png", 1, "s-2", "a".repeat(64)])
         ]
     );
     assert_eq!(records(|out| db.store.browse_watermarks(out, Some(3)))[0][8], json!(0));
@@ -36,15 +36,66 @@ fn the_catalogue_is_what_the_last_scan_found_and_one_is_told_whatever_it_is() {
     assert!(records(|out| db.store.browse_watermarks(out, Some(9))).is_empty());
 }
 
+/// The Watermark at `path`: id, name, storage key, first byte of its digest,
+/// size, whether it is present, and whether it was ever seen and is missing.
+fn at(db: &Db, path: &str) -> String {
+    db.text(&format!(
+        "SELECT id || ' ' || display_name || ' ' || storage_key || ' ' || substr(sha256, 1, 2) || ' ' || width || 'x' || height || ' ' || source_present
+             || iif(source_last_seen_at IS NULL, '', ' seen') || iif(source_missing_at IS NULL, '', ' missing')
+         FROM watermarks WHERE source_relative_path = '{path}'"
+    ))
+    .unwrap()
+}
+
+fn found(path: &str, content: u8, (width, height): (u32, u32)) -> Found {
+    Found { path: path.to_owned(), sha256: [content; 32], width, height }
+}
+
 #[test]
-fn a_name_is_changed_unless_it_is_taken_or_none() {
+fn what_a_scan_found_is_recorded_by_its_path_and_nothing_else_of_it_changes() {
     let mut db = db();
-    assert_eq!(db.write(|w| w.rename_watermark(1, "  Studio ")), Ok(()));
-    assert_eq!(db.text("SELECT display_name FROM watermarks WHERE id = 1").unwrap(), "Studio");
-    let code = |decided: Decided<()>| decided.unwrap_err().code;
-    assert_eq!(code(db.write(|w| w.rename_watermark(1, "SOURCE:2"))), "WATERMARK_NAME_CONFLICT");
-    assert_eq!(code(db.write(|w| w.rename_watermark(1, "a\u{7f}"))), "INVALID_WATERMARK_NAME");
-    assert_eq!(code(db.write(|w| w.rename_watermark(9, ""))), NOT_FOUND);
+    db.conn().execute_batch("UPDATE watermarks SET display_name = 'Given' WHERE id = 2").unwrap();
+    assert_eq!(db.write(|w| w.choose_watermark(Some(2))), Ok(true));
+    let changes = |added, updated, restored, removed, total| Reconciled { added, updated, restored, removed, total };
+    let retained = ["B/a.png".to_owned()];
+
+    // One with the same content, one that is back with another, a new one, and
+    // one that is there but could not be read.
+    let first = [found("b/logo.png", 0xaa, (5, 6)), found("A.png", 0xbb, (7, 8)), found("new/é.png", 0xcc, (1, 2))];
+    assert_eq!(db.write(|w| w.reconcile_watermarks(&first, &retained)), changes(1, 0, 1, 0, 3));
+    assert_eq!(at(&db, "b/logo.png"), "2 Given s-2 aa 5x6 1 seen");
+    assert_eq!(at(&db, "A.png"), "3 source:3 s-3 bb 7x8 1 seen");
+    assert_eq!(at(&db, "B/a.png"), "4 source:4 s-4 aa 9x9 1", "its record is as it was");
+    // The name and the storage key are those the application has always made of
+    // a path: the digest of its text, as far as 32 digits.
+    let digest = &lower_hex(&Sha256::digest("new/é.png".as_bytes()))[..32];
+    assert_eq!(at(&db, "new/é.png"), format!("5 source:{digest} source-{digest} cc 1x2 1 seen"));
+
+    // Another content or size alone; missing ones are marked once, and when.
+    let second = [found("b/logo.png", 0xab, (5, 6)), found("new/é.png", 0xcc, (2, 2))];
+    assert_eq!(db.write(|w| w.reconcile_watermarks(&second, &[])), changes(0, 2, 0, 2, 2));
+    assert_eq!(at(&db, "A.png"), "3 source:3 s-3 bb 7x8 0 seen missing");
+    assert_eq!(at(&db, "B/a.png"), "4 source:4 s-4 aa 9x9 0 missing");
+    db.conn().execute_batch("UPDATE watermarks SET source_missing_at = 'then' WHERE id = 3").unwrap();
+    assert_eq!(db.write(|w| w.reconcile_watermarks(&[], &[])), changes(0, 0, 0, 2, 0));
+    assert_eq!(db.text("SELECT source_missing_at FROM watermarks WHERE id = 3").unwrap(), "then");
+    assert_eq!(db.write(|w| w.reconcile_watermarks(&second, &[])), changes(0, 0, 2, 0, 2));
+    assert_eq!(at(&db, "b/logo.png"), "2 Given s-2 ab 5x6 1 seen");
+    // The managed one is no file a scan finds, and the choice outlives it all.
+    assert_eq!(db.text("SELECT display_name || width FROM watermarks WHERE id = 1").unwrap(), "Mine3");
+    assert_eq!(db.text(&format!("SELECT value FROM app_meta WHERE key = '{DEFAULT_KEY}'")).unwrap(), "2");
+}
+
+#[test]
+fn however_many_are_gone_each_is_marked_and_paths_are_told_apart_exactly() {
+    let mut db = db();
+    let many: Vec<Found> = (0..3 * MISSING + 5).map(|n| found(&format!("m/{n}.png"), 1, (1, 1))).collect();
+    db.write(|w| w.reconcile_watermarks(&many, &[]));
+    // Paths that differ in case alone are two.
+    let left = [found("m/7.png", 1, (1, 1)), found("M/7.png", 1, (1, 1))];
+    let done = db.write(|w| w.reconcile_watermarks(&left, &[]));
+    assert_eq!(done, Reconciled { added: 1, removed: many.len() as i64 - 1, total: 2, ..Reconciled::default() });
+    assert_eq!(db.text("SELECT group_concat(source_relative_path) FROM watermarks WHERE source_present = 1").unwrap(), "m/7.png,M/7.png");
 }
 
 #[test]

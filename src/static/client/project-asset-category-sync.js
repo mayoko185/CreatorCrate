@@ -88,7 +88,6 @@ const RECOVERY_NOTICES = new Set([
 const RECOVERY = 'Open Recovery Details for this project and use Check again.';
 // Why a change was certainly not saved, where its notice establishes that.
 const REFUSAL_REASONS = Object.freeze({
-  category_project_busy: 'Another project operation is already in progress; try again once it has finished.',
   category_directory_in_use: "This category's folder is in use or awaiting recovery.",
   category_enable_failed: "The category's folder may be inaccessible.",
   category_native_busy: 'CreatorCrate is busy; try again shortly.',

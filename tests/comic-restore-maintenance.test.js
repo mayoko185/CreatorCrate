@@ -17,6 +17,7 @@ import request from 'supertest';
 import sharp from 'sharp';
 import { makeZip } from './helpers/zip-fixture.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 // Every recover() on Windows reads the cache path's ACLs through Windows PowerShell.
 if (process.platform === 'win32') vi.setConfig({ testTimeout: 60_000, hookTimeout: 60_000 });
@@ -44,7 +45,7 @@ const { openTestDatabase } = await import('./helpers/database.js');
 const { createApp } = await import('./helpers/app.js');
 const { createApplicationContext, enableAuthentication } = await import('./helpers/app.js');
 const { createNativeRestoreDouble } = await import('./helpers/native-restore-double.js');
-const { readCreationGeneration } = await import('../src/data/creation-operation-repository.js');
+const { databaseGeneration: readCreationGeneration } = await import('../src/db.js');
 const { managedUploadTracker: tracker } = await import('../src/services/managed-upload-tracker.js');
 const { createProjectRepository } = await import('./helpers/project-records.js');
 const { createAssetRepository } = await import('./helpers/stored-assets.js');
@@ -167,7 +168,7 @@ beforeEach(() => {
   const factory = (deps, opts) => {
     // Records any authorization a graph attempts through its database after that database closed.
     const previewService = new Proxy(
-      createPreviewService({ db: deps.db, projectsRoot: deps.projectsRoot, previewRoot: deps.previewRoot }),
+      createPreviewService({ generatedImagePublications: publicationsOf(deps.db), db: deps.db, projectsRoot: deps.projectsRoot, previewRoot: deps.previewRoot }),
       {
         get(target, key) {
           const value = target[key];

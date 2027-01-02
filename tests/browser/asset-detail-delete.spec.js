@@ -9,7 +9,7 @@ import { createApp, shelfOf } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { AssetActionError } from '../../src/native/asset-action-client.js';
 import { assetActionClientOf } from '../helpers/catalogue-changes-core.js';
 import { openTestDatabase } from '../helpers/database.js';
 import { archiveProjectRecord, catalogueRecords } from '../helpers/catalogue-records.js';
@@ -29,7 +29,8 @@ let app;
 let root;
 let projectsRoot;
 let baseURL;
-let coordinator;
+// The project whose files other work of Core's holds.
+let heldProject = null;
 
 const STAGING_PREFIX = '.creatorcrate-delete-';
 
@@ -79,10 +80,8 @@ test.beforeAll(async () => {
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
   db = openTestDatabase(path.join(root, 'test.db'));
   const authentication = installationAuthentication(appDataRoot);
-  coordinator = createProjectOperationCoordinator();
   app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
     appDataRoot, authentication, useViteAssets: true, viteDistRoot,
-    projectOperationCoordinator: coordinator,
     assetManifest: createAssetManifest({ distRoot: viteDistRoot,
       manifestPath: path.join(viteDistRoot, '.vite', 'manifest.json') }),
   });
@@ -90,6 +89,7 @@ test.beforeAll(async () => {
   const realDeleteAssets = service.deleteAssets;
   service.deleteAssets = function countedDeleteAssets(...args) {
     upstream.serviceCalls += 1;
+    if (args[0] === heldProject) return Promise.reject(new AssetActionError('No file was changed (PROJECT_BUSY).', { code: 'PROJECT_BUSY' }));
     return realDeleteAssets.apply(this, args);
   };
   server = http.createServer(serverHandler);
@@ -392,14 +392,12 @@ test('C: refusals (published release, archived elsewhere, busy, deleted elsewher
   await expectDraftsKept(page, fixture);
   db.prepare('DELETE FROM release_assets WHERE release_id = ?').run(release);
 
-  // A real held project lock.
-  let unlock;
-  const held = coordinator.runAsync(fixture.projectId, () => new Promise((resolve) => { unlock = resolve; }));
+  // Other work holds its files.
+  heldProject = fixture.projectId;
   await startDelete(page);
   await confirmButton(page).click();
   await expect(deleteStatus(page)).toHaveText('Another project operation is already in progress. Try again. Nothing was deleted. Your unsaved changes were kept.');
-  unlock();
-  await held;
+  heldProject = null;
 
   // Archived in another session after this page loaded.
   archiveProjectRecord(db, fixture.projectId);
@@ -505,15 +503,13 @@ test('E2: a lost answer with a failed check offers GET-only Check again; dismiss
   net.deleteMode = 'lose';
   net.getMode = 'fail-once';
   // The server refuses this Delete (a held lock), but the browser never sees it.
-  let unlock;
-  const held = coordinator.runAsync(fixture.projectId, () => new Promise((resolve) => { unlock = resolve; }));
+  heldProject = fixture.projectId;
   await startDelete(page);
   await confirmButton(page).click();
   await expect(deleteStatus(page)).toHaveText('The deletion could not be confirmed. The asset could not be checked. Your unsaved changes were kept.');
   const retry = page.locator('[data-asset-delete-retry]');
   await expect(retry).toHaveText('Check again');
-  unlock();
-  await held;
+  heldProject = null;
   // Still locked meanwhile: neither Delete nor another action is sent.
   await page.locator('form.asset-delete-form').evaluate((form) => form.requestSubmit());
   await page.locator('form.asset-rename-form').evaluate((form) => form.requestSubmit());
@@ -691,13 +687,11 @@ test('I: a refused Delete leaves Tag Save, Rename and the viewer refresh working
   const { net, errors } = await open(page, fixture.url);
   await openEditAsset(page);
   await enterDrafts(page, fixture);
-  let unlock;
-  const held = coordinator.runAsync(fixture.projectId, () => new Promise((resolve) => { unlock = resolve; }));
+  heldProject = fixture.projectId;
   await startDelete(page);
   await confirmButton(page).click();
   await expect(deleteStatus(page)).toContainText('Nothing was deleted.');
-  unlock();
-  await held;
+  heldProject = null;
 
   // Rename still runs in place and keeps the other drafts.
   await page.locator('form.asset-rename-form button[type="submit"]').click();
@@ -1382,14 +1376,12 @@ test('F3-B6: a refused Delete keeps the document and drafts, releases its hold, 
   const { net, errors } = await open(page, fixture.url);
   await openEditAsset(page);
   await enterAllDrafts(page, fixture, book);
-  let unlock;
-  const lock = coordinator.runAsync(fixture.projectId, () => new Promise((resolve) => { unlock = resolve; }));
+  heldProject = fixture.projectId;
   const callsBefore = upstream.serviceCalls;
   await startDelete(page);
   await confirmButton(page).click();
   await expect(deleteStatus(page)).toHaveText('Another project operation is already in progress. Try again. Nothing was deleted. Your unsaved changes were kept.');
-  unlock();
-  await lock;
+  heldProject = null;
   expect(deletePosts(net)).toHaveLength(1);
   expect(upstream.serviceCalls).toBe(callsBefore + 1);
   expect(fixture.row().filename).toBe('02-subject.png');

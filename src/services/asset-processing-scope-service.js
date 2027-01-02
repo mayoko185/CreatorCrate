@@ -151,43 +151,29 @@ function isPresent(asset) {
 }
 
 /**
- * Create the read-only resolver shared by future Convert, Watermark, and
- * Workflow Prompt Editor planning. It maps Convert/Watermark directory plus
+ * Create the read-only resolver shared by the planning of every processing
+ * operation. It maps Convert/Watermark directory plus
  * --recursive false/true to directory scopes. Workflow Prompt Editor's
  * explicit files, non-recursive directories, and mixed positional inputs map
  * to selected, directory, and mixed entries respectively.
  *
  * @param {object} deps
- * @param {object} deps.projectRepository
- * @param {ReturnType<import('../data/asset-repository.js').createAssetRepository>} deps.assetRepository
+ * @param {ReturnType<import('../native/catalogue-client.js').createCatalogueReads>['assets']} deps.reads
  */
-export function createAssetProcessingScopeService({ projectRepository, assetRepository } = {}) {
-  if (!projectRepository || typeof projectRepository.findById !== 'function') {
-    throw new Error('createAssetProcessingScopeService requires a projectRepository dependency.');
-  }
-  if (!assetRepository
-    || typeof assetRepository.findByIds !== 'function'
-    || typeof assetRepository.findPresentProjectAssetsByDirectory !== 'function') {
-    throw new Error('createAssetProcessingScopeService requires an assetRepository dependency.');
+export function createAssetProcessingScopeService({ reads } = {}) {
+  if (typeof reads?.processingScope !== 'function') {
+    throw new Error('createAssetProcessingScopeService requires the asset reads of CreatorCrate Core.');
   }
 
-  function requireProject(projectId) {
-    const project = projectRepository.findById(projectId);
-    if (!project) {
-      throw new AssetProcessingScopeError(`Project ${projectId} not found.`, {
-        code: 'PROJECT_NOT_FOUND',
-      });
-    }
-    return project;
+  function projectNotFound(projectId) {
+    return new AssetProcessingScopeError(`Project ${projectId} not found.`, { code: 'PROJECT_NOT_FOUND' });
   }
 
-  function resolveExplicitAssets(projectId, assetIds) {
-    const rows = assetRepository.findByIds(assetIds);
-    const byId = new Map(rows.map((asset) => [asset.id, asset]));
+  function resolveExplicitAssets(projectId, assetIds, told) {
     const resolved = new Map();
 
     for (const assetId of assetIds) {
-      const asset = byId.get(assetId);
+      const asset = told.get(assetId);
       if (!asset) {
         throw new AssetProcessingScopeError(`Asset ${assetId} not found.`, {
           code: 'ASSET_NOT_FOUND',
@@ -217,12 +203,12 @@ export function createAssetProcessingScopeService({ projectRepository, assetRepo
     }
   }
 
-  function directoryAssets(projectId, entry) {
-    return assetRepository.findPresentProjectAssetsByDirectory(
-      projectId,
-      entry.relativePath,
-      { recursive: entry.recursive },
-    );
+  // Those of the assets told, by filename, that are in one directory of the
+  // scope. The read tells the assets of every directory of it once.
+  function directoryAssets(projectId, entry, told) {
+    const prefix = entry.relativePath === '' ? '' : `${entry.relativePath}/`;
+    return told.filter((asset) => asset.project_id === projectId && isPresent(asset) && asset.relative_path.startsWith(prefix)
+      && (entry.recursive || !asset.relative_path.includes('/', prefix.length)));
   }
 
   /**
@@ -232,12 +218,20 @@ export function createAssetProcessingScopeService({ projectRepository, assetRepo
    *
    * @param {number} projectId
    * @param {{type: 'selected', assetIds: number[]}|{type: 'directory', relativePath: string, recursive?: boolean}|{type: 'mixed', entries: Array}} scope
-   * @returns {{projectId: number, scope: object, assetIds: number[], assets: object[]}}
+   * @returns {Promise<{projectId: number, scope: object, assetIds: number[], assets: object[], project: object, categories: object[]}>}
+   *   with the project's record and its categories, in their order, of the
+   *   same snapshot
    */
-  function resolveAssetProcessingScope(projectId, scope) {
+  async function resolveAssetProcessingScope(projectId, scope) {
     assertProjectId(projectId);
-    requireProject(projectId);
-    const normalizedScope = normalizeScope(scope);
+    let normalizedScope;
+    try {
+      normalizedScope = normalizeScope(scope);
+    } catch (err) {
+      // A project that does not exist is told before what is wrong with the scope.
+      if (!await reads.processingScope(projectId)) throw projectNotFound(projectId);
+      throw err;
+    }
 
     const explicitIds = normalizedScope.type === 'selected'
       ? normalizedScope.assetIds
@@ -246,9 +240,13 @@ export function createAssetProcessingScopeService({ projectRepository, assetRepo
           .filter((entry) => entry.type === 'asset')
           .map((entry) => entry.assetId))]
         : [];
-    const explicitAssets = explicitIds.length > 0
-      ? resolveExplicitAssets(projectId, explicitIds)
-      : new Map();
+    const directories = normalizedScope.type === 'directory'
+      ? [normalizedScope]
+      : (normalizedScope.entries ?? []).filter((entry) => entry.type === 'directory');
+    const told = await reads.processingScope(projectId, { assetIds: explicitIds, directories });
+    if (!told) throw projectNotFound(projectId);
+    const explicitAssets = resolveExplicitAssets(projectId, explicitIds, told.assets);
+    const listed = [...told.assets.values()];
 
     const assets = [];
     const seen = new Set();
@@ -256,13 +254,13 @@ export function createAssetProcessingScopeService({ projectRepository, assetRepo
     if (normalizedScope.type === 'selected') {
       appendUnique(assets, seen, normalizedScope.assetIds.map((assetId) => explicitAssets.get(assetId)));
     } else if (normalizedScope.type === 'directory') {
-      appendUnique(assets, seen, directoryAssets(projectId, normalizedScope));
+      appendUnique(assets, seen, directoryAssets(projectId, normalizedScope, listed));
     } else {
       for (const entry of normalizedScope.entries) {
         if (entry.type === 'asset') {
           appendUnique(assets, seen, [explicitAssets.get(entry.assetId)]);
         } else {
-          appendUnique(assets, seen, directoryAssets(projectId, entry));
+          appendUnique(assets, seen, directoryAssets(projectId, entry, listed));
         }
       }
     }
@@ -272,6 +270,8 @@ export function createAssetProcessingScopeService({ projectRepository, assetRepo
       scope: normalizedScope,
       assetIds: assets.map((asset) => asset.id),
       assets,
+      project: told.project,
+      categories: told.categories,
     };
   }
 

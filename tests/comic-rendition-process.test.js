@@ -15,6 +15,7 @@ import sharp from 'sharp';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 const {
   COMIC_RENDITION_PROTOCOL, ComicRenditionProcessError, createComicRenditionSupervisor,
@@ -327,7 +328,7 @@ describe('real child IPC drain', () => {
     const { supervisor } = observed();
     const admission = createComicAdmission();
     const service = createComicMediaService({ projectsRoot, admission, renditions: supervisor,
-      previewService: createPreviewService({ db, projectsRoot, previewRoot: path.join(root, 'previews') }) });
+      previewService: createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot: path.join(root, 'previews') }) });
     const pool = createProcessingConcurrencyService({ concurrency: 1 });
     let operation, pause, retirements = 0;
     const running = settle(pool.tryRun(async () => {

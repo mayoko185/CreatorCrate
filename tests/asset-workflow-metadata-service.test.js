@@ -34,6 +34,7 @@ import {
   createPngChunk,
 } from '../src/services/workflow-prompt-editor.js';
 import { openTestDatabase } from './helpers/database.js';
+import { catalogueReadsOf, readLive } from './helpers/catalogue-core.js';
 
 function makePng(chunks) {
   return Buffer.concat([
@@ -202,11 +203,17 @@ function makeHarness() {
     });
   }
 
+  const catalogueReads = catalogueReadsOf(db);
   return {
     indexAsset,
     project,
     projectPath,
-    service: createAssetWorkflowMetadataService({ db, projectsRoot }),
+    // Core runs before a test counts the files that are opened and closed.
+    async ready() {
+      readLive(db);
+      await catalogueReads.projects.find(project.id);
+    },
+    service: createAssetWorkflowMetadataService({ catalogueReads, projectsRoot }),
     cleanup() {
       closeDatabase(db);
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -237,8 +244,9 @@ function captureAsyncFileHandles({ afterFirstRead } = {}) {
 describe('asset workflow metadata service', () => {
   let harness;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     harness = makeHarness();
+    await harness.ready();
   });
 
   afterEach(() => {
@@ -248,27 +256,27 @@ describe('asset workflow metadata service', () => {
     harness.cleanup();
   });
 
-  it('returns embedded ComfyUI workflow metadata from a PNG and closes its handle', () => {
+  it('returns embedded ComfyUI workflow metadata from a PNG and closes its handle', async () => {
     const workflow = workflowFixture();
     const asset = harness.indexAsset('source/workflow.png', {
       contents: makePng([textChunk('prompt', JSON.stringify(workflow))]),
     });
     const closeSpy = vi.spyOn(fs, 'closeSync');
 
-    expect(harness.service.getWorkflowMetadata(asset.id)).toEqual({
+    expect(await harness.service.getWorkflowMetadata(asset.id)).toEqual({
       metadataKey: 'prompt',
       workflow,
     });
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('transports validated A1111 parameters metadata without reconstructing a native graph', () => {
+  it('transports validated A1111 parameters metadata without reconstructing a native graph', async () => {
     const fallback = a1111FallbackFixture();
     const asset = harness.indexAsset('source/a1111.png', {
       contents: makePng([itextChunk('parameters', a1111ParametersFixture())]),
     });
 
-    const metadata = harness.service.getWorkflowMetadata(asset.id);
+    const metadata = await harness.service.getWorkflowMetadata(asset.id);
 
     expect(metadata).toEqual({
       metadataKey: 'parameters',
@@ -277,15 +285,15 @@ describe('asset workflow metadata service', () => {
     expect(metadata.workflow.native_workflow).toBe(false);
   });
 
-  it('returns null for invalid parameters metadata after successful PNG inspection', () => {
+  it('returns null for invalid parameters metadata after successful PNG inspection', async () => {
     const asset = harness.indexAsset('source/invalid-parameters.png', {
       contents: makePng([itextChunk('parameters', 'an unrelated note')]),
     });
 
-    expect(harness.service.getWorkflowMetadata(asset.id)).toBeNull();
+    expect(await harness.service.getWorkflowMetadata(asset.id)).toBeNull();
   });
 
-  it('detects workflow metadata in a PNG larger than the text limit without whole-file reads', () => {
+  it('detects workflow metadata in a PNG larger than the text limit without whole-file reads', async () => {
     const workflow = workflowFixture();
     const asset = harness.indexAsset('source/large-image.png', {
       contents: makePng([
@@ -297,7 +305,7 @@ describe('asset workflow metadata service', () => {
     const readSyncSpy = vi.spyOn(fs, 'readSync');
     const closeSpy = vi.spyOn(fs, 'closeSync');
 
-    expect(harness.service.getWorkflowMetadata(asset.id)).toEqual({
+    expect(await harness.service.getWorkflowMetadata(asset.id)).toEqual({
       metadataKey: 'prompt',
       workflow,
     });
@@ -307,7 +315,7 @@ describe('asset workflow metadata service', () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('retries short positional descriptor reads until it reconstructs the requested range', () => {
+  it('retries short positional descriptor reads until it reconstructs the requested range', async () => {
     const workflow = workflowFixture();
     const asset = harness.indexAsset('source/short-read.png', {
       contents: makePng([textChunk('prompt', JSON.stringify(workflow))]),
@@ -328,7 +336,7 @@ describe('asset workflow metadata service', () => {
       return originalReadSync(handle, buffer, bufferOffset, length, position);
     });
 
-    expect(harness.service.getWorkflowMetadata(asset.id)).toEqual({
+    expect(await harness.service.getWorkflowMetadata(asset.id)).toEqual({
       metadataKey: 'prompt',
       workflow,
     });
@@ -338,7 +346,7 @@ describe('asset workflow metadata service', () => {
     ]));
   });
 
-  it('returns only the bytes read when a positional descriptor read reaches EOF early', () => {
+  it('returns only the bytes read when a positional descriptor read reaches EOF early', async () => {
     const asset = harness.indexAsset('source/eof-short-read.png', {
       contents: makePng([]),
     });
@@ -359,7 +367,7 @@ describe('asset workflow metadata service', () => {
       return originalReadSync(handle, buffer, bufferOffset, length, position);
     });
 
-    expect(() => harness.service.getWorkflowMetadata(asset.id)).toThrow(
+    await expect(harness.service.getWorkflowMetadata(asset.id)).rejects.toThrow(
       expect.objectContaining({ code: 'MALFORMED_PNG' })
     );
     expect(readSyncSpy.mock.calls).toEqual(expect.arrayContaining([
@@ -368,7 +376,7 @@ describe('asset workflow metadata service', () => {
     ]));
   });
 
-  it('keeps rejecting oversized textual metadata and closes its handle', () => {
+  it('keeps rejecting oversized textual metadata and closes its handle', async () => {
     const asset = harness.indexAsset('source/oversized-text.png', {
       contents: makePng([
         textChunk('prompt', 'x'.repeat(PNG_TEXT_CHUNK_MAX_INPUT_BYTES)),
@@ -376,13 +384,13 @@ describe('asset workflow metadata service', () => {
     });
     const closeSpy = vi.spyOn(fs, 'closeSync');
 
-    expect(() => harness.service.getWorkflowMetadata(asset.id)).toThrow(
+    await expect(harness.service.getWorkflowMetadata(asset.id)).rejects.toThrow(
       expect.objectContaining({ code: 'OVERSIZED_PNG_METADATA' })
     );
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('propagates truncated PNG chunk failures and closes its handle', () => {
+  it('propagates truncated PNG chunk failures and closes its handle', async () => {
     const truncated = Buffer.alloc(20);
     PNG_SIGNATURE.copy(truncated);
     truncated.writeUInt32BE(13, 8);
@@ -390,18 +398,18 @@ describe('asset workflow metadata service', () => {
     const asset = harness.indexAsset('source/truncated.png', { contents: truncated });
     const closeSpy = vi.spyOn(fs, 'closeSync');
 
-    expect(() => harness.service.getWorkflowMetadata(asset.id)).toThrow(
+    await expect(harness.service.getWorkflowMetadata(asset.id)).rejects.toThrow(
       expect.objectContaining({ code: 'MALFORMED_PNG' })
     );
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('returns null when a successfully read PNG has no supported workflow', () => {
+  it('returns null when a successfully read PNG has no supported workflow', async () => {
     const asset = harness.indexAsset('source/plain.png', {
       contents: makePng([]),
     });
 
-    expect(harness.service.getWorkflowMetadata(asset.id)).toBeNull();
+    expect(await harness.service.getWorkflowMetadata(asset.id)).toBeNull();
   });
 
   it('probes PNG dimensions from bounded validated descriptor reads and closes the handle', async () => {
@@ -559,7 +567,7 @@ describe('asset workflow metadata service', () => {
     await expect(harness.service.getImageDimensions(image.id)).resolves.toBeNull();
     expect(sharpSpy).not.toHaveBeenCalled();
     expect(captures[0].close).toHaveBeenCalledTimes(1);
-    expect(harness.service.getWorkflowMetadata(image.id)).toEqual({
+    expect(await harness.service.getWorkflowMetadata(image.id)).toEqual({
       metadataKey: 'prompt',
       workflow,
     });
@@ -694,37 +702,37 @@ describe('asset workflow metadata service', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
-  it('returns null for a non-PNG asset without opening or parsing it', () => {
+  it('returns null for a non-PNG asset without opening or parsing it', async () => {
     const asset = harness.indexAsset('source/document.jpg', {
       contents: Buffer.from('not a PNG'),
       write: false,
     });
 
-    expect(harness.service.getWorkflowMetadata(asset.id)).toBeNull();
+    expect(await harness.service.getWorkflowMetadata(asset.id)).toBeNull();
   });
 
-  it('propagates a missing storage file failure instead of returning no workflow', () => {
+  it('propagates a missing storage file failure instead of returning no workflow', async () => {
     const asset = harness.indexAsset('source/missing.png', {
       contents: Buffer.from('not present'),
       write: false,
     });
 
-    expect(() => harness.service.getWorkflowMetadata(asset.id)).toThrow(StorageError);
+    await expect(harness.service.getWorkflowMetadata(asset.id)).rejects.toThrow(StorageError);
   });
 
-  it('propagates malformed PNG failures and closes the opened handle', () => {
+  it('propagates malformed PNG failures and closes the opened handle', async () => {
     const asset = harness.indexAsset('source/malformed.png', {
       contents: Buffer.from('not a PNG'),
     });
     const closeSpy = vi.spyOn(fs, 'closeSync');
 
-    expect(() => harness.service.getWorkflowMetadata(asset.id)).toThrow(
+    await expect(harness.service.getWorkflowMetadata(asset.id)).rejects.toThrow(
       expect.objectContaining({
         code: 'INVALID_PNG_SIGNATURE',
       })
     );
     expect(closeSpy).toHaveBeenCalledTimes(1);
-    expect(() => harness.service.getWorkflowMetadata(asset.id)).toThrow(
+    await expect(harness.service.getWorkflowMetadata(asset.id)).rejects.toThrow(
       WorkflowPromptMetadataError
     );
   });

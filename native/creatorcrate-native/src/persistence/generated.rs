@@ -80,6 +80,8 @@ use serde_json::{Map, Value, json};
 
 use super::records::{OperationId, Phase, Write};
 use super::{Attempted, PersistenceError, Store};
+use super::assets::batch::IN_PUBLISHED;
+use super::conversions::{REMOVING, SEPARATED, published_refusal};
 use super::registration::{CLOSED_PERMIT, RegistrationRequest};
 use crate::generated::Authorization;
 use crate::generated::authorization::{ArchiveAuthorization, WatermarkAuthorization};
@@ -89,7 +91,7 @@ use crate::specification::json::{self, Node, Shape};
 /// The durable operation labels whose rounds are registered here.
 pub const ARCHIVE_LABEL: &str = "Archive";
 pub const WATERMARK_LABEL: &str = "Watermark";
-/// The producers the application records on generated rows.
+/// The producer the application records on the rows of standalone archives.
 const ARCHIVE_PRODUCER: &str = "archives";
 const HISTORICAL_VERSION: i64 = 1;
 const VERSION: i64 = 2;
@@ -99,8 +101,12 @@ const MAX_SAFE: i64 = 9_007_199_254_740_991;
 
 /// Whether rounds of operations labelled `label` are registered natively.
 pub fn registers_natively(label: &str) -> bool {
-    label == ARCHIVE_LABEL || label == WATERMARK_LABEL
+    label == ARCHIVE_LABEL || label == WATERMARK_LABEL || super::conversions::rewrites(label)
 }
+
+/// The business rows of a round, made from the operation's label, its project
+/// and its registration context: how many outputs they register.
+pub(super) type Business<'b> = &'b dyn Fn(&str, i64, Option<String>) -> Decided<usize>;
 
 /// The bound of a recorded refusal's reason (`schema/effects.sql`).
 const REASON_BYTES: usize = 1024;
@@ -181,7 +187,7 @@ pub enum Reattempt {
 }
 
 /// A positive business refusal, or a database error.
-type Decided<T> = Result<Result<T, String>, PersistenceError>;
+pub(super) type Decided<T> = Result<Result<T, String>, PersistenceError>;
 
 /// The round's member as the registration reads it, one at a time.
 struct Member {
@@ -270,7 +276,7 @@ impl Write<'_> {
     /// Records one identity the round's registration just returned (REG-05),
     /// inside its savepoint, so a refusal's rollback removes it with the
     /// business rows and a commit publishes it with its receipt.
-    fn record_identity(&self, id: &OperationId, round: u32, ordinal: u32, role: &'static str, entity: i64) -> Result<(), PersistenceError> {
+    pub(super) fn record_identity(&self, id: &OperationId, round: u32, ordinal: u32, role: &'static str, entity: i64) -> Result<(), PersistenceError> {
         self.conn.execute(
             "INSERT INTO native_registration_identities (operation_id, registration_round, ordinal, role, entity_id)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -476,6 +482,22 @@ impl Write<'_> {
         request: &RegistrationRequest,
         next: Phase,
     ) -> Result<Registered, PersistenceError> {
+        self.register_round(request, next, &|label, project_id, context| {
+            self.business(&request.operation_id, request.round, label, project_id, context)
+        })
+    }
+
+    /// [`Write::register_generated`] with the rows `business` makes. A refusal
+    /// is recorded, and the round waits in `attention` for the explicit retry
+    /// (REG-02); that of an operation that is registered by its own job alone
+    /// (`super::conversions::rewrites`) closes the round instead: what it was to
+    /// register is taken back, and it is never asked for again.
+    pub(super) fn register_round(
+        &self,
+        request: &RegistrationRequest,
+        next: Phase,
+        business: Business<'_>,
+    ) -> Result<Registered, PersistenceError> {
         let id = &request.operation_id;
         if request.generation != self.generation {
             return Err(PersistenceError::GenerationMismatch);
@@ -563,7 +585,7 @@ impl Write<'_> {
 
         self.conn.execute_batch("SAVEPOINT generated_registration")?;
         let decided = match project_id {
-            Some(project_id) => self.business(id, request.round, &label, project_id, context),
+            Some(project_id) => business(&label, project_id, context),
             None => Ok(Err("the operation names no project".to_owned())),
         };
         match decided {
@@ -592,6 +614,10 @@ impl Write<'_> {
                 self.conn
                     .execute_batch("ROLLBACK TO generated_registration; RELEASE generated_registration")?;
                 let reason = bounded(&refusal);
+                if super::conversions::rewrites(&label) {
+                    self.close_round(id, &state, Phase::Registering)?;
+                    return Ok(Registered::Refused(reason));
+                }
                 // The record and the settlement commit together or not at
                 // all: a refusal is never recorded for a round that stays
                 // `registering`, and no round reaches `attention` refused
@@ -840,7 +866,7 @@ impl Write<'_> {
                     self.historical_archives(id, round, project_id)
                 }
             }
-            (WATERMARK_LABEL, Some("watermark")) if supported => {
+            (WATERMARK_LABEL | REMOVING, Some("watermark")) if supported && (label == WATERMARK_LABEL || version == Some(VERSION)) => {
                 let context = context.as_ref().expect("supported implies a context");
                 let watermark_id = context.get("watermarkId").and_then(positive);
                 let mode = context.get("mode").and_then(Value::as_str);
@@ -848,11 +874,21 @@ impl Write<'_> {
                     return Ok(Err("the registration round is not a native Watermark operation".to_owned()));
                 };
                 if version == Some(VERSION) {
-                    self.watermarks(id, round, project_id, watermark_id, mode)
+                    Ok(match self.watermarks(id, round, project_id, watermark_id, mode)? {
+                        Ok(outputs) if label == REMOVING => self.removed_sources(id, round, project_id)?.map(|()| outputs),
+                        decided => decided,
+                    })
                 } else {
                     self.historical_watermarks(id, round, project_id, watermark_id, mode)
                 }
             }
+            // Its facts are read from storage after its effects, not recorded, so
+            // nothing but its own job can register it.
+            (label, _) if super::conversions::rewrites(label) => Err(PersistenceError::Conflict(format!(
+                "{}: a {}'s round is registered only by its own transaction",
+                id.as_str(),
+                super::conversions::noun(label)
+            ))),
             _ => Ok(Err(format!("the registration round is not a native {label} operation"))),
         }
     }
@@ -865,84 +901,169 @@ impl Write<'_> {
         let invalid = |ordinal: u32| format!("the registration round's item {ordinal} is not a native Archive publication");
         let mut archives = 0usize;
         let validated = self.each_publication(id, round, ALL, |member| match archive_publication(&member) {
-            Some(_) => {
+            Some((_, authorization, _)) if authorization.watermark.is_none() => {
                 archives += 1;
                 on()
             }
-            None => stop(invalid(member.ordinal)),
+            _ => stop(invalid(member.ordinal)),
         })?;
         if let Err(refusal) = refusal(validated) {
             return Ok(Err(refusal));
         }
-        let stale = || "the native Archive registration did not match its admitted authorization".to_owned();
         let applied = self.each_publication(id, round, ALL, |member| {
-            let Some((facts, ArchiveAuthorization { kind, artifact, comic }, comic_type)) = archive_publication(&member)
-            else {
+            let Some(publication) = archive_publication(&member) else {
                 return Err(changed());
             };
-            let row = match artifact {
-                None => self.refusing(self.conn.query_row(
-                    "INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, generated_mode,
-                         generated_watermark_id, sha256, size_bytes, output_provenance)
-                     VALUES (?1, ?2, ?3, ?4, 'standalone', NULL, ?5, ?6, ?7)
-                     RETURNING id",
-                    params![project_id, member.path, kind, ARCHIVE_PRODUCER, facts.sha256, facts.size_bytes, facts.provenance],
-                    |row| row.get::<_, i64>(0),
-                ).optional())?,
-                Some(artifact) => self.refusing(self.conn.query_row(
-                    "UPDATE generated_artifacts
-                     SET sha256 = :sha256, size_bytes = :size, generated_mode = 'standalone',
-                         output_provenance = :provenance, updated_at = datetime('now')
-                     WHERE project_id = :project AND id = :id AND relative_path = :path AND kind = :kind
-                       AND generated_by = :producer AND sha256 = :expected AND generated_watermark_id IS NULL
-                       AND output_provenance IS :expected_provenance
-                     RETURNING id",
-                    named_params! {
-                        ":sha256": facts.sha256, ":size": facts.size_bytes, ":provenance": facts.provenance,
-                        ":project": project_id, ":id": artifact.id, ":path": member.path, ":kind": kind,
-                        ":producer": ARCHIVE_PRODUCER, ":expected": artifact.sha256,
-                        ":expected_provenance": artifact.output_provenance,
-                    },
-                    |row| row.get::<_, i64>(0),
-                ).optional())?,
-            };
-            match row {
-                Err(refusal) => return stop(refusal),
-                Ok(None) => return stop(stale()),
-                Ok(Some(entity)) => self.record_identity(id, round, member.ordinal, ARTIFACT, entity)?,
-            }
-            if let Some(comic) = comic {
-                let updated = self.refusing(self.conn.query_row(
-                    &format!(
-                        "UPDATE assets
-                         SET size_bytes = ?1, modified_at = ?2, source_animated = NULL,
-                             source_generation = source_generation + 1, is_present = 1,
-                             last_seen_at = datetime('now'), missing_since = NULL, updated_at = datetime('now')
-                         WHERE project_id = ?3 AND id = ?4 AND relative_path = ?5
-                           AND lower(extension) = ?6 AND source_generation < {MAX_SAFE}
-                         RETURNING id"
-                    ),
-                    params![facts.size_bytes, facts.modified_at, project_id, comic, member.path, comic_type],
-                    |row| row.get::<_, i64>(0),
-                ).optional())?;
-                match updated {
-                    Err(refusal) => return stop(refusal),
-                    Ok(None) => {
-                        return stop(
-                            "the indexed comic of a native Archive no longer matches its admitted authorization"
-                                .to_owned(),
-                        );
-                    }
-                    Ok(Some(entity)) => self.record_identity(id, round, member.ordinal, ASSET, entity)?,
-                }
-            }
-            on()
+            Ok(match self.archive_row(id, round, project_id, &member, publication)? {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(refusal) => ControlFlow::Break(refusal),
+            })
         })?;
         Ok(refusal(applied).map(|()| archives))
     }
 
-    /// Version 2 Watermark: each output's row inserted, or the owned row
-    /// planning read updated under its generated facts. The managed Watermark
+    /// The artifact row of the archive `member` published, inserted or updated
+    /// under its admitted authorization, and its indexed comic companion's
+    /// source facts with it. An archive of watermarked images is the
+    /// Watermark's, referenced as its images are ([`Write::watermarks`]).
+    fn archive_row(
+        &self,
+        id: &OperationId,
+        round: u32,
+        project_id: i64,
+        member: &Member,
+        (facts, authorization, comic_type): (Facts, ArchiveAuthorization, Option<String>),
+    ) -> Decided<()> {
+        const IDENTITY: &str = "EXISTS (SELECT 1 FROM watermarks WHERE id = :watermark AND storage_key = :storage_key)";
+        let producer = authorization.producer();
+        let ArchiveAuthorization { kind, artifact, comic, watermark } = authorization;
+        let mode = watermark.as_ref().map_or("standalone", |watermark| watermark.mode.as_str());
+        let (watermark_id, storage_key) =
+            watermark.as_ref().map_or((None, None), |watermark| (Some(watermark.id), Some(watermark.storage_key.as_str())));
+        let row = match artifact {
+            None => self.refusing(self.conn.query_row(
+                &format!(
+                    "INSERT INTO generated_artifacts (project_id, relative_path, kind, generated_by, generated_mode,
+                         generated_watermark_id, sha256, size_bytes, output_provenance)
+                     VALUES (:project, :path, :kind, :producer, :mode, CASE WHEN {IDENTITY} THEN :watermark END,
+                         :sha256, :size, :provenance)
+                     RETURNING id"
+                ),
+                named_params! {
+                    ":project": project_id, ":path": member.path, ":kind": kind, ":producer": producer, ":mode": mode,
+                    ":watermark": watermark_id, ":storage_key": storage_key, ":sha256": facts.sha256,
+                    ":size": facts.size_bytes, ":provenance": facts.provenance,
+                },
+                |row| row.get::<_, i64>(0),
+            ).optional())?,
+            Some(artifact) => self.refusing(self.conn.query_row(
+                &format!(
+                    "UPDATE generated_artifacts
+                     SET sha256 = :sha256, size_bytes = :size, generated_mode = :mode,
+                         generated_watermark_id = CASE WHEN {IDENTITY} THEN :watermark END,
+                         output_provenance = :provenance, updated_at = datetime('now')
+                     WHERE project_id = :project AND id = :id AND relative_path = :path AND kind = :kind
+                       AND generated_by = :producer AND sha256 = :expected
+                       AND generated_watermark_id IS CASE WHEN {IDENTITY} THEN :watermark END
+                       AND output_provenance IS :expected_provenance
+                     RETURNING id"
+                ),
+                named_params! {
+                    ":sha256": facts.sha256, ":size": facts.size_bytes, ":provenance": facts.provenance, ":mode": mode,
+                    ":watermark": watermark_id, ":storage_key": storage_key,
+                    ":project": project_id, ":id": artifact.id, ":path": member.path, ":kind": kind,
+                    ":producer": producer, ":expected": artifact.sha256,
+                    ":expected_provenance": artifact.output_provenance,
+                },
+                |row| row.get::<_, i64>(0),
+            ).optional())?,
+        };
+        match row {
+            Err(refusal) => return Ok(Err(refusal)),
+            Ok(None) => return Ok(Err("the native Archive registration did not match its admitted authorization".to_owned())),
+            Ok(Some(entity)) => self.record_identity(id, round, member.ordinal, ARTIFACT, entity)?,
+        }
+        if let Some(comic) = comic {
+            let updated = self.refusing(self.conn.query_row(
+                &format!(
+                    "UPDATE assets
+                     SET size_bytes = ?1, modified_at = ?2, source_animated = NULL,
+                         source_generation = source_generation + 1, is_present = 1,
+                         last_seen_at = datetime('now'), missing_since = NULL, updated_at = datetime('now')
+                     WHERE project_id = ?3 AND id = ?4 AND relative_path = ?5
+                       AND lower(extension) = ?6 AND source_generation < {MAX_SAFE}
+                     RETURNING id"
+                ),
+                params![facts.size_bytes, facts.modified_at, project_id, comic, member.path, comic_type],
+                |row| row.get::<_, i64>(0),
+            ).optional())?;
+            match updated {
+                Err(refusal) => return Ok(Err(refusal)),
+                Ok(None) => {
+                    return Ok(Err(
+                        "the indexed comic of a native Archive no longer matches its admitted authorization"
+                            .to_owned(),
+                    ));
+                }
+                Ok(Some(entity)) => self.record_identity(id, round, member.ordinal, ASSET, entity)?,
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Deletes the rows of the sources a Watermark took out, in the transaction
+    /// that registers what it made of them: where none of them is now of a
+    /// published release, and each is still recorded where it was. A source is a
+    /// capture of the round that no replacement follows. Its asset is the one
+    /// the images made of it name, which follow the selection as the captures
+    /// do, so both are read once.
+    fn removed_sources(&self, id: &OperationId, round: u32, project_id: i64) -> Decided<()> {
+        let mut captures = self.conn.prepare(
+            "SELECT path FROM native_operation_items AS item
+             WHERE operation_id = ?1 AND registered_round = ?2 AND effect = 'capture'
+               AND NOT EXISTS (SELECT 1 FROM native_operation_items AS replacement
+                   WHERE replacement.operation_id = item.operation_id AND replacement.ordinal = item.ordinal + 1
+                     AND replacement.effect = 'replace' AND replacement.path = item.path)
+             ORDER BY ordinal",
+        )?;
+        let mut images = self.conn.prepare(
+            "SELECT json_extract(registration_context, '$.authorization.watermark.source.id'),
+                    json_extract(registration_context, '$.authorization.watermark.source.path')
+             FROM native_operation_items
+             WHERE operation_id = ?1 AND registered_round = ?2 AND effect <> 'capture'
+               AND json_type(registration_context, '$.authorization.watermark') IS NOT NULL
+             ORDER BY ordinal",
+        )?;
+        let mut published = self.conn.prepare(IN_PUBLISHED)?;
+        let mut deleting = self
+            .conn
+            .prepare(&format!("DELETE FROM assets WHERE project_id = ?1 AND id = ?2 AND {SEPARATED} = ?3"))?;
+        let mut captures = captures.query(params![id.as_str(), round])?;
+        let mut images = images.query(params![id.as_str(), round])?;
+        let mut removed = 0usize;
+        while let Some(capture) = captures.next()? {
+            self.check_interrupted()?;
+            let path: String = capture.get(0)?;
+            let asset = loop {
+                match images.next()? {
+                    Some(image) if image.get_ref(1)?.as_str().ok() == Some(path.as_str()) => break image.get::<_, i64>(0)?,
+                    Some(_) => {}
+                    None => return Ok(Err(format!("nothing was made of the source {:?}", crate::specification::shown(&path)))),
+                }
+            };
+            if published.exists(params![asset, project_id])? {
+                return Ok(Err(published_refusal(&[asset])));
+            }
+            if deleting.execute(params![project_id, asset, path])? != 1 {
+                return Ok(Err(format!("asset {asset} is no longer recorded at {:?}", crate::specification::shown(&path))));
+            }
+            removed += 1;
+        }
+        Ok(if removed > 0 { Ok(()) } else { Err("no source was taken out".to_owned()) })
+    }
+
+    /// Version 2 Watermark: each image's row inserted, or the owned row
+    /// planning read updated under its generated facts, and each archive's. The managed Watermark
     /// is referenced only while the admitted original (identifier and unique
     /// storage key) still exists (WP3-D4). Every publication is validated, in
     /// one reading, before the first statement.
@@ -950,13 +1071,13 @@ impl Write<'_> {
         let invalid = |ordinal: u32| format!("the registration round's item {ordinal} is not a native Watermark publication");
         let mut outputs = 0usize;
         let validated = self.each_publication(id, round, ALL, |member| {
-            match watermark_publication(&member, watermark_id, mode) {
-                Some(_) => {
-                    outputs += 1;
-                    on()
-                }
-                None => stop(invalid(member.ordinal)),
+            let valid = watermark_publication(&member, watermark_id, mode).is_some()
+                || watermark_archive(&member, watermark_id, mode).is_some();
+            if !valid {
+                return stop(invalid(member.ordinal));
             }
+            outputs += 1;
+            on()
         })?;
         if let Err(refusal) = refusal(validated) {
             return Ok(Err(refusal));
@@ -965,7 +1086,11 @@ impl Write<'_> {
         let applied = self.each_publication(id, round, ALL, |member| {
             let Some((facts, authorization, filename, extension)) = watermark_publication(&member, watermark_id, mode)
             else {
-                return Err(changed());
+                let archive = watermark_archive(&member, watermark_id, mode).ok_or_else(changed)?;
+                return Ok(match self.archive_row(id, round, project_id, &member, archive)? {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(refusal) => ControlFlow::Break(refusal),
+                });
             };
             let WatermarkAuthorization { watermark, mode, variant, source, category, nested_path, destination } =
                 authorization;
@@ -1439,7 +1564,7 @@ impl Write<'_> {
     /// explicitly before the statements, so a
     /// constraint that still fails is a consistency or implementation
     /// failure, never a decision about the round.
-    fn refusing<T>(&self, result: rusqlite::Result<T>) -> Decided<T> {
+    pub(super) fn refusing<T>(&self, result: rusqlite::Result<T>) -> Decided<T> {
         match result {
             Ok(value) => Ok(Ok(value)),
             Err(rusqlite::Error::SqliteFailure(failure, detail))
@@ -1510,6 +1635,14 @@ fn archive_publication(member: &Member) -> Option<(Facts, ArchiveAuthorization, 
         return None;
     }
     Some((facts, authorization, comic_type))
+}
+
+/// A version 2 archive of images watermarked with the operation's Watermark and
+/// mode, as [`archive_publication`] reads it; `None` if it is not one.
+fn watermark_archive(member: &Member, watermark_id: i64, mode: &str) -> Option<(Facts, ArchiveAuthorization, Option<String>)> {
+    archive_publication(member).filter(|(_, authorization, _)| {
+        authorization.watermark.as_ref().is_some_and(|watermark| watermark.id == watermark_id && watermark.mode == mode)
+    })
 }
 
 /// A version 2 Watermark publication of the operation's Watermark and mode
@@ -2266,16 +2399,16 @@ fn mime(extension: &str) -> &'static str {
 /// catalogue records it, in the ISO 8601 form `YYYY-MM-DDTHH:MM:SS.sssZ` (an
 /// extended year beyond 0000 to 9999).
 ///
-/// The asset scanner records a file's time as Node.js presents it
-/// (`fs.statSync(path).mtime.toISOString()`, `src/services/asset-scanner.js`)
-/// and compares the text exactly: a different value is a new source instance
-/// whose source generation advances. Node.js derives that `Date` from the
-/// stat's seconds and nanoseconds in double-precision arithmetic,
+/// The catalogue holds a file's time as Node.js presents it
+/// (`fs.statSync(path).mtime.toISOString()`). Scans and previews compare that
+/// text exactly, and to a scan a different value is a new source instance whose
+/// source generation advances. Node.js derives that `Date` from the stat's
+/// seconds and nanoseconds in double-precision arithmetic,
 /// `Math.round(seconds * 1000 + nanoseconds / 1e6)`, which near a half
 /// millisecond differs from exact rounding at current epochs (499878 ns past
-/// a second rounds up; DBF-P1-E2 evidence `f3-mtime-probe.log`). The same
-/// arithmetic is used here, so a registered row and a later scan of the same
-/// file agree.
+/// a second rounds up). The same arithmetic is used here and by the scan
+/// (`crate::backup::modified_millis`), so a registered row and a later scan of
+/// the same file agree.
 fn modified_at(modified: &Value) -> Option<String> {
     let seconds = modified.get("seconds")?.as_i64().filter(|s| s.abs() <= MAX_SAFE)?;
     let nanoseconds = modified.get("nanoseconds")?.as_i64().filter(|n| (0..1_000_000_000).contains(n))?;

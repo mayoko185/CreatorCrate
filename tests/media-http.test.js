@@ -28,7 +28,7 @@ import { getDisabledModeCsrf } from './helpers/auth.js';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { projectImagePolicyFingerprint } from '../src/services/project-image-policy.js';
 import { resolvePublishedDir, THUMBNAIL_FILENAME, PREVIEW_FILENAME } from '../src/storage/preview-cache.js';
@@ -47,6 +47,7 @@ import http from 'node:http';
 import { makeZip } from './helpers/zip-fixture.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 async function sharp() {
   return (await import('sharp')).default;
@@ -170,7 +171,7 @@ function makeHarness({ withMediaService = true } = {}) {
   }
 
   // Build a real media service over the real preview service.
-  const previewService = createPreviewService({ db, projectsRoot, previewRoot });
+  const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot });
   const mediaService = withMediaService
     ? createMediaService({ previewService, projectsRoot, previewRoot })
     : null;

@@ -50,7 +50,7 @@ fn engine() -> Engine {
 }
 
 /// The job side of a production-shaped session: every job gated, so the
-/// legacy-body kinds are admitted without staging roots.
+/// held kind of the tests is admitted without staging roots.
 fn gated(engine: &Engine) -> Jobs<'_> {
     Jobs {
         engine,
@@ -69,7 +69,7 @@ fn correlated_hello() -> Value {
 fn submit(id: u64, submission: u64) -> Value {
     json!({
         "type": "job_submit", "id": id, "submission": submission,
-        "job": { "kind": "legacy_convert", "project": "p" },
+        "job": { "kind": "test_held_body", "project": "p" },
     })
 }
 
@@ -489,7 +489,7 @@ fn retirement_is_entered_at_once_while_builders_and_output_are_occupied() {
         peer.send(&filling_ping(11));
         peer.send(&json!({ "type": "ping", "id": 12, "test_hold_ms": 1500 }));
         peer.send(&json!({ "type": "ping", "id": 13, "test_hold_ms": 1500 }));
-        peer.send(&json!({ "type": "job_report", "id": 14, "job_id": 1, "owner": owner, "token": "t", "outcome": "failed", "test_hold_ms": 1500 }));
+        peer.send(&json!({ "type": "job_registration", "id": 14, "job_id": 1, "owner": owner, "token": "t", "operation_id": "o", "round": 1, "attempt": "failed", "test_hold_ms": 1500 }));
         thread::sleep(Duration::from_millis(200));
         let sent = Instant::now();
         peer.send(&json!({ "type": "engine_shutdown", "id": 15, "budget_ms": 400 }));

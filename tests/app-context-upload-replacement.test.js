@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApp, createApplicationContext, enableAuthentication, shelfOf } from './helpers/app.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
-import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../src/db.js';
 import { managedUploadTracker as tracker } from '../src/services/managed-upload-tracker.js';
 import { parseBookCoverMultipart } from '../src/services/book-cover-multipart.js';
 import { parseBookImportUpload } from '../src/middleware/book-import-multipart.js';
@@ -213,7 +213,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
 
   it.each([[false, false], [true, false], [false, true], [true, true]])(
     'combines processing=%s and upload=%s without disturbing either', async (processing, upload) => {
-      const reservation = processing ? context.processingJobService.reserveSubmission(1) : null;
+      const reservation = processing ? context.processingJobs.begin() : null;
       const lease = upload ? tracker.begin() : null;
       const originalApp = context.app;
       try {
@@ -237,7 +237,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
         }
       } finally {
         lease?.complete();
-        reservation?.release();
+        reservation?.();
       }
       context.replaceDatabase(newDb());
       expect(context.app.locals.managedUploadTracker).toBe(tracker);
@@ -400,7 +400,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
   });
   it.each([false, true])('an authentication transition refuses an upload (processing=%s) without changing the graph', async (processing) => {
     const app = context.app;
-    const reservation = processing ? context.processingJobService.reserveSubmission(1) : null;
+    const reservation = processing ? context.processingJobs.begin() : null;
     const lease = tracker.begin();
     try {
       expect(await enableAuthentication(context)).toEqual({ outcome: 'conflict' });
@@ -409,7 +409,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
       expect(tracker.activeCount).toBe(1);
       expect(lease.signal.aborted).toBe(false);
       expect(app.locals.maintenanceState.active).toBe(false);
-    } finally { lease.complete(); reservation?.release(); }
+    } finally { lease.complete(); reservation?.(); }
     expect(await enableAuthentication(context)).toEqual({ outcome: 'committed' });
     expect(context.app).not.toBe(app);
     expect(context.app.locals.managedUploadTracker).toBe(tracker);
@@ -417,7 +417,7 @@ describe('WP7D3B2 replacement and restore ownership', () => {
   });
 
   it('checks processing only after admission is synchronously closed', () => {
-    const check = vi.spyOn(context.processingJobService, 'hasActiveJobs').mockImplementation(() => {
+    const check = vi.spyOn(context.processingJobs, 'hasActiveJobs').mockImplementation(() => {
       expect(tracker.begin()).toBeNull();
       return true;
     });

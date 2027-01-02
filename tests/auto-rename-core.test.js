@@ -5,20 +5,17 @@
  * or fails in between is tested where it does it
  * (native/creatorcrate-native/src/assets/numbering/tests.rs).
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { MAX_BATCH_ASSETS } from '../src/native/asset-action-client.js';
 import { AUTO_RENAME_ERROR_CODES as CODES, createAutoRenameClient } from '../src/native/auto-rename-client.js';
 import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
-import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { createProjectRepository, createProjectService } from './helpers/project-records.js';
@@ -27,6 +24,7 @@ import { openTestDatabase } from './helpers/database.js';
 import { archiveProjectRecord } from './helpers/catalogue-records.js';
 import { assetActionClientOf, autoRenameClientOf } from './helpers/catalogue-changes-core.js';
 import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { assetCategoriesOf } from './helpers/category-records.js';
 
 describe('Auto Rename', () => {
   let tmpDir;
@@ -34,7 +32,6 @@ describe('Auto Rename', () => {
   let assets;
   let projectRepository;
   let ownershipRepository;
-  let coordinator;
   let client;
   let project;
   let projectsRoot;
@@ -88,11 +85,10 @@ describe('Auto Rename', () => {
     ownershipRepository = createProjectDirectoryOwnershipRepository(db);
     assets = createAssetRepository(db);
     const projects = createProjectService(db, projectsRoot, {
-      assetCategoryService: createAssetCategoryService(createAssetCategoryRepository(db)),
+      assetCategoryService: assetCategoriesOf(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
-    coordinator = createProjectOperationCoordinator();
-    client = autoRenameClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
+    client = autoRenameClientOf(db, projectsRoot);
     project = projects.create({ title: 'Dragon Poster', description: '', notes: '', status: 'tbd' });
     root = resolveProjectDir(projectsRoot, project.project_dir);
     category = addCategory('sheets');
@@ -309,26 +305,6 @@ describe('Auto Rename', () => {
       }));
     }
     expect(files()).toEqual(['a.png=a.png']);
-  });
-
-  it('is refused at once while this process changes files of the project, and a review holds up nothing', async () => {
-    const only = asset('a.png');
-    const { token } = await review([only]);
-    let end;
-    const working = coordinator.runAsync(project.id, () => new Promise((resolve) => { end = resolve; }));
-    for (const asked of [() => review([only]), () => client.applyPlan(project.id, token)]) {
-      // eslint-disable-next-line no-await-in-loop
-      await expect(asked()).rejects.toEqual(failure(CODES.PROJECT_BUSY));
-    }
-    end();
-    await working;
-    await vi.waitFor(() => expect(coordinator.isActive(project.id)).toBe(false));
-    const held = vi.spyOn(coordinator, 'runAsync');
-    await review([only]);
-    expect(held).not.toHaveBeenCalled();
-    await client.applyPlan(project.id, token);
-    expect(held).toHaveBeenCalledTimes(1);
-    expect(coordinator.isActive(project.id)).toBe(false);
   });
 
   describe('what Core tells', () => {

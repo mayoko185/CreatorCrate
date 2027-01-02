@@ -97,7 +97,7 @@ function serveReads(message) {
       const queries = reads.get(message.read_id) + 1;
       reads.set(message.read_id, queries);
       if (queries < 3) read('pending');
-      else read('completed', { result: { type: 'recovery_view', page: { processing_restricted: false, entries: [], next: null } } });
+      else read('completed', { result: { type: 'recovery_view', page: { processing_restricted: false, unadopted_legacy: { groups: 0, files: 0, gated: false }, entries: [], next: null } } });
     }
   } else if (message.type === 'job_query') {
     send({

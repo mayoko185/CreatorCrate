@@ -87,7 +87,6 @@ export function createNativeBackupService({ connection = null, channel: given = 
         summary = await channel.follow(delivery, {
           projectId: null,
           jobId,
-          projectOperationCoordinator: null,
           consume: (reply) => reply.result?.[BACKUP_JOB_KIND] ?? null,
           prepare: async () => ({ text: JSON.stringify(specification), paths: 0 }),
           registration: null,

@@ -58,6 +58,8 @@ const KIND = Object.freeze({
   HYDRATED: 20,
   OWNER: 21,
   OWNERSHIP: 177,
+  ARTIFACT: 178,
+  PUBLISHED: 179,
   SUBJECT: 30,
   TAG_OF_PROJECT: 31,
   TAG_OF_ASSET: 32,
@@ -153,6 +155,20 @@ const MANAGED_ASSET = [
 ];
 const ASSET = [...MANAGED_ASSET, 'last_seen_at', 'missing_since'];
 const CATEGORY_ASSET = [...ASSET, 'created_at', 'updated_at'];
+// An asset as processing reads it: its whole record.
+const PROCESSED_ASSET = [
+  'id', 'project_id', 'category_id', 'relative_path', 'nested_path', 'filename', 'extension', 'mime_type', 'size_bytes', 'modified_at',
+  'source_animated', 'source_generation', 'is_present', 'last_seen_at', 'missing_since', 'generated_by', 'generated_source_asset_id',
+  'generated_source_relative_path', 'generated_mode', 'generated_variant', 'generated_output_sha256', 'generated_watermark_id',
+  'created_at', 'updated_at',
+];
+// One where processing plans to write: also its output's provenance, and
+// whether the asset it was made from still exists.
+const DESTINATION_ASSET = [...PROCESSED_ASSET, 'generated_output_provenance', 'generated_source_exists'];
+const ARTIFACT = [
+  'id', 'project_id', 'relative_path', 'kind', 'generated_by', 'generated_mode', 'generated_watermark_id', 'sha256', 'size_bytes',
+  'output_provenance', 'created_at', 'updated_at',
+];
 const LIBRARY_ASSET = [...ASSET, 'project_id', 'category_display_name', 'category_directory_slug', 'category_enabled'];
 // A library asset's project, told once and named on each of its assets.
 const OWNER = ['project_id', 'project_title', 'project_status', 'project_type', 'project_dir'];
@@ -187,7 +203,7 @@ const RELEASE_PLATFORM = [
 const PRESET = ['id', 'operation_type', 'display_name', 'system_key', 'config_version', 'created_at', 'updated_at', 'config'];
 const SCALE_MAP = ['id', 'display_name', 'system_key', 'created_at', 'updated_at', 'definition'];
 const WATERMARK = [
-  'id', 'display_name', 'width', 'height', 'created_at', 'updated_at', 'source_relative_path', 'source_present',
+  'id', 'display_name', 'width', 'height', 'created_at', 'updated_at', 'source_relative_path', 'source_present', 'storage_key', 'sha256',
 ];
 const BOOK = ['id', 'title', 'sort_order', 'created_at', 'updated_at'];
 const CHAPTER = ['id', 'book_id', 'title', 'sort_order', 'created_at', 'updated_at'];
@@ -216,6 +232,9 @@ const TEXTS_PER_READ = 100;
 // assets one is asked for by id: a request names each.
 const COVERS_PER_READ = 1000;
 const NAMED_PER_READ = 3000;
+// The most bytes of ids and paths one processing read names, which leaves its
+// request within the protocol's frame of 64 KiB.
+const QUERY_BYTES = 48 * 1024;
 
 const TOO_LARGE = 'There are too many matching items to show at once. Narrow the filters, for example by category, extension or '
   + 'search, and try again. Choosing a smaller page size may not be enough on its own.';
@@ -254,6 +273,30 @@ const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const chunksOf = (values, size) => (
   Array.from({ length: Math.ceil(values.length / size) }, (_, index) => values.slice(index * size, (index + 1) * size))
 );
+/**
+ * The members of `lists` (`{ name: values }`) as the queries of as few reads
+ * as name them all within `QUERY_BYTES` each, in order; at least one. A path
+ * too long for a read of its own is left out: no file can have it.
+ */
+function queriesOf(lists) {
+  const queries = [];
+  let bytes = Infinity;
+  const begin = () => {
+    queries.push(Object.fromEntries(Object.keys(lists).map((name) => [name, []])));
+    bytes = 0;
+  };
+  for (const [name, values] of Object.entries(lists)) {
+    for (const value of values) {
+      const size = Buffer.byteLength(JSON.stringify(value)) + 1;
+      if (size > QUERY_BYTES) continue;
+      if (bytes + size > QUERY_BYTES) begin();
+      queries.at(-1)[name].push(value);
+      bytes += size;
+    }
+  }
+  if (queries.length === 0) begin();
+  return queries;
+}
 // SQLite's NOCASE order: ASCII letters alone are folded, and texts compare by
 // their UTF-8 bytes.
 const folded = (text) => Buffer.from(text.replace(/[A-Z]/g, (letter) => letter.toLowerCase()));
@@ -831,6 +874,71 @@ export function createCatalogueReads({ connection = null, channel: given = null 
             || Buffer.compare(filename, texts[1]) || Buffer.compare(relative, texts[2]) || left.id - right.id
         ))
         .map(({ row }) => row);
+    },
+
+    /**
+     * What processing is asked to work on: `{ project, categories, assets }`,
+     * or null without the project. `assets` has, by id, those of `assetIds`
+     * that exist, of whatever project and present or not, and by filename the
+     * project's present assets in `directories`, each `{ relativePath,
+     * recursive }` with '' for the project's own. One snapshot, but for more
+     * than one request can name: then what is told of one asset does not
+     * depend on another.
+     */
+    async processingScope(projectId, { assetIds = [], directories = [] } = {}) {
+      if (!positive(projectId)) return null;
+      const told = { project: null, categories: [], assets: new Map() };
+      const queries = queriesOf({
+        directories: directories.map(({ relativePath, recursive }) => [relativePath.toWellFormed(), recursive === true]),
+        assets: idsOf(assetIds),
+      });
+      for (const query of queries) {
+        // eslint-disable-next-line no-await-in-loop
+        const part = await paged('catalogue_assets', 'processing_scope', projectSubject(projectId), query, () => {
+          const taken = { project: null, categories: [], assets: [] };
+          return {
+            take(kind, values) {
+              if (kind === KIND.PROJECT) taken.project = rowOf(PROJECT, values);
+              else if (kind === KIND.CATEGORY) taken.categories.push(rowOf(CATEGORY, values, { project_id: projectId }));
+              else if (kind === KIND.ASSET) taken.assets.push(rowOf(PROCESSED_ASSET, values));
+              else return false;
+              return true;
+            },
+            end: () => taken,
+          };
+        });
+        if (part.project === null) return null;
+        Object.assign(told, { project: part.project, categories: part.categories });
+        for (const asset of part.assets) told.assets.set(asset.id, asset);
+      }
+      if (queries.length > 1) {
+        const named = [...told.assets.values()].map((asset) => ({ asset, name: folded(asset.filename) }));
+        named.sort((left, right) => Buffer.compare(left.name, right.name) || left.asset.id - right.asset.id);
+        told.assets = new Map(named.map(({ asset }) => [asset.id, asset]));
+      }
+      return told;
+    },
+
+    /**
+     * What is recorded where processing plans to write: `{ assets, artifacts,
+     * published }`, the project's assets and its other generated files by
+     * their exact path among `paths`, and the ids among `assetIds` that a
+     * published release has. Snapshots as for `processingScope`.
+     */
+    async processingDestinations(projectId, { paths = [], assetIds = [] } = {}) {
+      const told = { assets: new Map(), artifacts: new Map(), published: new Set() };
+      const lists = { paths: [...new Set(paths.map((path) => path.toWellFormed()))], assets: idsOf(assetIds) };
+      if (!positive(projectId) || (lists.paths.length === 0 && lists.assets.length === 0)) return told;
+      for (const query of queriesOf(lists)) {
+        // eslint-disable-next-line no-await-in-loop
+        const rows = await rowsOf('catalogue_assets', 'processing_destinations', projectSubject(projectId), query, (values) => values);
+        for (const values of rows) {
+          if (values[0] === KIND.PUBLISHED) told.published.add(values[1]);
+          else if (values[0] === KIND.ARTIFACT) told.artifacts.set(values[3], rowOf(ARTIFACT, values));
+          else told.assets.set(values[4], rowOf(DESTINATION_ASSET, values));
+        }
+      }
+      return told;
     },
 
     /** Whether the project has the asset, present or missing. */

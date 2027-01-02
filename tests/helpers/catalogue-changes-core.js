@@ -20,15 +20,14 @@ import { createCatalogueChanges } from '../../src/native/catalogue-changes.js';
 import { CATEGORY_CATALOGUE_JOB_KIND, createCategoryCatalogueClient } from '../../src/native/category-catalogue-client.js';
 import { CATEGORY_CREATE_JOB_KIND, CATEGORY_DELETE_JOB_KIND, createCategoryDirectoryClient } from '../../src/native/category-directory-client.js';
 import { KRITA_SELECTION_JOB_KIND, createKritaSelectionClient } from '../../src/native/krita-selection-client.js';
-import { createProjectHold } from '../../src/native/project-hold.js';
 import { PROJECT_JOB_KIND, createProjectClient } from '../../src/native/project-client.js';
 import { OWNERSHIP_RECOVERY_JOB_KIND } from '../../src/native/project-ownership-client.js';
+import { WATERMARK_SCAN_JOB_KIND, createWatermarkScanClient } from '../../src/native/watermark-scan-client.js';
 import { NOTIFICATION_SUBMIT, OBSERVATIONS, PROJECT_SCAN, SCAN_SUBMIT } from '../../src/native/worker-protocol.js';
-import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { asCore, catalogueReadsOf, channelOver, startCoreOver } from './catalogue-core.js';
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
-const KINDS = new Set(['catalogue_change', PROJECT_JOB_KIND, ASSET_CHANGE_JOB_KIND, PROJECT_SCAN, OWNERSHIP_RECOVERY_JOB_KIND, CATEGORY_CATALOGUE_JOB_KIND, CATEGORY_CREATE_JOB_KIND, CATEGORY_DELETE_JOB_KIND, KRITA_SELECTION_JOB_KIND]);
+const KINDS = new Set(['catalogue_change', PROJECT_JOB_KIND, ASSET_CHANGE_JOB_KIND, PROJECT_SCAN, WATERMARK_SCAN_JOB_KIND, OWNERSHIP_RECOVERY_JOB_KIND, CATEGORY_CATALOGUE_JOB_KIND, CATEGORY_CREATE_JOB_KIND, CATEGORY_DELETE_JOB_KIND, KRITA_SELECTION_JOB_KIND]);
 // Every table a catalogue change writes, parents first; a scan writes assets too.
 const TABLES = [
   'projects', 'tags', 'project_tags', 'asset_tags', 'project_primary_images', 'app_meta', 'creation_operations', 'tag_creation_operations',
@@ -115,6 +114,9 @@ function adopt(db, changed, tables) {
  */
 export function createCatalogueChangeCore(database, { projectsRoot = null } = {}) {
   const jobs = new Map();
+  // What a released job last told, which the application's worker still tells
+  // while it retains the record.
+  const released = new Map();
   let next = 1_000_000;
   let turn = Promise.resolve();
 
@@ -131,11 +133,11 @@ export function createCatalogueChangeCore(database, { projectsRoot = null } = {}
       const directories = [CATEGORY_CREATE_JOB_KIND, CATEGORY_DELETE_JOB_KIND].includes(fields.job?.kind);
       const categories = directories || fields.job?.kind === CATEGORY_CATALOGUE_JOB_KIND;
       const assets = scans || fields.job?.kind === ASSET_CHANGE_JOB_KIND;
-      const looks = assets || projects || directories || [OWNERSHIP_RECOVERY_JOB_KIND, KRITA_SELECTION_JOB_KIND].includes(fields.job?.kind);
+      const looks = assets || projects || directories || [OWNERSHIP_RECOVERY_JOB_KIND, KRITA_SELECTION_JOB_KIND, WATERMARK_SCAN_JOB_KIND].includes(fields.job?.kind);
       core = await startCoreOver(db, { changing: true, projectsRoot: looks ? projectsRoot : null });
       const reply = await core.worker.jobRequest(type, fields);
       next += 1;
-      jobs.set(next, { db, core, done, jobId: reply.job_id, owner: reply.owner, adopted: false, tables: projects ? PROJECT_TABLES : categories ? CATEGORY_TABLES : assets ? ['assets', ...TABLES] : TABLES });
+      jobs.set(next, { db, core, done, jobId: reply.job_id, owner: reply.owner, asked: Promise.resolve(), adopted: false, tables: projects ? PROJECT_TABLES : categories ? CATEGORY_TABLES : assets ? ['assets', ...TABLES] : TABLES });
       return { ...reply, job_id: next };
     } catch (err) {
       await core?.end();
@@ -160,36 +162,69 @@ export function createCatalogueChangeCore(database, { projectsRoot = null } = {}
 
   return {
     owns: (type, fields) => type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT
-      || (type === 'job_submit' ? KINDS.has(fields.job?.kind) : jobs.has(fields.job_id)),
+      || (type === 'job_submit' ? KINDS.has(fields.job?.kind) : jobs.has(fields.job_id) || released.has(fields.job_id)),
 
     async jobRequest(type, { authority: _authority, authority_owner: _owner, ...fields }, { consume = (reply) => reply } = {}) {
       if (type === 'job_submit' || type === NOTIFICATION_SUBMIT || type === SCAN_SUBMIT || OBSERVATIONS.has(type)) return consume(await submit(type, fields));
       const id = fields.job_id;
+      // As over a connection, no answer comes before the request has returned.
+      await null;
+      if (type === 'job_query' && released.has(id)) return consume(structuredClone(released.get(id)));
       const job = jobs.get(id);
       // The one change that writes assets; what refers to them goes with them.
       if (type === 'job_proceed' && fields.data?.includes('"operation":"remove_missing_assets"')) job.tables = ['assets', ...TABLES];
-      const reply = await job.core.worker.jobRequest(type, { ...fields, job_id: job.jobId }, { owner: job.owner });
-      if (TERMINAL.has(reply.state)) await finish(id, job);
-      if (type === 'job_release') {
-        jobs.delete(id);
-        await job.core.end();
-        job.done();
+      // One request about a job after another: each is presented with its
+      // owner here, and its release ends that owner and this one job's worker,
+      // which the application's outlives.
+      const before = job.asked;
+      let answered;
+      job.asked = new Promise((resolve) => { answered = resolve; });
+      await before;
+      if (released.has(id)) {
+        answered();
+        return consume(structuredClone(released.get(id)));
       }
-      return consume({ ...reply, job_id: id });
+      try {
+        const reply = await job.core.worker.jobRequest(type, { ...fields, job_id: job.jobId }, { owner: job.owner });
+        if (TERMINAL.has(reply.state)) await finish(id, job);
+        if (type === 'job_release') {
+          released.set(id, structuredClone({ ...reply, job_id: id }));
+          jobs.delete(id);
+          await job.core.end();
+          job.done();
+        }
+        return consume({ ...reply, job_id: id });
+      } finally {
+        answered();
+      }
     },
   };
 }
 
 /** The production client of projects over a real worker of `db` and the projects in `projectsRoot`. */
-export function projectClientOf(db, projectsRoot, { projectOperationCoordinator = createProjectOperationCoordinator() } = {}) {
+export function projectClientOf(db, projectsRoot) {
   const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
-  return createProjectClient({ channel: () => channel, projectOperationCoordinator });
+  return createProjectClient({ channel: () => channel });
+}
+
+/** The production scan of the Watermarks in `projectsRoot`, likewise. */
+export function watermarkScansOf(db, projectsRoot) {
+  const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
+  return createWatermarkScanClient({ channel: () => channel });
 }
 
 /** The production client of asset actions, likewise. */
-export function assetActionClientOf(db, projectsRoot, { projectOperationCoordinator = createProjectOperationCoordinator() } = {}) {
+export function assetActionClientOf(db, projectsRoot, options) {
+  return assetActionsOf(db, projectsRoot, options).client;
+}
+
+/** That client with the job channel it is over: `{ client, channel }`. */
+export function assetActionsOf(db, projectsRoot) {
   const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
-  return createAssetActionClient({ changes: createCatalogueChanges({ channel: () => channel }), channel: () => channel, projectOperationCoordinator });
+  const client = createAssetActionClient({
+    changes: createCatalogueChanges({ channel: () => channel }), channel: () => channel,
+  });
+  return { client, channel };
 }
 
 /** The production client of the selection of Krita documents, likewise, which has the codec adapter of this tree read them. */
@@ -216,7 +251,7 @@ export function categoryCatalogueOf(db) {
 }
 
 /** The production client of what creates or deletes a category's directory, over the projects in `projectsRoot`, likewise. */
-export function categoryDirectoriesOf(db, projectsRoot, { projectOperationCoordinator = createProjectOperationCoordinator() } = {}) {
+export function categoryDirectoriesOf(db, projectsRoot) {
   const channel = channelOver(createCatalogueChangeCore(() => db, { projectsRoot }));
-  return createCategoryDirectoryClient({ channel: () => channel, hold: createProjectHold(projectOperationCoordinator) });
+  return createCategoryDirectoryClient({ channel: () => channel });
 }

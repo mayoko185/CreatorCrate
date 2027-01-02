@@ -548,16 +548,11 @@ async function processingFetchJson(url, { method = 'POST', csrf, body } = {}) {
  */
 export async function rescanProjectAssetsAfterApply(root, {
   refreshAssets = refreshProjectAssetsAfterMutation,
-  refreshUrl,
 } = {}) {
   const projectId = root?.dataset?.projectId;
   if (!projectId) throw new ProcessingRequestError('Could not refresh the asset index.');
 
-  const expectedRefreshUrl = `/projects/${encodeURIComponent(projectId)}/assets`;
-  const scanUrl = refreshUrl === expectedRefreshUrl
-    ? `${expectedRefreshUrl.slice(0, -'/assets'.length)}/scan`
-    : `/projects/${encodeURIComponent(projectId)}/scan`;
-  await processingFetchJson(scanUrl, {
+  await processingFetchJson(`/projects/${encodeURIComponent(projectId)}/scan`, {
     csrf: root.dataset.csrf,
     body: { trigger: PROCESSING_REFRESH_SCAN_TRIGGER },
   });
@@ -1291,103 +1286,77 @@ function planItemsCanApply(plan) {
 
 // ─── Result rendering ────────────────────────────────────────────────────
 
-function resultLine(label, value) {
-  return typeof value === 'number' && value > 0 ? `${label}: ${value}` : null;
-}
-
 function basename(relativePath) {
   if (typeof relativePath !== 'string') return '';
   return relativePath.split('/').pop();
 }
 
-function renderConvertResult(body, result) {
-  const p = document.createElement('p');
-  p.textContent = `Converted ${result.convertedCount} of ${result.requestedCount} asset${result.requestedCount === 1 ? '' : 's'} to ${String(result.format || '').toUpperCase()}.`;
-  body.append(p);
+function count(value, singular, plural = `${singular}s`) {
+  const number = Number(value) || 0;
+  return `${number} ${number === 1 ? singular : plural}`;
 }
 
-function renderWorkflowResult(body, result) {
-  [
-    resultLine('Changed', result.changedCount),
-    resultLine('Unchanged', result.unchangedCount),
-    resultLine('No workflow metadata', result.noWorkflowAssetIds?.length),
-    resultLine('No prompt change', result.noChangeAssetIds?.length),
-  ].filter(Boolean).forEach((line) => {
-    const p = document.createElement('p');
-    p.textContent = line;
-    body.append(p);
-  });
-}
-
-// How a generated output (an image or an archive) that was not written and
-// registered ended; a status absent here, or no status, is a written output.
-const GENERATED_OUTPUT_STATUS_TEXT = Object.freeze({
-  'registration-pending': ' Written; its registration is pending.',
-  uncertain: ' Outcome uncertain; check Recovery Details.',
-  failed: ' Not written; it could not be published.',
-  'not-written': ' Not written.',
-  'not-attempted': ' Not attempted.',
+// What a job was to make (`planned`, told by its status) and what its report
+// counts of it. Each returns the lines of its operation; what did not end well is
+// told the same way for all of them (`unfinishedLines`).
+const RESULT_LINES = Object.freeze({
+  archive({ planned, made, total, counts }) {
+    return [
+      `Generated ${made === total ? '' : `${made} of `}${count(total, 'archive')} from ${count(planned.requested, 'source asset')}.`,
+      counts.replaced > 0 && `${count(counts.replaced, 'existing archive')} replaced.`,
+    ];
+  },
+  watermark({ planned, made, total, counts, registered }) {
+    return [
+      made === total
+        ? [planned.images > 0 && count(planned.images, 'output image'), planned.archives > 0 && count(planned.archives, 'archive')].filter(Boolean).join(' and ').concat(' created.')
+        : `Created ${made} of ${count(total, 'planned output')}.`,
+      counts.replaced > 0 && `${count(counts.replaced, 'existing output')} replaced.`,
+      planned.skipped > 0 && `Skipped ${count(planned.skipped, 'existing output')}.`,
+      registered && planned.removed > 0 && `Deleted ${count(planned.removed, 'source file')}.`,
+    ];
+  },
+  convert({ planned, made, registered }) {
+    return [
+      `Converted ${made} of ${count(planned.requested, 'asset')} to ${String(planned.format ?? '').toUpperCase()}.`,
+      registered && planned.originals === 'move' && `Moved ${count(made, 'original')} to the originals folder.`,
+      registered && planned.originals === 'delete' && `Deleted ${count(made, 'original')}.`,
+    ];
+  },
+  'workflow-prompt': ({ made, counts }) => [`Changed: ${made}`, counts.unchanged > 0 && `Unchanged: ${counts.unchanged}`],
 });
 
-function watermarkSourceOutputs(source) {
-  return (Array.isArray(source?.variants) ? source.variants : [])
-    .flatMap((variant) => (Array.isArray(variant?.outputs) ? variant.outputs : []));
+function unfinishedLines(counts) {
+  return [
+    counts.not_published > 0 && `Not written: ${counts.not_published}.`,
+    counts.stopped > 0 && `Stopped before they were written: ${counts.stopped}.`,
+    counts.not_attempted > 0 && `Not attempted: ${counts.not_attempted}.`,
+    counts.uncertain > 0 && `Outcome uncertain: ${counts.uncertain}; check Recovery Details.`,
+  ];
 }
 
-function renderWatermarkResult(body, result) {
-  const document = body.ownerDocument || globalThis.document;
-  const sources = Array.isArray(result.sourceResults) ? result.sourceResults : [];
-  // generatedCount counts output images, several per source asset. A source is watermarked
-  // when at least one of its outputs was written and every other was written or skipped as
-  // existing; a source with an unfinished output is listed below instead.
-  const watermarked = sources.filter((source) => {
-    const statuses = watermarkSourceOutputs(source).map((output) => output?.status);
-    return statuses.includes('written')
-      && statuses.every((status) => status === 'written' || status === 'skipped-existing');
-  }).length;
-  const requested = Number(result.requestedCount) || 0;
-  const p = document.createElement('p');
-  p.textContent = `Watermarked ${watermarked} of ${requested} asset${requested === 1 ? '' : 's'}.`;
-  body.append(p);
-  const generated = Number(result.generatedCount) || 0;
-  if (generated > 0) {
-    const created = document.createElement('p');
-    created.textContent = `${generated} output image${generated === 1 ? '' : 's'} created.`;
-    body.append(created);
+// The lines of a job that has no report. One that was to make nothing says so;
+// any other succeeded without its report having reached the page.
+function unreportedLines(planned) {
+  if (planned?.skipped > 0 && !(planned.images > 0) && !(planned.archives > 0)) {
+    return ['Nothing had to be created.', `Skipped ${count(planned.skipped, 'existing output')}.`];
   }
-  if (result.deletedSourceAssetIds?.length) {
-    const del = document.createElement('p');
-    del.textContent = `Deleted ${result.deletedSourceAssetIds.length} source file${result.deletedSourceAssetIds.length === 1 ? '' : 's'}.`;
-    body.append(del);
-  }
-  const outputs = sources.flatMap(watermarkSourceOutputs);
-  const skipped = outputs.filter((output) => output?.status === 'skipped-existing').length;
-  if (skipped > 0) {
-    const line = document.createElement('p');
-    line.textContent = `Skipped ${skipped} existing output${skipped === 1 ? '' : 's'}.`;
-    body.append(line);
-  }
-  // An incomplete result also lists each planned output that was not written and registered.
-  const unfinished = outputs.filter((output) => GENERATED_OUTPUT_STATUS_TEXT[output?.status]);
-  if (unfinished.length > 0) {
-    const list = document.createElement('ul');
-    unfinished.forEach((output) => {
-      const li = document.createElement('li');
-      li.textContent = `${output.relativePath}:${GENERATED_OUTPUT_STATUS_TEXT[output.status]}`;
-      li.dataset.outputStatus = output.status;
-      list.append(li);
-    });
-    body.append(list);
-  }
+  return ['Processing finished, but its report is not available. Use Refresh assets to see the current files.'];
 }
 
-function renderRenameResult(body, result) {
-  const changedCount = Number(result.changedCount) || 0;
-  const requestedCount = Number(result.requestedCount) || 0;
-  const document = body.ownerDocument || globalThis.document;
-  const p = document.createElement('p');
-  p.textContent = `Renamed ${changedCount} of ${requestedCount} file${requestedCount === 1 ? '' : 's'}.`;
-  body.append(p);
+function resultLines(operation, job) {
+  if (operation === 'rename') {
+    const result = job.result?.result;
+    return result ? [`Renamed ${Number(result.changedCount) || 0} of ${count(result.requestedCount, 'file')}.`] : [];
+  }
+  const summary = job.report?.state === 'published' ? job.report.summary : null;
+  const planned = job.planned ?? {};
+  if (!summary) return job.state === 'succeeded' ? unreportedLines(planned) : [];
+  const { counts } = summary;
+  const told = {
+    planned: { requested: summary.sources, ...planned }, counts, total: summary.outputs, made: counts.published + counts.replaced, registered: summary.registered === true,
+  };
+  return [...(RESULT_LINES[operation]?.(told) ?? []), ...unfinishedLines(counts)];
 }
 
 function archiveContainerLabel(archive) {
@@ -1476,69 +1445,41 @@ function archivePlanCanApply(plan) {
 }
 
 
-function renderArchiveResult(body, result) {
-  const document = body.ownerDocument || globalThis.document;
-  const sourceCount = Number(result.sourceCount ?? result.requestedCount) || 0;
-  const artifacts = Array.isArray(result.artifacts) ? result.artifacts : [];
-  // Only archives written and registered are generated (generatedCount); an
-  // incomplete result also lists those that were not.
-  const generated = Number.isSafeInteger(result.generatedCount) ? result.generatedCount : artifacts.length;
-  const planned = generated === artifacts.length ? '' : ` of ${artifacts.length} planned`;
-  const noun = `archive artifact${(planned ? artifacts.length : generated) === 1 ? '' : 's'}`;
-  const summary = document.createElement('p');
-  summary.textContent = `Generated ${generated}${planned} ${noun} from ${sourceCount} source asset${sourceCount === 1 ? '' : 's'}.`;
-  body.append(summary);
-
-  if (artifacts.length > 0) {
-    const list = document.createElement('ul');
-    const configurations = body.closest(ROOT_SELECTOR)?.__ccArchiveSubmittedBody?.options.archives || [];
-    artifacts.forEach((artifact, index) => {
-      const li = document.createElement('li');
-      const container = String(artifact.containerFormat || artifact.format || '').toUpperCase();
-      const entryLabel = artifact.entryCount === 1 ? 'entry' : 'entries';
-      const status = GENERATED_OUTPUT_STATUS_TEXT[artifact.status] || '';
-      li.textContent = `Archive ${index + 1}: ${artifact.relativePath} — ${String(artifact.format || container).toUpperCase()} (${container || 'archive'} container), ${archiveImageLabel({ ...configurations[index], ...artifact })}, ${artifact.entryCount ?? 0} ${entryLabel}.${status}`;
-      if (status) li.dataset.archiveStatus = artifact.status;
-      list.append(li);
-    });
-    body.append(list);
-  }
-}
-
-const RESULT_RENDERERS = {
-  rename: renderRenameResult,
-  convert: renderConvertResult,
-  'workflow-prompt': renderWorkflowResult,
-  watermark: renderWatermarkResult,
-  archive: renderArchiveResult,
-};
-
-function renderResult(root, operation, result) {
+// Shows what became of `job`, where anything is known of it: the lines its
+// counts give and, where its report was published, the way into its detail.
+function renderResult(root, operation, job) {
   const resultEl = root.querySelector('[data-processing-result]');
   const body = root.querySelector('[data-processing-result-body]');
-  if (!resultEl || !body) return;
+  const lines = resultLines(operation, job).filter(Boolean);
+  if (!resultEl || !body || lines.length === 0) return;
+  const document = body.ownerDocument || globalThis.document;
   body.innerHTML = '';
   resultEl.hidden = false;
   forgetAssetRefreshReport(root);
-  (RESULT_RENDERERS[operation] || (() => {}))(body, result || {});
+  for (const line of lines) {
+    const p = document.createElement('p');
+    p.textContent = line;
+    body.append(p);
+  }
   // A later result replaces this one, and with it any report still loading.
-  const job = root.__ccProcessingJob ?? null;
-  body.__ccProcessingReportJob = job?.id ?? null;
-  if (job) offerProcessingJobReport(root, body, job);
+  body.__ccProcessingReportJob = job.id;
+  if (operation === 'workflow-prompt') void listUnchanged(root, body, job);
+  offerProcessingJobReport(root, body, job);
 }
 
 // ─── Detailed job report ────────────────────────────────────────────────
 //
-// A settled native job may keep a detailed report beside its result: its
-// original sources, every archive's outcome, every member, the identities
-// its registration recorded and its full diagnostics. Its status says
-// whether one was published (summary first); only then is any detail asked
+// A settled job keeps a detailed report beside its counts: its original
+// sources, what became of every output, every member of an archive, the
+// identities its registration recorded and its full diagnostics. Its status
+// says whether one was published (summary first); only then is any detail asked
 // for, one page at a time, only as far as the user asks, each page replacing
-// the last, so what the page holds stays bounded however large the report.
-// A job without one shows nothing more and asks for nothing.
+// the last, so what the page holds stays bounded however large the report. A
+// failed job's diagnostics are opened at once. A job without a report asks for
+// nothing.
 
 const REPORT_SECTIONS = Object.freeze([
-  ['artifacts', 'Archives', (summary) => summary.outputs],
+  ['artifacts', 'Outputs', (summary) => summary.outputs],
   ['sources', 'Sources', (summary) => summary.sources],
   ['members', 'Members', (summary) => summary.members],
   ['identities', 'Registered identities', (summary) => summary.identities?.count],
@@ -1561,28 +1502,30 @@ function processingJobReportPath(jobId, section, cursor) {
   return `${PROCESSING_JOB_PATH(jobId)}/report?${query}`;
 }
 
+// Why an image was left alone, by what its output says.
+const UNCHANGED_REASONS = Object.freeze({
+  NO_PROMPT_CHANGES: 'no prompt change',
+  NO_WORKFLOW_METADATA: 'no workflow metadata',
+});
+
 function reportItemText(section, item) {
   if (section === 'sources') return `${item.path} (asset ${item.asset_id ?? 'unknown'})`;
   if (section === 'members') return `${item.name} ← ${item.source_path} (asset ${item.asset_id ?? 'unknown'})`;
   if (section === 'identities') return `Item ${item.ordinal}: ${item.role} ${item.entity_id}`;
   if (section === 'artifacts') {
-    const detail = item.detail ? ` — ${item.detail}` : '';
-    return `${item.path ?? `Archive ${item.ordinal + 1}`}: ${String(item.state).replaceAll('_', ' ')}${detail}`;
+    const why = UNCHANGED_REASONS[item.detail] ?? item.detail ?? (item.reason ? String(item.reason).replaceAll('_', ' ') : null);
+    return `${item.path ?? `Output ${item.ordinal + 1}`}: ${String(item.state).replaceAll('_', ' ')}${why ? ` — ${why}` : ''}`;
   }
   return String(item.text ?? '');
-}
-
-function count(value, singular, plural = `${singular}s`) {
-  const number = Number(value) || 0;
-  return `${number} ${number === 1 ? singular : plural}`;
 }
 
 function reportSummaryText(summary) {
   const identities = summary.identities?.state === 'recorded'
     ? `, ${count(summary.identities.count, 'registered identity', 'registered identities')}`
     : '';
-  return `Detailed report: ${count(summary.outputs, 'archive')}, ${count(summary.sources, 'source')}, `
-    + `${count(summary.members, 'member')}${identities}, ${count(summary.diagnostics, 'diagnostic')}.`;
+  const members = summary.members > 0 ? `, ${count(summary.members, 'member')}` : '';
+  return `Detailed report: ${count(summary.outputs, 'output')}, ${count(summary.sources, 'source')}`
+    + `${members}${identities}, ${count(summary.diagnostics, 'diagnostic')}.`;
 }
 
 async function fetchProcessingJobReport(root, jobId, section, cursor) {
@@ -1595,6 +1538,52 @@ async function fetchProcessingJobReport(root, jobId, section, cursor) {
     throw new ProcessingRequestError('The report returned an unexpected response. Try again.');
   }
   return page;
+}
+
+// Names the images a prompt edit left alone, with why, as the report's pages
+// tell them, one page at a time. A list that would not stay bounded ends with
+// how many more there are, which the report's own section shows.
+const MAX_UNCHANGED_LISTED = 100;
+const MAX_UNCHANGED_PAGES = 20;
+async function listUnchanged(root, body, job) {
+  const unchanged = job.report?.detail === 'available' ? job.report.summary.counts.unchanged : 0;
+  if (!(unchanged > 0)) return;
+  const document = body.ownerDocument || globalThis.document;
+  const counted = new Map();
+  const list = document.createElement('ul');
+  list.dataset.processingUnchanged = 'true';
+  body.append(list);
+  let listed = 0;
+  let found = 0;
+  let cursor = null;
+  try {
+    for (let pages = 0; pages < MAX_UNCHANGED_PAGES && found < unchanged; pages += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const page = await fetchProcessingJobReport(root, job.id, 'artifacts', cursor);
+      if (!body.isConnected || body.__ccProcessingReportJob !== job.id) return;
+      for (const item of page.items) {
+        if (item.state !== 'unchanged') continue;
+        found += 1;
+        const why = UNCHANGED_REASONS[item.detail] ?? 'unchanged';
+        counted.set(why, (counted.get(why) ?? 0) + 1);
+        if (listed < MAX_UNCHANGED_LISTED) {
+          const li = document.createElement('li');
+          li.textContent = `${item.path} (asset ${item.asset_id ?? 'unknown'}): ${why}`;
+          list.append(li);
+          listed += 1;
+        }
+      }
+      if (page.next === null) break;
+      cursor = page.next;
+    }
+  } catch {
+    // Its count stays; the report's own section tells why a page cannot be read.
+    if (found === 0) return;
+  }
+  const more = document.createElement('li');
+  const totals = [...counted].map(([why, number]) => `${why}: ${number}`).join(', ');
+  more.textContent = found > listed ? `${totals}; ${unchanged - listed} more in the report.` : `In all: ${totals}.`;
+  list.append(more);
 }
 
 /**
@@ -1618,7 +1607,9 @@ export function offerProcessingJobReport(root, body, job) {
   } else {
     for (const [name, label, total] of REPORT_SECTIONS) {
       if (!(Number(total(report.summary)) > 0)) continue;
-      section.append(reportSection(root, body, document, job.id, name, label));
+      const details = reportSection(root, body, document, job.id, name, label);
+      if (name === 'diagnostics' && job.state === 'failed') details.open = true;
+      section.append(details);
     }
   }
   body.append(section);
@@ -3016,8 +3007,8 @@ function reportPostApplyRefresh(root, report, outcome) {
   status.textContent = report.text;
 }
 
-async function completeApply(root, { result, refreshUrl } = {}) {
-  renderResult(root, root.dataset.processingOperation, result);
+async function completeApply(root, job) {
+  renderResult(root, root.dataset.processingOperation, job);
   invalidatePreview(root);
   if (AUTO_RESCAN_OPERATIONS.has(root.dataset.processingOperation)) {
     setStatus(root, 'Processing completed. Refreshing the asset index…');
@@ -3027,7 +3018,6 @@ async function completeApply(root, { result, refreshUrl } = {}) {
       // The one automatic scan is awaited as before; the GET is not, and only
       // its install (or a later recovery of it) reports assets refreshed.
       const { installation } = await rescanProjectAssetsAfterApply(root, {
-        refreshUrl,
         refreshAssets: (document) => refreshProjectAssetsAfterMutation(document, {
           onRecovered: () => reportPostApplyRefresh(root, report, 'installed'),
         }),
@@ -3041,13 +3031,6 @@ async function completeApply(root, { result, refreshUrl } = {}) {
     setStatus(root, 'Applied.');
   }
   requestRecoveryDetailsSync(root);
-}
-
-// A job that failed or was cancelled after it began may have established
-// outputs, which its result describes in the same completion envelope as a
-// success. The terminal message stays the job's own.
-function renderSettledPartialResult(root, envelope) {
-  if (envelope?.result) renderResult(root, root.dataset.processingOperation, envelope.result);
 }
 
 function scheduleProcessingJobPoll(root, job, generation) {
@@ -3082,6 +3065,8 @@ async function pollProcessingJob(root) {
     job.progress = nextJob.progress || null;
     // Summary first: a job whose report was published says so in its status.
     job.report = nextJob.report ?? null;
+    job.planned = nextJob.planned ?? null;
+    job.result = nextJob.result ?? null;
 
     if (ACTIVE_PROCESSING_JOB_STATES.has(job.state)) {
       setStatus(root, processingJobStatus(job));
@@ -3099,9 +3084,11 @@ async function pollProcessingJob(root) {
     stopProcessingJobPolling(root);
     try {
       if (job.state === 'succeeded') {
-        await completeApply(root, nextJob.result);
+        await completeApply(root, job);
       } else if (job.state === 'failed') {
-        renderSettledPartialResult(root, nextJob.result);
+        // What it established before it failed or was stopped is shown beside how
+        // it ended.
+        renderResult(root, root.dataset.processingOperation, job);
         if (nextJob.error?.code === PROCESSING_RECOVERY_REQUIRED_CODE) {
           enterProcessingRecoveryRequired(root, nextJob.error.message);
         } else {
@@ -3110,7 +3097,7 @@ async function pollProcessingJob(root) {
           requestRecoveryDetailsSync(root);
         }
       } else {
-        renderSettledPartialResult(root, nextJob.result);
+        renderResult(root, root.dataset.processingOperation, job);
         setStatus(root, 'Processing cancelled.');
       }
     } catch (error) {
@@ -3198,7 +3185,6 @@ async function runApply(root) {
     return;
   }
   if (archive) {
-    root.__ccArchiveSubmittedBody = body;
     invalidatePreview(root);
   }
 
@@ -3227,8 +3213,7 @@ async function runApply(root) {
         startProcessingJobPolling(root, payload.jobId);
       }
     } else {
-      if (archive) throw new ProcessingRequestError('The server did not return an archive job ID.');
-      await completeApply(root, payload);
+      throw new ProcessingRequestError('The server did not return a processing job ID.');
     }
   } catch (error) {
     if (root.__ccProcessingSubmission !== submission) return;

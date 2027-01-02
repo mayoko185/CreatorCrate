@@ -22,13 +22,12 @@ import { WorkerErrorResponse, OBSERVATIONS } from '../src/native/worker-protocol
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
 import { AUTH_CONFIG, extractCsrfToken } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { createProjectService } from './helpers/project-records.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { openTestDatabase } from './helpers/database.js';
 import { createCatalogueCore, isCatalogueRequest } from './helpers/catalogue-core.js';
 import { primaryImagesOf } from './helpers/project-primary-images.js';
+import { assetCategoriesOf } from './helpers/category-records.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 const APP_NAME = 'CreatorCrate';
@@ -196,7 +195,7 @@ describe('live restore — same-process application context', () => {
     // 1. Directly (no HTTP) create a project + real asset file, then index
     //    it through the APP'S OWN scanner instance (app.locals.assetScanner)
     //    — exercising the real construction path, not a separately built one.
-    const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(appContext.db));
+    const assetCategoryService = assetCategoriesOf(appContext.db);
     const projectService = createProjectService(appContext.db, projectsRoot, {
       assetCategoryService,
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(appContext.db),
@@ -343,9 +342,7 @@ describe('application context — reconstruction failure handling', () => {
   });
 });
 
-// ─── Phase: asset actions chunk 3 — coordinator survives reconstruction ──
-
-describe('application context — coordinator persistence across reconstruction', () => {
+describe('application context — what one context keeps across reconstruction', () => {
   function makeFakeDb(id) {
     let closed = false;
     return {
@@ -358,37 +355,6 @@ describe('application context — coordinator persistence across reconstruction'
       },
     };
   }
-
-  it('passes the same projectOperationCoordinator instance to every buildApp call', async () => {
-    const initialDb = makeFakeDb('initial');
-    const receivedCoordinators = [];
-    const fakeFactory = (_appDeps, opts) => {
-      receivedCoordinators.push(opts.projectOperationCoordinator);
-      return { db: _appDeps.db };
-    };
-
-    const appContext = createApplicationContext(
-      { appName: APP_NAME, appOpts: {} },
-      initialDb,
-      fakeFactory
-    );
-
-    expect(receivedCoordinators).toHaveLength(1);
-    expect(receivedCoordinators[0]).toBeTruthy();
-
-    appContext.replaceDatabase(makeFakeDb('replacement-1'));
-    expect(await enableAuthentication(appContext)).toEqual({ outcome: 'committed' });
-    appContext.replaceDatabase(makeFakeDb('replacement-2'));
-
-    expect(receivedCoordinators).toHaveLength(4);
-    // Every rebuild — including replaceDatabase (live restore) and
-    // an authentication transition — received the exact same coordinator instance
-    // constructed once at createApplicationContext time.
-    const [first, ...rest] = receivedCoordinators;
-    for (const coordinator of rest) {
-      expect(coordinator).toBe(first);
-    }
-  });
 
   it('passes the same processing concurrency service to every buildApp call', async () => {
     const initialDb = makeFakeDb('initial');
@@ -414,80 +380,44 @@ describe('application context — coordinator persistence across reconstruction'
     }
   });
 
-  it('owns one processing job service and refuses context rebuilds until queued, running, and cancelled jobs are terminal', async () => {
+  it('owns the one registry of processing jobs and refuses context rebuilds until each has ended', async () => {
     const initialDb = makeFakeDb('initial');
-    const receivedServices = [];
+    const received = [];
     const receivedBuildOptions = [];
     const fakeFactory = (_appDeps, opts) => {
-      receivedServices.push(opts.processingJobService);
+      received.push(opts.processingJobs);
       receivedBuildOptions.push(opts);
       return { db: _appDeps.db };
     };
+    const stray = { hasActiveJobs: () => false };
     const appContext = createApplicationContext(
-      { appName: APP_NAME, appOpts: {} },
+      { appName: APP_NAME, appOpts: { processingJobs: stray } },
       initialDb,
       fakeFactory
     );
-    const service = appContext.processingJobService;
-    let releaseRunningJob;
-    const runningJobId = service.enqueue({
-      projectId: 1,
-      execute: () => new Promise((resolve) => { releaseRunningJob = resolve; }),
-    });
-    const cancelledJobId = service.enqueue({ projectId: 1, execute: () => undefined });
+    const jobs = appContext.processingJobs;
+    expect(received).toEqual([jobs]);
+    expect(jobs).not.toBe(stray);
 
-    // The second same-project job remains queued behind the first one, and
-    // either queued or running work must prevent a context/database swap.
-    expect(service.getJob(cancelledJobId).state).toBe('queued');
-    expect(() => receivedBuildOptions[0].assertNoActiveProcessingJobs()).toThrow(/processing jobs are active/);
-    const queuedCandidate = makeFakeDb('queued-candidate');
-    expect(() => appContext.replaceDatabase(queuedCandidate)).toThrow(/processing jobs are active/);
-    expect(appContext.db).toBe(initialDb);
-    expect(queuedCandidate.closed).toBe(true);
-    expect(receivedServices).toHaveLength(1);
-
-    await new Promise((resolve) => setImmediate(resolve));
-    expect(service.getJob(runningJobId).state).toBe('running');
-    expect(() => receivedBuildOptions[0].assertNoActiveProcessingJobs()).toThrow(/processing jobs are active/);
-    expect((await enableAuthentication(appContext)).outcome).toBe('conflict');
-    expect(receivedServices).toHaveLength(1);
-    expect(service.cancel(cancelledJobId)).toBe(true);
-    releaseRunningJob();
-
-    for (let attempt = 0; attempt < 20 && service.getJob(runningJobId).state !== 'succeeded'; attempt += 1) {
-      await new Promise((resolve) => setImmediate(resolve));
+    const endings = [jobs.begin(), jobs.begin()];
+    for (const end of endings) {
+      expect(() => receivedBuildOptions[0].assertNoActiveProcessingJobs()).toThrow(/processing jobs are active/);
+      const candidate = makeFakeDb('refused-candidate');
+      expect(() => appContext.replaceDatabase(candidate)).toThrow(/processing jobs are active/);
+      expect(appContext.db).toBe(initialDb);
+      expect(candidate.closed).toBe(true);
+      // eslint-disable-next-line no-await-in-loop
+      expect((await enableAuthentication(appContext)).outcome).toBe('conflict');
+      expect(received).toHaveLength(1);
+      end();
     }
-    expect(service.getJob(runningJobId).state).toBe('succeeded');
-    expect(service.getJob(cancelledJobId).state).toBe('cancelled');
     expect(() => receivedBuildOptions[0].assertNoActiveProcessingJobs()).not.toThrow();
 
     const replacementDb = makeFakeDb('replacement');
     expect(() => appContext.replaceDatabase(replacementDb)).not.toThrow();
     expect(appContext.db).toBe(replacementDb);
-    expect(receivedServices).toHaveLength(2);
-    expect(receivedServices[1]).toBe(service);
-  });
-
-  it('does not let a stray opts.projectOperationCoordinator override the shared instance', () => {
-    const initialDb = makeFakeDb('initial');
-    const receivedCoordinators = [];
-    const fakeFactory = (_appDeps, opts) => {
-      receivedCoordinators.push(opts.projectOperationCoordinator);
-      return {};
-    };
-
-    const impostor = { run: () => { throw new Error('should never be called'); } };
-    const appContext = createApplicationContext(
-      { appName: APP_NAME, appOpts: { projectOperationCoordinator: impostor } },
-      initialDb,
-      fakeFactory
-    );
-
-    // appOpts.projectOperationCoordinator is deliberately ignored — the
-    // context always constructs and threads through its own instance so
-    // scanner/action-service sharing is guaranteed regardless of what a
-    // caller's appOpts happens to contain.
-    expect(receivedCoordinators[0]).not.toBe(impostor);
+    expect(received).toHaveLength(2);
+    expect(received[1]).toBe(jobs);
   });
 
 });
@@ -521,7 +451,7 @@ describe('application context — native recovery across reconstruction', () => 
     const core = createCatalogueCore(() => open);
     // The host's one session, which outlives every graph; it answers nothing but the reads a request begins with.
     connection = {
-      state: 'ready', jobs: true, recovery: true, correlated: true, exited: new Promise(() => {}),
+      state: 'ready', gated: true, jobs: true, recovery: true, correlated: true, exited: new Promise(() => {}),
       async jobRequest(type, fields, options) {
         if (isCatalogueRequest(type)) return core.jobRequest(type, fields, options);
         // The log and its retention are the context's own, whatever graph it has.

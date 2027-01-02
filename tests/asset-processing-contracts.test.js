@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import * as contracts from '../src/services/asset-processing-contracts.js';
-import * as service from '../src/services/asset-processing-service.js';
 
 const CONTRACT_EXPORTS = [
   'AssetProcessingError',
@@ -20,13 +19,11 @@ const CONTRACT_EXPORTS = [
 ];
 
 describe('asset processing contracts', () => {
-  it('preserves executor export identity for every extracted contract', () => {
-    for (const name of CONTRACT_EXPORTS) {
-      expect(service[name]).toBe(contracts[name]);
-    }
+  it('are what every part of processing shares', () => {
+    for (const name of CONTRACT_EXPORTS) expect(contracts[name], name).toBeDefined();
   });
 
-  it('preserves error identity across direct and compatibility imports', () => {
+  it('refuses an option by its own code and message', () => {
     let error;
     try {
       contracts.normalizeConversionOptions({ format: 'png', originalHandling: 'invalid' });
@@ -35,7 +32,6 @@ describe('asset processing contracts', () => {
     }
 
     expect(error).toBeInstanceOf(contracts.AssetProcessingError);
-    expect(error).toBeInstanceOf(service.AssetProcessingError);
     expect(error).toMatchObject({
       name: 'AssetProcessingError',
       message: 'Original handling must be one of: keep, move, delete.',

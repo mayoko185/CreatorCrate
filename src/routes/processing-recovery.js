@@ -184,8 +184,7 @@ function reconciliation(outcome) {
  * Mounted behind the application's shared authentication and CSRF middleware.
  */
 export function createProcessingRecoveryRouter({
-  projectService, processingRecoveryEvidenceRepository, processingRecoveryGate, nativeRecovery,
-  isHandingOver = () => false,
+  projectService, nativeRecovery,
 }) {
   const router = express.Router();
   const base = '/:id/assets/processing/recovery';
@@ -194,22 +193,12 @@ export function createProcessingRecoveryRouter({
     if (matching(database, DATABASE, 'database') !== nativeRecovery.database) throw new DatabaseReplacedError();
   };
 
-  // The outgoing writers' records that recovery has not taken over, and the
-  // gate they keep closed: reported so that an empty native listing is never
-  // read as nothing outstanding. A gate counts as one record. While a
-  // processing job runs, some of them may be its own; once it finished,
-  // recovery may still be taking them over.
-  const unadoptedLegacy = (id) => {
-    const { groups, evidence } = processingRecoveryEvidenceRepository.countUnresolvedRecords(id);
-    const gated = processingRecoveryGate.isRecoveryRequired(id);
+  // The former processing writers' records that recovery has not taken over,
+  // and the gate they keep closed: reported so that an empty native listing is
+  // never read as nothing outstanding. A gate counts as one record.
+  const unadoptedLegacy = ({ groups, files, gated }) => {
     const records = groups + (gated ? 1 : 0);
-    return records === 0 ? null : {
-      records,
-      files: evidence,
-      restrictsProcessing: gated,
-      processingActive: processingRecoveryGate.isHeld(id),
-      handingOver: isHandingOver(id),
-    };
+    return records === 0 ? null : { records, files: groups === 0 ? 0 : files, restrictsProcessing: gated };
   };
 
   const known = async (req, res) => {
@@ -227,15 +216,12 @@ export function createProcessingRecoveryRouter({
       if (id === null) return undefined;
       const { database, after, reports } = body(req.query, [], ['database', 'after', 'reports']);
       if (database !== undefined || after !== undefined || reports !== undefined) served(database);
-      // Counted before the page is read: records only ever move from there to
-      // here, so one taken over meanwhile is reported twice, never not at all.
-      const unadopted = unadoptedLegacy(id);
       const page = await nativeRecovery.view(id, { after: cursor(after), reportsOf: reportsOf(reports) });
       return res.json({
         ok: true,
         database: nativeRecovery.database,
         processingRestricted: page.processing_restricted === true,
-        unadoptedLegacy: unadopted,
+        unadoptedLegacy: unadoptedLegacy(page.unadopted_legacy),
         entries: page.entries,
         next: page.next,
       });

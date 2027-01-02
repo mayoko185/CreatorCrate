@@ -36,16 +36,3 @@ export function isCreationOperationType(value) {
 export function isCreationTargetScope(value) {
   return typeof value === 'string' && TARGET_SCOPE.test(value);
 }
-
-/**
- * Read the database generation. Throws CreationOperationIntegrityError when
- * the record is absent or malformed (a migrated database always has one). It
- * is never kept: a Restore gives the database another.
- */
-export function readCreationGeneration(db) {
-  const value = db.prepare('SELECT value FROM app_meta WHERE key = ?').pluck().get(CREATION_GENERATION_META_KEY);
-  if (!isCreationGeneration(value)) {
-    throw new CreationOperationIntegrityError('The database creation generation is missing or invalid.');
-  }
-  return value;
-}

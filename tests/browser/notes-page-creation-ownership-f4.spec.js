@@ -24,7 +24,7 @@ import { createApplicationContext, shelfOf, pagesOf } from '../helpers/app.js';
 import { createAssetManifest, VITE_ENTRY_KEY } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { readCreationGeneration } from '../../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../../src/db.js';
 import { openTestDatabase } from '../helpers/database.js';
 import { createNativeRestoreDouble } from '../helpers/native-restore-double.js';
 

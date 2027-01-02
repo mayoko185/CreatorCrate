@@ -9,7 +9,6 @@ import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 import { archiveProjectRecord } from './helpers/catalogue-records.js';
 import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { ProjectConflictError, ProjectDeletionError } from '../src/services/project-service.js';
 
 // The Project Delete route answers the Edit Project dialog's enhanced submission
@@ -30,7 +29,6 @@ describe('Project Delete — enhanced JSON and native', () => {
   let agent;
   let csrfToken;
   let maintenanceState;
-  let coordinator;
   let fixtureCount = 0;
 
   beforeEach(async () => {
@@ -41,13 +39,12 @@ describe('Project Delete — enhanced JSON and native', () => {
     fs.mkdirSync(previewRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     maintenanceState = { active: false };
-    coordinator = createProjectOperationCoordinator();
     await start();
   });
 
   async function start(options = {}) {
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot: path.join(tmpDir, 'previews') }, {
-      authConfig: AUTH_CONFIG, maintenanceState, projectOperationCoordinator: coordinator, ...options,
+      authConfig: AUTH_CONFIG, maintenanceState, ...options,
     });
     ({ agent, csrfToken } = await authenticate(app));
   }
@@ -325,30 +322,6 @@ describe('Project Delete — enhanced JSON and native', () => {
   });
 
   describe('files other work has', () => {
-    it('refuses at once (409 PROJECT_BUSY) beside an operation of this process, and holds up none itself', async () => {
-      const project = createProject();
-      let end;
-      const active = coordinator.runAsync(project.id, () => new Promise((resolve) => { end = resolve; }));
-      const response = await postJson(deleteRoute(project.id));
-      expect(response.status).toBe(409);
-      expect(response.body).toEqual({
-        status: 'error',
-        code: 'PROJECT_BUSY',
-        outcome: 'refused',
-        message: 'Another project operation is already in progress. Try again. Nothing was deleted.',
-        projectId: project.id,
-      });
-      const native = await postNative(deleteRoute(project.id));
-      expect(native.status).toBe(409);
-      expect(native.headers['content-type']).toContain('text/html');
-      expect(projectRow(project.id)).toBeTruthy();
-      expect(fs.existsSync(dirOf(project))).toBe(true);
-      end();
-      await active;
-      expect((await postJson(deleteRoute(project.id))).status).toBe(200);
-      expect(coordinator.isActive(project.id)).toBe(false);
-    });
-
     it('refuses (409) while recovery still has files of the project to settle', async () => {
       const project = createProject();
       await startTelling(new ProjectConflictError('PROJECT_RECOVERY_PENDING'));

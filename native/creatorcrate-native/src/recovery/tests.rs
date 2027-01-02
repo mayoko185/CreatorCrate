@@ -198,6 +198,7 @@ fn create_database(path: &Path) {
         [GENERATION],
     )
     .unwrap();
+    conn.execute_batch(crate::persistence::tests::LEGACY_TABLES).unwrap();
     conn.execute_batch(EFFECTS_SQL).unwrap();
 }
 

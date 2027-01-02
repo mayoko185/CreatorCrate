@@ -34,7 +34,7 @@ function connection({ records = [[1, 0, 0]], perPage = 2, hold = () => false, an
     if (type === 'read_query') {
       if (read.held && hold(read.type)) return { type: 'read', read_id: fields.read_id, state: 'pending' };
       const result = read.type === 'recovery_view'
-        ? { type: 'recovery_view', page: { processing_restricted: false, entries: [], next: null } }
+        ? { type: 'recovery_view', page: { processing_restricted: false, unadopted_legacy: { groups: 0, files: 0, gated: false }, entries: [], next: null } }
         : { delivery: 'paged', bytes: records.length, format: 1 };
       return { type: 'read', read_id: fields.read_id, state: 'completed', result };
     }

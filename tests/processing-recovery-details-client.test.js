@@ -13,6 +13,7 @@ import {
   nativeCheckMessage,
   nativeDecisionMessage,
   nativeReconciliationMessage,
+  nativeRecoveryErrorMessage,
   nativeRecoveryRecordStanding,
   presentNativeRecoveryEntry,
   presentNativeRecoverySummary,
@@ -504,7 +505,7 @@ describe('Recovery Details', () => {
     expect(nativeCheckMessage({
       state: 'failed', refused: false, failure: 'advance refused',
       result: { status: 'checked', native_pass: 'ran', operations: 1, settled: 0, registrations: { delivered: 1, committed: 1 } },
-    })).toBe('Check again did not finish. The list shows what it recorded. Results were recorded in the catalogue once before it ended, and that stays recorded.');
+    }, { record: null })).toBe('Check again did not finish. The list shows what it recorded. Results were recorded in the catalogue once before it ended, and that stays recorded.');
     const first = { entries: [nativeEntry(OP_LEGACY, { items: [nativeItem(0, 'a.png')], complete: false })] };
     const merged = mergeNativeRecoveryPage(mergeNativeRecoveryPage([], first), {
       entries: [{ ...nativeEntry(OP_LEGACY, { items: [nativeItem(1, 'b.png')] }), continued: true, actions: [] }],
@@ -598,10 +599,8 @@ describe('Recovery Details', () => {
     expect(page.list('unadopted').hidden).toBe(true);
     expect(text('summary')).toEqual(['Nothing needs attention and there is no unacknowledged recovery history.']);
     expect(text('list')).toEqual(['Nothing needs attention.']);
-    // Work that may still own or be handing over some of them is said so.
-    const [counted, , ...rest] = presentUnadoptedLegacy({ unadoptedLegacy: { records: 1, files: 0, processingActive: true, handingOver: true } }).paragraphs;
+    const [counted] = presentUnadoptedLegacy({ unadoptedLegacy: { records: 1, files: 0, restrictsProcessing: false } }).paragraphs;
     expect(counted).toBe('1 earlier recovery record has not been taken over by recovery.');
-    expect(rest).toEqual([expect.stringContaining('may belong to it'), expect.stringContaining('is taking over')]);
     expect(presentUnadoptedLegacy({ unadoptedLegacy: null })).toBeNull();
   });
 
@@ -817,6 +816,61 @@ describe('Recovery Details', () => {
       expect(said(page)).not.toMatch(/[0-9a-f]{32}|Reason given|only an operation|shows the current records/);
       expect(page.list('list').textContent + page.list('history').textContent).toContain('Conversion');
       once(page);
+    });
+  });
+
+  describe('an action that ended early', () => {
+    const failed = { state: 'failed', refused: false, result: null, failure: 'x' };
+    const stopped = { ...failed, state: 'cancelled' };
+    const rescanned = { request: settledJob({ status: 'reconciliation' }), scan: { counts: {} }, settlement: failed };
+    const ENDED = [
+      ['a failed Keep', REFUSED_JOBS.Keep, { job: failed }, 'did not finish.'],
+      ['a stopped Delete recovery copy', REFUSED_JOBS['Delete recovery copy'], { job: stopped }, 'was stopped before it finished.'],
+      ['a failed Acknowledge', REFUSED_JOBS.Acknowledge, { job: failed }, 'did not finish.'],
+      ['a failed request of a rescan', REFUSED_JOBS['Rescan affected files'], { request: failed, scan: null, settlement: null }, 'did not finish.'],
+      ['a failed settlement', REFUSED_JOBS['Accept current files'], rescanned, 'The rescan finished, but settling it did not complete.'],
+      ['a settlement whose answer was lost', REFUSED_JOBS['Rescan affected files'], { ...rescanned, settlement: null }, 'The rescan finished, but settling it did not complete.'],
+    ];
+    const RECORDED = /The list shows what it recorded\./;
+    const EARLIER = /The list still shows the earlier records\./;
+
+    /** Runs `decision`, answered with `answer`, and then lists as `list` does. */
+    async function endedEarly({ control, key = control, post, standing = 'active', review = false }, answer, list) {
+      const page = await setupNative([nativeEntry(OP_LEGACY, {
+        label: 'legacy-convert', origin: 'legacy', standing, actions: ['check_again', control],
+        items: [nativeItem(0, 'a.png', { staged: true, stage: 'aa.0.output', disposable: true, retained_kind: 'file' })],
+      })]);
+      page.handlers.post[post] = () => { page.handlers.list = list; return json({ ok: true, ...answer }); };
+      if (review) page.handlers.obligations.push({ ok: true, digest: 'a'.repeat(32), obligations: [['uncertain', 0, 'a.png']] });
+      page.control(`${OP_LEGACY}:${key}`).click();
+      await settled();
+      if (review) {
+        page.control(`${OP_LEGACY}:confirm`).click();
+        await settled();
+      }
+      return page;
+    }
+
+    it.each(ENDED)('%s says that the list shows what it recorded, once that was read', async (_, decision, answer, says) => {
+      const page = await endedEarly(decision, answer, null);
+      expect(page.status()).toContain(says);
+      expect(page.status()).toMatch(RECORDED);
+      expect(page.status()).not.toMatch(EARLIER);
+    });
+
+    it.each(ENDED)('%s says that the list is the earlier one where it could not be read', async (_, decision, answer, says) => {
+      const page = await endedEarly(decision, answer, () => json({ ok: false, error: { code: 'RECOVERY_UNAVAILABLE' } }, 503));
+      expect(page.status()).toContain(says);
+      expect(page.status()).toMatch(EARLIER);
+      expect(page.status()).not.toMatch(RECORDED);
+      expect(page.error()).toBe('Recovery is unavailable right now, so the request could not be completed.');
+    });
+
+    it('a confirmation that was outdated announces an updated list only once there is one', () => {
+      const stale = { code: 'RECOVERY_CONFIRMATION_STALE' };
+      expect(nativeRecoveryErrorMessage(stale)).toMatch(/The updated list is shown below/);
+      expect(nativeRecoveryErrorMessage(stale, undefined, { listRead: false })).toMatch(EARLIER);
+      expect(nativeRecoveryErrorMessage(stale, undefined, { listRead: false })).not.toMatch(/updated list/);
     });
   });
 

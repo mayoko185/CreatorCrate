@@ -660,7 +660,7 @@ describe('job capability and job requests', () => {
 
   it('validates the acceptance, retrieval and release of records-only reads, and their results', () => {
     const digest = 'a'.repeat(32);
-    const page = { processing_restricted: false, entries: [], next: null };
+    const page = { processing_restricted: false, unadopted_legacy: { groups: 2, files: 3, gated: false }, entries: [], next: null };
     const read = (extra = {}) => ({ type: 'read', id: 3, read_id: 1, state: 'pending', ...extra });
     const viewRequest = request('recovery_view');
     // A records-only read is accepted, never answered at once.
@@ -699,6 +699,10 @@ describe('job capability and job requests', () => {
 
     // A completed read's result is checked against the request it was accepted for.
     expect(readReadResult({ type: 'recovery_view', page }, viewRequest)).toEqual({ page });
+    for (const unadopted of [undefined, null, 2, {}, { groups: -1, files: 0, gated: false }, { groups: 1, files: 1.5, gated: false }, { groups: 1, files: 1, gated: 'no' }]) {
+      const uncounted = { type: 'recovery_view', page: { ...page, unadopted_legacy: unadopted } };
+      expectProtocolError(() => readReadResult(uncounted, viewRequest), 'malformed_message');
+    }
     expectProtocolError(() => readReadResult({ type: 'recovery_view', page: { entries: [] } }, viewRequest),
       'malformed_message');
     const obligationsRequest = request('recovery_obligations', { operation_id: 'o', decision: 'accept', offset: 1 });

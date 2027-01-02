@@ -721,8 +721,8 @@ impl Operation {
         Ok(interpreted)
     }
 
-    /// Exclusively creates the directory at the admitted next item's path,
-    /// one plain component directly beneath the operation's root
+    /// Exclusively creates the directory at the admitted next item's path, its
+    /// last component in the directory above it, which must be there
     /// (`directory::create_exclusive`, L3-D1), and keeps its recorded
     /// outcome for [`Command::Record`]. With `folded`, an existing entry
     /// whose name differs only by case collides first, as the business
@@ -740,7 +740,13 @@ impl Operation {
     ) -> Result<Made, DurableError> {
         let start = self.take_admitted(&issue, &[Effect::CreateDirectory])?;
         let reserved = Reserved::new(1);
-        let created = create_exclusive(&self.scope.root, &self.items[start].path, folded, decide);
+        let created = match self.items[start].path.rsplit_once('/') {
+            None => create_exclusive(&self.scope.root, &self.items[start].path, folded, decide),
+            Some((above, name)) => match self.scope.root.open_directory_nofollow(above) {
+                Ok(above) => create_exclusive(&above, name, folded, decide),
+                Err(error) => Exclusive::Refused(error),
+            },
+        };
         let made = Made::of(&created);
         self.issued = Some(reserved.directory(&created));
         drop(issue);

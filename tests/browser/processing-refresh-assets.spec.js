@@ -8,8 +8,8 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createProcessingJobService } from '../../src/services/processing-job-service.js';
-import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { assetActionClientOf, watermarkScansOf } from '../helpers/catalogue-changes-core.js';
+import { jobMakersOver, processingClientDouble, processingCompositionDouble, reportSummary } from '../helpers/processing-client-double.js';
 import { createPngChunk } from '../../src/services/workflow-prompt-editor.js';
 import { openTestDatabase } from '../helpers/database.js';
 import { archiveProjectRecord } from '../helpers/catalogue-records.js';
@@ -67,8 +67,15 @@ async function createFixture(page) {
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   const db = openTestDatabase(path.join(root, 'test.db'));
-  const projectOperationCoordinator = createProjectOperationCoordinator();
-  const processingJobService = createProcessingJobService({ projectOperationCoordinator });
+  const processing = {
+    ...processingClientDouble(),
+    // The detail of the Archive job, the one report whose outputs are opened here.
+    getJobReport: async (_id, { section }) => ({
+      body: Buffer.from(JSON.stringify({
+        section, items: [{ ordinal: 0, path: 'wip/wp12b-set.zip', state: 'published', detail: null, reason: null }], total: 1, next: null,
+      })),
+    }),
+  };
   const executions = [];
   const record = (operation, result) => async (projectId, assetIds, options, updateProgress) => {
     executions.push({ operation, assetIds });
@@ -85,27 +92,25 @@ async function createFixture(page) {
       useViteAssets: true,
       viteDistRoot,
       authentication,
-      projectOperationCoordinator,
-      processingJobService,
-      alreadyCoordinatedProcessingExecutor: {
-        renameAssets: record('rename', (assetIds, options) => ({
-          requestedCount: assetIds.length, changedCount: options.renames.length,
-        })),
-        convertAssets: record('convert', (assetIds) => ({
-          convertedCount: assetIds.length, requestedCount: assetIds.length, format: 'webp',
-        })),
-        editWorkflowPrompts: record('workflow-prompt', (assetIds) => ({
-          changedCount: assetIds.length, unchangedCount: 0, noWorkflowAssetIds: [], noChangeAssetIds: [],
-        })),
-        watermarkAssets: record('watermark', (assetIds) => ({
-          generatedCount: assetIds.length, requestedCount: assetIds.length, deletedSourceAssetIds: [],
-        })),
-        createArchives: record('archive', (assetIds) => ({
-          sourceCount: assetIds.length,
-          artifacts: [{
-            relativePath: 'wip/wp12b-set.zip', containerFormat: 'zip', entryCount: assetIds.length, quality: 90,
-          }],
-        })),
+      nativeRecoveryComposition: processingCompositionDouble(processing),
+      assetProcessingService: jobMakersOver({
+        convertAssets: record('convert', (assetIds) => reportSummary('convert_create', { published: assetIds.length })),
+        editWorkflowPrompts: record('workflow-prompt', (assetIds) => reportSummary('workflow_prompt_edit', { replaced: assetIds.length })),
+        watermarkAssets: record('watermark', (assetIds) => reportSummary('watermark_create', { published: assetIds.length })),
+        createArchives: record('archive', () => reportSummary('archive_create', { published: 1 })),
+      }),
+      watermarkScanClient: watermarkScansOf(db, projectsRoot),
+      // Core looks at the names; only the renaming itself is recorded instead.
+      assetActionClient: {
+        ...assetActionClientOf(db, projectsRoot),
+        renameJob: (projectId, assetIds, options) => ({
+          kind: 'asset_change',
+          plan: async () => ({ specification: '{}', paths: assetIds.length }),
+          present: (retained) => retained,
+          run: (updateProgress) => record('rename', () => ({ requestedCount: assetIds.length, changedCount: options.renames.length }))(
+            projectId, assetIds, options, updateProgress,
+          ),
+        }),
       },
     });
     const project = app.locals.projectService.create({ title: 'WP12B Refresh Assets', status: 'tbd' });
@@ -304,7 +309,7 @@ const OPERATIONS = {
       await expect(output.locator('option[value="wip"]')).toBeAttached();
       await chooseNativeSelect(output, 'wip');
     },
-    summary: /Watermarked 2 of 2 assets\./,
+    summary: /2 output images created\./,
     settled: 'Applied. Assets refreshed.',
   },
   archive: {
@@ -313,7 +318,7 @@ const OPERATIONS = {
     async configure(dialog) {
       await dialog.locator('[data-processing-scope-option="selected"]').check();
     },
-    summary: /Generated 1 archive artifact from 2 source assets\./,
+    summary: /Generated 1 archive from 2 source assets\./,
     output: 'wp12b-set.zip',
     settled: 'Applied.',
   },
@@ -333,12 +338,21 @@ async function previewAndApply(page, fixture, operation) {
   expect((await plan).status()).toBe(200);
   const applyButton = dialog.getByRole('button', { name: spec.applyLabel || 'Apply', exact: true });
   await expect(applyButton).toBeEnabled();
+  // A Watermark's plan enables Apply before the picture of its Preview is made,
+  // and a click before then starts nothing.
+  await expect(dialog.locator('[data-processing-status]')).toHaveText('Preview ready.');
   const apply = page.waitForResponse((response) => response.request().method() === 'POST'
     && requestPath(response.request()) === applyPath);
   await applyButton.click();
   expect((await apply).status()).toBe(202);
   await expect(dialog.locator('[data-processing-result-body]')).toContainText(spec.summary, { timeout: 10_000 });
   await expect(dialog.locator('[data-processing-status]')).toHaveText(spec.settled, { timeout: 10_000 });
+  if (spec.output) {
+    // A result names its outputs once its report's own section is opened.
+    const outputs = dialog.locator('[data-processing-result-body] details[data-processing-report-section="artifacts"]');
+    await outputs.locator('summary').click();
+    await expect(outputs.locator('li')).toHaveText([`wip/${spec.output}: published`]);
+  }
   return dialog;
 }
 

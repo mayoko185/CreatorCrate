@@ -7,6 +7,7 @@
  * request serialization, and preview invalidation.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { reportSummary } from './helpers/processing-client-double.js';
 import { enhanceDropdowns } from '../src/static/creatorcrate.js';
 import { enhanceProcessingDialogs } from '../src/static/processing.js';
 
@@ -569,10 +570,12 @@ describe('Processing background-job polling', () => {
     status,
     json: async () => ({ ok: false, error: { code, message } }),
   });
-  const job = (id, state, { progress = null, result = null, error = null } = {}) => ({
+  const job = (id, state, { progress = null, result = null, error = null, planned, summary } = {}) => ({
     ok: true,
-    job: { id, state, progress, result, error },
+    job: { id, state, progress, result, error, planned, ...(summary ? { report: { state: 'published', summary, detail: 'available' } } : {}) },
   });
+  // What the page says of a job itself, before the report it offers.
+  const lines = (fixture) => fixture.resultBody.children.filter(({ tagName }) => tagName === 'P').map(({ textContent }) => textContent);
   const deferred = () => {
     let resolve;
     const promise = new Promise((resolvePromise) => { resolve = resolvePromise; });
@@ -640,7 +643,7 @@ describe('Processing background-job polling', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('completes succeeded jobs from job.result.result and uses job.result.refreshUrl for the normal refresh flow', async () => {
+  it('completes succeeded jobs from their report\'s summary and goes through the normal refresh flow', async () => {
     const calls = [];
     fetchMock = vi.fn(async (url) => {
       calls.push(url);
@@ -648,7 +651,7 @@ describe('Processing background-job polling', () => {
       if (url.endsWith('/apply')) return ok({ ok: true, operation: 'convert', jobId: 'job-succeeded' }, 202);
       if (url === '/processing/jobs/job-succeeded') {
         return ok(job('job-succeeded', 'succeeded', {
-          result: { result: { convertedCount: 1, requestedCount: 1, format: 'webp' }, refreshUrl: '/projects/1/assets' },
+          planned: { requested: 1, format: 'webp', originals: 'keep' }, summary: reportSummary('convert_create', { published: 1 }),
         }));
       }
       if (url === '/projects/1/scan') return ok({ ok: true });
@@ -661,7 +664,7 @@ describe('Processing background-job polling', () => {
     await flush();
 
     expect(fixture.result.hidden).toBe(false);
-    expect(fixture.resultBody.children[0].textContent).toContain('Converted 1 of 1 asset');
+    expect(lines(fixture)).toEqual(['Converted 1 of 1 asset to WEBP.']);
     expect(calls).toContain('/projects/1/scan');
     // WP12B: no Project Assets region installed here, so the post-Apply scan
     // never reports the assets as refreshed.
@@ -798,21 +801,10 @@ describe('Processing background-job polling', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('presents the partial Archive result of a failed or cancelled job beside its own terminal message', async () => {
-    const artifact = (relativePath, status) => ({
-      relativePath, format: 'zip', containerFormat: 'zip', quality: 80, entryCount: 1, status,
-    });
-    const partial = {
-      result: {
-        status: 'incomplete', operation: 'archives', requestedCount: 1, sourceCount: 1, generatedCount: 1,
-        artifacts: [
-          artifact('a/one.zip', 'written'),
-          artifact('a/two.zip', 'registration-pending'),
-          artifact('a/three.zip', 'uncertain'),
-          artifact('a/four.zip', 'not-written'),
-        ],
-      },
-      refreshUrl: '/projects/1/assets',
+  it('presents what a failed or cancelled Archive job made beside its own terminal message', async () => {
+    const summary = {
+      ...reportSummary('archive_create', { published: 1 }), sources: 1, outputs: 4, registered: false,
+      counts: { published: 1, replaced: 0, unchanged: 0, not_published: 1, stopped: 0, not_attempted: 1, uncertain: 1 },
     };
     for (const [state, error] of [
       ['failed', { code: 'PROCESSING_FAILED', message: 'Processing could not be completed.' }],
@@ -828,7 +820,7 @@ describe('Processing background-job polling', () => {
           } });
         }
         if (url.endsWith('/apply')) return ok({ ok: true, operation: 'archive', jobId: `job-${state}` }, 202);
-        if (url === `/processing/jobs/job-${state}`) return ok(job(`job-${state}`, state, { result: partial, error }));
+        if (url === `/processing/jobs/job-${state}`) return ok(job(`job-${state}`, state, { planned: { requested: 1, archives: 4 }, summary, error }));
         throw new Error(`Unhandled fetch: ${url}`);
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -838,14 +830,9 @@ describe('Processing background-job polling', () => {
       await flush();
 
       expect(fixture.result.hidden).toBe(false);
-      const [summary, list] = fixture.resultBody.children;
-      expect(summary.textContent).toBe('Generated 1 of 4 planned archive artifacts from 1 source asset.');
-      expect(list.children.map((li) => li.dataset.archiveStatus)).toEqual(
-        [undefined, 'registration-pending', 'uncertain', 'not-written'],
-      );
-      expect(list.children[1].textContent).toContain('registration is pending');
-      expect(list.children[2].textContent).toContain('Outcome uncertain');
-      expect(list.children[3].textContent).toContain('Not written.');
+      expect(lines(fixture)).toEqual([
+        'Generated 1 of 4 archives from 1 source asset.', 'Not written: 1.', 'Not attempted: 1.', 'Outcome uncertain: 1; check Recovery Details.',
+      ]);
       if (state === 'failed') {
         expect(fixture.errorText.textContent).toBe('Processing could not be completed.');
         expect(fixture.status.textContent).toBe('');
@@ -855,7 +842,7 @@ describe('Processing background-job polling', () => {
     }
   });
 
-  async function applyWatermarkJob(state, jobResult) {
+  async function applyWatermarkJob(state, told) {
     fetchMock = vi.fn(async (url) => {
       if (url === '/processing/watermarks') return ok({ ok: true, watermarks: [{ id: 7, filename: 'mark.png', relativePath: 'mark.png' }] });
       if (url === '/processing/watermarks/default') return ok({ ok: true, watermarkId: 7 });
@@ -864,7 +851,7 @@ describe('Processing background-job polling', () => {
         return ok({ ok: true, plan: { operation: 'watermark', counts: { total: 4, eligible: 4 }, items: [] } });
       }
       if (url.endsWith('/watermark/apply')) return ok({ ok: true, operation: 'watermark', jobId: 'job-wm' }, 202);
-      if (url === '/processing/jobs/job-wm') return ok(job('job-wm', state, { result: jobResult }));
+      if (url === '/processing/jobs/job-wm') return ok(job('job-wm', state, told));
       return ok({ ok: true });
     });
     vi.stubGlobal('fetch', fetchMock);
@@ -889,56 +876,35 @@ describe('Processing background-job polling', () => {
     return fixture;
   }
 
-  const watermarkOutput = (relativePath, status, format = 'png') => ({ format, relativePath, status });
-
   it('presents written, skipped and unfinished Watermark outputs of a cancelled job', async () => {
-    const output = watermarkOutput;
-    const partial = {
-      result: {
-        status: 'incomplete', operation: 'watermarkAssets', requestedCount: 5, generatedCount: 2,
-        sourceResults: [
-          { assetId: 1, variants: [{ variant: 'unresized', outputs: [output('wm/a_wm.png', 'written')] }] },
-          { assetId: 2, variants: [{ variant: 'unresized', outputs: [output('wm/b_wm.png', 'skipped-existing')] }] },
-          { assetId: 3, variants: [{ variant: 'unresized', outputs: [output('wm/c_wm.png', 'not-attempted')] }] },
-          { assetId: 4, variants: [{ variant: 'unresized', outputs: [output('wm/d_wm.png', 'failed')] }] },
-          // A source with one output written and another unfinished is not watermarked.
-          { assetId: 5, variants: [{ variant: 'unresized', outputs: [
-            output('wm/e_wm.png', 'written'), output('wm/e_wm.jpg', 'not-written', 'jpeg'),
-          ] }] },
-        ],
+    const fixture = await applyWatermarkJob('cancelled', {
+      planned: { requested: 5, images: 5, archives: 0, skipped: 1, removed: 1 },
+      summary: {
+        ...reportSummary('watermark_create'), sources: 5, outputs: 5, registered: false,
+        counts: { published: 2, replaced: 0, unchanged: 0, not_published: 2, stopped: 0, not_attempted: 1, uncertain: 0 },
       },
-      refreshUrl: '/projects/1/assets',
-    };
-    const fixture = await applyWatermarkJob('cancelled', partial);
-
+    });
     expect(fixture.status.textContent).toBe('Processing cancelled.');
-    const [summary, created, skipped, list] = fixture.resultBody.children;
-    expect(summary.textContent).toBe('Watermarked 1 of 5 assets.');
-    expect(created.textContent).toBe('2 output images created.');
-    expect(skipped.textContent).toBe('Skipped 1 existing output.');
-    expect(list.children.map((li) => [li.dataset.outputStatus, li.textContent])).toEqual([
-      ['not-attempted', 'wm/c_wm.png: Not attempted.'],
-      ['failed', 'wm/d_wm.png: Not written; it could not be published.'],
-      ['not-written', 'wm/e_wm.jpg: Not written.'],
+    // A source that was to be deleted is told of only once it was.
+    expect(lines(fixture)).toEqual([
+      'Created 2 of 5 planned outputs.', 'Skipped 1 existing output.', 'Not written: 2.', 'Not attempted: 1.',
     ]);
   });
 
-  it('counts watermarked source assets apart from the output images they produced', async () => {
-    const sourceResults = Array.from({ length: 7 }, (_, index) => ({
-      assetId: index + 1,
-      variants: [{ variant: 'unresized', outputs: [
-        watermarkOutput(`wm/s${index + 1}_wm.png`, 'written'),
-        watermarkOutput(`wm/s${index + 1}_wm.jpg`, 'written', 'jpeg'),
-      ] }],
-    }));
+  it('tells the images, the archives and the deleted sources of a Watermark that made everything', async () => {
     const fixture = await applyWatermarkJob('succeeded', {
-      result: { status: 'completed', operation: 'watermarkAssets', requestedCount: 7, generatedCount: 14, sourceResults },
+      planned: { requested: 7, images: 14, archives: 2, skipped: 0, removed: 7 }, summary: reportSummary('watermark_create', { published: 15, replaced: 1 }),
     });
+    expect(lines(fixture)).toEqual(['14 output images and 2 archives created.', '1 existing output replaced.', 'Deleted 7 source files.']);
+  });
 
-    expect(fixture.resultBody.children.map((child) => child.textContent)).toEqual([
-      'Watermarked 7 of 7 assets.',
-      '14 output images created.',
-    ]);
+  it('says so where a Watermark had nothing to make, and where a report did not reach the page', async () => {
+    const skipped = await applyWatermarkJob('succeeded', { planned: { requested: 2, images: 0, archives: 0, skipped: 2, removed: 0 } });
+    expect(lines(skipped)).toEqual(['Nothing had to be created.', 'Skipped 2 existing outputs.']);
+    doc = makeDocument();
+    vi.stubGlobal('document', doc);
+    const unreported = await applyWatermarkJob('succeeded', { planned: { requested: 2, images: 2, archives: 0, skipped: 0, removed: 0 } });
+    expect(lines(unreported)).toEqual(['Processing finished, but its report is not available. Use Refresh assets to see the current files.']);
   });
 
   it('terminates cancelled jobs without leaving a poll timer', async () => {

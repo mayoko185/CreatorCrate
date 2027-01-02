@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -465,6 +466,206 @@ fn a_running_adapter_holds_its_unit_alone_and_ends_with_its_job() {
     documents.engine().release(job).unwrap();
     documents.idle();
     assert_eq!(documents.selected(), "- 1:m");
+}
+
+/// What a selection that expects no managed cover holds of `Structures`, from
+/// before it opens its document until it ends.
+const HELD_BYTES: u64 = FIXED_BYTES + RUN_BYTES;
+
+/// A job that waits for `needs`, tells that it was given them and ends.
+struct Needing {
+    needs: Vec<(Resource, Need)>,
+    given: Sender<()>,
+}
+
+impl Continuation for Needing {
+    fn kind(&self) -> &'static str {
+        "needing"
+    }
+
+    fn identity(&self) -> Identity {
+        Identity::default()
+    }
+
+    fn resume(mut self: Box<Self>, _: &Execution<'_>, completion: Completion) -> Next {
+        match completion {
+            Completion::Started => {
+                let needs = std::mem::take(&mut self.needs);
+                Next::Await(self, Wait::Reserve { class: Class::Ordinary, needs })
+            }
+            Completion::Reserved(_) => Next::Done(self.given.send(()).map_err(|e| e.to_string())),
+            other => Next::Done(Err(format!("unexpected {other:?}"))),
+        }
+    }
+}
+
+impl Documents {
+    /// Takes all that ordinary work may have of `Structures` but `room` bytes.
+    fn leaving(&self, room: u64) -> Reservation {
+        let structures = self.engine().resources().capacities().get(Resource::Structures);
+        let taken = structures.total.bytes - structures.protected.bytes - room;
+        self.engine().resources().reserve(Class::Ordinary, &[(Resource::Structures, Need::new(0, taken))]).unwrap()
+    }
+
+    /// Submits a job that waits for `needs`, and what tells once it has them.
+    fn needing(&self, needs: Vec<(Resource, Need)>) -> (u64, Receiver<()>) {
+        self.submissions.set(self.submissions.get() + 1);
+        let (given, told) = channel();
+        let work = Work::Continuation(Box::new(Needing { needs, given }));
+        // Under a grant of its own: only capacity is to hold it back.
+        let grant = format!("needing-{}", self.submissions.get());
+        (self.engine().submit(self.submissions.get(), &grant, work).unwrap().id, told)
+    }
+
+    fn waiting(&self, jobs: usize) {
+        self.until("they wait", || self.engine().continuations().0 == jobs);
+    }
+
+    fn stopped(&self, job: u64) {
+        self.engine().cancel(job).unwrap();
+        let settled = terminal(self.engine(), job);
+        assert!(matches!(settled.state, JobState::Failed(_)), "{settled:?}");
+        assert_eq!(summary(settled.result.as_ref().unwrap()).unwrap()[KIND]["outcome"], json!("failed"));
+        self.engine().release(job).unwrap();
+    }
+}
+
+/// A generated operation asks for all of its settlement at once. After later
+/// work was served past it, what it needs is kept for it: a selection that
+/// asked for more `Structures` only now would wait behind it, and it for the
+/// selection, for ever.
+#[test]
+fn a_generated_job_that_waits_for_what_a_selection_holds_does_not_hold_it_up() {
+    let documents = Documents::new(MERGED);
+    let planned = || crate::generated::resumable::Planned { path: 200, context: 200, items: 2 };
+    let needs = crate::generated::resumable::needs::<crate::archive::CreateRequest>(128, std::iter::repeat_with(planned).take(64), 200);
+    let need = needs.iter().find(|(resource, _)| *resource == Resource::Structures).unwrap().1.bytes;
+    assert!(need > HELD_BYTES, "{need}");
+    // It fits, but not beside a selection.
+    let taken = documents.leaving(need);
+
+    let ((arrived, opened), (go, wait)) = (channel(), channel::<()>());
+    documents.fx.once("opened", move || {
+        arrived.send(()).unwrap();
+        let _ = wait.recv_timeout(LONG);
+    });
+    let selection = documents.submit(&primary(1));
+    opened.recv_timeout(LONG).unwrap();
+    let (generated, given) = documents.needing(needs);
+    documents.waiting(1);
+    let byte = || vec![(Resource::Structures, Need::new(0, 1))];
+    let (past, served) = documents.needing(byte());
+    served.recv_timeout(LONG).unwrap();
+    let (behind, held_back) = documents.needing(byte());
+    documents.waiting(2);
+    thread::sleep(Duration::from_millis(50));
+    assert!(held_back.try_recv().is_err(), "what the generated job needs is kept for it");
+    assert!(given.try_recv().is_err(), "it waits for the selection");
+
+    go.send(()).unwrap();
+    assert_eq!(ended(&documents.told(selection)), DONE);
+    given.recv_timeout(LONG).unwrap();
+    held_back.recv_timeout(LONG).unwrap();
+    for job in [generated, past, behind] {
+        assert_eq!(terminal(documents.engine(), job).state, JobState::Succeeded);
+        documents.engine().release(job).unwrap();
+    }
+    drop(taken);
+    documents.idle();
+    assert_eq!(documents.selected(), "20:1:manual 1:m");
+}
+
+/// As many selections go on as there is room for all they hold; the others
+/// wait holding nothing, so any number of them ends in the end, also where a
+/// part of what each holds would have found room.
+#[test]
+fn selections_that_share_little_room_and_one_codec_all_end() {
+    for (room, at_once) in [(2 * HELD_BYTES, 2), (2 * FIXED_BYTES + RUN_BYTES - 1, 1)] {
+        let aside = crate::filesystem::workspace::tests::Scratch::new();
+        let go = aside.path.join("go");
+        let documents = Documents::new(&format!("until [ -e '{}' ]; do sleep 0.02; done; {MERGED}", go.display()));
+        let taken = documents.leaving(room);
+        let used = taken.holds(Resource::Structures).bytes + at_once * HELD_BYTES;
+        let jobs: Vec<u64> = (0..6).map(|_| documents.submit(&cover(2, 1))).collect();
+        // One is read; the others wait for the codec or for room.
+        documents.until("one is read", || documents.in_use(Resource::Codecs) == Need::count(1));
+        documents.waiting(5);
+        assert_eq!(documents.in_use(Resource::Structures).bytes, used, "{room}");
+        assert_eq!(documents.in_use(Resource::Codecs), Need::count(1));
+        std::fs::write(&go, "").unwrap();
+        for job in jobs {
+            assert_eq!(ended(&documents.told(job)), DONE, "{room}");
+        }
+        drop(taken);
+        documents.idle();
+    }
+}
+
+#[test]
+fn a_selection_stopped_before_or_after_it_opened_its_document_gives_back_all_it_held() {
+    let aside = crate::filesystem::workspace::tests::Scratch::new();
+    let read = aside.path.join("read");
+    let documents = Documents::new(&format!("touch '{}'; {MERGED}", read.display()));
+    let taken = documents.leaving(HELD_BYTES - 1);
+    let used = taken.holds(Resource::Structures);
+    let job = documents.submit(&primary(1));
+    documents.waiting(1);
+    assert_eq!(documents.in_use(Resource::Structures), used, "it waits holding nothing");
+    documents.stopped(job);
+    assert_eq!(documents.in_use(Resource::Structures), used);
+    drop(taken);
+    documents.idle();
+
+    let codecs = documents.engine().resources().capacities().get(Resource::Codecs).total;
+    let taken = documents.engine().resources().reserve(Class::Ordinary, &[(Resource::Codecs, codecs)]).unwrap();
+    let (arrived, opened) = channel();
+    documents.fx.once("opened", move || arrived.send(()).unwrap());
+    let job = documents.submit(&expecting(1, 1, json!({ "managed": "m" })));
+    opened.recv_timeout(LONG).unwrap();
+    documents.waiting(1);
+    let held = HELD_BYTES + 2 * (1 + ALLOCATION_OVERHEAD);
+    assert_eq!(documents.in_use(Resource::Structures), Need::new(0, held), "with the cover it expects");
+    assert_eq!(documents.in_use(Resource::StagedValidations), Need::default());
+    documents.stopped(job);
+    assert_eq!(documents.in_use(Resource::Structures), Need::default());
+    drop(taken);
+    documents.idle();
+    assert!(!read.exists());
+    assert_eq!(documents.selected(), "- 1:m");
+    assert_eq!(ended(&documents.run(&primary(1))), DONE);
+}
+
+/// Once the adapter was reaped a selection needs no codec: it ends, however it
+/// ends, while others have every unit.
+#[test]
+fn a_selection_ends_without_the_units_its_run_gave_back() {
+    for (body, changes, expected) in [
+        (MERGED, false, DONE),
+        ("exit 1", false, ("failed", None)),
+        (MERGED, true, CHANGED),
+        ("exit 1", true, CHANGED),
+    ] {
+        let documents = Documents::new(body);
+        let (engine, path) = (Arc::clone(documents.engine()), documents.file("art/a.kra"));
+        let (tell, told) = channel();
+        documents.fx.once("probed", move || {
+            let ledger = engine.resources();
+            let held = [Resource::Codecs, Resource::StagedValidations, Resource::Structures].map(|resource| ledger.in_use(resource));
+            let every = [Resource::Codecs, Resource::StagedValidations].map(|resource| (resource, ledger.capacities().get(resource).total));
+            let taken = ledger.reserve(Class::Ordinary, &every);
+            if changes {
+                std::fs::write(path, "another length").unwrap();
+            }
+            tell.send((held, taken)).unwrap();
+        });
+        let ended_as = documents.told(documents.submit(&primary(1)));
+        assert_eq!(ended(&ended_as), expected, "{body} {changes}");
+        let (held, taken) = told.recv_timeout(LONG).unwrap();
+        assert_eq!(held, [Need::default(), Need::default(), Need::new(0, HELD_BYTES)], "{body} {changes}");
+        drop(taken.unwrap());
+        documents.idle();
+        assert_eq!(documents.selected(), if expected == DONE { "20:1:manual 1:m" } else { "- 1:m" });
+    }
 }
 
 /// Retirement ends a run and a wait alike.

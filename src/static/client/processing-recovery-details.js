@@ -168,6 +168,7 @@ const NATIVE_ERROR_MESSAGES = Object.freeze({
 // The errors whose message says the list is current, as they read while the
 // records have not been read again: only a new listing makes that true.
 const NATIVE_UNREAD_LIST_MESSAGES = Object.freeze({
+  RECOVERY_CONFIRMATION_STALE: 'The affected items changed since you reviewed them, so nothing was changed. The list still shows the earlier records.',
   RECOVERY_INTERRUPTED: 'Recovery stopped before it reported a result, so what it did is unknown. Nothing is reported as finished or undone. The list still shows the earlier records.',
   RECOVERY_DATABASE_CHANGED: 'The database was replaced since these records were read, so nothing was changed. The list still shows the earlier records.',
   RECOVERY_DECISION_UNAVAILABLE: 'This decision is not available for the record as it is now. The list still shows the earlier records.',
@@ -438,17 +439,13 @@ const inProgressEntry = (entry) => Array.isArray(entry?.conditions)
  * action, so this only reports them.
  */
 export function presentUnadoptedLegacy(view) {
-  const {
-    records = 0, files = 0, restrictsProcessing = false, processingActive = false, handingOver = false,
-  } = view?.unadoptedLegacy ?? {};
+  const { records = 0, files = 0, restrictsProcessing = false } = view?.unadoptedLegacy ?? {};
   if (records === 0) return null;
   const covering = files > 0 ? ` (${plural(files, 'recorded file')})` : '';
   const paragraphs = [
     `${plural(records, 'earlier recovery record')}${covering} ${records === 1 ? 'has' : 'have'} not been taken over by recovery.`,
     'CreatorCrate keeps them exactly as they were recorded. No action is available for them here.',
   ];
-  if (processingActive) paragraphs.push('Processing is running in this project now, so some of them may belong to it.');
-  if (handingOver) paragraphs.push('Recovery is taking over what the last processing left. Open Recovery Details again to see the result.');
   if (restrictsProcessing) paragraphs.push('Processing of this project stays closed while they remain.');
   return { paragraphs };
 }
@@ -515,6 +512,8 @@ export function nativeRecoveryRecordStanding(view, operationId) {
 }
 
 const listNote = (read) => (read ? 'The list shows the current records.' : 'The list still shows the earlier records.');
+// Of an action that ended early: what it recorded is in the list only once that was read again.
+const recordedNote = (read) => (read ? 'The list shows what it recorded.' : listNote(read));
 
 /**
  * Why a refused action did nothing. The worker's reason is a diagnostic that
@@ -547,8 +546,8 @@ function refusalText(job, action, read) {
 // A job that did not succeed, as the worker settled it.
 function unsettledText(job, what, action, read) {
   if (job?.refused) return refusalText(job, action, read);
-  if (job?.state === 'cancelled') return `${what} was stopped before it finished. The list shows what it recorded.`;
-  return `${what} did not finish. The list shows what it recorded.`;
+  if (job?.state === 'cancelled') return `${what} was stopped before it finished. ${recordedNote(read)}`;
+  return `${what} did not finish. ${recordedNote(read)}`;
 }
 
 /**
@@ -603,7 +602,7 @@ export function nativeReconciliationMessage(action, outcome, read = null) {
   if (settlement?.state !== 'succeeded') {
     return settlement?.refused
       ? `The rescan finished, but recovery refused to settle it, so nothing was settled.${read?.record === 'settled' ? ' This record has already been resolved.' : ''} ${listNote(read)}`
-      : 'The rescan finished, but settling it did not complete. The list shows what was recorded.';
+      : `The rescan finished, but settling it did not complete. ${recordedNote(read)}`;
   }
   const { released = 0, requested = 0, outcome: settled = null } = settlement.result || {};
   if (settled === 'accepted_unresolved') {

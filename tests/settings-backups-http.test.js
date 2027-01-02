@@ -16,9 +16,9 @@ import { fileURLToPath } from 'node:url';
 import { createApp } from './helpers/app.js';
 import { NativeBackupError } from '../src/native/backup-client.js';
 import { closeDatabase, openDatabase } from '../src/db.js';
-import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
-import { createProcessingJobService } from '../src/services/processing-job-service.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { databaseGeneration as readCreationGeneration } from '../src/db.js';
+import { createProcessingJobs } from '../src/native/processing-client.js';
+import { jobMakersOver, processingClientDouble } from './helpers/processing-client-double.js';
 import {
   AUTO_SCAN_LAST_COMPLETED_AT_KEY,
   AUTO_SCAN_NEXT_SCHEDULED_AT_KEY,
@@ -837,10 +837,10 @@ describe('settings — backup management HTTP', () => {
     it('transfers a live Apply reservation into its queued job and unblocks restore after terminal completion', async () => {
       const projectId = Number(insertProject(db, 'Reservation transfer'));
       const backup = await backupService.createBackup(db);
-      const coordinator = createProjectOperationCoordinator();
-      const processingJobService = createProcessingJobService({ projectOperationCoordinator: coordinator });
-      const reserveSubmission = vi.spyOn(processingJobService, 'reserveSubmission');
-      const enqueue = vi.spyOn(processingJobService, 'enqueue');
+      const processingJobs = createProcessingJobs();
+      const processingClient = processingClientDouble({ jobs: processingJobs });
+      const reserveSubmission = vi.spyOn(processingClient, 'reserveSubmission');
+      const submit = vi.spyOn(processingClient, 'submit');
       let beginPlanning;
       let releasePlanning;
       const planningStarted = new Promise((resolve) => { beginPlanning = resolve; });
@@ -871,10 +871,10 @@ describe('settings — backup management HTTP', () => {
           backupService,
           hostedDatabase: backupService.hostedDatabase,
           maintenanceState: { active: false },
-          processingJobService,
-          projectOperationCoordinator: coordinator,
+          processingJobs,
+          processingClient,
           assetProcessingPlanner,
-          alreadyCoordinatedProcessingExecutor: { convertAssets },
+          assetProcessingService: jobMakersOver({ convertAssets }),
           onDatabaseReplaced,
           appDataRoot,
           databasePath,
@@ -896,7 +896,7 @@ describe('settings — backup management HTTP', () => {
       });
 
       await planningStarted;
-      expect(processingJobService.hasActiveJobs()).toBe(true);
+      expect(processingJobs.hasActiveJobs()).toBe(true);
 
       const blockedRestore = await liveAgent
         .post(`/settings/backups/${backup.filename}/restore`)
@@ -917,21 +917,19 @@ describe('settings — backup management HTTP', () => {
       const applied = await applyPromise;
       expect(applied.status).toBe(202);
       const reservation = reserveSubmission.mock.results[0].value;
-      expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({ projectId, reservation }));
-      expect(processingJobService.getJob(applied.body.jobId)?.state).toMatch(/queued|running/);
-      expect(processingJobService.hasActiveJobs()).toBe(true);
+      expect(submit).toHaveBeenCalledWith(expect.objectContaining({ projectId, reservation }));
+      expect(processingClient.peek(applied.body.jobId)?.state).toMatch(/queued|running/);
+      expect(processingJobs.hasActiveJobs()).toBe(true);
 
       await executionStarted;
-      expect(processingJobService.getJob(applied.body.jobId)?.state).toBe('running');
-      expect(processingJobService.hasActiveJobs()).toBe(true);
+      expect(processingClient.peek(applied.body.jobId)?.state).toBe('running');
+      expect(processingJobs.hasActiveJobs()).toBe(true);
 
       releaseExecution();
-      for (let index = 0; index < 12 && processingJobService.hasActiveJobs(); index += 1) {
-        await Promise.resolve();
-      }
+      await processingJobs.waitForIdle();
 
-      expect(processingJobService.getJob(applied.body.jobId)?.state).toBe('succeeded');
-      expect(processingJobService.hasActiveJobs()).toBe(false);
+      expect(processingClient.peek(applied.body.jobId)?.state).toBe('succeeded');
+      expect(processingJobs.hasActiveJobs()).toBe(false);
 
       const allowedRestore = await liveAgent
         .post(`/settings/backups/${backup.filename}/restore`)
@@ -955,18 +953,15 @@ describe('settings — backup management HTTP', () => {
           throw new Error('restore should not start while processing jobs are active');
         },
       };
-      const activeProcessingJobService = createProcessingJobService({
-        projectOperationCoordinator: { runAsync: () => Promise.resolve() },
-      });
-      const pendingSubmission = activeProcessingJobService.reserveSubmission(1);
-      expect(activeProcessingJobService.hasActiveJobs()).toBe(true);
+      const processingJobs = createProcessingJobs();
+      const endSubmission = processingJobs.begin();
       const appWithActiveJob = createApp(
         { appName: APP_NAME, db, projectsRoot },
         {
           backupService: stubbedService,
           hostedDatabase: backupService.hostedDatabase,
           maintenanceState: { active: false },
-          processingJobService: activeProcessingJobService,
+          processingJobs,
           onDatabaseReplaced: () => { replacementCalls += 1; },
           appDataRoot,
           databasePath,
@@ -983,7 +978,7 @@ describe('settings — backup management HTTP', () => {
       expect(res.headers.location).toBe('/settings/backups?notice=restore_conflict');
       expect(restoreCalls).toBe(0);
       expect(replacementCalls).toBe(0);
-      expect(pendingSubmission.release()).toBe(true);
+      endSubmission();
     });
 
     it('returns 503 when maintenanceState.active is already true (another restore is running)', async () => {

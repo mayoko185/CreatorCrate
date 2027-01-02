@@ -10,32 +10,33 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import express from 'express';
+import request from 'supertest';
 import { closeDatabase } from '../src/db.js';
+import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
-import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
 import { AssetActionError, UNCATEGORIZED } from '../src/native/asset-action-client.js';
 import { CatalogueChangeError } from '../src/native/catalogue-changes.js';
-import { createAssetCategoryService } from '../src/services/asset-category-service.js';
+import { createNativeProcessingClient, createProcessingJobs } from '../src/native/processing-client.js';
+import { createProcessingRouter } from '../src/routes/processing.js';
 import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
 import { createAssetProcessingScopeService } from '../src/services/asset-processing-scope-service.js';
 import { createAssetRenamePlanner } from '../src/services/asset-rename-planner.js';
-import { createProcessingJobService } from '../src/services/processing-job-service.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { createProjectDirectoryOwnershipVerifier } from '../src/services/project-directory-ownership.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { createProjectRepository, createProjectService } from './helpers/project-records.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { openTestDatabase } from './helpers/database.js';
 import { archiveProjectRecord } from './helpers/catalogue-records.js';
-import { assetActionClientOf } from './helpers/catalogue-changes-core.js';
-import { categoryRecords } from './helpers/category-records.js';
+import { assetActionClientOf, assetActionsOf } from './helpers/catalogue-changes-core.js';
+import { assetCategoriesOf, categoryRecords } from './helpers/category-records.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
 
 describe('the files of several assets', () => {
   let tmpDir;
   let db;
   let projects;
   let assets;
-  let coordinator;
   let client;
   let planner;
   let project;
@@ -88,16 +89,14 @@ describe('the files of several assets', () => {
     fs.mkdirSync(projectsRoot);
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
     const projectRepository = createProjectRepository(db);
-    const assetCategoryRepository = createAssetCategoryRepository(db);
     assets = createAssetRepository(db);
     projects = createProjectService(db, projectsRoot, {
-      assetCategoryService: createAssetCategoryService(assetCategoryRepository),
+      assetCategoryService: assetCategoriesOf(db),
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
-    coordinator = createProjectOperationCoordinator();
-    client = assetActionClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
+    client = assetActionClientOf(db, projectsRoot);
     planner = createAssetRenamePlanner({
-      scopeService: createAssetProcessingScopeService({ projectRepository, assetRepository: assets }), inspectRenames: client.inspectRenames,
+      scopeService: createAssetProcessingScopeService({ reads: catalogueReadsOf(db).assets }), inspectRenames: client.inspectRenames,
     });
     project = projects.create({ title: 'Test Project', description: '', notes: '', status: 'tbd' });
     root = resolveProjectDir(projectsRoot, project.project_dir);
@@ -112,7 +111,6 @@ describe('the files of several assets', () => {
 
   describe('a selection', () => {
     it('is refused as it always was, before Core is asked, where it is none', async () => {
-      const held = vi.spyOn(coordinator, 'runAsync');
       for (const action of [
         (ids) => client.moveAssets(project.id, ids, UNCATEGORIZED), (ids) => client.copyAssets(project.id, ids, UNCATEGORIZED), (ids) => client.deleteAssets(project.id, ids),
       ]) {
@@ -126,7 +124,7 @@ describe('the files of several assets', () => {
       await expect(client.copyAssets(project.id, [1], null)).rejects.toEqual(failure('COPY_PRECHECK_FAILED'));
       await expect(client.deleteAssets(project.id, [1], { reviewed: new Map() })).rejects.toEqual(failure('DELETE_REVIEW_INVALID'));
       await expect(client.deleteAssets(project.id, [1], { reviewed: new Map([[1, 'v1.short']]) })).rejects.toEqual(failure('DELETE_REVIEW_INVALID'));
-      expect(held).not.toHaveBeenCalled();
+
     });
 
     it('of another project, of an archived one, or of a project that is gone changes nothing', async () => {
@@ -166,7 +164,6 @@ describe('the files of several assets', () => {
       expect(activity()).toEqual([
         ['asset.bulk_moved', { assetCount: 2, destinationCategoryId: target.id }], ['asset.bulk_moved', { assetCount: 1, destinationCategoryId: null }],
       ]);
-      expect(coordinator.isActive(project.id)).toBe(false);
     });
 
     it('moves nothing where any file, or where it goes, does not allow it', async () => {
@@ -325,71 +322,66 @@ describe('the files of several assets', () => {
     });
   });
 
-  describe('beside what this process does itself', () => {
-    it('is refused at once, never queued, and nothing is held afterwards', async () => {
-      const target = category('target');
-      const own = asset('a.png');
-      let release_;
-      const working = coordinator.runAsync(project.id, () => new Promise((resolve) => { release_ = resolve; }));
-      const began = performance.now();
-      for (const action of [
-        () => client.moveAssets(project.id, [own.id], target.id), () => client.copyAssets(project.id, [own.id], target.id), () => client.deleteAssets(project.id, [own.id]),
-      ]) await expect(action()).rejects.toEqual(failure('PROJECT_BUSY'));
-      expect(performance.now() - began).toBeLessThan(2000);
-      release_();
-      await working;
-      // The coordinator lets go within the turn.
-      await new Promise((resolve) => { setImmediate(resolve); });
-      expect(await client.deleteAssets(project.id, [own.id])).toMatchObject({ deletedCount: 1 });
-      expect(coordinator.isActive(project.id)).toBe(false);
-    });
-
-    it('goes on beside another of Core\'s that concerns other files', async () => {
-      const target = category('target');
-      const ids = Array.from({ length: 8 }, (_, n) => asset(`${n}.png`).id);
-      const results = await Promise.all([
-        client.moveAssets(project.id, ids.slice(0, 3), target.id), client.copyAssets(project.id, ids.slice(3, 5), target.id),
-        client.deleteAssets(project.id, ids.slice(5, 7)), client.renameAsset(project.id, ids[7], 'renamed.png'),
-      ]);
-      expect(results).toMatchObject([{ movedCount: 3 }, { copiedCount: 2 }, { deletedCount: 2 }, { filename: 'renamed.png' }]);
-      expect(files()).toEqual([
-        '3.png=3.png', '4.png=4.png', 'renamed.png=7.png', 'target/0.png=0.png', 'target/1.png=1.png', 'target/2.png=2.png', 'target/3.png=3.png', 'target/4.png=4.png',
-      ]);
-    });
+  it('goes on beside another of Core\'s that concerns other files', async () => {
+    const target = category('target');
+    const ids = Array.from({ length: 8 }, (_, n) => asset(`${n}.png`).id);
+    const results = await Promise.all([
+      client.moveAssets(project.id, ids.slice(0, 3), target.id), client.copyAssets(project.id, ids.slice(3, 5), target.id),
+      client.deleteAssets(project.id, ids.slice(5, 7)), client.renameAsset(project.id, ids[7], 'renamed.png'),
+    ]);
+    expect(results).toMatchObject([{ movedCount: 3 }, { copiedCount: 2 }, { deletedCount: 2 }, { filename: 'renamed.png' }]);
+    expect(files()).toEqual([
+      '3.png=3.png', '4.png=4.png', 'renamed.png=7.png', 'target/0.png=0.png', 'target/1.png=1.png', 'target/2.png=2.png', 'target/3.png=3.png', 'target/4.png=4.png',
+    ]);
   });
+
+  // The client whose jobs Core carries out, and what makes a Rename one.
+  function renaming() {
+    const { client: actions, channel } = assetActionsOf(db, path.join(tmpDir, 'projects'));
+    const jobs = createProcessingJobs();
+    const processing = createNativeProcessingClient({
+      worker: { jobs: true, gated: true },
+      channel,
+      projects: createProjectRepository(db),
+      ownershipVerifier: createProjectDirectoryOwnershipVerifier({
+        ownershipRepository: createProjectDirectoryOwnershipRepository(db), projectsRoot: path.join(tmpDir, 'projects'),
+      }),
+      pollMs: 1,
+      jobs,
+    });
+    return { actions, processing, jobs };
+  }
+  const ENDED = ['succeeded', 'failed', 'cancelled'];
 
   describe('a queued Rename', () => {
     const options = (names) => ({ renames: Object.entries(names).map(([assetId, basename]) => ({ assetId: Number(assetId), basename })) });
 
-    // Runs the renames as the application does: a job that holds the project.
+    // Runs the renames as the application does.
     async function queued(names, order = Object.keys(names).map(Number)) {
-      const gate = createProcessingRecoveryGateRepository(db);
-      const jobs = createProcessingJobService({ projectOperationCoordinator: coordinator });
-      const progress = [];
-      let thrown = null;
-      const id = jobs.enqueue({
-        projectId: project.id, operation: 'rename', assetCount: order.length,
-        execute: async ({ updateProgress }) => {
-          const hold = gate.holdForProcessing(project.id);
-          try {
-            return await client.renameAssets(project.id, order, options(names), (each) => { progress.push(each); return updateProgress(each); });
-          } catch (err) {
-            thrown = err;
-            throw err;
-          } finally {
-            hold.release();
-          }
-        },
+      const { actions, processing, jobs } = renaming();
+      const id = await processing.submit({
+        ...actions.renameJob(project.id, order, options(names)), projectId: project.id, operation: 'rename', assetCount: order.length,
       });
-      await jobs.waitForIdle();
-      return { job: jobs.getJob(id), progress, thrown };
+      const progress = [];
+      for (;;) {
+        // eslint-disable-next-line no-await-in-loop
+        const job = await processing.getJob(id);
+        if (job.progress) progress.push(job.progress);
+        if (ENDED.includes(job.state)) {
+          // Its worker has ended too, before another serves the database.
+          // eslint-disable-next-line no-await-in-loop
+          await jobs.waitForIdle();
+          return { job, progress };
+        }
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise((resolve) => { setTimeout(resolve, 2); });
+      }
     }
 
-    it('renames under the project\'s coordination, which its job holds already, and tells how far it is', async () => {
+    it('renames each file under its new name and tells how far it is', async () => {
       const [first, second] = [asset('sub/a.PNG'), asset('b.png')];
       const { job, progress } = await queued({ [first.id]: 'x', [second.id]: 'y.z' });
       expect(job).toMatchObject({ state: 'succeeded', result: { requestedCount: 2, changedCount: 2 }, progress: { completed: 2, total: 2 }, error: null });
-      expect(progress[0]).toEqual({ completed: 0, total: 2 });
       expect(progress.at(-1)).toEqual({ completed: 2, total: 2 });
       expect(progress.map(({ completed }) => completed)).toEqual(progress.map(({ completed }) => completed).toSorted());
       expect(files()).toEqual(['sub/x.PNG=sub/a.PNG', 'y.z.png=b.png']);
@@ -415,23 +407,131 @@ describe('the files of several assets', () => {
       const before = everything();
       const occupied = await queued({ [ids[0]]: 'x', [ids[1]]: 'there' });
       expect(occupied.job).toMatchObject({ state: 'failed', result: null, error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' } });
-      expect(occupied.thrown).toEqual(failure('DESTINATION_CONFLICT'));
       refuse('UPDATE');
       const unrecorded = await queued({ [ids[0]]: 'x', [ids[1]]: 'y' });
       expect(unrecorded.job).toMatchObject({ state: 'failed', error: { code: 'PROCESSING_FAILED' } });
-      expect(unrecorded.thrown).toEqual(failure('FILESYSTEM_OPERATION_FAILED'));
       expect(everything()).toEqual(before);
     });
 
     it('needs a mapping of exactly the selected assets', async () => {
+      const renamed = async (ids, mapping) => client.renameJob(project.id, ids, mapping).plan();
       const ids = ['a', 'b'].map((name) => asset(`${name}.png`).id);
       for (const mapping of [
         null, {}, { renames: [] }, options({ [ids[0]]: 'x' }), options({ [ids[0]]: 'x', [ids[1]]: 'y', 99: 'z' }),
         { renames: [{ assetId: ids[0], basename: 'x' }, { assetId: ids[0], basename: 'y' }] }, { renames: [{ assetId: ids[0], basename: 'x' }, { assetId: ids[1], basename: 1 }] },
-      ]) await expect(client.renameAssets(project.id, ids, mapping)).rejects.toEqual(failure('INVALID_RENAME_MAPPING'));
-      await expect(client.renameAssets(project.id, [], { renames: [] })).rejects.toEqual(failure('INVALID_RENAME_MAPPING'));
+      ]) await expect(renamed(ids, mapping)).rejects.toEqual(failure('INVALID_RENAME_MAPPING'));
+      await expect(renamed([], { renames: [] })).rejects.toEqual(failure('INVALID_RENAME_MAPPING'));
       expect(files()).toEqual(['a.png=a.png', 'b.png=b.png']);
     });
+  });
+
+  // The processing routes as the application composes them.
+  describe('the Rename routes', () => {
+    let app;
+    // What the planning of a job waits for before it begins.
+    let held;
+
+    beforeEach(() => {
+      held = Promise.resolve();
+      const { actions, processing } = renaming();
+      const projectRepository = createProjectRepository(db);
+      const unused = { listWatermarks() {}, getDefaultWatermarkId() {}, setDefaultWatermarkId() {}, getScaleMap() {}, replaceScaleMap() {}, listPresets() {} };
+      app = express();
+      app.use(express.json());
+      app.use(createProcessingRouter({
+        projectService: { find: async (id) => projectRepository.findById(id) ?? null },
+        assetReads: catalogueReadsOf(db).assets,
+        assetProcessingScopeService: createAssetProcessingScopeService({ reads: catalogueReadsOf(db).assets }),
+        assetProcessingPlanner: {},
+        assetProcessingService: {},
+        assetRenamePlanner: planner,
+        assetRenameJob: (...given) => {
+          const job = actions.renameJob(...given);
+          return { ...job, plan: async (context) => { await held; return job.plan(context); } };
+        },
+        watermarkService: unused, watermarkDefaultService: unused, watermarkScaleMapService: unused, processingPresetService: unused,
+        processingClient: processing,
+      }));
+    });
+
+    const post = (route, body) => request(app).post(route).send(body);
+    const rename = (mode, names) => post(`/projects/${project.id}/assets/processing/rename/${mode}`, {
+      scope: { type: 'selected', assetIds: names.map(([{ id }]) => id) },
+      options: { renames: names.map(([{ id }, basename]) => ({ assetId: id, basename })) },
+    });
+    async function ended(jobId) {
+      let job;
+      await vi.waitFor(async () => {
+        ({ body: { job } } = await request(app).get(`/processing/jobs/${jobId}`).expect(200));
+        expect(['succeeded', 'failed', 'cancelled']).toContain(job.state);
+      }, { timeout: 20_000, interval: 20 });
+      return job;
+    }
+
+    it('plans, applies and polls one job to its end', async () => {
+      const [first, second] = [asset('sub/a.PNG'), asset('b.png')];
+      const before = everything();
+      const planned = await rename('plan', [[first, 'x'], [second, 'y']]).expect(200);
+      expect(planned.body).toMatchObject({ ok: true, operation: 'rename', plan: { counts: { total: 2, changed: 2 } } });
+      expect(everything()).toEqual(before);
+
+      const applied = await rename('apply', [[first, 'x'], [second, 'y']]).expect(202);
+      expect(applied.body).toEqual({ ok: true, operation: 'rename', jobId: expect.any(String) });
+      expect(await ended(applied.body.jobId)).toMatchObject({
+        id: applied.body.jobId, state: 'succeeded', error: null,
+        result: { result: { requestedCount: 2, changedCount: 2 }, refreshUrl: `/projects/${project.id}/assets` },
+      });
+      expect(files()).toEqual(['sub/x.PNG=sub/a.PNG', 'y.png=b.png']);
+      await post(`/processing/jobs/${applied.body.jobId}/cancel`).expect(409);
+    });
+
+    it('refuses what cannot be planned before there is a job, and fails one that Core refuses once it runs', async () => {
+      const own = asset('a.png');
+      fs.writeFileSync(at('there.png'), 'somebody else');
+      const refused = await rename('apply', [[own, 'there']]).expect(409);
+      expect(refused.body.error.code).toBe('DESTINATION_CONFLICT');
+
+      // The name is taken between the plan and the job.
+      const release = holding();
+      const applied = await rename('apply', [[own, 'free']]).expect(202);
+      fs.writeFileSync(at('free.png'), 'somebody else');
+      release();
+      expect(await ended(applied.body.jobId)).toMatchObject({ state: 'failed', result: null, error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' } });
+      expect(files()).toEqual(['a.png=a.png', 'free.png=somebody else', 'there.png=somebody else']);
+      expect(row(own.id).relative_path).toBe('a.png');
+    });
+
+    it('cancels a job that waits, whose files then keep their names', async () => {
+      const own = asset('a.png');
+      const release = holding();
+      const applied = await rename('apply', [[own, 'x']]).expect(202);
+      const cancelled = await post(`/processing/jobs/${applied.body.jobId}/cancel`).expect(200);
+      expect(cancelled.body.job.id).toBe(applied.body.jobId);
+      release();
+      expect(await ended(applied.body.jobId)).toMatchObject({ state: 'cancelled', result: null, error: null });
+      expect(files()).toEqual(['a.png=a.png']);
+    });
+
+    // Holds up the planning of the jobs that follow until it is released.
+    function holding() {
+      let release;
+      held = new Promise((resolve) => { release = resolve; });
+      return release;
+    }
+  });
+
+  it('does not offer the Rename routes in silence without the job that carries a Rename out', () => {
+    const unused = { listWatermarks() {}, getDefaultWatermarkId() {}, setDefaultWatermarkId() {}, getScaleMap() {}, replaceScaleMap() {}, listPresets() {} };
+    const router = (overrides) => () => createProcessingRouter({
+      projectService: { find() {} }, assetReads: { category() {} }, assetProcessingScopeService: { resolveAssetProcessingScope() {} },
+      assetProcessingPlanner: {}, assetProcessingService: {}, assetRenamePlanner: planner,
+      watermarkService: unused, watermarkDefaultService: unused, watermarkScaleMapService: unused, processingPresetService: unused,
+      ...overrides,
+    });
+    const processingClient = Object.fromEntries(['submit', 'getJob', 'getJobReport', 'cancel', 'reserveSubmission'].map((name) => [name, () => {}]));
+    expect(router({ processingClient })).toThrow(/assetRenameJob is required to offer rename/);
+    expect(router({ processingClient, assetRenameJob: client.renameJob })).not.toThrow();
+    expect(router({ assetRenameJob: client.renameJob })).toThrow(/processingClient is required/);
   });
 
   describe('the Preview of a Rename', () => {
@@ -517,6 +617,17 @@ describe('the files of several assets', () => {
         await expect(refused.planRename(project.id, { type: 'selected', assetIds: [own.id] }, { renames: [{ assetId: own.id, basename: 'x' }] }))
           .rejects.toMatchObject({ name: 'AssetProcessingError', code });
       }
+      // In the words of every other processing operation.
+      const protectedFile = createAssetRenamePlanner({
+        scopeService: { resolveAssetProcessingScope: () => ({ scope: {}, assetIds: [own.id], assets: [row(own.id)] }) },
+        inspectRenames: async () => ['NATIVE_PATH_PENDING'],
+      });
+      expect((await protectedFile.planRename(project.id, { type: 'selected', assetIds: [own.id] }, { renames: [{ assetId: own.id, basename: 'x' }] })).items)
+        .toMatchObject([{
+          status: 'error',
+          reasonCode: 'NATIVE_PATH_PENDING',
+          reason: 'One or more affected files have pending recovery, so nothing was changed. Check Recovery Details for this project first, then try again.',
+        }]);
       archiveProjectRecord(db, project.id);
       await expect(plan([[own, 'x']])).rejects.toMatchObject({ name: 'AssetProcessingError', code: 'PROJECT_ARCHIVED' });
     });

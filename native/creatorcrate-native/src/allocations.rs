@@ -164,8 +164,8 @@ static MEASURED: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 static NEXT: Mutex<usize> = Mutex::new(0);
 
 /// Primes a measurement that starts at the first effect issued for
-/// `marker`: the final name a publication links, or the source path a
-/// movement renames. Returns the measurement.
+/// `marker`: the final name a publication links or a created directory has, or the
+/// source path a movement renames. Returns the measurement.
 pub(crate) fn prime(marker: &'static str) -> usize {
     let mut next = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
     *next += 1;

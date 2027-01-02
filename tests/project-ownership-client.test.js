@@ -5,7 +5,6 @@
  * judged by Core's own tests and by tests/project-ownership-recovery-http.test.js.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import {
   OWNERSHIP_RECOVERY_JOB_KIND, ProjectOwnershipRecoveryError, createProjectOwnershipClient,
 } from '../src/native/project-ownership-client.js';
@@ -29,17 +28,36 @@ function clientOver({ told = null, admit = async () => 5, follow = null, ownersh
       return consume({ result: { [OWNERSHIP_RECOVERY_JOB_KIND]: told } });
     })),
   };
-  const projectOperationCoordinator = createProjectOperationCoordinator();
   const catalogueReads = { projects: { ownershipRecovery: vi.fn(ownershipRecovery) } };
   return {
-    client: createProjectOwnershipClient({ channel: () => channel, catalogueReads, projectOperationCoordinator }),
-    channel, released, projectOperationCoordinator, catalogueReads,
+    client: createProjectOwnershipClient({ channel: () => channel, catalogueReads }),
+    channel, released, catalogueReads,
   };
 }
 
 const outcome = (told) => ({ project: 7, outcome: 'recovered', code: null, reason: null, plan: 'create-marker', cleanup: 'none', recovery: TOLD, ...told });
 
 describe('project ownership client', () => {
+  it('asks Core for nothing without a confirmation', async () => {
+    const { client, channel } = clientOver({ told: outcome() });
+    for (const statusVersion of [undefined, null, 5, '', 'A'.repeat(32), 'a'.repeat(31)]) {
+      // eslint-disable-next-line no-await-in-loop
+      await expect(client.recover(7, { statusVersion })).rejects.toMatchObject({ code: 'RECOVERY_CONFIRMATION_REQUIRED', status: 400 });
+    }
+    expect(channel.admit).not.toHaveBeenCalled();
+  });
+
+  it('never asks twice, and tells a lost answer as one to try again', async () => {
+    const lost = clientOver({ follow: async (delivery) => { delivery.authorized = true; throw new Error('the session ended'); } });
+    await expect(lost.client.recover(7, { statusVersion: VERSION })).rejects.toMatchObject({ code: 'RECOVERY_UNAVAILABLE', reason: 'recovery-failed', recovery: null });
+    expect(lost.channel.admit).toHaveBeenCalledOnce();
+    expect(lost.released).toHaveBeenCalledOnce();
+    for (const told of [null, outcome({ project: 8 }), outcome({ outcome: 'something' })]) {
+      // eslint-disable-next-line no-await-in-loop
+      await expect(clientOver({ told }).client.recover(7, { statusVersion: VERSION })).rejects.toMatchObject({ code: 'RECOVERY_UNAVAILABLE' });
+    }
+  });
+
   it('tells the status Core reads, and none of an unknown project', async () => {
     const { client, catalogueReads } = clientOver();
     await expect(client.getRecoveryStatus(7)).resolves.toEqual(STATUS);
@@ -63,37 +81,6 @@ describe('project ownership client', () => {
     await expect(client.recover(7, { statusVersion: VERSION })).rejects.toMatchObject({
       name: 'ProjectOwnershipRecoveryError', code, status, reason: 'why', recovery: STATUS,
     });
-  });
-
-  it('asks Core for nothing without a confirmation or beside an operation of this process', async () => {
-    const { client, channel, projectOperationCoordinator } = clientOver({ told: outcome() });
-    for (const statusVersion of [undefined, null, 5, '', 'A'.repeat(32), 'a'.repeat(31)]) {
-      // eslint-disable-next-line no-await-in-loop
-      await expect(client.recover(7, { statusVersion })).rejects.toMatchObject({ code: 'RECOVERY_CONFIRMATION_REQUIRED', status: 400 });
-    }
-    let finish;
-    const processing = projectOperationCoordinator.runAsync(7, () => new Promise((resolve) => { finish = resolve; }));
-    await expect(client.recover(7, { statusVersion: VERSION })).rejects.toMatchObject({ code: 'RECOVERY_UNAVAILABLE', reason: 'project-busy' });
-    expect(channel.admit).not.toHaveBeenCalled();
-    // Another project is not held up.
-    await expect(client.recover(8, { statusVersion: VERSION })).rejects.toBeInstanceOf(ProjectOwnershipRecoveryError);
-    expect(channel.admit).toHaveBeenCalledOnce();
-    finish();
-    await processing;
-    await vi.waitFor(() => expect(projectOperationCoordinator.isActive(7)).toBe(false));
-    await expect(client.recover(7, { statusVersion: VERSION })).resolves.toMatchObject({ outcome: 'recovered' });
-  });
-
-  it('never asks twice, and tells a lost answer as one to try again', async () => {
-    const lost = clientOver({ follow: async (delivery) => { delivery.authorized = true; throw new Error('the session ended'); } });
-    await expect(lost.client.recover(7, { statusVersion: VERSION })).rejects.toMatchObject({ code: 'RECOVERY_UNAVAILABLE', reason: 'recovery-failed', recovery: null });
-    expect(lost.channel.admit).toHaveBeenCalledOnce();
-    expect(lost.released).toHaveBeenCalledOnce();
-    expect(lost.projectOperationCoordinator.isActive(7)).toBe(false);
-    for (const told of [null, outcome({ project: 8 }), outcome({ outcome: 'something' })]) {
-      // eslint-disable-next-line no-await-in-loop
-      await expect(clientOver({ told }).client.recover(7, { statusVersion: VERSION })).rejects.toMatchObject({ code: 'RECOVERY_UNAVAILABLE' });
-    }
   });
 
   it('leaves a refusal of the request itself to the request', async () => {

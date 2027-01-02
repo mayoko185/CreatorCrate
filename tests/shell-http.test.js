@@ -13,7 +13,7 @@ import path from 'node:path';
 import slugify from '@sindresorhus/slugify';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 

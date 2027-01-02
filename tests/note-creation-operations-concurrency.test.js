@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
-import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../src/db.js';
 import { createCatalogueChanges } from '../src/native/catalogue-changes.js';
 import { encodeFingerprintFields } from '../src/services/creation-operation-service.js';
 import { createNoteCreationAdapters } from '../src/services/note-creation-operations.js';

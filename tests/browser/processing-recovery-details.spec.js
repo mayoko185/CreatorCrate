@@ -7,7 +7,7 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { requireRecovery } from '../helpers/processing-recovery-evidence.js';
+import { processingClientDouble } from '../helpers/processing-client-double.js';
 import { openTestDatabase } from '../helpers/database.js';
 import { archiveProjectRecord } from '../helpers/catalogue-records.js';
 
@@ -61,11 +61,11 @@ async function createFixture(page, records) {
     fs.rmSync(root, { recursive: true, force: true });
   };
   try {
-    const state = { restricted: false, entries: [], ...records };
+    const state = { restricted: false, unadopted: { groups: 0, files: 0, gated: false }, entries: [], ...records };
     const recovery = {
       database: DATABASE,
-      processingRestricted: async () => state.restricted,
-      view: async () => ({ processing_restricted: state.restricted, entries: state.entries, next: null }),
+      processingRestricted: async () => state.restricted || state.unadopted.gated,
+      view: async () => ({ processing_restricted: state.restricted, unadopted_legacy: state.unadopted, entries: state.entries, next: null }),
       reconcile: async (_projectId, operationId) => {
         state.restricted = false;
         state.entries = state.entries.filter((candidate) => candidate.operation_id !== operationId);
@@ -83,8 +83,8 @@ async function createFixture(page, records) {
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot, assetManifest, useViteAssets: true, viteDistRoot, authentication,
       nativeRecoveryComposition: {
-        pendingPaths: { conflicts: () => [], generation: () => 'g' },
         createRecovery: () => recovery,
+        createProcessing: () => processingClientDouble(),
       },
     });
     const project = app.locals.projectService.create({ title: 'Recovery Details Browser', status: 'tbd' });
@@ -96,7 +96,7 @@ async function createFixture(page, records) {
       const url = new URL(request.url());
       if (url.origin === baseURL && request.method() === 'POST') posts.push({ path: url.pathname, body: request.postDataJSON() });
     });
-    return { app, db, project, state, baseURL, posts, close, repository: app.locals.processingRecoveryEvidenceRepository };
+    return { app, db, project, state, baseURL, posts, close };
   } catch (error) {
     await close();
     throw error;
@@ -108,14 +108,7 @@ const variant = (page, name) => page.locator(`.processing-recovery-entry-point--
 const recoveryDialog = (page) => page.locator('#processing-recovery-details-dialog');
 
 function leaveUnadopted(fixture) {
-  const group = fixture.repository.createMutationGroup({
-    projectId: fixture.project.id, operation: 'convert', runId: 'run', itemKey: 'final/source.png',
-  });
-  fixture.repository.createEvidence({
-    projectId: fixture.project.id, mutationGroupId: group.groupId, artifactRole: 'stage-output', retentionReason: 'residue',
-    artifactPath: '.creatorcrate-convert-staging/0123456789abcdef.0.output', lifecycle: 'dispensable',
-  });
-  requireRecovery(fixture.db, fixture.project.id);
+  fixture.state.unadopted = { groups: 1, files: 1, gated: true };
 }
 
 test('earlier records recovery has not taken over are reported, with no action on them', async ({ page }) => {

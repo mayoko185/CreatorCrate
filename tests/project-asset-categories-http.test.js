@@ -208,7 +208,7 @@ describe('project asset categories — HTTP', () => {
         .send({ displayName: 'Storyboards', directorySlug: 'storyboards', _csrf: csrfToken })
         .expect(302);
 
-      expect(fake.add).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { displayName: 'Storyboards', slug: 'storyboards' }, expect.any(Function));
+      expect(fake.add).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { displayName: 'Storyboards', slug: 'storyboards' });
       expect(listProjectCategories(ctx.db, projectId).length).toBe(realRowCountBefore);
     });
 
@@ -927,7 +927,7 @@ describe('project asset categories — HTTP', () => {
       await agent.post(`/projects/${projectId}/asset-categories`).type('form')
         .send({ displayName: 'Drafts', directorySlug: 'drafts', enabled: '0', _csrf: csrfToken }).expect(428);
 
-      expect(fake.add).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { displayName: 'Raw', slug: 'raw' }, expect.any(Function));
+      expect(fake.add).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { displayName: 'Raw', slug: 'raw' });
     });
 
     it('defaults an omitted enabled field to enabled', async () => {
@@ -1248,7 +1248,7 @@ describe('project asset categories — HTTP', () => {
 
       await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form')
         .send({ enabled: ['0', '1'], _csrf: csrfToken }).expect(302);
-      expect(fake.enable).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { categoryId: category.id, slug: category.directory_slug }, expect.any(Function));
+      expect(fake.enable).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { categoryId: category.id, slug: category.directory_slug });
       expect(core.decide).toHaveBeenCalledTimes(1);
     });
 
@@ -1287,7 +1287,7 @@ describe('project asset categories — HTTP', () => {
       expect(fake.enable).not.toHaveBeenCalled();
 
       await agent.post(`/projects/${projectId}/asset-categories/${category.id}/enabled`).type('form').send({ enabled: ['0', '1'], _csrf: csrfToken }).expect(302);
-      expect(fake.enable).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { categoryId: category.id, slug: category.directory_slug }, expect.any(Function));
+      expect(fake.enable).toHaveBeenCalledExactlyOnceWith(ofProject(projectId), { categoryId: category.id, slug: category.directory_slug });
       expect(core.decide).toHaveBeenCalledTimes(1);
     });
 

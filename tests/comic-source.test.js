@@ -38,6 +38,7 @@ import {
   stepViewerSequence,
 } from '../src/static/client/viewer-sequence.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 const REV = '0123456789abcdef0123456789abcdef';
 const OTHER_REV = 'fedcba9876543210fedcba9876543210';
@@ -552,7 +553,7 @@ describe('comic-source: actual manifest endpoint', () => {
     const assetRepo = createAssetRepository(db);
     const runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 } });
     await runtime.start();
-    const previewService = createPreviewService({ db, projectsRoot, previewRoot });
+    const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot });
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
       appDataRoot, authentication, comicRuntime: runtime, previewService,
     });

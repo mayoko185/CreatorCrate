@@ -5,8 +5,9 @@
 //   node /probe/registration-qualify.mjs
 //
 // The real native Store (separate worker processes, restarted between steps)
-// issues and settles registration rounds; the real Node.js receipt
-// transaction registers them through an existing domain transaction
+// issues and settles registration rounds; the outgoing Node.js receipt
+// transaction, which the application no longer has, registers them from the
+// mounted historical reference through an existing domain transaction
 // (assetRepository.applyAssetWatermarks registering standalone archive
 // artifacts), in one disposable migrated database. Nothing here is reachable
 // from the production application.
@@ -20,12 +21,12 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import { openDatabase, closeDatabase } from '/app/src/db.js';
-import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '/app/src/db.js';
 // The outgoing Restore's rotation, from the mounted historical reference.
 import { rotateCreationGenerationForRestore } from '/app/reference/src/data/creation-operation-repository.js';
 import { createProjectRepository } from './project-records.mjs';
-import { createAssetRepository } from '/app/src/data/asset-repository.js';
-import { createRegistrationReceipts } from '/app/src/native/registration-receipts.js';
+import { createAssetRepository } from '/app/reference/src/data/asset-repository.js';
+import { createRegistrationReceipts } from '/app/reference/src/native/registration-receipts.js';
 import { bundledWorkerPath } from '/app/src/native/worker-supervisor.js';
 import { initializeApplicationDatabase } from './core-database.mjs';
 

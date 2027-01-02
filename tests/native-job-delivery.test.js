@@ -21,7 +21,7 @@ function reportPayload(id, jobId, result, { section, total, next, summary, items
   return Buffer.from(`{"type":"report_page","id":${id},"job_id":${jobId},"result":${JSON.stringify(result)},"report":${head},"items":${JSON.stringify(items)}}}`);
 }
 
-const PAGE = Object.freeze({ processing_restricted: false, entries: [], next: null });
+const PAGE = Object.freeze({ processing_restricted: false, unadopted_legacy: { groups: 0, files: 0, gated: false }, entries: [], next: null });
 const SCOPE = { scope: { project_id: 7, directory: '7-p', archived: false } };
 const flush = () => new Promise((resolve) => { setImmediate(resolve); });
 const unsent = (code) => Object.assign(new NativeWorkerError(code, code), { sent: false });
@@ -431,6 +431,33 @@ describe('native delivery owners', () => {
     expect(channel.available()).toBe(false);
   });
 
+  // The worker accepts the specification of a job whose project is taken, and
+  // the job waits: stopped before it began, it closes its gate.
+  it.each([['closed', false], ['authorized', true]])('a job cancelled with its gate %s was carried out: %s', async (gate, authorized) => {
+    let queries = 0;
+    const { worker } = connection({
+      answer: (type, fields) => {
+        if (type === 'job_submit') return { job_id: fields.submission, state: 'queued', owner: '100' };
+        if (type === 'job_proceed') return { job_id: fields.job_id, state: 'running', gate: { state: 'authorized' } };
+        if (type === 'job_query') {
+          queries += 1;
+          return queries <= 2
+            ? { job_id: fields.job_id, state: 'running', gate: { state: 'waiting', token: 't', received: 0 } }
+            : { job_id: fields.job_id, state: 'cancelled', gate: { state: gate } };
+        }
+        return { job_id: fields.job_id, state: 'cancelled' };
+      },
+    });
+    const channel = nativeJobChannel(worker);
+    const jobId = await channel.admit(7, recoveryJob);
+    const delivery = { cancelRequested: false, authorizing: null, authorized: false, refusal: undefined, release: true };
+    const state = await channel.follow(delivery, {
+      projectId: 7, jobId, registration: null, pollMs: 0,
+      prepare: async () => ({ text: '', paths: 0 }), consume: (reply) => reply.state,
+    });
+    expect([state, delivery.authorized, delivery.refusal]).toEqual(['cancelled', authorized, undefined]);
+  });
+
   it('releases a releasing delivery whose job settled while queued, and never ends an owner because its job is terminal', async () => {
     const { worker, sent } = connection({
       answer: (type, fields) => {
@@ -445,7 +472,6 @@ describe('native delivery owners', () => {
       const state = await channel.follow(delivery, {
         projectId: 7,
         jobId,
-        projectOperationCoordinator: null,
         prepare: async () => { throw new Error('a job stopped while queued is never prepared'); },
         registration: null,
         pollMs: 0,
@@ -483,7 +509,6 @@ describe('native delivery owners', () => {
       const state = await channel.follow(delivery, {
         projectId: 7,
         jobId,
-        projectOperationCoordinator: null,
         prepare: async () => { throw new Error('a job stopped while queued is never prepared'); },
         registration: null,
         pollMs: 0,

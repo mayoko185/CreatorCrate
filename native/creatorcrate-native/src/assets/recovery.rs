@@ -73,6 +73,16 @@ pub(crate) struct Settling {
     report: Option<Report>,
 }
 
+/// Why `outcome`, a write that did not commit, leaves its operation unresolved.
+fn not_recorded(outcome: WriteOutcome) -> Condition {
+    let (recoverable, why) = match outcome {
+        WriteOutcome::Failed(fault) | WriteOutcome::Unsettled(fault) => (fault.class.recoverable(), fault.detail),
+        // Nothing was attempted, so nothing tells that it cannot be recorded.
+        other => (true, format!("{other:?}")),
+    };
+    Condition::DatabaseFailure { failure: "unrecorded", recoverable, detail: detail(&why) }
+}
+
 impl Settling {
     pub(crate) fn recovered(
         operation: OperationId,
@@ -197,12 +207,7 @@ impl Settling {
 
     /// Ends for what the write owner answered instead of committing.
     fn unrecorded(self: Box<Self>, execution: &Execution<'_>, outcome: WriteOutcome) -> Next {
-        let why = match outcome {
-            WriteOutcome::Failed(fault) | WriteOutcome::Unsettled(fault) => fault.detail.to_string(),
-            other => format!("{other:?}"),
-        };
-        let failed = Condition::DatabaseFailure { failure: "unrecorded", recoverable: true, detail: detail(&why) };
-        self.end(execution, End::Unresolved, Some(failed))
+        self.end(execution, End::Unresolved, Some(not_recorded(outcome)))
     }
 
     fn put_back(self: Box<Self>, execution: &Execution<'_>) -> Next {

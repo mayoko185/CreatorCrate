@@ -27,12 +27,10 @@ beforeEach(async () => {
   db = openTestDatabase();
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-shutdown-'));
   const { createApp } = await import('./helpers/app.js');
-  const { createProcessingJobService } = await import('../src/services/processing-job-service.js');
-  const { createProjectOperationCoordinator } = await import('../src/services/project-operation-coordinator.js');
-  const projectOperationCoordinator = createProjectOperationCoordinator();
-  jobs = createProcessingJobService({ projectOperationCoordinator });
+  const { processingClientDouble } = await import('./helpers/processing-client-double.js');
+  jobs = processingClientDouble();
   app = createApp({ appName: 'CreatorCrate', db, previewRoot: path.join(tmp, 'previews') },
-    { appDataRoot: tmp, projectOperationCoordinator, processingJobService: jobs });
+    { appDataRoot: tmp, processingJobs: jobs });
   tracker = app.locals.managedUploadTracker;
   lifetime = await import('../src/middleware/book-upload-lifetime.js');
   bytes = await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer();
@@ -43,7 +41,7 @@ afterEach(() => {
   if (db.open) closeDatabase(db);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
-function shutdownHarness(processingJobService = jobs) {
+function shutdownHarness(processingJobs = jobs) {
   const events = [];
   const vite = deferred();
   const httpClosing = deferred();
@@ -51,7 +49,7 @@ function shutdownHarness(processingJobService = jobs) {
   const retireDatabase = vi.fn((connection) => { events.push('database'); closeDatabase(connection); });
   const exit = vi.fn(() => events.push('exit'));
   const shutdown = createShutdownHandler({
-    appContext: { get db() { return db; }, processingJobService },
+    appContext: { get db() { return db; }, processingJobs },
     applicationLogger: { info: ({ event }) => events.push(event) },
     automaticProjectScanScheduler: { stop: () => events.push('scheduler') },
     viteServer: { close: () => { events.push('vite'); return vite.promise; } },
@@ -98,10 +96,30 @@ it('closes admission synchronously, preserves network ordering, and drains befor
   expect(h.events.slice(-4)).toEqual(['http', 'runtime.shutdown.completed', 'database', 'exit']);
   expect(h.exit).toHaveBeenCalledWith(0);
 });
+it('ends its session with Core in order, once everything has settled and before the process exits', async () => {
+  const session = deferred();
+  const events = [];
+  const shutdown = createShutdownHandler({
+    appContext: { get db() { return db; }, processingJobs: jobs },
+    applicationLogger: { info: ({ event }) => events.push(event) },
+    automaticProjectScanScheduler: { stop() {} },
+    server: { close: (callback) => callback() },
+    retireDatabase: (connection) => { events.push('database'); closeDatabase(connection); },
+    endSession: () => { events.push('session'); return session.promise; },
+    exit: (code) => events.push(`exit ${code}`),
+  });
+  const stopping = shutdown();
+  await vi.waitFor(() => expect(events.at(-1)).toBe('session'));
+  await new Promise((resolve) => { setImmediate(resolve); });
+  expect(events).toEqual(['runtime.shutdown.requested', 'runtime.shutdown.completed', 'database', 'session']);
+  session.resolve();
+  await stopping;
+  expect(events.at(-1)).toBe('exit 0');
+});
 it('holds database retirement and exit for a running processing job', async () => {
   const gate = deferred();
-  const jobId = jobs.enqueue({ projectId: 1, execute: () => gate.promise });
-  expect(jobs.getJob(jobId).state).toBe('running');
+  const jobId = await jobs.submit({ projectId: 1, operation: 'convert', assetCount: 1, plan: async () => null, run: () => gate.promise });
+  await vi.waitFor(() => expect(jobs.peek(jobId).state).toBe('running'));
 
   const h = shutdownHarness();
   const stopping = h.shutdown();
@@ -110,7 +128,7 @@ it('holds database retirement and exit for a running processing job', async () =
 
   gate.resolve();
   await stopping;
-  expect(jobs.getJob(jobId).state).toBe('succeeded');
+  expect(jobs.peek(jobId).state).toBe('succeeded');
   expect(h.retireDatabase).toHaveBeenCalledTimes(1);
   expect(h.exit).toHaveBeenCalledWith(0);
 });
@@ -118,13 +136,13 @@ it('holds retirement while accepted processing remains queued after an earlier j
   const firstGate = deferred();
   const secondGate = deferred();
   const secondStarted = deferred();
-  const firstId = jobs.enqueue({ projectId: 1, execute: () => firstGate.promise });
-  const secondId = jobs.enqueue({ projectId: 1, execute: () => {
+  const firstId = await jobs.submit({ projectId: 1, operation: 'convert', assetCount: 1, plan: async () => null, run: () => firstGate.promise });
+  const secondId = await jobs.submit({ projectId: 1, operation: 'convert', assetCount: 1, plan: async () => null, run: () => {
     secondStarted.resolve();
     return secondGate.promise;
   } });
-  expect(jobs.getJob(firstId).state).toBe('running');
-  expect(jobs.getJob(secondId).state).toBe('queued');
+  await vi.waitFor(() => expect(jobs.peek(firstId).state).toBe('running'));
+  expect(jobs.peek(secondId).state).toBe('queued');
 
   const h = shutdownHarness();
   const stopping = h.shutdown();
@@ -133,8 +151,8 @@ it('holds retirement while accepted processing remains queued after an earlier j
 
   firstGate.resolve();
   await secondStarted.promise;
-  expect(jobs.getJob(firstId).state).toBe('succeeded');
-  expect(jobs.getJob(secondId).state).toBe('running');
+  expect(jobs.peek(firstId).state).toBe('succeeded');
+  await vi.waitFor(() => expect(jobs.peek(secondId).state).toBe('running'));
   expectProcessingKeepsDatabaseOpen(h);
 
   secondGate.resolve();
@@ -143,11 +161,9 @@ it('holds retirement while accepted processing remains queued after an earlier j
   expect(h.exit).toHaveBeenCalledWith(0);
 });
 it('holds retirement through a planning reservation and its queued-job transfer', async () => {
-  const { createProcessingJobService } = await import('../src/services/processing-job-service.js');
+  const { processingClientDouble } = await import('./helpers/processing-client-double.js');
   const queueGate = deferred();
-  const submissionJobs = createProcessingJobService({
-    projectOperationCoordinator: { runAsync: (_projectId, execute) => queueGate.promise.then(execute) },
-  });
+  const submissionJobs = processingClientDouble();
   const reservation = submissionJobs.reserveSubmission(1);
   const executionGate = deferred();
   const h = shutdownHarness(submissionJobs);
@@ -155,15 +171,15 @@ it('holds retirement through a planning reservation and its queued-job transfer'
   await h.finishNetwork();
   expectProcessingKeepsDatabaseOpen(h);
 
-  const jobId = submissionJobs.enqueue({ projectId: 1, reservation, execute: () => executionGate.promise });
+  const jobId = await submissionJobs.submit({ projectId: 1, operation: 'convert', assetCount: 1, reservation, plan: () => queueGate.promise, run: () => executionGate.promise });
   expect(reservation.release()).toBe(false);
-  expect(submissionJobs.getJob(jobId).state).toBe('queued');
+  expect(submissionJobs.peek(jobId).state).toBe('queued');
   await Promise.resolve();
   expectProcessingKeepsDatabaseOpen(h);
 
   queueGate.resolve();
   await Promise.resolve();
-  expect(submissionJobs.getJob(jobId).state).toBe('running');
+  await vi.waitFor(() => expect(submissionJobs.peek(jobId).state).toBe('running'));
   expectProcessingKeepsDatabaseOpen(h);
 
   executionGate.resolve();
@@ -195,7 +211,7 @@ it('finishes shutdown when failed planning releases its reservation', async () =
 });
 it('finishes shutdown after processing execution fails and ignores repeated signals', async () => {
   const gate = deferred();
-  const jobId = jobs.enqueue({ projectId: 1, execute: async () => {
+  const jobId = await jobs.submit({ projectId: 1, operation: 'convert', assetCount: 1, plan: async () => null, run: async () => {
     await gate.promise;
     throw new Error('execution failed');
   } });
@@ -207,7 +223,7 @@ it('finishes shutdown after processing execution fails and ignores repeated sign
 
   gate.resolve();
   await stopping;
-  expect(jobs.getJob(jobId).state).toBe('failed');
+  expect(jobs.peek(jobId).state).toBe('failed');
   expect(h.events.filter((event) => event === 'scheduler')).toHaveLength(1);
   expect(h.events.filter((event) => event === 'http')).toHaveLength(1);
   expect(h.retireDatabase).toHaveBeenCalledTimes(1);
@@ -335,7 +351,7 @@ it('stops release notification admission and drains an in-flight send before dat
   const retireDatabase = vi.fn((connection) => { events.push('database'); closeDatabase(connection); });
   const exit = vi.fn(() => events.push('exit'));
   const shutdown = createShutdownHandler({
-    appContext: { get db() { return db; }, processingJobService: jobs, releaseNotificationRuntime: runtime },
+    appContext: { get db() { return db; }, processingJobs: jobs, releaseNotificationRuntime: runtime },
     applicationLogger: { info: ({ event }) => events.push(event) },
     automaticProjectScanScheduler: { stop: () => events.push('scheduler') },
     releaseNotificationScheduler: scheduler,

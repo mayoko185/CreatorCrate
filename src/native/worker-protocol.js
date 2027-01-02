@@ -20,11 +20,6 @@
 // execution. A waiting gate reports `bytes` and `paths` once declared. A running job of any
 // composition may also wait at its gate for a registration round
 // (`registration`), and `job_registration` reports how the attempt ended.
-// A transitional legacy body of the production composition executes in
-// Node.js only once its job reports `executing` at its gate; `job_report`
-// reports its progress and outcome, which the gate then reports as
-// `reported` until the job settles.
-
 //
 // Protocol 3 answers every exchange promptly. A records-only request that
 // reads the database or the managed Backups (`recovery_view`,
@@ -84,7 +79,7 @@ export const EXCHANGES = Object.freeze({ ordinary: 8, bulk: 8, control: 8, retir
 // Protected classes of a request presenting the owner of what it names
 // (protocol.rs CONTROL_REQUESTS and BULK_REQUESTS).
 export const CONTROL_REQUESTS = Object.freeze(new Set([
-  'job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report',
+  'job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon', 'job_registration',
   'result_release', 'result_publish_report',
 ]));
 export const BULK_REQUESTS = Object.freeze(new Set([
@@ -127,6 +122,11 @@ export const OBSERVATION_APPEND = 'observation_append';
 export const OBSERVATION_PRUNE = 'observation_prune';
 export const OBSERVATIONS = Object.freeze(new Set([OBSERVATION_APPEND, OBSERVATION_PRUNE]));
 export const HEALTH_READ = 'health_read';
+// The index of generated images (crate::publications): a read, and a change
+// that admits one job of its own. They act for no web request, and neither
+// carries an authority.
+export const PUBLICATION_READ = 'publication_read';
+export const PUBLICATION_CHANGE = 'publication_change';
 // The application's own project scans (crate::scan::scheduled): the read of
 // the projects scanned, the admission of a scan or of the scans' timing, and
 // the opening of its gate. They act for no web request, and none carries an
@@ -136,7 +136,7 @@ export const SCAN_SUBMIT = 'scan_submit';
 export const SCAN_PROCEED = 'scan_proceed';
 // The requests whose acceptance admits a job and issues its delivery owner.
 export const ADMISSIONS = Object.freeze(new Set([
-  'job_submit', ...ISSUANCE_REQUESTS, HELPER_CHANGE, NOTIFICATION_SUBMIT, ...OBSERVATIONS, SCAN_SUBMIT,
+  'job_submit', ...ISSUANCE_REQUESTS, HELPER_CHANGE, NOTIFICATION_SUBMIT, ...OBSERVATIONS, PUBLICATION_CHANGE, SCAN_SUBMIT,
 ]));
 // Request type -> reply type.
 const JOB_REQUESTS = new Map([
@@ -149,7 +149,6 @@ const JOB_REQUESTS = new Map([
   [NOTIFICATION_PROCEED, 'job'],
   [SCAN_PROCEED, 'job'],
   ['job_registration', 'job'],
-  ['job_report', 'job'],
   ['engine_query', 'engine'],
   ['engine_drain', 'engine'],
   ['engine_shutdown', 'engine'],
@@ -158,7 +157,7 @@ const JOB_REQUESTS = new Map([
   ['backup_list', 'read'],
   ['backup_inspect', 'read'],
   ['recovery_result', 'recovery_result'],
-  ...[...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ, SCAN_READ].map((type) => [type, 'read']),
+  ...[...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ, PUBLICATION_READ, SCAN_READ].map((type) => [type, 'read']),
   ['read_query', 'read'],
   ['read_page', 'read_page'],
   ['read_release', 'read'],
@@ -174,7 +173,7 @@ const JOB_REQUESTS = new Map([
 export const RECOVERY_REQUESTS = Object.freeze([
   'recovery_view', 'recovery_obligations', 'recovery_result', 'read_query', 'read_page', 'read_release',
   'backup_list', 'backup_inspect', ...CATALOGUE_REQUESTS, ...CREATION_READS, NOTIFICATION_READ, HEALTH_READ,
-  SCAN_READ,
+  PUBLICATION_READ, SCAN_READ,
 ]);
 // The records-only requests answered by a read, and the reply type its result has.
 export const READ_REQUESTS = Object.freeze(new Map([
@@ -190,6 +189,7 @@ export const READ_REQUESTS = Object.freeze(new Map([
   ...[...CATALOGUE_REQUESTS].map((type) => [type, 'asset_presence']),
   [NOTIFICATION_READ, 'notification_read'],
   [HEALTH_READ, 'health'],
+  [PUBLICATION_READ, 'publication_read'],
   [SCAN_READ, 'scan_read'],
 ]));
 // The most bytes of one retained result (reads/snapshot.rs CEILING_BYTES),
@@ -223,6 +223,9 @@ export function isVerifyOutcome(summary, filename) {
     && (CHECKED_STATUSES.has(summary.outcome) ? typeof summary.completed_at === 'string' : summary.completed_at === null)
     && (refused ? typeof summary.refusal === 'string' : summary.refusal === null);
 }
+
+// What the former processing writers left that recovery has not taken over.
+const isUnadoptedLegacy = (left) => isPlainObject(left) && isCount(left.groups) && isCount(left.files) && typeof left.gated === 'boolean';
 
 // One managed Backup's listing metadata, as a page or an inspection carries it.
 function isBackupEntry(entry) {
@@ -869,9 +872,8 @@ function jobReplyProblem(message, request) {
     return ['malformed_message', 'failure must be a string exactly when the job failed'];
   }
   // A retained result is reported only once the job is terminal. Each kind
-  // defines its own summary; a recovery outcome names its `status`, an
-  // `archive_create` or `watermark_create` outcome its operation
-  // (crate::generated::summary).
+  // defines its own summary; a recovery outcome names its `status`. A job that
+  // bears an owned result never reports one here.
   if (message.result !== undefined
     && (!isPlainObject(message.result) || state === 'queued' || state === 'running'
       || (kind === 'recovery' && typeof message.result.status !== 'string'))) {
@@ -909,13 +911,6 @@ function jobReplyProblem(message, request) {
   if (request.type === 'job_registration' && message.gate?.state !== 'attempted') {
     return ['malformed_message', 'a reported registration is not reported as attempted at its gate'];
   }
-  // Taken under the worker's lock, as a registration report is.
-  if (request.type === 'job_report') {
-    const expected = request.outcome === undefined ? 'executing' : 'reported';
-    if (message.gate?.state !== expected) {
-      return ['malformed_message', `a legacy body report does not leave its gate ${expected}`];
-    }
-  }
   return null;
 }
 
@@ -947,14 +942,11 @@ function proceededGateProblem(gate, request) {
 function jobGateProblem(gate, state) {
   if (!isPlainObject(gate) || state === 'queued') return 'gate is not the gate of a selected job';
   if (gate.state === 'authorized' || gate.state === 'closed') return null;
-  if (!['waiting', 'registration', 'attempted', 'executing', 'reported'].includes(gate.state)) {
+  if (!['waiting', 'registration', 'attempted'].includes(gate.state)) {
     return `gate state ${JSON.stringify(gate.state)} is not a gate state`;
   }
   if (state !== 'running') return `a ${state} job is reported as waiting at its gate`;
-  if (gate.state === 'attempted' || gate.state === 'reported') return null;
-  if (gate.state === 'executing') {
-    return typeof gate.token === 'string' && GATE_TOKEN.test(gate.token) ? null : 'an executing gate has no token';
-  }
+  if (gate.state === 'attempted') return null;
   if (gate.state === 'registration') {
     const { token, operation_id: operationId, generation, round, permit_token: permitToken } = gate;
     if (typeof token !== 'string' || !GATE_TOKEN.test(token)
@@ -1180,7 +1172,7 @@ function recoveryReplyProblem(message, request) {
   }
   if (message.type === 'recovery_view') {
     const { page } = message;
-    if (!isPlainObject(page) || typeof page.processing_restricted !== 'boolean'
+    if (!isPlainObject(page) || typeof page.processing_restricted !== 'boolean' || !isUnadoptedLegacy(page.unadopted_legacy)
       || !Array.isArray(page.entries) || !(page.next === null || isPlainObject(page.next))) {
       return ['malformed_message', 'page is not a projection page'];
     }
@@ -1297,6 +1289,36 @@ function presenceProblem(result) {
   return typeof result.present === 'boolean' ? null : ['malformed_message', 'present is not a boolean'];
 }
 
+// What each operation of `publication_read` tells, and nothing beside it.
+const PUBLICATION_ANSWERS = Object.freeze({
+  publication: ({ publication, ...rest }) => (publication === null || isPublication(publication)) && !Object.keys(rest).length,
+  intent: ({ intent, ...rest }) => (intent === null || isPublicationIntent(intent)) && !Object.keys(rest).length,
+  intents: ({ intents, more, ...rest }) => Array.isArray(intents) && intents.every(isPublicationIntent)
+    && typeof more === 'boolean' && (!more || intents.length > 0) && !Object.keys(rest).length,
+  protected: ({ protected: held, ...rest }) => typeof held === 'boolean' && !Object.keys(rest).length,
+  lifecycle: ({ lifecycle, ...rest }) => isStoredRecord(lifecycle) && !Object.keys(rest).length,
+  import_page: ({ images, ...rest }) => isImagePage(images) && !Object.keys(rest).length,
+  rebuild: ({ rebuild, policy_current: current, ...rest }) => isStoredRecord(rebuild) && typeof current === 'boolean' && !Object.keys(rest).length,
+  rebuild_page: ({ images, ...rest }) => isImagePage(images) && !Object.keys(rest).length,
+});
+
+// A record is told as the text it is stored as, whose form is part of it.
+const isStoredRecord = (told) => told === null || (typeof told === 'string' && told.startsWith('{'));
+const isImagePage = (told) => Array.isArray(told)
+  && told.every((image) => isPlainObject(image) && Number.isSafeInteger(image.id) && Number.isSafeInteger(image.project_id));
+
+// Of a publication only its shape is checked here: what one is, its client knows.
+const isPublication = (told) => isPlainObject(told) && isPlainObject(told.derivatives)
+  && Object.values(told.derivatives).every(isPlainObject);
+
+const isPublicationIntent = (told) => isPlainObject(told) && Number.isSafeInteger(told.project_id) && Number.isSafeInteger(told.asset_id)
+  && ['intent_id', 'candidate_directory_name', 'staging_directory_name', 'expected_revision', 'created_at'].every((name) => typeof told[name] === 'string')
+  && (told.previous_directory_name === null || typeof told.previous_directory_name === 'string');
+
+function publicationReadProblem({ type, ...told }, request) {
+  return PUBLICATION_ANSWERS[request.operation]?.(told) ? null : ['malformed_message', `it does not answer "${request.operation}"`];
+}
+
 /** The catalogue read that looks at a project directory's ownership (crate::ownership::recovery::READ). */
 export const OWNERSHIP_READ = 'ownership_recovery';
 
@@ -1408,6 +1430,7 @@ export function readReadResult(result, request) {
   else if (CATALOGUE_REQUESTS.has(request.type)) problem = presenceProblem(result);
   else if (CREATION_READS.has(request.type)) problem = creationReadProblem(result, request);
   else if (request.type === HEALTH_READ) problem = Object.keys(result).length === 1 ? null : ['malformed_message', 'it tells more than that the database answers'];
+  else if (request.type === PUBLICATION_READ) problem = publicationReadProblem(result, request);
   else problem = recoveryReplyProblem(result, request);
   if (problem) {
     const [code, reason] = problem;

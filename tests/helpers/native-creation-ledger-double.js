@@ -7,7 +7,7 @@
  * (native/creatorcrate-native/src/creations.rs). Never evidence of Core's own
  * behavior.
  */
-import { readCreationGeneration } from '../../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../../src/db.js';
 import { createCreationOperationRepository } from './creation-ledger.js';
 
 /**

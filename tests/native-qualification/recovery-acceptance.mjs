@@ -11,21 +11,14 @@
 // version would have left (see FIXTURE below), adopts them with the real
 // native transfer and seeds one independent native hold, plus one project of
 // images to archive. It then serves the ordinary application, built by the
-// ordinary application context, with one addition: the acceptance
-// composition over one worker session of the production composition (every
-// job gated), which the graph's project scans go over as well. Its native
-// recovery client and native processing client share the application's
-// ownership verification and pending-path reader, and the processing client takes its project coordination, so Recovery Details presents native recovery and the
-// processing routes submit to the worker: Archive natively, Conversion and
-// Workflow Prompt as legacy-body jobs, and a project category's deletion
-// natively, registered by the worker itself (L2); Watermark and Rename are not
-// offered. Its graph has no Backup authority, which is Core's and needs a
+// ordinary application context in its own composition over one worker session
+// (every job gated), which the graph's project scans go over as well: recovery
+// and all of processing are Core's. Its graph has no Backup authority, which is Core's and needs a
 // hosted connection: Settings reports Backups as unavailable and refuses a
 // Restore before the database is touched. Its authentication authority, with
 // authentication disabled, is the tests' in-memory stand-in
 // (tests/helpers/native-authentication-double.js): this session establishes no
 // authentication owner, so nothing here is evidence of Core's authentication.
-// Ordinary startup (src/server.js) never composes it.
 //
 // Setup also runs the automatic part of an upgrade where the brief calls for
 // it: the recovery pass of the "Upgraded history" project, so its adopted
@@ -45,11 +38,8 @@ import { ensurePreviewRoot } from '/app/src/storage/path-manager.js';
 import { createApplicationContext } from '/app/src/app-context.js';
 import { createApplicationRequestHandler, loadProductionAssetManifest } from '/app/src/server.js';
 import { resolveAssetMode } from '/app/src/app.js';
-import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
-import { createProjectDirectoryOwnershipVerifier } from '/app/src/services/project-directory-ownership.js';
-import { createNativePendingPaths } from '/app/src/native/pending-paths.js';
-import { createNativeProcessingClient } from '/app/src/native/processing-client.js';
-import { createNativeRecovery } from '/app/src/native/recovery.js';
+import { databaseGeneration as readCreationGeneration } from '/app/src/db.js';
+import { createConnectedRecovery } from '/app/src/native/connected-recovery.js';
 import { bundledWorkerPath, startNativeWorker } from '/app/src/native/worker-supervisor.js';
 import { installationAuthentication } from '/app/tests/helpers/native-authentication-double.js';
 import { initializeApplicationDatabase } from './core-database.mjs';
@@ -302,52 +292,21 @@ async function effects(dbPath, generation, commands) {
 // ─── Composition ─────────────────────────────────────────────────────────
 
 /**
- * The acceptance composition `createApp` takes as
- * `nativeRecoveryComposition`: the session its project scans go over, the
- * pending-path reader its asset processing uses, the one native recovery client and the one native
- * processing client of the graph. The worker registers every native round
- * itself (Archive, Watermark and, since L2, category deletion), so neither
- * client is given a domain registration. The worker session belongs to
- * this database and generation, so a graph rebuilt for another database
- * (Restore) or a second graph (an authentication change) is refused rather
- * than given clients of its own.
+ * The application's own composition (src/native/connected-recovery.js), of which
+ * the harness keeps the recovery client and the processing client of its graph.
  */
-function acceptanceComposition(db, worker, generation) {
-  const verifierFor = ({ projectDirectoryOwnershipRepository, projectsRoot }) => createProjectDirectoryOwnershipVerifier({
-    ownershipRepository: projectDirectoryOwnershipRepository, projectsRoot,
-  });
-  const ownGraph = (graphDb, built) => {
-    if (graphDb !== db || built) {
-      throw new Error('The acceptance composition serves one application graph of its own database.');
-    }
-  };
-
+function acceptanceComposition(db, worker) {
+  const connected = createConnectedRecovery({ connection: worker, db });
   const composition = {
+    ...connected,
     recovery: null,
     processing: null,
-    connection: worker,
-    pendingPaths: createNativePendingPaths(db, { rootLabel: ROOT_LABEL }),
     createRecovery(collaborators) {
-      ownGraph(collaborators.db, composition.recovery);
-      composition.recovery = createNativeRecovery({
-        worker,
-        generation,
-        projects: collaborators.projects,
-        ownershipVerifier: verifierFor(collaborators),
-        scanClient: collaborators.scanClient,
-        pendingPaths: composition.pendingPaths,
-      });
+      composition.recovery = connected.createRecovery(collaborators);
       return composition.recovery;
     },
     createProcessing(collaborators) {
-      ownGraph(collaborators.db, composition.processing);
-      composition.processing = createNativeProcessingClient({
-        worker,
-        projects: collaborators.projects,
-        projectOperationCoordinator: collaborators.projectOperationCoordinator,
-        ownershipVerifier: verifierFor(collaborators),
-        applicationLogger: collaborators.applicationLogger,
-      });
+      composition.processing = connected.createProcessing(collaborators);
       return composition.processing;
     },
   };
@@ -400,7 +359,7 @@ async function main() {
   // The production composition, with its reserved workspace beneath the projects root.
   const worker = await startNativeWorker({ executable: WORKER, requestTimeoutMs: 120_000, production: production(generation) });
   void worker.exited.then((exit) => console.log(`native worker exited: ${json(exit)}`));
-  const composition = acceptanceComposition(db, worker, generation);
+  const composition = acceptanceComposition(db, worker);
 
   let appContext = null;
   const authentication = installationAuthentication(config.appDataRoot).composition({ database: () => appContext?.db ?? db });

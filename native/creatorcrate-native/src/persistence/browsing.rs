@@ -1,8 +1,9 @@
 //! The application catalogue as the web frontend's pages read it: projects,
 //! the assets of one project, the assets of every active project, one
-//! release's asset management and the asset pickers. Fixed statements chosen
-//! by typed queries (`crate::catalogue` decodes and bounds them); every
-//! value from outside is bound, never part of the text.
+//! release's asset management and the asset pickers; and what the frontend's
+//! plans of processing read of it. Fixed statements chosen by typed queries
+//! (`crate::catalogue` decodes and bounds them); every value from outside is
+//! bound, never part of the text.
 //!
 //! Each read runs inside one read transaction ([`Store::read`]) and writes
 //! its rows as SQLite gives them into the read's own storage
@@ -79,6 +80,11 @@ pub mod tag {
     pub const ADOPTING: u8 = 176;
     /// What a project's page tells of its directory's ownership.
     pub const OWNERSHIP: u8 = 177;
+    /// A generated file that is recorded beside the assets, every column of
+    /// its record.
+    pub const ARTIFACT: u8 = 178;
+    /// An asset a published release has: its id.
+    pub const PUBLISHED: u8 = 179;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +274,12 @@ const ASSET_COLUMNS: &str = "a.id, a.category_id, a.relative_path, a.nested_path
 /// [`tag::ASSET`] and [`tag::HYDRATED`] of a release's asset management.
 const MANAGED_COLUMNS: &str = "a.id, a.category_id, a.relative_path, a.nested_path, a.filename, a.extension, a.mime_type, \
      a.size_bytes, a.modified_at, a.source_animated, a.source_generation, a.is_present";
+/// [`tag::ASSET`] of what processing reads: an asset's whole record but for
+/// its output's provenance.
+const PROCESSED_COLUMNS: &str = "a.id, a.project_id, a.category_id, a.relative_path, a.nested_path, a.filename, a.extension, a.mime_type, \
+     a.size_bytes, a.modified_at, a.source_animated, a.source_generation, a.is_present, a.last_seen_at, a.missing_since, a.generated_by, \
+     a.generated_source_asset_id, a.generated_source_relative_path, a.generated_mode, a.generated_variant, a.generated_output_sha256, \
+     a.generated_watermark_id, a.created_at, a.updated_at";
 /// [`tag::SLIDE`], and the asset of [`tag::PRIMARY`].
 pub(super) const SLIDE_COLUMNS: &str = "a.id, a.project_id, a.relative_path, a.filename, a.extension, a.mime_type, a.is_present, \
      a.size_bytes, a.modified_at, a.source_animated, a.source_generation";
@@ -816,6 +828,77 @@ impl Store {
         )
     }
 
+    /// What processing is asked to work on, in one snapshot: the project's
+    /// record and categories, then, once each, those of `assets` that exist,
+    /// of whatever project and present or not, and the project's present
+    /// assets in `directories`, each a directory (empty for the project's own)
+    /// and whether what is beneath its directories counts too. By filename.
+    pub fn browse_processing_scope(&self, out: &mut Snapshot<'_>, project: i64, assets: &[i64], directories: &[(String, bool)]) -> Written {
+        self.project(out, project)?;
+        self.categories(out, project)?;
+        // What is in a directory lies between its path with "/" and that with
+        // the character after "/", so the index of the paths finds it: a
+        // request may name many directories, and a project may have many
+        // assets, but no asset is compared with each directory.
+        let mut within: Vec<(String, Option<String>, bool)> = directories
+            .iter()
+            .map(|(path, beneath)| match path.as_str() {
+                "" => (String::new(), None, *beneath),
+                path => (format!("{path}/"), Some(format!("{path}0")), *beneath),
+            })
+            .collect();
+        within.sort_unstable();
+        within.dedup();
+        self.all(
+            out,
+            tag::ASSET,
+            &format!(
+                "SELECT {PROCESSED_COLUMNS} FROM assets a WHERE a.id IN {EACH} OR a.id IN ( \
+                 SELECT f.id FROM json_each(?) d CROSS JOIN assets f WHERE f.project_id = ? AND f.is_present = 1 \
+                 AND f.relative_path >= d.value ->> 0 AND f.relative_path < COALESCE(d.value ->> 1, x'') \
+                 AND (d.value ->> 2 OR instr(substr(f.relative_path, length(d.value ->> 0) + 1), '/') = 0)) \
+                 ORDER BY a.filename COLLATE NOCASE ASC, a.id ASC"
+            ),
+            params![list(assets), list(&within), project],
+        )
+    }
+
+    /// What is recorded where processing plans to write, in one snapshot: the
+    /// project's assets at exactly `paths`, each with its output's provenance
+    /// and whether the asset it was made from still exists; the generated
+    /// files recorded there; and which of `assets` a published release has.
+    pub fn browse_processing_destinations(&self, out: &mut Snapshot<'_>, project: i64, paths: &[String], assets: &[i64]) -> Written {
+        self.all(
+            out,
+            tag::ASSET,
+            &format!(
+                "SELECT {PROCESSED_COLUMNS}, a.generated_output_provenance, \
+                 EXISTS (SELECT 1 FROM assets s WHERE s.id = a.generated_source_asset_id) \
+                 FROM assets a WHERE a.project_id = ? AND a.relative_path IN {EACH} ORDER BY a.id ASC"
+            ),
+            params![project, list(paths)],
+        )?;
+        self.all(
+            out,
+            tag::ARTIFACT,
+            &format!(
+                "SELECT id, project_id, relative_path, kind, generated_by, generated_mode, generated_watermark_id, sha256, size_bytes, \
+                 output_provenance, created_at, updated_at FROM generated_artifacts \
+                 WHERE project_id = ? AND relative_path IN {EACH} ORDER BY id ASC"
+            ),
+            params![project, list(paths)],
+        )?;
+        self.all(
+            out,
+            tag::PUBLISHED,
+            &format!(
+                "SELECT DISTINCT ra.asset_id FROM release_assets ra JOIN releases r ON r.id = ra.release_id JOIN assets a ON a.id = ra.asset_id \
+                 WHERE a.project_id = ? AND ra.asset_id IN {EACH} AND r.published_date IS NOT NULL ORDER BY ra.asset_id ASC"
+            ),
+            params![project, list(assets)],
+        )
+    }
+
     /// One page of the project list, the head holding its total and that of
     /// every project. With `summaries`, each listed project's summary
     /// follows the list.
@@ -1049,3 +1132,6 @@ fn after(conditions: &mut Conditions, picking: &Picking, text: &str, id: &str) {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

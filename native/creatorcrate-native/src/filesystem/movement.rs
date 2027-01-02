@@ -387,6 +387,11 @@ fn check_plan(root: &ContainedRoot, hops: &[Hop]) -> Result<(), FsError> {
 /// Destinations of `completed` hops that a `remaining` hop was to move on,
 /// inferred from the completed hops alone; see `OrderedMoves::intermediate`.
 fn intermediate(completed: &[Moved], remaining: &[Hop]) -> Vec<String> {
+    // A plan that came to its end left nothing on its way, and is to be recorded
+    // without allocating first.
+    if remaining.is_empty() {
+        return Vec::new();
+    }
     let mut placed: Vec<&str> = Vec::new();
     for moved in completed {
         placed.retain(|path| *path != moved.source);

@@ -206,6 +206,8 @@ describe('Settings version presentation', () => {
   // handshake identity, which it keeps after the connection ends.
   const coreConnection = (state, version) => ({
     state,
+    gated: true,
+    jobs: true,
     recovery: true,
     identity: Object.freeze({
       protocol: 3, name: 'creatorcrate-native-worker', version, target: 'x86_64-unknown-linux-musl', profile: 'release',

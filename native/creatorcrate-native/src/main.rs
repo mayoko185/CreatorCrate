@@ -30,6 +30,8 @@ mod codec;
 #[cfg(target_os = "linux")]
 mod connected;
 #[cfg(target_os = "linux")]
+mod convert;
+#[cfg(target_os = "linux")]
 mod covers;
 #[cfg(target_os = "linux")]
 mod creations;
@@ -40,6 +42,8 @@ mod helper;
 mod notifications;
 #[cfg(target_os = "linux")]
 mod observations;
+#[cfg(target_os = "linux")]
+mod publications;
 #[cfg(target_os = "linux")]
 #[cfg_attr(not(test), expect(dead_code, reason = "dormant until native effects are recorded"))]
 mod durable;
@@ -303,6 +307,11 @@ const INITIALIZE_FLAG: &str = "--initialize-database";
 /// not an operator interface, so absent from the usage text.
 #[cfg(target_os = "linux")]
 const EFFECTS_FLAG: &str = "--qualify-effects";
+/// The native Convert and prompt edit against disposable storage (`convert::qualification`);
+/// not an operator interface, so absent from the usage text. No session of the
+/// application reaches it.
+#[cfg(target_os = "linux")]
+const QUALIFY_CONVERT_FLAG: &str = "--qualify-convert";
 #[cfg(target_os = "linux")]
 const QUALIFY_FS_FLAG: &str = "--qualify-filesystem";
 #[cfg(target_os = "linux")]
@@ -376,6 +385,22 @@ fn persist_debug_logs(value: &OsString) -> Option<bool> {
     }
 }
 
+/// The most minutes between two scans the session does by itself: what the web
+/// frontend's own timer, which scans the projects, can wait.
+#[cfg(target_os = "linux")]
+const MAX_SCAN_MINUTES: u64 = i32::MAX as u64 / 60_000;
+
+/// How often the session scans by itself (`AUTO_SCAN_INTERVAL_MINUTES`), as the
+/// web frontend reads it: never where nothing is said, and `None` for what is
+/// no whole number of minutes it accepts.
+#[cfg(target_os = "linux")]
+fn scan_interval(value: Option<&OsString>) -> Option<Option<std::time::Duration>> {
+    let Some(value) = value else { return Some(None) };
+    let digits = value.to_str().filter(|text| !text.starts_with('0') && text.bytes().all(|byte| byte.is_ascii_digit()))?;
+    let minutes = digits.parse::<u64>().ok().filter(|minutes| (1..=MAX_SCAN_MINUTES).contains(minutes))?;
+    Some(Some(std::time::Duration::from_secs(minutes * 60)))
+}
+
 /// The session lifetime of [`CONNECTED_FLAG`]: whole hours within the
 /// range `SESSION_TTL_HOURS` accepts.
 #[cfg(target_os = "linux")]
@@ -424,6 +449,10 @@ fn deployment(
         let _ = writeln!(err, "{NAME}: PERSIST_DEBUG_LOGS must be true or false");
         return 2;
     };
+    let Some(scan_interval) = scan_interval(configured("AUTO_SCAN_INTERVAL_MINUTES").as_ref()) else {
+        let _ = writeln!(err, "{NAME}: AUTO_SCAN_INTERVAL_MINUTES must be empty or a positive whole number of minutes no greater than {MAX_SCAN_MINUTES}");
+        return 2;
+    };
     if ![node, script, adapter, migrations].iter().all(|path| path.is_absolute()) {
         let _ = write!(err, "{}", usage());
         return 2;
@@ -462,6 +491,7 @@ fn deployment(
         settings,
         backup_retention,
         debug_logs,
+        scan_interval,
         prepared,
         // The application presents adopted records and hands over what its
         // finished processing writers leave.
@@ -2128,6 +2158,23 @@ fn run(
             Ok(0)
         }
         #[cfg(target_os = "linux")]
+        [flag, database, generation, projects, native, node, adapter] if flag == QUALIFY_CONVERT_FLAG && generation.to_str().is_some() => {
+            let qualified = convert::qualification::qualify(
+                (Path::new(database), generation.to_str().unwrap_or_default()),
+                (Path::new(projects), Path::new(native)),
+                (Path::new(node), Path::new(adapter)),
+                ends.input,
+                ends.out,
+            );
+            match qualified {
+                Ok(code) => Ok(code),
+                Err(e) => {
+                    writeln!(err, "{NAME}: the Convert qualification failed: {e}")?;
+                    Ok(1)
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
         [flag, root] if flag == QUALIFY_FS_FLAG => {
             fs_qualification::qualify(Path::new(root), &Default::default(), ends.out)
         }
@@ -2507,7 +2554,7 @@ fn serve_production(
     // Only qualification starts this session. It owns no installation, so it
     // cannot prove that no legacy writer exists.
     let left = recovery::legacy::adoption::LegacyAdoption::Dormant;
-    let composition = match reserved_workspace(&mut store, database, projects_root, None, left, false) {
+    let composition = match reserved_workspace(&mut store, database, projects_root, None, left, false, None) {
         Ok(composition) => composition,
         Err(e) => {
             let _ = writeln!(err, "{NAME}: cannot compose the reserved native workspace: {e}");
@@ -2550,7 +2597,7 @@ fn serve_production(
 /// the managed Backup authority, the Restore authority over it and the managed
 /// covers where the deployment has them, taking over legacy recovery records as
 /// `legacy_adoption` says, and keeping log records of the level `debug` where
-/// `debug_logs`.
+/// `debug_logs`, and scanning the Watermarks again each `scan_interval`.
 #[cfg(target_os = "linux")]
 fn reserved_workspace(
     store: &mut persistence::Store,
@@ -2559,6 +2606,7 @@ fn reserved_workspace(
     installation: Option<(backup::Managed, std::sync::Arc<restore::Authority>, std::sync::Arc<covers::storage::Covers>)>,
     legacy_adoption: recovery::legacy::adoption::LegacyAdoption,
     debug_logs: bool,
+    scan_interval: Option<std::time::Duration>,
 ) -> io::Result<std::sync::Arc<recovery::job::Composition>> {
     let composition = recovery::job::Composition::open_production(store, database, projects_root)?;
     // Recovery after a restart or registration retry disposes of what a
@@ -2566,7 +2614,7 @@ fn reserved_workspace(
     let composition = composition.with_dispositions(|record, item| {
         generated::disposition(record, item).or_else(|| category::disposition(record, item))
     });
-    let composition = composition.with_legacy_adoption(legacy_adoption).with_debug_logs(debug_logs);
+    let composition = composition.with_legacy_adoption(legacy_adoption).with_debug_logs(debug_logs).with_watermark_interval(scan_interval);
     Ok(std::sync::Arc::new(match installation {
         Some((backups, restoration, covers)) => composition.with_backups(backups).with_restoration(restoration).with_covers(covers),
         None => composition,
@@ -3192,6 +3240,20 @@ mod tests {
         }
         for text in ["", " ", "1", "0", "yes", "true false", "tru"] {
             assert_eq!(persist_debug_logs(&OsString::from(text)), None, "{text:?}");
+        }
+    }
+
+    /// `AUTO_SCAN_INTERVAL_MINUTES` is read as the web frontend reads it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_scans_of_a_session_are_as_far_apart_as_the_deployment_says() {
+        let read = |text: &str| scan_interval(Some(&OsString::from(text)));
+        assert_eq!(scan_interval(None), Some(None));
+        for (text, minutes) in [("1", 1), ("20", 20), ("35791", 35_791)] {
+            assert_eq!(read(text), Some(Some(std::time::Duration::from_secs(60 * minutes))), "{text}");
+        }
+        for text in ["0", "020", "+5", "-1", " 5", "1.5", "5m", "35792", "99999999999999999999"] {
+            assert_eq!(read(text), None, "{text:?}");
         }
     }
 

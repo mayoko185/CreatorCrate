@@ -13,6 +13,7 @@ import { closeDatabase } from '../src/db.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { getDisabledModeCsrf } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
+import { processingClientDouble } from './helpers/processing-client-double.js';
 
 function tag(html, attribute) {
   return html.match(new RegExp(`<[a-z]+\\b[^>]*\\s${attribute}(?![\\w-])[^>]*>`))?.[0] || '';
@@ -40,8 +41,8 @@ describe('Recovery Details markup', () => {
       appDataRoot,
       authentication,
       nativeRecoveryComposition: {
-        pendingPaths: { generation: () => 'g' },
         createRecovery: () => ({ view }),
+        createProcessing: () => processingClientDouble(),
       },
     });
     ({ agent, csrfToken } = await getDisabledModeCsrf(app, appDataRoot));

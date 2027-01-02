@@ -16,10 +16,8 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createProjectRepository, createProjectService, formatProjectDirName } from './helpers/project-records.js';
 import { createProjectDirectoryOwnershipRepository } from '../src/data/project-directory-ownership-repository.js';
-import { createAssetCategoryService } from '../src/services/asset-category-service.js';
 import { UNCATEGORIZED } from '../src/native/asset-action-client.js';
 import { createAssetProcessingService } from '../src/services/asset-processing-service.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
@@ -32,8 +30,6 @@ import { createPreviewService } from '../src/services/preview-service.js';
 import { createMediaService } from '../src/services/media-service.js';
 import { PRIMARY_IMAGE_PROVENANCE } from '../src/services/project-primary-image-service.js';
 import { primaryImagesOf, storedPrimaryImages } from './helpers/project-primary-images.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
-import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import {
   assertSameDirectory,
   createProjectDirectoryOwnershipVerifier,
@@ -44,12 +40,14 @@ import { createPngChunk, PNG_SIGNATURE } from '../src/services/workflow-prompt-e
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { PROJECT_OWNERSHIP_MARKER_FILENAME } from '../src/storage/project-ownership-marker.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
-import { processingRecoveryEvidenceDependencies } from './helpers/processing-recovery-evidence.js';
 import { makeZip } from './helpers/zip-fixture.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
 import { adoptionRecords, countMarkerOpens, snapshotTree, substituteProjectRoot } from './helpers/project-ownership.js';
 import { openTestDatabase } from './helpers/database.js';
 import { assetActionClientOf, autoRenameClientOf } from './helpers/catalogue-changes-core.js';
+import { catalogueReadsOf } from './helpers/catalogue-core.js';
+import { assetCategoriesOf, createAssetCategoryRepository } from './helpers/category-records.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 function projectInput(title) {
   return {
@@ -71,8 +69,6 @@ describe('PM-1B ownership coverage', () => {
   let ownershipRepository;
   let primaryImageRepository;
   let projectService;
-  let coordinator;
-  let capability;
   let projectA;
   let projectB;
   let aDir;
@@ -89,7 +85,7 @@ describe('PM-1B ownership coverage', () => {
     projectRepository = createProjectRepository(db);
     assetRepository = createAssetRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);
-    assetCategoryService = createAssetCategoryService(assetCategoryRepository);
+    assetCategoryService = assetCategoriesOf(db);
     ownershipRepository = createProjectDirectoryOwnershipRepository(db);
     primaryImageRepository = storedPrimaryImages(db);
     projectService = createProjectService(db, projectsRoot, {
@@ -104,8 +100,6 @@ describe('PM-1B ownership coverage', () => {
     bDir = resolveProjectDir(projectsRoot, projectB.project_dir);
     finalA = assetCategoryRepository.listProjectCategories(projectA.id)
       .find((category) => category.directory_slug === 'final');
-    coordinator = createProjectOperationCoordinator();
-    capability = Object.freeze({});
     pngBytes = await sharp({
       create: { width: 4, height: 4, channels: 4, background: { r: 200, g: 40, b: 40, alpha: 1 } },
     }).png().toBuffer();
@@ -160,34 +154,28 @@ describe('PM-1B ownership coverage', () => {
     }
   }
 
-  function createProcessing(overrides = {}) {
-    return createAssetProcessingService({
-      projectRepository,
-      assetRepository,
-      assetCategoryService,
+  // Plans one processing job as it is planned once Core selected it.
+  function processingPlan(maker, project, assetIds, options) {
+    const service = createAssetProcessingService({
+      reads: catalogueReadsOf(db).assets,
       projectsRoot,
-      projectOperationCoordinator: coordinator,
-      processingConcurrencyService: createProcessingConcurrencyService({ concurrency: 1 }),
-      alreadyCoordinatedCapability: capability,
       projectDirectoryOwnershipRepository: ownershipRepository,
-      ...processingRecoveryEvidenceDependencies(db),
-      ...overrides,
+      watermarkService: { resolveForNativeProcessing: async (id) => ({ relativePath: 'mark.png', identity: { id, storageKey: 'mark.png' } }) },
     });
+    return service[maker](project.id, assetIds, options).plan({ projectId: project.id, project: projectRepository.findById(project.id) });
   }
 
   function createPlanner() {
     return createAssetProcessingPlanner({
-      scopeService: createAssetProcessingScopeService({ projectRepository, assetRepository }),
-      projectRepository,
-      assetRepository,
-      assetCategoryService,
+      scopeService: createAssetProcessingScopeService({ reads: catalogueReadsOf(db).assets }),
+      reads: catalogueReadsOf(db).assets,
       projectsRoot,
       projectDirectoryOwnershipRepository: ownershipRepository,
     });
   }
 
   function createAutoRename() {
-    return autoRenameClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
+    return autoRenameClientOf(db, projectsRoot);
   }
 
   function promptPng(value) {
@@ -220,11 +208,6 @@ describe('PM-1B ownership coverage', () => {
         () => core.copyAssets(projectA.id, [one.id, two.id, three.id], finalA.id),
         () => core.deleteAssets(projectA.id, [one.id]),
         () => core.deleteAssets(projectA.id, [one.id, two.id, three.id]),
-        () => core.renameAssets(
-          projectA.id,
-          [one.id, two.id],
-          { renames: [{ assetId: one.id, basename: 'x1' }, { assetId: two.id, basename: 'x2' }] },
-        ),
         () => core.inspectRenames(projectA.id, [one.id, two.id], ['x1', 'x2']),
         () => core.renameAsset(projectA.id, one.id, 'renamed.png'),
         () => core.renameAssetBasename(projectA.id, one.id, 'renamed'),
@@ -278,10 +261,7 @@ describe('PM-1B ownership coverage', () => {
   // ── 2/3/4. Processing execution and planning ─────────────────────────
 
   describe('processing', () => {
-    it('rejects every processing mutation architecture under a substituted root before staging or publishing', async () => {
-      const watermarkRoot = path.join(tmpDir, 'watermarks');
-      const watermarkPath = writeFile(watermarkRoot, 'mark.png', pngBytes);
-      const processing = createProcessing({ watermarkPath, watermarkRoot });
+    it('rejects every processing job under a substituted root before it is delivered', async () => {
       const png = index(projectA, aDir, 'final/png-source.png', pngBytes, { categoryId: finalA.id });
       const prompt = index(projectA, aDir, 'final/prompt.png', promptPng('portrait'), { categoryId: finalA.id });
       writeFile(bDir, 'final/png-source.png', pngBytes);
@@ -292,18 +272,18 @@ describe('PM-1B ownership coverage', () => {
 
       const attempts = [
         // Same-extension re-encode (in-place replacement).
-        () => processing.convertAssets(projectA.id, [png.id], { format: 'png', quality: 85, originalHandling: 'keep' }),
+        () => processingPlan('convertCreateJob', projectA, [png.id], { format: 'png', quality: 85, originalHandling: 'keep' }),
         // Sibling output plus Originals move / source deletion.
-        () => processing.convertAssets(projectA.id, [png.id], { format: 'webp', quality: 85, originalHandling: 'move' }),
-        () => processing.convertAssets(projectA.id, [png.id], { format: 'webp', quality: 85, originalHandling: 'delete' }),
+        () => processingPlan('convertCreateJob', projectA, [png.id], { format: 'webp', quality: 85, originalHandling: 'move' }),
+        () => processingPlan('convertCreateJob', projectA, [png.id], { format: 'webp', quality: 85, originalHandling: 'delete' }),
         // Watermark publication with source deletion.
-        () => processing.watermarkAssets(projectA.id, [png.id], {
-          mode: 'patreon', outputFormat: 'png', deleteSource: true, outputCategorySlug: 'wm',
+        () => processingPlan('watermarkCreateJob', projectA, [png.id], {
+          mode: 'patreon', outputFormat: 'png', deleteSource: true, outputCategorySlug: 'wm', watermarkId: 1,
         }),
         // Archive generation.
-        () => processing.createArchives(projectA.id, [png.id], { makeCbz: true, setName: 'Set' }),
+        () => processingPlan('archiveCreateJob', projectA, [png.id], { makeCbz: true, setName: 'Set' }),
         // Workflow/prompt source rewrite.
-        () => processing.editWorkflowPrompts(projectA.id, [prompt.id], {
+        () => processingPlan('workflowPromptEditJob', projectA, [prompt.id], {
           positive: { rules: [{ type: 'append', text: 'detailed' }] },
         }),
       ];
@@ -317,22 +297,17 @@ describe('PM-1B ownership coverage', () => {
       expectNoStagingResidue(aDir, bDir);
     });
 
-    it('verifies once per execution and still processes a correctly owned project', async () => {
-      const processing = createProcessing();
+    it('verifies once per job and still plans for a correctly owned project', async () => {
       const first = index(projectA, aDir, 'final/one.png', pngBytes, { categoryId: finalA.id });
       const second = index(projectA, aDir, 'final/two.png', pngBytes, { categoryId: finalA.id });
-
-      const opens = await countMarkerOpens(vi, () => processing.convertAssets(
-        projectA.id, [first.id, second.id], { format: 'webp', quality: 85, originalHandling: 'keep' },
+      const opens = await countMarkerOpens(vi, () => processingPlan(
+        'convertCreateJob', projectA, [first.id, second.id], { format: 'webp', quality: 85, originalHandling: 'keep' },
       ));
       expect(opens).toBe(1);
-      expect(fs.existsSync(path.join(aDir, 'final', 'one.webp'))).toBe(true);
-      expect(fs.existsSync(path.join(aDir, 'final', 'two.webp'))).toBe(true);
     });
 
     it('verifies at planning, and a valid plan is not an ownership witness for later execution', async () => {
       const planner = createPlanner();
-      const processing = createProcessing();
       const png = index(projectA, aDir, 'final/art.png', pngBytes, { categoryId: finalA.id });
       const other = index(projectA, aDir, 'final/other.png', pngBytes, { categoryId: finalA.id });
       const scope = { type: 'selected', assetIds: [png.id, other.id] };
@@ -343,10 +318,7 @@ describe('PM-1B ownership coverage', () => {
       substituteBUnderA();
       await expect(planner.planConvert(projectA.id, scope, { format: 'webp', quality: 85, originalHandling: 'keep' }))
         .rejects.toMatchObject({ name: 'ProjectOwnershipError', code: 'MARKER_MISMATCH' });
-      await expect(processing.convertAssets(projectA.id, [png.id, other.id], {
-        format: 'webp', quality: 85, originalHandling: 'keep',
-      })).rejects.toMatchObject({ name: 'ProjectOwnershipError', code: 'MARKER_MISMATCH' });
-      await expect(processing.createAlreadyCoordinatedExecutor(capability).convertAssets(projectA.id, [png.id], {
+      await expect(processingPlan('convertCreateJob', projectA, [png.id, other.id], {
         format: 'webp', quality: 85, originalHandling: 'keep',
       })).rejects.toMatchObject({ name: 'ProjectOwnershipError', code: 'MARKER_MISMATCH' });
       expect(fs.readdirSync(path.join(aDir, 'final'))).toEqual([]);
@@ -604,7 +576,7 @@ describe('PM-1B ownership coverage', () => {
     }
 
     function createServices() {
-      const previewService = createPreviewService({
+      const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db),
         db, projectsRoot, previewRoot: path.join(tmpDir, 'previews'),
         projectDirectoryOwnershipRepository: ownershipRepository,
       });
@@ -644,7 +616,7 @@ describe('PM-1B ownership coverage', () => {
 
   describe('pure read-only source serving', () => {
     it('adds no ownership-marker read and — documented limitation — serves whatever is at the safe path', async () => {
-      const previewService = createPreviewService({
+      const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db),
         db, projectsRoot, previewRoot: path.join(tmpDir, 'previews'),
         projectDirectoryOwnershipRepository: ownershipRepository,
       });

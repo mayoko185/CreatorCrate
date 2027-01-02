@@ -12,12 +12,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { assertMigrationsApplied, closeDatabase, openDatabase } from '../../src/db.js';
-import { createAppMetaRepository } from '../../src/data/app-meta-repository.js';
-import { CREATION_GENERATION_META_KEY, readCreationGeneration } from '../../src/data/creation-operation-repository.js';
-import { BACKFILL_OUTCOMES, GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY } from '../../src/data/generated-image-publication-lifecycle-repository.js';
+import { createAppMetaRepository } from './app-meta.js';
+import { CREATION_GENERATION_META_KEY } from '../../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../../src/db.js';
 import { NativeBackupError } from '../../src/native/backup-client.js';
 import { isManagedBackupFilename } from '../../src/storage/backup-storage.js';
 import { initializeDatabaseFile } from './database.js';
+import { GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY, regenerationRecord } from './generated-image-publications.js';
 
 /** The restored database's fresh creation generation (`rotate_generation`). */
 export function rotateRestoredGeneration(db) {
@@ -34,8 +35,7 @@ export function resetRestoredPublications(db, { now = () => new Date() } = {}) {
     db.prepare('DELETE FROM generated_image_publications').run();
     db.prepare('DELETE FROM generated_image_publication_intents').run();
     createAppMetaRepository(db).setValue(GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY, JSON.stringify({
-      version: 1, mode: 'restore', phase: 'completed', cursor: 0, upperBound: 0, repairRequired: true,
-      counts: Object.fromEntries(BACKFILL_OUTCOMES.map((outcome) => [outcome, 0])), updatedAt: now().toISOString(),
+      ...regenerationRecord('restore'), updatedAt: now().toISOString(),
     }));
   })();
 }

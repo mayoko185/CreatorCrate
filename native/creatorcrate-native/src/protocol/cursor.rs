@@ -160,6 +160,11 @@ impl Cursor {
         self.reader.id()
     }
 
+    /// Whether every page of the result was asked for.
+    pub fn complete(&self) -> bool {
+        self.next.is_none()
+    }
+
     /// The sequence and start of the page `request` asks for, and whether
     /// it advances the cursor (a repeat does not).
     fn plan(&self, request: Request) -> Result<(u64, Position, bool), PageRefused> {

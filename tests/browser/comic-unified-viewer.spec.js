@@ -17,6 +17,7 @@ import { createPreviewService } from '../../src/services/preview-service.js';
 import { bindTestProjectOwnership } from '../helpers/project-ownership.js';
 import { makeZip } from '../helpers/zip-fixture.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { publicationsOf } from '../helpers/generated-image-publications.js';
 
 // C1b: single-page comic sessions in the one shared unified viewer, in real
 // Chromium against the compiled production bundle (built here into a temp
@@ -59,7 +60,7 @@ test.beforeAll(async () => {
   const authentication = installationAuthentication(appDataRoot);
   const runtime = createComicRuntime({ appDataRoot, projectsRoot, cacheOptions: { settleMs: 0 } });
   await runtime.start();
-  const previewService = createPreviewService({ db, projectsRoot, previewRoot });
+  const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot });
   const app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
     appDataRoot, authentication, comicRuntime: runtime, previewService,
     useViteAssets: true, viteDistRoot,

@@ -52,7 +52,7 @@
 
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "reports are published only by the live generated compositions, which are not activated")
+    expect(dead_code, reason = "the summary of a retained report and the number of them are read by verification alone")
 )]
 
 use std::collections::{HashMap, VecDeque};
@@ -81,8 +81,10 @@ const _: () = assert!(PAGE_CONTENT_BYTES + PAGE_ENVELOPE_BYTES <= crate::protoco
 /// How a report's members are formed from its facts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Members {
-    /// The operation has no members of its own (one output per source).
+    /// The operation has no members of its own.
     None,
+    /// Nor has this one: it makes one output of every source, in their order.
+    PerSource,
     /// Every plan holds every source, in selection order, named by the plan's
     /// member extension ([`crate::archive::member_name`]).
     Derived,
@@ -174,7 +176,7 @@ impl OriginalFacts {
     /// How many members the report has: every plan's members.
     pub fn member_count(&self) -> u64 {
         match self.members {
-            Members::None => 0,
+            Members::None | Members::PerSource => 0,
             Members::Derived => (self.plans.len() as u64).saturating_mul(self.sources() as u64),
         }
     }
@@ -343,12 +345,14 @@ pub struct ReportSummary {
     pub state: &'static str,
     pub outputs: usize,
     /// Outputs by state: published, replaced, not_published, stopped,
-    /// uncertain, not_attempted.
+    /// uncertain, not_attempted. Every other output was left alone
+    /// ([`ReportSummary::unchanged`]).
     pub counts: [usize; 6],
     pub sources: usize,
     pub members: u64,
     pub diagnostics: usize,
-    /// Whether the registration committed, if one was settled.
+    /// Whether the registration committed; `None` where there was no round
+    /// to register or whether it committed is unknown.
     pub registered: Option<bool>,
     /// The authoritative registration counts of the receipt (REG-05 marker):
     /// registered entities and identities captured; `None` where no receipt
@@ -368,10 +372,18 @@ pub struct ReportSummary {
 const STATES: [&str; 6] = ["published", "replaced", "not_published", "stopped", "uncertain", "not_attempted"];
 
 impl ReportSummary {
+    /// Outputs there was nothing to change in
+    /// ([`OutputState::Unchanged`](crate::generated::OutputState::Unchanged)),
+    /// each of which says why in its detail: the outputs of no other state, so
+    /// that counting them takes no more of a report's storage.
+    pub fn unchanged(&self) -> usize {
+        self.outputs.saturating_sub(self.counts.iter().sum())
+    }
+
     pub fn json(&self) -> Value {
         let mut counts = serde_json::Map::new();
-        for (state, count) in STATES.iter().zip(self.counts) {
-            counts.insert((*state).to_owned(), count.into());
+        for (state, count) in STATES.iter().copied().zip(self.counts).chain([("unchanged", self.unchanged())]) {
+            counts.insert(state.to_owned(), count.into());
         }
         json!({
             "operation": self.operation,
@@ -493,6 +505,10 @@ impl CompletedReport {
                         diagnostics.push(diagnostic(&format!("registration refused: {reason}")));
                     }
                     Settlement::NotRequired => {}
+                    // Whether it committed is for recovery to establish.
+                    unknown @ (Settlement::Uncertain { .. } | Settlement::Contradicted(_)) => {
+                        diagnostics.push(diagnostic(&format!("registration outcome unknown: {unknown:?}")));
+                    }
                     other => {
                         registered = Some(false);
                         diagnostics.push(diagnostic(&format!("registration not committed: {other:?}")));
@@ -735,8 +751,15 @@ impl CompletedReport {
                     return None;
                 }
                 let settings = plan.and_then(|plan| serde_json::from_str::<Value>(&plan.settings).ok());
+                // Only an operation that makes one output of every source says
+                // by an output's place which source it is of.
+                let asset = match self.facts.members {
+                    Members::PerSource => self.facts.source(index).and_then(|(id, _)| id),
+                    Members::None | Members::Derived => None,
+                };
                 Some(json!({
                     "ordinal": position,
+                    "asset_id": asset,
                     "path": plan.map(|plan| plan.path.as_str()).or(output.map(|output| output.path.as_str())),
                     "settings": settings,
                     "state": output.map_or("not_attempted", |output| output.state),

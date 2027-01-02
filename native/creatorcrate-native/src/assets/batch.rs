@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use super::storage::{self, Copying, Discarded, Found, Moved, Returned};
+use super::storage::{self, Cleared, Copying, Discarded, Found, Moved, Returned};
 use super::numbering::{self, Survey};
 use super::{KIND, UNBOUND, detail, read};
 use crate::authentication::{fill_random, lower_hex};
@@ -847,7 +847,7 @@ impl Batching {
         let Some(step) = self.steps.get(self.at).copied() else {
             self.flush(batch, root);
             // Nothing is left in it but of a deletion.
-            if self.parted && batch.kind != Kind::Delete && storage::clear_aside(&root.directory, &self.aside, false, || Flow::Continue) != Some(true) {
+            if self.parted && batch.kind != Kind::Delete && storage::clear_aside(&root.directory, &self.aside, false, || Flow::Continue) != Some(Cleared::Gone) {
                 return self.give_up("the private directory could not be taken away");
             }
             return After::Write(Pending::Register);
@@ -933,7 +933,7 @@ impl Batching {
             let decide = || if Instant::now() < until { Flow::Continue } else { Flow::Stop };
             match storage::clear_aside(&root.directory, &self.aside, made, decide) {
                 None => return After::More,
-                Some(cleared) => self.left = !cleared,
+                Some(cleared) => self.left = cleared != Cleared::Gone,
             }
         }
         After::Write(Pending::End)
@@ -951,7 +951,7 @@ impl Batching {
             self.at += 1;
             return After::More;
         }
-        if storage::clear_aside(&root.directory, &self.aside, false, || Flow::Continue) == Some(true) && !self.left {
+        if storage::clear_aside(&root.directory, &self.aside, false, || Flow::Continue) == Some(Cleared::Gone) && !self.left {
             return After::Write(Pending::Finish);
         }
         self.left_over("a deleted file is still in its private directory")

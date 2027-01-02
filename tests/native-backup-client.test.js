@@ -56,7 +56,6 @@ function fakeChannel({ listing = [], known = {}, outcome = () => null, admit = n
       return calls.admitted.length;
     },
     async follow(delivery, options) {
-      expect(options.projectOperationCoordinator).toBe(null);
       expect(options.projectId).toBe(null);
       if (follow) return follow(delivery, options);
       const prepared = await options.prepare();
@@ -141,7 +140,7 @@ const verified = (spec, overrides = {}) => ({
 const unverified = (spec, overrides) => verified(spec, { completed_at: null, ...overrides });
 
 describe('native Backup client', () => {
-  it('creates through one phased database_backup job under the Backup grant, without project coordination', async () => {
+  it('creates through one phased database_backup job under the Backup grant', async () => {
     const channel = fakeChannel({ outcome: () => published() });
     const service = createNativeBackupService({ channel: () => channel });
     const result = await service.createBackup();
@@ -659,7 +658,7 @@ describe('Settings over the native Backup owner', () => {
   it('is the only Backup service of a composition with a native connection', async () => {
     const connected = createApp(
       { appName: 'CreatorCrate', db, projectsRoot: path.join(tmpDir, 'projects') },
-      { maintenanceState: { active: false }, appDataRoot: path.join(tmpDir, 'app'), migrationsDir: MIGRATIONS_DIR, nativeConnection: servingCatalogue({ recovery: true, state: 'ready' }, () => db), authConfig: AUTH_CONFIG },
+      { maintenanceState: { active: false }, appDataRoot: path.join(tmpDir, 'app'), migrationsDir: MIGRATIONS_DIR, nativeConnection: servingCatalogue({ gated: true, jobs: true, recovery: true, state: 'ready' }, () => db), authConfig: AUTH_CONFIG },
     );
     // The listing goes to the (absent) worker, so it is unavailable, never an
     // empty directory's.

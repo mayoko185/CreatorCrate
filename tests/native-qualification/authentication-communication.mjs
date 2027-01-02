@@ -172,15 +172,15 @@ if (scenario === 'plain') {
   const own = await client.login({ username: USERNAME, password: next, address: '192.0.2.20' });
   const ownCsrf = (await client.lookup({ token: own.token })).csrf_token;
   const submit = (submission, authority) => worker.jobRequest('job_submit', {
-    submission, job: { kind: 'legacy_convert', project: 'wp5c' }, ...(authority ?? {}),
+    submission, job: { kind: 'test_held_body', project: 'wp5c' }, ...(authority ?? {}),
   });
   check('protected work without its own authority is refused', (await refusal(submit(1))) === 'authority_required');
   const forgedClaims = await refusal(worker.jobRequest('job_submit', {
-    submission: 1, job: { kind: 'legacy_convert', project: 'wp5c' }, operator: USERNAME, owner_key: 'f'.repeat(64), authorized: true,
+    submission: 1, job: { kind: 'test_held_body', project: 'wp5c' }, operator: USERNAME, owner_key: 'f'.repeat(64), authorized: true,
   }));
   check('frontend identity and authorization claims establish nothing', forgedClaims === 'authority_required', forgedClaims);
   // NAA-WP5-C-C1: an authority is bound to its one action and target.
-  const submitting = (submission) => ({ action: 'job_submit', target: { submission, kind: 'legacy_convert', project: 'wp5c' } });
+  const submitting = (submission) => ({ action: 'job_submit', target: { submission, kind: 'test_held_body', project: 'wp5c' } });
   const nonAscii = await client.withAuthority({ session: own.token, csrf: 'é'.repeat(ownCsrf.length), ...submitting(1) }, (result) => result);
   check('a malformed non-ASCII CSRF token is refused, never thrown', nonAscii.outcome === 'denied' && nonAscii.code === 'csrf_invalid', nonAscii);
   const reading = await client.withAuthority({ session: own.token, action: 'job_query', target: { job: 0 } }, (result, authority) => submit(1, authority)

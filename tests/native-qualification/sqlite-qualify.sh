@@ -14,12 +14,12 @@
 # user: the application's Node.js database code and separate native worker
 # processes share one database. With `registration` it runs
 # registration-qualify.mjs instead: the real native Store issues and settles
-# registration rounds that the real Node.js receipt transaction registers. With
+# registration rounds that the outgoing Node.js receipt transaction registers. With
 # `recovery` it runs recovery-qualify.mjs: the worker's recovery composition,
 # the Node.js recovery client and the worker's project scan reconcile an adopted legacy
 # record across processes.
-# The outgoing Node.js Backup, Restore and generation rotation these probes
-# mix with the worker are no longer in the application: they run from the
+# The outgoing Node.js Backup, Restore, generation rotation and registration
+# receipts these probes mix with the worker are no longer in the application: they run from the
 # verified dual-mode historical reference (historical-reference.mjs, which
 # needs that commit in the local repository), mounted read-only at
 # /app/reference, where Node.js resolves the image's own node_modules.

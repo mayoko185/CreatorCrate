@@ -457,10 +457,10 @@ struct Category {
 
 /// The project's categories, disabled ones included: a file belongs where it
 /// lies, whether or not the category can be chosen now.
-struct Categories(Vec<Category>);
+pub(super) struct Categories(Vec<Category>);
 
 impl Categories {
-    fn of(conn: &Connection, project: i64, bytes: usize) -> Result<Result<Categories, Outgrown>, PersistenceError> {
+    pub(super) fn of(conn: &Connection, project: i64, bytes: usize) -> Result<Result<Categories, Outgrown>, PersistenceError> {
         let mut statement = conn.prepare(
             "SELECT id, directory_slug, enabled = 1 FROM project_asset_categories WHERE project_id = ?1 ORDER BY display_order ASC, id ASC",
         )?;
@@ -496,7 +496,7 @@ impl Categories {
 /// The category last asked for, by its directory: paths come in order, so
 /// those of one directory come together.
 #[derive(Default)]
-struct Placed {
+pub(super) struct Placed {
     directory: String,
     category: Option<i64>,
 }
@@ -504,7 +504,7 @@ struct Placed {
 impl Placed {
     /// The category `path` lies in, and its directory within that category,
     /// or within the project where it is in none.
-    fn place<'p>(&mut self, categories: &Categories, path: &'p str) -> (Option<i64>, Cow<'p, str>) {
+    pub(super) fn place<'p>(&mut self, categories: &Categories, path: &'p str) -> (Option<i64>, Cow<'p, str>) {
         if path.contains('\\') {
             // Some storage holds names with a backslash, which separates
             // directories as far as the application is concerned.

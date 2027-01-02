@@ -46,8 +46,8 @@
 //! with the application ([`Composition::with_legacy_adoption`]).
 //!
 //! **Actions on storage** ("Check again", the retry of a refused round, an
-//! explicit disposal) enter through [`Entering`]: selected with its project's
-//! grant, the job waits at its gate holding no worker, and its first step
+//! explicit disposal) enter through [`Entering`]: the job waits at its gate
+//! holding no worker, and its first step, under its project's grant,
 //! validates the request, takes the operation's ownership, reads what it
 //! needs and hands over (`crate::jobs`, "Handover") to continuations that
 //! record through the write owner. A check first recovers the project's
@@ -241,6 +241,12 @@ pub struct Composition {
     /// Whether the application's log keeps records of the level `debug`
     /// (`crate::observations`).
     debug_logs: bool,
+    /// How many scans of the Watermarks were recorded
+    /// (`crate::watermark::scan`).
+    watermark_scans: crate::watermark::scan::Scans,
+    /// How long after one scan the session does the next by itself; `None`
+    /// where it only does the first.
+    watermark_interval: Option<std::time::Duration>,
 }
 
 /// Why a project's directory was not proven the project's own
@@ -315,6 +321,8 @@ impl Composition {
             covers: None,
             legacy_adoption: LegacyAdoption::Dormant,
             debug_logs: false,
+            watermark_scans: crate::watermark::scan::Scans::default(),
+            watermark_interval: None,
         })
     }
 
@@ -349,6 +357,8 @@ impl Composition {
             covers: None,
             legacy_adoption: LegacyAdoption::Dormant,
             debug_logs: false,
+            watermark_scans: crate::watermark::scan::Scans::default(),
+            watermark_interval: None,
         })
     }
 
@@ -401,6 +411,20 @@ impl Composition {
     pub fn with_debug_logs(mut self, kept: bool) -> Composition {
         self.debug_logs = kept;
         self
+    }
+
+    /// Has the session scan the Watermarks again each `interval`.
+    pub fn with_watermark_interval(mut self, interval: Option<std::time::Duration>) -> Composition {
+        self.watermark_interval = interval;
+        self
+    }
+
+    pub(crate) fn watermark_interval(&self) -> Option<std::time::Duration> {
+        self.watermark_interval
+    }
+
+    pub(crate) fn watermark_scans(&self) -> &crate::watermark::scan::Scans {
+        &self.watermark_scans
     }
 
     pub(crate) fn keeps_debug_logs(&self) -> bool {
@@ -1559,6 +1583,11 @@ fn handover<'e>(
     };
     let scope = Arc::new(composition.scope(project)?);
     Ok(Ok(match target {
+        None if crate::persistence::conversions::rewrites(&record.label) => Box::new(Refusing::new(format!(
+            "{}: a {}'s round is never requested again; Check again takes back what was not registered",
+            id.as_str(),
+            crate::persistence::conversions::noun(&record.label)
+        ))),
         None => {
             // Sized from the records under the job's ownership.
             let Some(sized) = read(store.extent(id))? else {
@@ -1945,8 +1974,6 @@ fn still_due(store: &Store, request: &RegistrationRequest) -> Result<bool, Persi
 #[derive(Debug)]
 pub struct Settled {
     pub round: RoundSettlement,
-    /// Why the business registration refused a natively registered round.
-    pub refusal: Option<String>,
 }
 
 /// Registers the round `request` of an operation this job owns (`owned`),
@@ -1964,8 +1991,8 @@ pub struct Settled {
 /// already applied is their settlement.
 ///
 /// A category deletion's round is refused here unattempted: it is registered
-/// only by its writer-owned settlement (`crate::category::Settling`). Any
-/// other round
+/// only by its writer-owned settlement (`crate::category::Settling`), and so
+/// is a conversion's (`crate::convert`). Any other round
 /// (none in the production composition) is presented at the job's gate, and
 /// the job waits, parked but holding its project grant, its
 /// ownership and no transaction, for Node's report of its registration
@@ -2036,15 +2063,22 @@ fn attempt_registration(
             request.operation_id.as_str()
         ))));
     }
+    // Presented below, such a round would wait for a registration that nothing
+    // outside Core makes, holding its project until the session ends.
+    if let Some(label) = label.as_deref().filter(|label| crate::persistence::conversions::rewrites(label)) {
+        return Err(unattempted(PersistenceError::Conflict(format!(
+            "{}: a {}'s round is registered only by its own transaction",
+            request.operation_id.as_str(),
+            crate::persistence::conversions::noun(label)
+        ))));
+    }
     if label.as_deref().is_some_and(registers_natively) {
         return Ok(match store.attempt_generated(request, next)? {
             Registered::Committed { reply, .. } => Settled {
                 round: RoundSettlement::Committed { reply, unsettled: None },
-                refusal: None,
             },
-            Registered::Refused(refusal) => Settled {
+            Registered::Refused(_) => Settled {
                 round: RoundSettlement::Uncommitted,
-                refusal: Some(refusal),
             },
         });
     }
@@ -2065,7 +2099,6 @@ fn attempt_registration(
         })?;
     Ok(Settled {
         round: settled,
-        refusal: None,
     })
 }
 
@@ -2694,6 +2727,22 @@ mod tests {
             fx
         }
 
+        /// As [`Fixture::specified`], with a result slot.
+        fn bearing(threads: usize) -> Fixture {
+            let fx = Fixture::limited(
+                false,
+                Limits {
+                    execution_threads: threads,
+                    specification_bytes: 1 << 20,
+                    affected_paths: 100,
+                    result_slots: 1,
+                    ..Limits::QUALIFICATION
+                },
+            );
+            fx.engine.start_writer(&fx.db, GENERATION).unwrap();
+            fx
+        }
+
         /// As `composed`, without the write owner, which the test starts.
         fn unowned(threads: usize, production: bool) -> Fixture {
             Fixture::limited(
@@ -3029,17 +3078,15 @@ mod tests {
 
     /// Archive and Watermark plans arrive at the gate, so `archive_staging`,
     /// `archive_create` and `watermark_create` exist only where every job is
-    /// gated and the composition grants the roots and the codec. As this
-    /// composition maps them, the private Archive staging
-    /// executes as continuation steps, which wait for codec capacity holding
-    /// no worker, while `archive_create` and `watermark_create` are still the
-    /// outgoing synchronous bodies, which keep their workers while they wait:
-    /// the composition is not yet one to accept with codec continuations.
+    /// gated and the composition grants the roots and the codec. All of them
+    /// execute as continuation steps, which wait for codec capacity holding
+    /// no worker. The two durable ones bear a result, and only in a session
+    /// that owns deliveries, which alone can release it.
     #[test]
     fn archive_jobs_are_admitted_only_by_the_gated_composition_with_its_codec() {
         let codec = Arc::new(crate::codec::tests::script("exit 64", Duration::from_secs(30)));
         let hello = json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs"] });
-        for (kind, continuation) in [("archive_staging", true), ("archive_create", false), ("watermark_create", false)] {
+        for kind in ["archive_staging", "archive_create", "watermark_create"] {
             let fx = Fixture::specified(0);
             let submit = json!({
                 "type": "job_submit", "id": 2, "submission": 1,
@@ -3056,7 +3103,26 @@ mod tests {
             let replies = serve_frames(&fx, None, Some(&codec), true, true, &[hello.clone(), submit]);
             assert_eq!(replies[1]["state"], "queued");
             assert_eq!(fx.engine.status(1).unwrap().kind, kind);
-            assert_eq!(fx.engine.executes_as_continuation(1), Some(continuation), "{kind}");
+            assert_eq!(fx.engine.executes_as_continuation(1), Some(true), "{kind}");
+            assert_eq!(fx.engine.result_slots_taken(), 0, "{kind}: nobody could release it here");
+
+            let fx = Fixture::bearing(0);
+            let owning = json!({ "type": "hello", "protocol": 3, "capabilities": ["jobs", "correlated"] });
+            let replies = serve_frames(
+                &fx,
+                None,
+                Some(&codec),
+                true,
+                true,
+                &[owning, json!({
+                    "type": "job_submit", "id": 2, "submission": 1,
+                    "job": { "kind": kind, "project": "7" },
+                })],
+            );
+            assert_eq!(replies[1]["state"], "queued", "{}", replies[1]);
+            assert!(replies[1]["owner"].is_string());
+            let bears = usize::from(kind != "archive_staging");
+            assert_eq!(fx.engine.result_slots_taken(), bears, "{kind}");
         }
     }
 
@@ -4071,7 +4137,7 @@ mod tests {
         );
         assert_eq!(replies[1]["code"], "malformed_message");
         assert_eq!(replies[2]["state"], "queued");
-        // Selected and holding its project grant, the job has done nothing.
+        // Selected and waiting at its gate, the job has done nothing.
         let first = token(1);
         assert_eq!(fx.phase(&id), (Phase::Executing, None));
         let replies = production_session(

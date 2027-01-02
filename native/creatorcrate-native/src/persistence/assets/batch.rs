@@ -405,7 +405,7 @@ fn row(find: &mut rusqlite::Statement<'_>, project: i64, id: i64) -> Result<Opti
 }
 
 /// Whether a published release has asset `?1` of project `?2`.
-const IN_PUBLISHED: &str = "SELECT 1 FROM assets AS asset JOIN release_assets AS member ON member.asset_id = asset.id
+pub(in crate::persistence) const IN_PUBLISHED: &str = "SELECT 1 FROM assets AS asset JOIN release_assets AS member ON member.asset_id = asset.id
      JOIN releases AS published ON published.id = member.release_id
      WHERE asset.id = ?1 AND asset.project_id = ?2 AND published.published_date IS NOT NULL";
 /// The asset of project `?1` recorded at `?2`.

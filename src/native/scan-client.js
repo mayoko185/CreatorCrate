@@ -91,7 +91,6 @@ export function createScanClient({ connection, pollMs = 20 }) {
       const outcome = await channel.follow(delivery, {
         projectId,
         jobId,
-        projectOperationCoordinator: null,
         registration: null,
         pollMs,
         consume,
@@ -220,7 +219,6 @@ export function createScheduledScanClient({ connection, generation, pollMs = 20 
         const outcome = await channel.follow(delivery, {
           projectId,
           jobId,
-          projectOperationCoordinator: null,
           registration: null,
           pollMs: interval,
           consume,

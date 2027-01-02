@@ -1,6 +1,7 @@
-//! Adoption and cleanup as the serving session carries them out by itself,
-//! with no client, browser or request, on the model of the automatic recovery
-//! (`recovery::automatic`).
+//! What the serving session carries out by itself, with no client, browser or
+//! request, on the model of the automatic recovery (`recovery::automatic`): the
+//! adoption and cleanup of project directories, and the scan of the global
+//! Watermarks (`crate::watermark::scan`).
 //!
 //! **A run** is one background job (`crate::jobs`, "Background entry"): it
 //! passes no queue, holds no project's grant and never makes a client's work
@@ -17,7 +18,11 @@
 //! that every project's directory is where its record says before any is looked
 //! at.
 //!
-//! **Bounds.** At most [`OCCUPIED`] run at a time, of both lifecycles together:
+//! **The Watermark scan** has the one run only while neither lifecycle is due: it
+//! is asked to stop as soon as one is, and begins again after it. Nothing of a
+//! scan is recorded before all of it is, so it leaves nothing behind.
+//!
+//! **Bounds.** At most [`OCCUPIED`] run at a time, of everything together:
 //! with what the automatic recovery attempts at once that is still fewer than
 //! the engine's workers, so that storage that never answers takes at most one
 //! of them. What the schedule remembers is one value of fixed size
@@ -29,8 +34,8 @@
 //! to the generation they began in, which every read and every transaction
 //! confirms. While a Restore is prepared, installed or not adopted yet nothing
 //! is entered, and one under way is asked to stop, which it does between two
-//! projects. When another database is served both begin afresh from its own
-//! records. Retirement ends the schedule; a run under way settles as every other
+//! projects or two files. When another database is served everything begins
+//! afresh from its own records. Retirement ends the schedule; a run under way settles as every other
 //! job does.
 //!
 //! **Readiness.** Until adoption has gone over every project there was, the
@@ -57,6 +62,7 @@ use crate::projects::Whole;
 use crate::projects::recovery::{Resolved, resolve};
 use crate::recovery::automatic::Automatic;
 use crate::recovery::job::Composition;
+use crate::watermark::scan::{self, Origin, Scanning};
 
 /// Runs under way at once.
 const OCCUPIED: usize = 1;
@@ -94,9 +100,20 @@ const IDLE: Duration = Duration::from_secs(1);
 /// The stack of the schedule's one thread.
 const STACK_BYTES: usize = 256 * 1024;
 
+/// Before the Watermarks are scanned again where the deployment asks for no
+/// repetition: longer than a session lasts.
+const NEVER: Duration = Duration::from_secs(10 * 366 * 24 * 60 * 60);
+
+/// What is run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Work {
+    Ownership(Lifecycle),
+    Watermarks,
+}
+
 /// How a run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ran {
+pub(crate) enum Ran {
     /// Whether projects are left to look at again.
     Whole { again: bool },
     /// Cleanup: adoption has not gone over every project yet.
@@ -429,13 +446,18 @@ impl Continuation for Running {
 trait Host {
     /// The generation served now, or `None` once the session is ending.
     fn generation(&self) -> Option<String>;
-    fn enter(&mut self, generation: &str, of: Lifecycle, first: bool) -> Result<u64, BackgroundRefused>;
+    /// Begins `work`, which was `due`.
+    fn enter(&mut self, generation: &str, work: Work, due: Due) -> Result<u64, BackgroundRefused>;
+    /// Asks the run `job` to stop where it can.
+    fn stop(&mut self, job: u64);
+    /// How long after a scan of the Watermarks the next is due.
+    fn interval(&self) -> Duration;
     /// How the run `job` ended, or `None` while it is under way.
     fn ended(&mut self, job: u64) -> Option<Ran>;
     fn tell(&mut self, line: &str);
 }
 
-/// When a lifecycle runs next.
+/// When something runs next.
 #[derive(Clone, Copy, Debug)]
 struct Due {
     at: Instant,
@@ -487,9 +509,10 @@ impl Due {
 struct Schedule<H: Host> {
     host: H,
     generation: String,
-    under_way: Option<(Lifecycle, u64)>,
+    under_way: Option<(Work, u64)>,
     adoption: Due,
     cleanup: Due,
+    watermarks: Due,
     pause: Duration,
 }
 
@@ -503,7 +526,8 @@ const _: () = assert!(OUTSIDE_LEDGER_BYTES <= 256 * 1024 + 256);
 
 impl<H: Host> Schedule<H> {
     fn new(host: H, now: Instant) -> Schedule<H> {
-        Schedule { host, generation: String::new(), under_way: None, adoption: Due::new(now), cleanup: Due::new(now), pause: TURN }
+        let due = Due::new(now);
+        Schedule { host, generation: String::new(), under_way: None, adoption: due, cleanup: due, watermarks: due, pause: TURN }
     }
 
     /// Does what can be done now; how long nothing more can, or `None` once the
@@ -514,50 +538,67 @@ impl<H: Host> Schedule<H> {
             // A run of the earlier one ends by itself: it reads and writes in
             // no other.
             (self.generation, self.under_way) = (generation, None);
-            (self.adoption, self.cleanup) = (Due::new(now), Due::new(now));
+            (self.adoption, self.cleanup, self.watermarks) = (Due::new(now), Due::new(now), Due::new(now));
         }
-        if let Some((of, job)) = self.under_way {
+        if let Some((work, job)) = self.under_way {
             let Some(ran) = self.host.ended(job) else {
+                if work == Work::Watermarks && self.adoption.at.min(self.cleanup.at) <= now {
+                    self.host.stop(job);
+                    self.pause = TURN;
+                    return Some(TURN);
+                }
                 self.pause = (self.pause * 2).min(IDLE);
                 return Some(self.pause);
             };
             self.under_way = None;
-            self.ended(of, ran, now);
+            self.ended(work, ran, now);
         }
-        for of in [Lifecycle::Adoption, Lifecycle::Cleanup] {
-            let due = self.due(of);
+        for work in [Work::Ownership(Lifecycle::Adoption), Work::Ownership(Lifecycle::Cleanup), Work::Watermarks] {
+            let due = *self.due(work);
             if due.at > now {
                 continue;
             }
-            let first = due.first;
-            match self.host.enter(&self.generation, of, first) {
+            match self.host.enter(&self.generation, work, due) {
                 Ok(job) => {
-                    self.under_way = Some((of, job));
+                    self.under_way = Some((work, job));
                     self.pause = TURN;
                     return Some(TURN);
                 }
-                Err(_) => self.due(of).at = now + SOON,
+                Err(_) => self.due(work).at = now + SOON,
             }
         }
         self.pause = TURN;
-        Some(self.adoption.at.min(self.cleanup.at).saturating_duration_since(now).clamp(TURN, IDLE))
+        let next = self.adoption.at.min(self.cleanup.at).min(self.watermarks.at);
+        Some(next.saturating_duration_since(now).clamp(TURN, IDLE))
     }
 
-    fn due(&mut self, of: Lifecycle) -> &mut Due {
-        match of {
-            Lifecycle::Adoption => &mut self.adoption,
-            Lifecycle::Cleanup => &mut self.cleanup,
+    fn due(&mut self, work: Work) -> &mut Due {
+        match work {
+            Work::Ownership(Lifecycle::Adoption) => &mut self.adoption,
+            Work::Ownership(Lifecycle::Cleanup) => &mut self.cleanup,
+            Work::Watermarks => &mut self.watermarks,
         }
     }
 
-    fn ended(&mut self, of: Lifecycle, ran: Ran, now: Instant) {
-        let due = self.due(of);
+    fn ended(&mut self, work: Work, ran: Ran, now: Instant) {
+        let due = self.due(work);
         due.after(ran, now);
         // Said once for each time it goes wrong.
-        if ran == Ran::Failed && due.failed == 1 {
-            self.host.tell(match of {
-                Lifecycle::Adoption => "the adoption of project directories paused: the database could not be read or written; it is tried again",
-                Lifecycle::Cleanup => "the cleanup of legacy manifests paused: the database could not be read or written; it is tried again",
+        let told = ran == Ran::Failed && due.failed == 1;
+        if work == Work::Watermarks && matches!(ran, Ran::Whole { .. }) {
+            self.watermarks.at = now + self.host.interval();
+        }
+        if told {
+            self.host.tell(match work {
+                Work::Ownership(Lifecycle::Adoption) => {
+                    "the adoption of project directories paused: the database could not be read or written; it is tried again"
+                }
+                Work::Ownership(Lifecycle::Cleanup) => {
+                    "the cleanup of legacy manifests paused: the database could not be read or written; it is tried again"
+                }
+                Work::Watermarks => {
+                    "the global Watermark scan failed: their directory or the database could not be read or written; it is tried again"
+                }
             });
         }
     }
@@ -576,25 +617,44 @@ impl Host for Session {
         engine.retirement().is_none().then(|| self.composition.generation())
     }
 
-    fn enter(&mut self, generation: &str, of: Lifecycle, first: bool) -> Result<u64, BackgroundRefused> {
+    fn enter(&mut self, generation: &str, work: Work, Due { first, failed, .. }: Due) -> Result<u64, BackgroundRefused> {
         let engine = self.engine.upgrade().ok_or(BackgroundRefused::Closed)?;
-        let running = Box::new(Running {
-            composition: Arc::clone(&self.composition),
-            generation: generation.into(),
-            of,
-            first,
-            going: None,
-            interrupted: (of == Lifecycle::Adoption).then_some(0),
-            project: 0,
-            attempts: 0,
-            command: None,
-            held: None,
-        });
-        let enter = || engine.enter_background(LABEL, running);
+        let (label, run): (_, Box<dyn Continuation>) = match work {
+            Work::Ownership(of) => (
+                LABEL,
+                Box::new(Running {
+                    composition: Arc::clone(&self.composition),
+                    generation: generation.into(),
+                    of,
+                    first,
+                    going: None,
+                    interrupted: (of == Lifecycle::Adoption).then_some(0),
+                    project: 0,
+                    attempts: 0,
+                    command: None,
+                    held: None,
+                }),
+            ),
+            Work::Watermarks => {
+                let origin = Origin::Session { first, failed: failed > 0 };
+                (scan::KIND, Box::new(Scanning::new(Arc::clone(&self.composition), generation.into(), origin)))
+            }
+        };
+        let enter = || engine.enter_background(label, run);
         match self.composition.restoration() {
             Some(restoration) => restoration.while_idle(enter).unwrap_or(Err(BackgroundRefused::Closed)),
             None => enter(),
         }
+    }
+
+    fn stop(&mut self, job: u64) {
+        if let Some(engine) = self.engine.upgrade() {
+            let _ = engine.cancel(job);
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        self.composition.watermark_interval().unwrap_or(NEVER)
     }
 
     fn ended(&mut self, job: u64) -> Option<Ran> {
@@ -614,7 +674,7 @@ impl Host for Session {
     }
 }
 
-/// Starts both lifecycles of the session of `engine`, on one thread of their
+/// Starts all of it for the session of `engine`, on one thread of its
 /// own that holds no database connection, storage or engine.
 pub(crate) fn start(engine: &Arc<Engine>, composition: Arc<Composition>) -> io::Result<Automatic> {
     let mut schedule = Schedule::new(Session { engine: Arc::downgrade(engine), composition }, Instant::now());

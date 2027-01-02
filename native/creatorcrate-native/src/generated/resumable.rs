@@ -40,6 +40,11 @@
 //!    before it was issued, are recorded through the write owner as
 //!    settlement (`Command::Record`), however long the database takes, and
 //!    never issued again; its candidate is given up only then.
+//!
+//!    A plan whose operation does more than publish ([`Plan::completes`]) ends
+//!    here instead: its intent holds its further items too
+//!    ([`Plan::following`]), and the successor receives the operation still
+//!    executing, whatever became of its outputs ([`Physical::Executing`]).
 //! 5. **Completion.** Once no further call is due (every output executed, a
 //!    stop observed between outputs, or nothing further may be issued), the
 //!    execution is completed in one settlement transaction
@@ -122,12 +127,7 @@
 //! which settles that output as stopped. A stop never overrides an outcome
 //! already established, whose recording and completion go on.
 //!
-//! It is not activated: no composition submits it.
-
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the shared physical execution is not activated until its composition is")
-)]
+//! The durable Archive is executed here (`crate::archive::resumable::create`).
 
 use std::sync::Arc;
 
@@ -446,6 +446,18 @@ pub trait Plan: Send + 'static {
     fn ownership(&self) -> Option<&str> {
         None
     }
+
+    /// The items the operation's intent holds after those of its outputs, which
+    /// the successor carries out.
+    fn following(&self) -> Vec<ItemSpec> {
+        Vec::new()
+    }
+
+    /// Whether the operation is complete with its outputs. One that is not is
+    /// handed over as it is, its completion the successor's.
+    fn completes(&self) -> bool {
+        true
+    }
 }
 
 /// One staged output: its staging workspace, held as expendable staging of
@@ -492,6 +504,9 @@ pub enum Physical {
         registration: Option<RegistrationRequest>,
         after_registration: Phase,
     },
+    /// The outputs were gone through, and the operation is still `executing`,
+    /// for a plan it does not complete ([`Plan::completes`]).
+    Executing,
 }
 
 /// The authoritative state at the registration-ready boundary, owned by the
@@ -837,6 +852,7 @@ impl<P: Plan> Publish<P> {
         if items.is_empty() {
             return self.handoff(Physical::Unbegun);
         }
+        items.extend(plan.get().following());
         // AR-01: every item the intent records was reserved for before the
         // first command; nothing is reserved after an effect.
         let reserved = self.outcomes.as_ref().map_or(Need::default(), |outcomes| outcomes.holds(Resource::Outcomes));
@@ -1242,6 +1258,9 @@ impl<P: Plan> Publish<P> {
     /// is removed, and the execution completed.
     fn finish(mut self: Box<Self>) -> Next {
         self.discard_candidates();
+        if self.plan.as_ref().is_some_and(|plan| !plan.get().completes()) {
+            return self.handoff(Physical::Executing);
+        }
         self.send(Command::Finish)
     }
 
@@ -1287,7 +1306,11 @@ impl<P: Plan> Publish<P> {
             return self.ended(Some(format!("the execution's result is incomplete at {physical:?}")));
         }
         let retained = self.operation.as_ref().map_or(1, |operation| operation.retained_captures().max(1));
-        let keep = Need::new(retained, (retained as u64).saturating_mul(RECORDED_ITEM_BYTES));
+        let keep = match (&physical, self.outcomes.as_ref()) {
+            // Its further items are recorded from what was reserved for them.
+            (Physical::Executing, Some(outcomes)) => outcomes.holds(Resource::Outcomes),
+            _ => Need::new(retained, (retained as u64).saturating_mul(RECORDED_ITEM_BYTES)),
+        };
         let retained = match self.outcomes.as_mut().map(|outcomes| outcomes.split(Resource::Outcomes, keep)) {
             Some(Ok(retained)) => retained,
             _ => {

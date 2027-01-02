@@ -30,8 +30,6 @@ import { nativeJobChannel, NativeJobError } from '/app/src/native/job-delivery.j
 import { WorkerErrorResponse } from '/app/src/native/worker-protocol.js';
 import { createNativeRecovery } from '/app/src/native/recovery.js';
 import { createCategoryDirectoryClient } from '/app/src/native/category-directory-client.js';
-import { createProjectHold } from '/app/src/native/project-hold.js';
-import { createProjectOperationCoordinator } from '/app/src/services/project-operation-coordinator.js';
 
 const [TEST_BINARY, ACCEPTED_WORKER] = process.argv.slice(2);
 const ROOT = '/tmp/cc-correlated';
@@ -216,7 +214,7 @@ class Tap {
   // at once, as this apparatus saw them (a reply is seen here before the
   // client), with the largest count each class reached at a write.
   inflight() {
-    const CONTROL = new Set(['job_proceed', 'job_cancel', 'job_registration', 'job_report', 'result_release']);
+    const CONTROL = new Set(['job_proceed', 'job_cancel', 'job_registration', 'result_release']);
     const BULK = new Set(['job_query', 'job_status', 'job_release', 'result_read', 'recovery_result', 'read_query', 'read_release']);
     const classOf = (r) => {
       const owner = r.value?.owner;
@@ -437,7 +435,7 @@ async function produce(session, project) {
   const jobId = await channel.admit(project, { kind: BEARING, project });
   const delivery = { release: true, cancelRequested: false };
   const terminal = await channel.follow(delivery, {
-    projectId: project, jobId, projectOperationCoordinator: null,
+    projectId: project, jobId,
     prepare: async () => ({ text: '', paths: 0 }), registration: null, pollMs: 5,
     consume: (reply) => ({ state: reply.state, failure: reply.failure ?? null }),
   });
@@ -1129,13 +1127,12 @@ async function sectionR() {
     worker.correlated === true && worker.jobs === true && worker.recovery === true && worker.gated === true);
   const project = { id: 1, project_dir: 'p1', status: 'active', archived_at: null };
   const projects = { findById: (id) => (id === 1 ? project : undefined) };
-  const coordinator = createProjectOperationCoordinator();
   // Apparatus: the fixture's directory is its own; no scan is run here.
   const ownershipVerifier = { verifyProject: () => undefined };
   const recovery = createNativeRecovery({
-    worker, generation, projects, projectOperationCoordinator: coordinator, ownershipVerifier,
+    worker, generation, projects, ownershipVerifier,
     scanner: { scanProjectAssets: () => { throw new Error('no reconciliation scan in this qualification'); } },
-    pendingPaths: { generation: () => generation },
+    currentGeneration: () => generation,
   });
 
   // N: Reads.
@@ -1200,16 +1197,15 @@ async function sectionR() {
 
   // P: category delivery: a refusal (a directory not empty) and a deletion
   // of an empty directory, each to the outcome the worker retained.
-  const directories = createCategoryDirectoryClient({ connection: worker, hold: createProjectHold(coordinator) });
-  const busy = () => new Error('the project is busy');
+  const directories = createCategoryDirectoryClient({ connection: worker });
   const outcomeOf = (promise) => promise.then((outcome) => ({ outcome }), (err) => ({ err }));
   const shown = ({ outcome, err }) => (err ? `${err.code}: ${err.message}` : JSON.stringify(outcome).slice(0, 300));
-  const refusedDeletion = await outcomeOf(directories.remove(project, { categoryId: 6, slug: 'kept' }, busy));
+  const refusedDeletion = await outcomeOf(directories.remove(project, { categoryId: 6, slug: 'kept' }));
   check('a category deletion the worker refuses is delivered with its retained refusal',
     refusedDeletion.outcome?.outcome === 'refused' && refusedDeletion.outcome?.operation_id !== null
     && fs.existsSync(path.join(projectsRoot, 'p1', 'kept', 'a.txt')), shown(refusedDeletion));
   const ownedBefore = channel.communication().owned;
-  const deletion = await outcomeOf(directories.remove(project, { categoryId: 5, slug: 'art' }, busy));
+  const deletion = await outcomeOf(directories.remove(project, { categoryId: 5, slug: 'art' }));
   check('a category deletion is admitted, registered by the worker and delivered to its terminal outcome',
     deletion.outcome?.outcome === 'deleted' && deletion.outcome?.phase === 'settled', shown(deletion));
   note(`category directory after the job: ${fs.existsSync(path.join(projectsRoot, 'p1', 'art')) ? 'present' : 'removed'}`);
@@ -1264,11 +1260,10 @@ function recoveryClient(s, fixture, scanner) {
     worker: s.worker,
     generation: fixture.generation,
     projects: { findById: (id) => fixture.records.get(id) },
-    projectOperationCoordinator: createProjectOperationCoordinator(),
     // Apparatus: the fixture's directories are its own.
     ownershipVerifier: { verifyProject: () => undefined },
     scanner,
-    pendingPaths: { generation: () => fixture.generation },
+    currentGeneration: () => fixture.generation,
   });
 }
 

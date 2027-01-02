@@ -17,6 +17,7 @@ import sharp from 'sharp';
 import { makeZip } from './helpers/zip-fixture.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { asLowerTrustActor, makePrivate, shareWithAuthenticatedUsers, unshare } from './helpers/windows-restricted-token.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 // F7: on Windows every check of the cache path reads its ACLs through Windows PowerShell
 // (about half a second each), so this file needs more than the default time per test there.
@@ -216,7 +217,7 @@ function makeHarness() {
   const db = openTestDatabase(path.join(tmpDir, 'test.db'));
   const projectRepo = createProjectRepository(db);
   const assetRepo = createAssetRepository(db);
-  const previewService = createPreviewService({ db, projectsRoot, previewRoot });
+  const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot });
   const clock = { offset: 0 };
   const caches = [];
 

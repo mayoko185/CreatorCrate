@@ -46,8 +46,8 @@ pub enum Resource {
     /// their result is released or expires.
     Reads,
     /// Specifications retained by gated continuation jobs: one unit and the
-    /// bytes each holds, from the job's selection at its gate, as storage
-    /// for the specification its client delivers there, through its
+    /// bytes each holds, from the job's selection on, as storage
+    /// for the specification its client delivers at its gate, through its
     /// decoding into the validated representation its continuation keeps
     /// across every wait, until that representation is released.
     Specifications,
@@ -95,10 +95,10 @@ pub enum Resource {
     /// Expensive staged Backup validations (L4-WP3-D03): one unit per
     /// creation, preparation of a Restore or explicit verification whose
     /// integrity check may run, held from just before that check until it has
-    /// ended. The reading of a Krita document by the codec adapter
-    /// (`crate::krita`) takes one likewise. Its capacity derives from
+    /// ended. A codec run takes one likewise, beside its codec unit
+    /// (`crate::jobs::codec_unit`). Its capacity derives from
     /// the configured execution slots (`crate::jobs::staged_validations`),
-    /// so concurrent validations never take every slot; it reserves no slot,
+    /// so validations and codec runs never take every slot; it reserves no slot,
     /// and other work may still use all of them.
     StagedValidations,
 }
@@ -202,19 +202,20 @@ pub const READS_BYTES: u64 = PAGED_READS as u64 * PAGED_READ_BYTES
 const _: () = assert!(PAGED_READ_BYTES == 33_620_000);
 const _: () = assert!(READS_BYTES == 134_916_440);
 /// The ordinary share of [`Resource::Specifications`], in maximal
-/// specification sizes: what gated continuations are selected with, their
-/// complete specification claims (`crate::jobs::Continuation::specification_claim`),
+/// specification sizes: the complete specification claims of gated
+/// continuations (`crate::jobs::Continuation::specification_claim`),
 /// which hold their incoming, decoding and validated storage. A provisional
 /// implementation value (RS-01). An Archive's claim for a maximal
 /// specification (`crate::specification::archive_claim`) is about six of
-/// them, so one such selection fits beside smaller ones.
+/// them, so one such claim fits beside those of all gates that can be open
+/// (`crate::jobs::GATE_SPECIFICATION_BYTES`).
 pub const RETAINED_SPECIFICATIONS: u64 = 8;
 /// The protected share of [`Resource::Specifications`], in maximal
-/// specification sizes. A provisional implementation value (RS-01). No
-/// reservation uses it any more: a specification's decoding is part of its
-/// job's claim, reserved as ordinary work at the job's selection, and never
-/// waits for protected headroom. It is kept, unchanged, until the resource
-/// sizing (RS-01) decides it.
+/// specification sizes. A provisional implementation value (RS-01). It covers
+/// the buffers of specifications larger than their jobs were selected with,
+/// while their clients deliver them, so that receiving one keeps nothing from
+/// other work; decoding is part of the job's claim in the ordinary share and
+/// never waits for protected headroom.
 pub const DECODING_SPECIFICATIONS: u64 = 64;
 
 /// An amount of one resource: a number of units and the bytes they hold.
@@ -324,9 +325,9 @@ impl Capacities {
     ///   [`BACKUP_CACHE_BYTES`]), which their owners hold for the session.
     /// - Specifications: one per started continuation;
     ///   [`RETAINED_SPECIFICATIONS`] maximal specifications in the ordinary
-    ///   share, which gated selections' complete claims draw from, and
-    ///   [`DECODING_SPECIFICATIONS`] maximal specifications protected, which
-    ///   no reservation currently uses.
+    ///   share, which gated jobs' complete claims draw from, and
+    ///   [`DECODING_SPECIFICATIONS`] maximal specifications protected, for the
+    ///   buffers of large ones still being delivered.
     /// - Codecs: the configured codec slots, none protected.
     /// - Structures: none here; the engine sizes it from the generated
     ///   chain's representation (`crate::jobs::capacities`).

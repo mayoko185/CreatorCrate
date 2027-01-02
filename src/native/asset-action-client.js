@@ -13,12 +13,12 @@
  * several files whole or not at all; a removal is one catalogue change
  * (catalogue-changes.js), measured in a short transaction and then decided and
  * written in a single one. Each is asked for under the calling request's own
- * authority and CSRF evidence, and once.
+ * authority and CSRF evidence, and once. Which of them may go on beside each
+ * other, and beside processing, is Core's to say, by the paths each concerns.
  */
 import { isAssetReviewToken } from '../services/asset-delete-review.js';
 import { PROJECT_OWNERSHIP_ERROR_CODES, ProjectOwnershipError } from '../services/project-directory-ownership.js';
 import { CatalogueChangeError, CatalogueChangeRefusal, wellFormed } from './catalogue-changes.js';
-import { createProjectHold } from './project-hold.js';
 import { createRetainedOperation } from './retained-operation.js';
 
 /**
@@ -122,21 +122,15 @@ function idsOf({ count, ids }) {
  * @param {ReturnType<import('./catalogue-changes.js').createCatalogueChanges>} deps.changes
  * @param {object} [deps.connection] - the hosted worker connection
  * @param {() => object} [deps.channel] - its job channel (for tests)
- * @param {ReturnType<import('../services/project-operation-coordinator.js').createProjectOperationCoordinator>} deps.projectOperationCoordinator
- *   The application's one coordinator, which the operations this process still carries out itself hold.
- * @param {ReturnType<import('./project-hold.js').createProjectHold>} [deps.hold]
- *   What Core's actions on a project hold of it together; its own by default.
  */
 export function createAssetActionClient({
-  changes, connection = null, channel = null, projectOperationCoordinator, hold = null, pollMs,
+  changes, connection = null, channel = null, pollMs,
 } = {}) {
   if (!changes) throw new TypeError('createAssetActionClient requires the catalogue changes of CreatorCrate Core.');
-  if (!projectOperationCoordinator) throw new TypeError('createAssetActionClient requires the projectOperationCoordinator.');
   // Without a connection there are no renames and moves, and nothing in their place.
   const ask = connection || channel
     ? createRetainedOperation({ connection, channel, kind: ASSET_CHANGE_JOB_KIND, grant: ASSET_CHANGE_JOB_GRANT, pollMs })
     : async () => { throw new CatalogueChangeError('not_performed'); };
-  const shared = hold ?? createProjectHold(projectOperationCoordinator);
   const removing = new Set();
 
   const busy = (projectId) => new AssetActionError(
@@ -144,11 +138,8 @@ export function createAssetActionClient({
     { code: 'PROJECT_BUSY' },
   );
 
-  // Core's actions on a project's files hold it together, and are refused at
-  // once where anything else of this process has it (project-hold.js).
-  async function together(projectId, action) {
+  function assertProject(projectId) {
     if (!isId(projectId)) throw new AssetActionError('projectId must be a positive integer.', { code: 'INVALID_PROJECT_ID' });
-    return shared.together(projectId, action, () => busy(projectId));
   }
 
   async function removal(projectId) {
@@ -168,6 +159,7 @@ export function createAssetActionClient({
 
   // Carries out one renaming or movement; resolves with the asset's record.
   async function change(operation, projectId, assetId, fields, options = {}) {
+    assertProject(projectId);
     if (!isId(assetId)) throw new AssetActionError('assetId must be a positive integer.', { code: 'INVALID_ASSET_ID' });
     const reviewed = {};
     if (options && Object.hasOwn(options, 'reviewed')) {
@@ -177,10 +169,7 @@ export function createAssetActionClient({
       reviewed.reviewed = options.reviewed;
     }
     const specification = { operation, project: projectId, asset: assetId, ...fields, ...reviewed };
-    const { outcome, code, asset } = await together(
-      projectId,
-      () => ask(specification, (told) => told.operation === operation && told.id === assetId),
-    );
+    const { outcome, code, asset } = await ask(specification, (told) => told.operation === operation && told.id === assetId);
     switch (outcome) {
       case 'done':
         if (asset?.id === assetId) return asset;
@@ -200,18 +189,27 @@ export function createAssetActionClient({
 
   // Asks for one operation on the files of several assets, which are named in
   // `fields` in the order of `assetIds`; resolves with what Core did.
-  async function batch(operation, projectId, assetIds, fields, { observe } = {}) {
+  async function batch(operation, projectId, assetIds, fields) {
     const specification = { operation, project: projectId, assets: assetIds, ...fields };
     const told = await ask(
       specification,
       (reply) => reply.operation === operation && (reply.outcome !== 'done' || reply.count === assetIds.length),
-      { observe },
     );
+    return settledBatch(operation, assetIds, told);
+  }
+
+  // What Core told of such an operation, if it was done; else throws what came of it.
+  function settledBatch(operation, assetIds, told) {
     const { outcome, code } = told;
     if (outcome === 'done') return told;
     if (outcome === 'refused') {
       if (PROJECT_OWNERSHIP_ERROR_CODES.includes(code)) throw new ProjectOwnershipError(code);
-      if (BATCH_REFUSALS.has(code)) throw new AssetActionError(`No file of the ${assetIds.length} selected assets was changed (${code}).`, { code });
+      if (BATCH_REFUSALS.has(code)) {
+        const refusal = new AssetActionError(`No file of the ${assetIds.length} selected assets was changed (${code}).`, { code });
+        // This code alone does not tell how far a job came; that Core refused it does.
+        if (code === 'NATIVE_PATH_PENDING') refusal.nothingChanged = true;
+        throw refusal;
+      }
     }
     const codes = BATCH_FAILURES[operation];
     if (codes && (outcome === 'failed' || outcome === 'recovery_required')) {
@@ -227,7 +225,7 @@ export function createAssetActionClient({
   }
 
   function assertSelection(projectId, assetIds) {
-    if (!isId(projectId)) throw new AssetActionError('projectId must be a positive integer.', { code: 'INVALID_PROJECT_ID' });
+    assertProject(projectId);
     if (!Array.isArray(assetIds)) throw new AssetActionError('assetIds must be an array.', { code: 'INVALID_ASSET_SELECTION' });
     if (assetIds.length === 0) throw new AssetActionError('No assets selected.', { code: 'NO_ASSETS_SELECTED' });
     assertBatchSize(assetIds);
@@ -256,6 +254,13 @@ export function createAssetActionClient({
 
   const nameOf = (name) => (typeof name === 'string' ? wellFormed(name) : '');
 
+  // The error a queued Rename ends with. One that may have been carried out, or
+  // not, closes the project until recovery tells.
+  function renameFailure(err) {
+    if (!(err instanceof CatalogueChangeError) || err.disposition !== 'uncertain') return err;
+    return Object.assign(new AssetActionError('Whether the files were renamed could not be confirmed.', { code: 'RECOVERY_REQUIRED' }), { cause: err });
+  }
+
   return {
     /**
      * Permanently removes the records of the project's missing assets. No
@@ -270,16 +275,17 @@ export function createAssetActionClient({
      * @returns {Promise<{ removedCount: number, protectedCount: number, totalMissingCandidates: number,
      *   removedAssetIds: number[]|null, protectedAssetIds: number[]|null }>}
      * @throws {AssetActionError} codes: PROJECT_BUSY (Core was not asked, as
-     *   another removal or an operation of this process has the project),
+     *   another removal of the project is under way),
      *   PROJECT_NOT_FOUND, PROJECT_ARCHIVED, REMOVE_MISSING_DATABASE_OPERATION_FAILED (rolled back)
      * @throws {CatalogueChangeError} Core could not be asked, or what it did is unknown
      */
     async removeMissingAssets(projectId) {
+      assertProject(projectId);
       // Two at once would each tell of a part of what one request asked for.
       if (removing.has(projectId)) throw busy(projectId);
       removing.add(projectId);
       try {
-        const { removed, published } = await together(projectId, () => removal(projectId));
+        const { removed, published } = await removal(projectId);
         return {
           removedCount: removed.count,
           protectedCount: published.count,
@@ -347,7 +353,7 @@ export function createAssetActionClient({
     async moveAssets(projectId, assetIds, destination) {
       assertSelection(projectId, assetIds);
       const category = categoryOf(destination, 'BATCH_PRECHECK_FAILED');
-      const { count } = await together(projectId, () => batch('move_batch', projectId, assetIds, { category }));
+      const { count } = await batch('move_batch', projectId, assetIds, { category });
       return { movedCount: count, requestedCount: assetIds.length, completedAssetIds: [...assetIds] };
     },
 
@@ -363,7 +369,7 @@ export function createAssetActionClient({
     async copyAssets(projectId, assetIds, destination) {
       assertSelection(projectId, assetIds);
       const category = categoryOf(destination, 'COPY_PRECHECK_FAILED');
-      const { count, ids } = await together(projectId, () => batch('copy_batch', projectId, assetIds, { category }));
+      const { count, ids } = await batch('copy_batch', projectId, assetIds, { category });
       return { copiedCount: count, requestedCount: assetIds.length, copiedAssetIds: idsOf({ count, ids }) };
     },
 
@@ -387,7 +393,7 @@ export function createAssetActionClient({
         throw new AssetActionError('Every reviewed asset needs exactly one reviewed state.', { code: 'DELETE_REVIEW_INVALID' });
       }
       const fields = reviewed === undefined ? {} : { reviewed: assetIds.map((id) => reviewed.get(id)) };
-      const { count } = await together(projectId, () => batch('delete_batch', projectId, assetIds, fields));
+      const { count } = await batch('delete_batch', projectId, assetIds, fields);
       return { deletedCount: count, requestedCount: assetIds.length, deletedAssetIds: [...assetIds] };
     },
 
@@ -409,33 +415,39 @@ export function createAssetActionClient({
     },
 
     /**
-     * Gives each asset's file its new basename: all of them or none. It is what
-     * a queued Rename does, whose job holds the project's coordination already,
-     * so it does not take it.
+     * Gives each asset's file its new basename, all of them or none, as the one
+     * job a processing client submits, follows and cancels (`submit` of
+     * processing-client.js): the job Core renames the files in, with no other
+     * around it. The names are checked now. Of what was retained, `failure`
+     * gives the error it tells of, or null (RECOVERY_REQUIRED: a file is not
+     * where its record says, or whether it is could not be confirmed; every
+     * other code: nothing was changed), and `present` what was done.
      *
      * @param {{ renames: Array<{ assetId: number, basename: string }> }} options
-     * @param {(progress: { completed: number, total: number }) => void} [onProgress]
-     * @throws {AssetActionError} RECOVERY_REQUIRED: a file is not where its
-     *   record says, or whether it is could not be confirmed; every other code:
-     *   nothing was changed
      */
-    async renameAssets(projectId, assetIds, options, onProgress) {
-      if (!isId(projectId)) throw new AssetActionError('projectId must be a positive integer.', { code: 'INVALID_PROJECT_ID' });
-      const names = basenamesOf(assetIds, options);
+    renameJob(projectId, assetIds, options) {
+      assertProject(projectId);
+      const operation = 'rename_batch';
+      const specification = JSON.stringify({ operation, project: projectId, assets: assetIds, names: basenamesOf(assetIds, options) });
       const total = assetIds.length;
-      onProgress?.({ completed: 0, total });
-      try {
-        await batch('rename_batch', projectId, assetIds, { names }, {
-          observe: ({ progress }) => {
-            if (progress?.total === total && progress.completed > 0) onProgress?.({ completed: progress.completed, total });
-          },
-        });
-      } catch (err) {
-        if (!(err instanceof CatalogueChangeError) || err.disposition !== 'uncertain') throw err;
-        throw Object.assign(new AssetActionError('Whether the files were renamed could not be confirmed.', { code: 'RECOVERY_REQUIRED' }), { cause: err });
-      }
-      onProgress?.({ completed: total, total });
-      return { requestedCount: total, changedCount: total };
+      const failure = (retained) => {
+        const told = retained?.[ASSET_CHANGE_JOB_KIND];
+        try {
+          if (told?.operation !== operation || (told.outcome === 'done' && told.count !== total)) throw new CatalogueChangeError('uncertain');
+          settledBatch(operation, assetIds, told);
+          return null;
+        } catch (err) {
+          return renameFailure(err);
+        }
+      };
+      return {
+        kind: ASSET_CHANGE_JOB_KIND,
+        grant: ASSET_CHANGE_JOB_GRANT,
+        // Core counts the paths of this kind itself, so none are declared.
+        plan: async () => ({ specification, paths: 0 }),
+        present: (retained) => (failure(retained) === null ? { requestedCount: total, changedCount: total } : null),
+        failure,
+      };
     },
 
     /**
@@ -443,8 +455,7 @@ export function createAssetActionClient({
      * apply what it reviewed ('auto_rename'), and resolves with what it told
      * (auto-rename-client.js, which alone asks for this).
      *
-     * A review changes nothing, so it holds up nothing: it is only refused
-     * while this process itself changes files of the project.
+     * A review changes nothing, so it holds up nothing.
      *
      * @throws {AssetActionError} AUTO_RENAME_RECOVERY_REQUIRED: a file is not
      *   where its record says; every other code: nothing was changed
@@ -463,9 +474,8 @@ export function createAssetActionClient({
         ...(selectedAssetIds ? { selected: selectedAssetIds } : {}),
         ...(applying ? { reviewed: review } : {}),
       };
-      if (!applying && shared.isHeldElsewhere(projectId)) throw busy(projectId);
-      const asking = () => ask(specification, (reply) => reply.operation === operation && (reply.outcome !== 'done' || Boolean(reply.numbered)));
-      const told = await (applying ? together(projectId, asking) : asking());
+      assertProject(projectId);
+      const told = await ask(specification, (reply) => reply.operation === operation && (reply.outcome !== 'done' || Boolean(reply.numbered)));
       const { outcome, code } = told;
       if (outcome === 'done') return told;
       if (outcome === 'refused') {

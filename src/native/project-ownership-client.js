@@ -75,15 +75,12 @@ export function recoveryStatusOf(told) {
  * @param {object} [deps.connection] - the hosted worker connection
  * @param {() => object} [deps.channel] - its job channel (for tests)
  * @param {ReturnType<import('./catalogue-client.js').createCatalogueReads>} deps.catalogueReads
- * @param {ReturnType<import('../services/project-operation-coordinator.js').createProjectOperationCoordinator>} deps.projectOperationCoordinator
- *   The application's one coordinator, which the operations this process still carries out itself hold.
  */
 export function createProjectOwnershipClient({
-  connection = null, channel: given = null, catalogueReads, projectOperationCoordinator, pollMs = POLL_MS,
+  connection = null, channel: given = null, catalogueReads, pollMs = POLL_MS,
 } = {}) {
   if (!connection && !given) throw new TypeError('createProjectOwnershipClient requires the hosted worker connection.');
   if (!catalogueReads) throw new TypeError('createProjectOwnershipClient requires the catalogue reads of CreatorCrate Core.');
-  if (!projectOperationCoordinator) throw new TypeError('createProjectOwnershipClient requires the projectOperationCoordinator.');
   const channelOf = () => (given ? given() : nativeJobChannel(connection));
   const fail = (code, extra) => new ProjectOwnershipRecoveryError(code, extra);
 
@@ -108,7 +105,6 @@ export function createProjectOwnershipClient({
       const told = await channel.follow(delivery, {
         projectId: null,
         jobId,
-        projectOperationCoordinator: null,
         registration: null,
         pollMs,
         prepare: () => ({ text: '', paths: 0 }),
@@ -138,18 +134,12 @@ export function createProjectOwnershipClient({
      * Recovers one project's ownership. `statusVersion` must be that of the
      * status the operator confirmed.
      *
-     * An operation of this process that has the project may be moving or
-     * reading its files, so a recovery beside one is refused at once
-     * (`project-busy`), and one is not begun beside a recovery. Core's own work
-     * takes no part in that. Transitional (MR-D13), as in asset-action-client.js.
-     *
      * @returns {Promise<{ outcome: 'recovered'|'already-bound', plan?: string, cleanup: string, recovery: object }>}
      * @throws {ProjectOwnershipRecoveryError}
      */
     async recover(projectId, { statusVersion } = {}) {
       if (typeof statusVersion !== 'string' || !STATUS_VERSION_RE.test(statusVersion)) throw fail('RECOVERY_CONFIRMATION_REQUIRED');
-      if (projectOperationCoordinator.isActive(projectId)) throw fail('RECOVERY_UNAVAILABLE', { reason: 'project-busy' });
-      const told = await projectOperationCoordinator.runAsync(projectId, () => askCore(projectId, statusVersion));
+      const told = await askCore(projectId, statusVersion);
       const recovery = recoveryStatusOf(told.recovery);
       if (told.outcome === 'refused') throw fail(told.code, { reason: told.reason, recovery });
       return { outcome: told.outcome, ...(told.plan === null ? {} : { plan: told.plan }), cleanup: told.cleanup, recovery };

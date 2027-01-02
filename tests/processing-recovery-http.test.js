@@ -10,24 +10,21 @@ import request from 'supertest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createProcessingRecoveryEvidenceRepository } from '../src/data/processing-recovery-evidence-repository.js';
-import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
-import { requireRecovery } from './helpers/processing-recovery-evidence.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { activeEvidence, requireRecovery } from './helpers/processing-recovery-evidence.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { AUTH_CONFIG, authenticate } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
-import { archiveProjectRecord } from './helpers/catalogue-records.js';
+import { processingClientDouble } from './helpers/processing-client-double.js';
 
 const url = (id, action = '') => `/projects/${id}/assets/processing/recovery${action ? `/${action}` : ''}`;
 const OP = 'ab'.repeat(16);
 const DIGEST = 'cd'.repeat(16);
 const DATABASE = 'ef'.repeat(16);
 const REPLACED = '01'.repeat(16);
+const UNADOPTED_NONE = { groups: 0, files: 0, gated: false };
 const ACTIONS = ['check', 'acknowledge', 'keep', 'dispose', 'reconcile', 'accept-current-situation'];
 const job = (result) => ({ jobId: 9, state: 'succeeded', refused: false, result, failure: null });
 
@@ -55,9 +52,6 @@ describe('Recovery Details HTTP API', () => {
   let tmpDir;
   let projectsRoot;
   let db;
-  let repository;
-  let gate;
-  let coordinator;
   let projectA;
   let projectB;
 
@@ -72,18 +66,6 @@ describe('Recovery Details HTTP API', () => {
     return { id, dir };
   }
 
-  function addEvidence(project, files = 1, checkpoint = null) {
-    const group = repository.createMutationGroup({ projectId: project.id, operation: 'convert', runId: 'run', itemKey: 'a.png' });
-    if (checkpoint) repository.markMutationCheckpoint(project.id, group.groupId, checkpoint);
-    for (let index = 0; index < files; index += 1) {
-      repository.createEvidence({
-        projectId: project.id, mutationGroupId: group.groupId, artifactRole: 'stage-output', retentionReason: 'residue',
-        artifactPath: `.creatorcrate-convert-staging/0123456789abcdef.${index}.output`, lifecycle: 'dispensable',
-      });
-    }
-    return group;
-  }
-
   const legacyRows = () => ({
     groups: db.prepare('SELECT * FROM processing_recovery_mutation_groups ORDER BY group_id').all(),
     evidence: db.prepare('SELECT * FROM processing_recovery_evidence ORDER BY evidence_id').all(),
@@ -91,13 +73,13 @@ describe('Recovery Details HTTP API', () => {
   });
 
   // The application with a recording stand-in for the native recovery client.
-  function nativeApp({ client = {}, processing = null, composition = {}, ...options } = {}) {
+  function nativeApp({ client = {}, processing = processingClientDouble(), composition = {}, ...options } = {}) {
     const calls = [];
     const record = (name, value) => (...args) => { calls.push([name, ...args]); return Promise.resolve(value); };
     const recovery = {
       database: DATABASE,
       processingRestricted: async () => false,
-      view: record('view', { processing_restricted: true, entries: [{ operation_id: OP, standing: 'active' }], next: null }),
+      view: record('view', { processing_restricted: true, unadopted_legacy: UNADOPTED_NONE, entries: [{ operation_id: OP, standing: 'active' }], next: null }),
       obligations: record('obligations', { digest: DIGEST, obligations: [['uncertain', 0, 'a.png']] }),
       checkAgain: record('checkAgain', job({ status: 'checked' })),
       keep: record('keep', job({ status: 'kept' })),
@@ -114,12 +96,10 @@ describe('Recovery Details HTTP API', () => {
     const built = [];
     const instance = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
       appDataRoot: tmpDir,
-      projectOperationCoordinator: coordinator,
       ...options,
       nativeRecoveryComposition: {
-        pendingPaths: { generation: () => 'g', conflicts: () => [] },
         createRecovery: (collaborators) => { built.push(collaborators); return recovery; },
-        ...(processing ? { createProcessing: (collaborators) => { built.push(collaborators); return processing; } } : {}),
+        createProcessing: (collaborators) => { built.push(collaborators); return processing; },
         ...composition,
       },
     });
@@ -134,11 +114,8 @@ describe('Recovery Details HTTP API', () => {
     projectsRoot = path.join(tmpDir, 'projects');
     fs.mkdirSync(projectsRoot);
     db = openTestDatabase();
-    repository = createProcessingRecoveryEvidenceRepository(db);
     projectA = insertProject('project-a');
     projectB = insertProject('project-b');
-    gate = createProcessingRecoveryGateRepository(db);
-    coordinator = createProjectOperationCoordinator();
   });
 
   afterEach(() => {
@@ -148,7 +125,7 @@ describe('Recovery Details HTTP API', () => {
   });
 
   describe('composition', () => {
-    it('gives every application graph native recovery over its own database, and no native processing', async () => {
+    it('gives every application graph recovery over its own database', async () => {
       const instance = createApp({ appName: 'CreatorCrate', db, projectsRoot }, { appDataRoot: tmpDir });
       // The test connection serves no recovery, so the mounted route reports it unavailable.
       const listing = await request(instance).get(url(projectA.id)).expect(502);
@@ -159,55 +136,24 @@ describe('Recovery Details HTTP API', () => {
       expect(instance.locals).not.toHaveProperty('processingRecoveryEvidenceService');
     });
 
-    it('nothing ordinary startup loads starts a worker, registers in the application or composes native processing', () => {
-      const read = (file) => fs.readFileSync(fileURLToPath(new URL(`../src/${file}`, import.meta.url)), 'utf8');
-      for (const file of ['server.js', 'app-context.js', 'app.js', 'native/connected-recovery.js', 'routes/processing-recovery.js', 'routes/processing.js']) {
-        expect(read(file)).not.toMatch(/native\/(?:processing-client|registration-receipts)|startNativeWorker|createNativeProcessingClient/);
-      }
-      // The one place that asks for it is the seam only a harness fills.
-      expect(read('native/connected-recovery.js')).not.toMatch(/createProcessing\s*[(:]/);
-      for (const file of ['server.js', 'app-context.js']) expect(read(file)).not.toMatch(/createProcessing\b|nativeRecoveryComposition/);
-    });
-
-    it('builds one client per graph over the graph\'s own collaborators and leaves the project lifecycle uncoordinated', async () => {
-      const { instance, built } = nativeApp();
-      expect(built).toHaveLength(1);
-      expect(built[0].scanClient).toBe(instance.locals.scanClient);
-      expect(built[0].db).toBe(db);
-      let release;
-      const holding = coordinator.runAsync(projectA.id, () => new Promise((resolve) => { release = resolve; }));
-      expect(archiveProjectRecord(db, projectA.id)).toBeTruthy();
-      release();
-      await holding;
-    });
-
-    it('makes the native processing client of the acceptance composition the one job authority, coordinating the project lifecycle', async () => {
+    it('builds one recovery client and one processing client per graph, over the graph\'s own collaborators', async () => {
       const accepted = { id: 'native-job', projectId: projectA.id, state: 'queued', progress: null, result: null, error: null };
       const processing = {
-        submit: vi.fn(), submitLegacyBody: vi.fn(), reserveSubmission: vi.fn(), cancel: vi.fn(async () => false),
+        submit: vi.fn(), reserveSubmission: vi.fn(), cancel: vi.fn(async () => false), getJobReport: vi.fn(async () => null),
         getJob: vi.fn(async (id) => (id === accepted.id ? accepted : null)),
       };
       const { instance, built } = nativeApp({ processing });
       expect(built).toHaveLength(2);
-      const [recovery, native] = built;
+      const [recovery, made] = built;
       expect(recovery.scanClient).toBe(instance.locals.scanClient);
-      expect(native).toMatchObject({ db, projectsRoot, projectOperationCoordinator: coordinator });
-      // The worker registers native Archive, Watermark and category deletion
-      // rounds itself (L2), so no domain registration remains in the
-      // application for either client.
-      expect(instance.locals.assetProcessingService.registerNativeProcessing).toBeUndefined();
-      expect(instance.locals.projectAssetCategoryService.registerNativeDeletion).toBeUndefined();
-      expect(native.register).toBeUndefined();
-      expect(recovery.register).toBeUndefined();
+      expect(made).toMatchObject({ projectsRoot, jobs: { hasActiveJobs: expect.any(Function) } });
+      expect(instance.locals.processingClient).toBe(processing);
+      // Core registers what it publishes itself, so no registration is given
+      // to either, nor the database.
+      for (const given of built) expect(Object.keys(given)).not.toEqual(expect.arrayContaining(['db']));
+      for (const given of built) expect(given.register).toBeUndefined();
       const polled = await request(instance).get('/processing/jobs/native-job').expect(200);
       expect(polled.body.job).toEqual({ id: 'native-job', state: 'queued', progress: null, result: null, error: null });
-      expect(processing.getJob).toHaveBeenCalledWith('native-job');
-      let release;
-      const holding = coordinator.runAsync(projectA.id, () => new Promise((resolve) => { release = resolve; }));
-      const { projectService } = instance.locals;
-      await expect(projectService.archive(projectA.id)).rejects.toThrow(expect.objectContaining({ code: 'PROJECT_OPERATION_IN_PROGRESS' }));
-      release();
-      await holding;
     });
   });
 
@@ -324,7 +270,7 @@ describe('Recovery Details HTTP API', () => {
 
     it('reads records only: a listing opens no project storage', async () => {
       const { instance } = nativeApp();
-      addEvidence(projectA, 1, 'replace');
+      activeEvidence(db, projectA.id, { artifactPath: 'originals/a.png' });
       await request(instance).get(url(projectA.id)).expect(200);
       const { response, calls } = await captureFsCalls(() => request(instance).get(url(projectA.id)));
       expect(response.status).toBe(200);
@@ -361,30 +307,25 @@ describe('Recovery Details HTTP API', () => {
   });
 
   describe('earlier records recovery has not taken over', () => {
-    const empty = { client: { view: async () => ({ processing_restricted: false, entries: [], next: null }) } };
-    const unadopted = async (instance, project = projectA) => (await request(instance).get(url(project.id)).expect(200)).body.unadoptedLegacy;
+    // As Core counts them, which its own tests establish.
+    const page = (unadopted) => ({ processing_restricted: false, unadopted_legacy: unadopted, entries: [], next: null });
+    const told = async (unadopted) => {
+      const { instance } = nativeApp({ client: { view: async () => page(unadopted) } });
+      return (await request(instance).get(url(projectA.id)).expect(200)).body.unadoptedLegacy;
+    };
 
-    it('counts them and says whether they keep processing closed, for their own project only, changing nothing', async () => {
-      const { instance } = nativeApp(empty);
-      expect(await unadopted(instance)).toBeNull();
-      addEvidence(projectA, 2, 'replace');
-      addEvidence(projectA, 1);
-      expect(await unadopted(instance)).toEqual({
-        records: 2, files: 3, restrictsProcessing: false, processingActive: false, handingOver: false,
-      });
-      requireRecovery(db, projectA.id);
-      const before = legacyRows();
-      expect(await unadopted(instance)).toMatchObject({ records: 3, files: 3, restrictsProcessing: true });
-      expect(await unadopted(instance, projectB)).toBeNull();
-      // A gate alone is a record too.
-      requireRecovery(db, projectB.id);
-      expect(await unadopted(instance, projectB)).toMatchObject({ records: 1, files: 0, restrictsProcessing: true });
-      expect(legacyRows()).toMatchObject({ groups: before.groups, evidence: before.evidence });
+    it('tells how many there are and whether they keep processing closed, a gate being a record too', async () => {
+      expect(await told(UNADOPTED_NONE)).toBeNull();
+      expect(await told({ groups: 2, files: 3, gated: false })).toEqual({ records: 2, files: 3, restrictsProcessing: false });
+      expect(await told({ groups: 2, files: 3, gated: true })).toEqual({ records: 3, files: 3, restrictsProcessing: true });
+      expect(await told({ groups: 0, files: 0, gated: true })).toEqual({ records: 1, files: 0, restrictsProcessing: true });
     });
 
     it('offers no action on them: neither a scan nor any recovery request removes them or opens the gate', async () => {
-      const { instance } = nativeApp(empty);
-      addEvidence(projectA, 1, 'replace');
+      const { instance } = nativeApp({ client: {
+        view: async () => page({ groups: 1, files: 1, gated: true }), processingRestricted: async () => true,
+      } });
+      activeEvidence(db, projectA.id, { artifactPath: 'originals/a.png' });
       requireRecovery(db, projectA.id);
       const before = legacyRows();
       for (const target of ['scan', 'scan/manual']) {

@@ -256,6 +256,156 @@ Of the 83 statements and 20 transactions in 18 files, **Stage 5 receives 72 stat
 generated images, which the entry above gave to Stage 6. Two files with 2 statements go to Stages 5 and 6. Stage 6 receives the two statements by which a preview brings an
 asset's record up to date (`asset-repository.js`), and 3 files with 7 statements are shared infrastructure. Nothing of Stage 4 is left in Node.
 
+*Current standing (MR-5-WP1; supersedes "uncommitted" and "awaits" of the standings of Stage 4 above;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-4-push--stage-4-publication)):* Stage 4 is committed as `e566a62cc70dcccea3b84790e867fa94a210bcd8` (tree
+`e003dca8e3796f42630c1cc0608aa0046b75bb28`, sole parent `47a22a962d4834f693200034c8d07f39facc46b4`) and published to `origin/main` by the fast-forward
+`47a22a96..e566a62c` on 2026-12-31. It stays development acceptance only. Stage 5 has begun with [MR-5-G1 to MR-5-G9](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#mr-5-g1) and
+14 [packages](docs/native/NATIVE-MIGRATION-ROADMAP.md#packages-of-stage-5). MR-5-WP1 is implemented, uncommitted over `e566a62c`, awaiting independent review (MR-5-WP1-R1), NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp1--decisions-of-stage-5-and-the-one-reservation-of-a-krita-selection)). Processing is still Node's.
+
+*Current standing (supersedes, in this document, that MR-5-WP1 awaits review or is not accepted;
+[acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp1-acceptance--formal-acceptance-of-mr-5-wp1)):* the user formally accepted MR-5-WP1 after MR-5-WP1-R1:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c`. MR-5-WP2 examined the known defect of Convert on SMB storage and changed no code
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp2--qualification-only-smb-investigation-of-ms-wp2b-f02)).
+
+*Current standing (MR-5-WP3; supersedes, in this document, that MR-5-WP2 is not accepted):* the user formally accepted MR-5-WP2 with MR-5-WP2-C1:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp2-acceptance--formal-acceptance-of-cumulative-mr-5-wp2)).
+MR-5-WP3 is implemented and docs-corrected by MR-5-WP3-C1, uncommitted over `e566a62c`, awaiting independent re-review (MR-5-WP3-C1-R1) and Step 5 rendered and manual verification, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp3--recovery-correctness-and-what-recovery-tells)).
+
+*Current standing (MR-5-WP4; supersedes, in this document, that MR-5-WP3 is not accepted):* the user formally accepted MR-5-WP3 with MR-5-WP3-C1 and MR-5-WP3-MAN-01:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp3-acceptance--formal-acceptance-of-cumulative-mr-5-wp3)).
+MR-5-WP4 with MR-5-WP4-C1 is implemented and corrected, uncommitted over `e566a62c`, awaiting MR-5-WP4-C1-R1 and Step 5 rendered and manual verification, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp4--what-processing-reads-the-rename-routes-and-the-sql-seam)).
+
+*Current standing (MR-5-WP5; supersedes, in this document, that MR-5-WP4 is not accepted):* the user formally accepted MR-5-WP4 with MR-5-WP4-C1:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp4-acceptance--formal-acceptance-of-cumulative-mr-5-wp4)).
+MR-5-WP5 with MR-5-WP5-C1 is implemented and corrected, uncommitted over `e566a62c`, awaiting independent re-review (MR-5-WP5-C1-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp5--conflict-scoped-fairness-and-crossing-operations),
+[corrections](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp5-r1--mr-5-wp5-c1)).
+
+*Current standing (MR-5-WP6; supersedes, in this document, that MR-5-WP5 is not accepted):* the user formally accepted MR-5-WP5 with MR-5-WP5-C1:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp5-acceptance--formal-acceptance-of-cumulative-mr-5-wp5)).
+MR-5-WP6 is implemented (dormant in live composition), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP6-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp6--dormant-native-convert-staging-and-publication)).
+
+*Current standing (MR-5-WP7; supersedes, in this document, that MR-5-WP6 is not accepted):* the user formally accepted MR-5-WP6:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp6-acceptance--formal-acceptance-of-mr-5-wp6)).
+MR-5-WP7 is implemented locally (dormant in live composition), uncommitted over `e566a62c`, awaiting the run on Debian 12 Linux CIFS that MS-WP2B-F02 needs, independent review (MR-5-WP7-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp7--dormant-native-convert-originals-registration-and-recovery)).
+
+*Current standing (MR-5-WP8; supersedes, in this document, that MR-5-WP7 is not accepted or awaits the run on Debian 12):* the user formally accepted MR-5-WP7:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp7-acceptance--formal-acceptance-of-mr-5-wp7)).
+MR-5-WP8 is implemented (dormant in live composition), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP8-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp8--dormant-native-workflow-prompt)).
+
+*Current standing (MR-5-WP9; supersedes, in this document, that MR-5-WP8 is not accepted):* the user formally accepted MR-5-WP8:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp8-acceptance--formal-acceptance-of-mr-5-wp8)),
+and confirmed Option A of MR-5-WP1-N2. MR-5-WP9 is implemented (active cache-index seam in `--serve`), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP9-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp9--generated-image-publication-in-core)).
+
+*Current standing (MR-5-WP10; supersedes, in this document, that MR-5-WP9 is not accepted):* the user formally accepted MR-5-WP9:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp9-acceptance--formal-acceptance-of-mr-5-wp9)).
+MR-5-WP10 is implemented (active lifecycle & rebuild Core persistence in `--serve`), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP10-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp10--generated-image-lifecycle-and-rebuild-in-core)).
+
+*Current standing (MR-5-WP11; supersedes, in this document, that MR-5-WP10 is not accepted):* the user formally accepted MR-5-WP10:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c` ([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp10-acceptance--formal-acceptance-of-mr-5-wp10)).
+MR-5-WP11 is implemented (active global Watermark ownership & scan in `--serve`; Phase A complete pending acceptance), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP11-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp11--global-watermarks-in-core)).
+
+*Current standing (MR-5-WP12; supersedes, in this document, that MR-5-WP11 is not accepted and that EA-P2B is suspended):* the user formally accepted MR-5-WP11:
+**ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c`. It ends Phase A
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp11-acceptance--formal-acceptance-of-mr-5-wp11-and-entry-into-phase-b)). EA-P2B is authorized for dormant implementation only, in MR-5-WP12 and MR-5-WP13.
+MR-5-WP12 is implemented (dormant in live default composition), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP12-R1) and Step 5 disposition, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp12--resumable-archive-dormant)).
+
+*The durable Archive of Core (MR-5-WP12; not accepted; composed by no deployment). It supersedes, for `archive_create`, what this document says of a
+synchronous body.* A deployment still makes its Archives in this process: `createProcessing` is supplied by none, and `app.js` passes no native
+processing client. What a composition that supplies it gets:
+
+- *The job.* `archive_create` is continuation steps and nothing else (`crate::archive::resumable::create`): staging in the operation's own private
+  directory, publication, registration, cleanup, and the complete result as the job's own. The synchronous `archive::run_create` is gone.
+  `watermark_create` is still synchronous, until MR-5-WP13.
+- *What it is given.* The selection once (asset ids and paths), the project ownership it was submitted under, and each archive's settings,
+  destination and authorization; never a list of members ([`asset-processing-service.js`](src/services/asset-processing-service.js),
+  `archiveCreateJob`). Core compares the selection and the ownership again before it reads anything.
+- *Beside other work.* It takes neither the project's grant in Core nor the project's coordination in this process
+  ([`processing-client.js`](src/native/processing-client.js)): it claims the files it reads, and a destination when it publishes there. Other files
+  of the project can be renamed, moved, copied, deleted, scanned and released meanwhile. An action on a file it reads is refused; a destination belongs
+  to whoever had it first, and the other archives of the job are still made.
+- *How it ends.* Failed where an archive was refused or its registration did not commit, whatever else of it was published; its report tells which.
+- *How it is presented.* By its report: a bounded summary with the status, and pages of sources, archives, members, registered identities and
+  diagnostics. It is presented as running until the report is published and the result acknowledged, which frees what Core held for it and lets the
+  report be evicted once its room is needed.
+
+*Current standing (MR-5-WP13; supersedes, in this document, that MR-5-WP12 is not accepted, that the durable Archive is, and that `watermark_create` is synchronous):*
+the user formally accepted MR-5-WP12: **ACCEPTED WITH ASSIGNED RECEIVERS**, development acceptance, uncommitted over `e566a62c`
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp12-acceptance--formal-acceptance-of-mr-5-wp12)). MR-5-WP13 is implemented (dormant in live default composition), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP13-R1), Step 5 disposition, and the mandatory stop-gate disposition of MR-5-G9 by master supervision and the user, NOT accepted
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp13--resumable-watermark-dormant-and-the-benchmark-of-mr-5-g9)).
+
+*The durable Watermark of Core (MR-5-WP13; not accepted; composed by no deployment).* A deployment still makes its watermarked images in this process.
+What a composition that supplies `createProcessing` gets:
+
+- *The job.* `watermark_create` is continuation steps and nothing else, as Archive is: images, and archives of them, staged in the operation's private
+  directory, published, registered in one transaction, cleaned up, and told by a report. It takes no project grant and no coordination of the project.
+  The synchronous `watermark::production::run_create` and `nativeWatermarkScopeBlockers` are gone.
+- *With Delete source.* The whole batch is one: every output is public before the first source is taken out, each source goes into retention after it was
+  compared with what was watermarked, and the rows go in the transaction that registers the outputs. Whatever cannot be whole is taken back. That a
+  published release has a source is asked before anything is staged, as each removal is admitted, and inside that transaction. A source is disposed of
+  only after the transaction committed.
+- *Codec capacity.* No production job waits for a codec while it holds a worker. A codec run keeps its worker until the codec ended, so it also takes one
+  of the units that never cover every worker (`crate::jobs::codec_unit`): however much codec work is asked for, one worker is left for everything else.
+
+*Current standing (MR-5-WP14; supersedes, in this document, that MR-5-WP13 is not accepted, that the durable Archive and Watermark are composed by no deployment, and that this process carries out any processing):*
+MR-5-WP13 is **ACCEPTED WITH ASSIGNED RECEIVERS** (development acceptance, uncommitted over `e566a62c`; Step 5 waived; `MR-5-WP13-R1`: `PASS WITH ASSIGNED RECEIVERS`, `0` blocking, `0` nonblocking product defects, clerical `MR-5-WP13-R1-O1` & `MR-5-WP13-R1-O2`; worker `72a9b4d326cebdf176138b05cd7cc56eda9cef9beb13c805c6d76f9a057a28b2` [`16,659,232` B], `native/` LF digest `a630435753fe19ee0050ceaba8a7ad4335c0e9bca4d2dae5f39beedc84e98e38` [`379` files]; `0` B `MR-D06` across `18/18` pins; `MR-5-WP13-N1` confirmed; **closed:** `MR-5-WP12-N6`, `E2B-R1 F2`, `E2C1-R1 F1` [Watermark], `E2C1-C3-R1 F1`/`F2`, unconverted-producer issue permit, dormant `EW`/`EA-02`, dormant Core+Archive/Watermark `CODEC-01`, `RET-01` Watermark drain, `MR-5-WP13-N2`)
+([acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp13-acceptance--formal-acceptance-of-mr-5-wp13-and-the-disposition-of-mr-5-g9)). Option A of MR-5-G9 is approved. MR-5-WP14 is **implemented (active combined 5-workflow native processing in `--serve`; `0` surviving Node SQLite transactions), uncommitted over `e566a62c`, awaiting independent review (MR-5-WP14-R1), Step 5 rendered browser verification (including deferred RC-05 F3–F5), and independent live Debian 12 Linux CIFS closure of MS-WP2B-F02, NOT accepted**
+([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp14--combined-activation-of-native-processing-and-the-end-of-nodes-transactions)).
+
+*Processing (MR-5-WP14; not accepted).* Every deployment composes it, through [`src/native/connected-recovery.js`](src/native/connected-recovery.js):
+
+- *One executor.* Archive, Watermark, Convert, Workflow Prompt and the queued Rename are jobs of Core. This process checks the selection and the options,
+  plans what a Preview shows, makes the specification ([`asset-processing-service.js`](src/services/asset-processing-service.js)) and hands it over through
+  [`src/native/processing-client.js`](src/native/processing-client.js). It stages, publishes, registers and takes back nothing, and has no other way to fall back to.
+- *Nothing in this process orders work on a project.* The project operation coordinator, the holds taken together, the processing-job service, the reader of
+  pending paths, and the writers of recovery evidence and gates are gone, and with them the last transactions of this process on the database. What concerns
+  the same files is Core's to keep apart, by the paths each operation claims. Every statement below that Web holds, takes or asks the coordinator, or that a
+  processing job holds a project, describes what was.
+- *The jobs of the process* are accounted for in one registry that every application graph shares (`createProcessingJobs`): a Restore, an authentication change
+  and a shutdown see every submission from before its planning until its job ended.
+- *What a page is told* is the job's bounded status: the facts of its plan and its report's summary. Detail is read from the report one page at a time.
+- *A project that recovery keeps closed* is refused every Preview and Apply, as Core tells it, a gate a former version left included. While Core cannot tell,
+  nothing is processed.
+- *At the end* the web process waits for its jobs, closes the database, ends its session with Core in order and then exits.
+
+*Current standing (MR-5-CLOSE-01; [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-close-01--formal-stage-5-acceptance-and-documentation-closeout)):* the user formally accepted cumulative MR-5-WP14 (MR-5-WP14, MR-5-WP14-C1, MR-5-WP14-MAN-01 and
+MR-5-WP14-SMB-01; [acceptance](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp14-acceptance--formal-acceptance-of-cumulative-mr-5-wp14)) and, after the final independent cumulative review MR-5-CUM-R1 (PASS WITH ASSIGNED RECEIVERS, 0 blocking and 0 nonblocking product defects),
+the complete cumulative Stage 5: **ACCEPTED WITH ASSIGNED RECEIVERS**. This is development acceptance only, uncommitted over `e566a62cc70dcccea3b84790e867fa94a210bcd8`.
+It is not production activation, cumulative L1 (step G), integrated RS-01 or C-R1, full NAA-A01, or Priority H. It awaits the read-only verification
+MR-5-CLOSE-01-R1, then Steps 8a, 8b and 8c, each authorized separately.
+
+**It supersedes, in the whole of this document, every earlier qualifier of Stage 5 that stands beside a passage:** "not accepted", "NOT accepted", "awaiting", "pending acceptance",
+"dormant", "composed by no deployment", "no deployment has one" and "until MR-5-WP14". Each describes the time of its own package. What those passages say of Core is
+accepted and runs in every deployment. Among them, by their subjects:
+
+- above, every standing of MR-5-WP1 to MR-5-WP14, the durable Archive (MR-5-WP12), the durable Watermark (MR-5-WP13) and Processing (MR-5-WP14);
+- "What a gate holds, and who goes first" (MR-5-WP5): no outgoing processing body is left that could hold its project's grant and a worker at its gate;
+- the global Watermarks in Core (MR-5-WP11), here and where the first scan, its recorded outcome and the scan cycle are described: this process carries out no plan and no execution
+  of a Watermark any more, it only makes the plan a Preview shows;
+- the one reservation of a Krita selection (MR-5-WP1), and what a preview read of a source (MR-5-WP4);
+- what a plan reads and the Rename with a native processing client (MR-5-WP4), Convert with its registration and recovery (MR-5-WP6 and MR-5-WP7), and Workflow Prompt (MR-5-WP8);
+- the index of generated images (MR-5-WP9), and their lifecycle and rebuild (MR-5-WP10).
+
+It also supersedes every older statement of this document that Archive, Watermark, Convert or Workflow Prompt are carried out by this process, that their native forms or
+`createProcessing` stay dormant, that EA-P2B is suspended, that Core's actions hold the project operation coordinator, or that the Convert defect (FUNC03-F02, MS-WP2B-F02) is open.
+Two things stay dormant: `--production` keeps `LegacyAdoption::Dormant`, and no page offers `retry_registration`.
+
+*Verified for it.* In rendered Chromium 356 of 356 checks (RC-05 F3 to F5 among them), and on a live Debian 12 CIFS share 49 of 49 queued native jobs, 28 of 28 conversions among them,
+with no drift told by any Scan. That closes MS-WP2B-F02. Node keeps 10 SQL statements in 5 files, 0 transactions, none in a route; all are for Stage 6.
+*What is left for Stage 6 (MR-D08):* those statements, the cache-index seam (`publication_read`, `publication_change`), the operations `convert_render` and `prompt_edit` of
+[`codec-adapter.js`](src/native/codec-adapter.js), and, with Stage 7, the operator's choice between memory and parallelism
+([register](docs/native/NATIVE-MIGRATION-ROADMAP.md#outstanding-receiver-register)).
+
 **Composition (MR-0A-Q1).** Every operational start runs through Core. Docker runs
 `creatorcrate-native-worker --serve` directly. On Linux, `pnpm start` and
 `pnpm dev` run [`scripts/start.js`](scripts/start.js), which resolves the
@@ -293,10 +443,15 @@ interrupted processing belongs to Core:
   pending-path protection instead
   ([callers and ordering](docs/native/NATIVE-ARCHITECTURE.md#durable-effects-and-recovery-implementation));
   asset actions and Auto Rename then answer `409 NATIVE_PATH_PENDING`.
+  A processing job that is refused for it has the same code in its status
+  *(MR-5-WP3, accepted)*. It says that nothing was changed only where the
+  refusal came before the first change.
 - *Recovery Details* (`routes/processing-recovery.js`) presents Core's
   records and decisions. A listing names its database opaquely, and every
   request that continues or decides on it must name the same one. Beside
   them it counts the records Core has not taken over, which offer no action.
+  Core counts their groups with the page it lists; the web application adds
+  the outgoing gate and the number of files *(MR-5-WP3, accepted)*.
 - *Processing* stays closed for a project while the outgoing gate remains or
   an adopted record awaits "Accept current files".
 - *Scans* synchronize the asset index only. A scan settles recovery solely
@@ -1803,6 +1958,21 @@ and C2 pending; WP6 not accepted; NAA-WP6 since formally accepted, above).*
   is `not_abandonable`. Each refusal changes nothing. Once abandoned, the
   stop makes every later page `gate_unavailable`; once accepted, nothing is
   stopped. `job_cancel` keeps its own authorization and semantics.
+- **What a gate holds, and who goes first** *(MR-5-WP5 with MR-5-WP5-C1; not accepted)*. A gated
+  continuation holds no authority at its gate. How long it waits there is its
+  client's to decide, so nothing may wait for it: it is selected with the
+  specification claim of 32 KiB, takes a larger one after its authorization,
+  and asks for its project's grant only then, without a worker. Stopped before
+  its first step it settles with its gate `Closed`, which Web reports as not
+  carried out. Whoever waits for a grant, a footprint or a write claim is
+  passed at most once by a newer request that keeps it waiting; then such
+  requests wait behind it, or are refused at once where they never wait.
+  Requests that do not concern it are never held back, and neither is a job
+  that already holds what covers its request. What a request concerns is the
+  project its footprint names, whatever label its job was admitted under, so a
+  change of one file and work under the whole project's grant never act at
+  once: the later waits, or is refused where it never waits. The outgoing processing bodies still hold their
+  project's grant and a worker at their gates (until MR-5-WP14).
 - **Settlement.** Abandonment reuses the existing cancellation transitions:
   a queued job settles as cancelled; a gated continuation's gate closes and
   it settles without any step; a synchronous body waiting at its gate
@@ -2517,6 +2687,9 @@ above it in the file is exported and independently testable — that is why
 `createApplicationRequestHandler`, and `runInitialWatermarkScan` are named
 exports rather than inline steps.
 
+*Since MR-5-WP11 (not accepted)* there is no `runInitialWatermarkScan`: CreatorCrate Core scans the Watermarks of a start by itself
+([Processing configuration](#processing-configuration)).
+
 ---
 
 ## 4. The application-context rebuild/swap model
@@ -2562,6 +2735,7 @@ key in the options object can never shadow it:
   lifetime (§11);
   *Since MR-4-WP6* there is no such key in Node: Core signs a review with the token of the project's ownership (§11).
 - the **project operation coordinator** and the **processing-job service**,
+  (both gone since MR-5-WP14: the registry of processing jobs takes their place here, see the standing at the top)
   so scanners and mutation services retain the same per-project exclusion and
   any later permitted rebuild keeps the same process-local job registry (the
   per-project exclusion is current transitional behavior, §11
@@ -2892,6 +3066,26 @@ reads of them.
   [`watermark-repository.js`](src/data/watermark-repository.js). A chosen default is
   offered only while Node finds its file to be a PNG.
 
+*The global Watermarks in Core (MR-5-WP11; not accepted; [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp11--global-watermarks-in-core)). It supersedes the item
+"Watermarks" above.* `watermark-repository.js` no longer exists, and this process holds no SQL of a Watermark. Core alone scans
+`PROJECTS_ROOT/watermarks` and writes what is recorded of a Watermark
+(`native/creatorcrate-native/src/watermark/scan.rs`, `persistence/watermarks.rs`).
+
+- *Who scans.* Core by itself: once for each database it serves, so at a start and after a Restore, and then each
+  `AUTO_SCAN_INTERVAL_MINUTES` (`ownership/background.rs`). And an operator, with `POST /processing/watermarks/scan`, as one job of that request
+  ([`watermark-scan-client.js`](src/native/watermark-scan-client.js)). The timer of this process scans projects only.
+- *What is found.* Every regular file below the directory whose name ends in `.png`, hidden ones too; no link is followed. What is a PNG is decided
+  exactly as the renderer's library decides it: a stricter check would take Watermarks away that are in use.
+- *What is missing.* A file that is gone or is no PNG. One that is there and cannot be read keeps its record. Where a directory cannot be listed,
+  nothing at all is recorded.
+- *Order.* What is recorded was always seen after everything recorded before it: a scan that was overtaken looks again. None waits for another, and
+  none takes a project's grant.
+- *What Node still does.* [`watermark-service.js`](src/services/watermark-service.js) reads a record through Core, under the request's authority, and
+  the bytes from the file: for the image, the default, the Preview, and the plan and execution that this process carries out until MR-5-WP14. A queued
+  run reads its Watermark under the request that started it, as it reads the project's categories.
+- *What is gone.* To store, rename, replace or delete a Watermark: nothing offered it. Records that earlier versions stored with a file of their own
+  stay usable.
+
 ### Books, Chapters and their contents
 
 *(MR-2-WP6A; accepted, uncommitted.)* Core reads the shelf, a Book, a
@@ -3022,6 +3216,9 @@ of a project or the cover of a Book. [`krita-selection-client.js`](src/native/kr
   replaced stays recorded, and its file stays.
 - **It holds up nothing.** No grant and no name is claimed. A codec unit is waited for without a worker, and the document is read with no transaction open and no database
   request unit held. A unit that never covers every execution slot is taken with it, so slow documents always leave a slot for other changes.
+- **Its memory is reserved once** *(MR-5-WP1; implemented, uncommitted over `e566a62c`, awaiting independent review (MR-5-WP1-R1), NOT accepted).* All the job ever holds of the shared structure capacity is asked for before the
+  document is opened. It never asks for more while it holds some: an older job that waits for that capacity keeps its whole need from later requests, so each could wait for
+  the other. Every operation of Core has to keep to this.
 - **The viewer's hint** (`inspectKritaPreviewPresentation`) and previews stay reads of Web. They authorize nothing.
 
 ### Managed covers in Core
@@ -7006,6 +7203,7 @@ processing; projects and scans; assets, categories, and tags; releases;
 Books, chapters, and notes; Settings, security, and authentication; backups;
 and runtime diagnostics.
 
+*(Since MR-5-WP14 Core is that owner and this service is gone; see the standing at the top.)*
 The `processing-job-service` is the central owner of processing job lifecycle
 entries — queued, started, succeeded, failed, cancelled, and rejected
 cancellation. Recovery and resource events remain separate so they do not
@@ -7016,6 +7214,9 @@ the console alone: Core admits no job once its retirement begins, and logging
 has no deadline of its own (RET-01). The initial Watermark scan is
 distinct from user-triggered Watermark processing; migration failures before a
 logger exists remain console-only.
+
+*Since MR-5-WP11 (not accepted)* Core writes the outcome of the initial Watermark scan, with the same events and values, in the transaction that
+records it, and says it on its own diagnostics. It may come after server readiness, since adoption goes first.
 
 ---
 
@@ -7983,6 +8184,8 @@ plans and carries out the queued Rename (`assets/batch.rs`, `assets/recovery/bat
 - *Interruption.* What was not registered is taken back, a page at a time. A deletion whose assets are deleted is finished. As with one asset,
   nothing of an archived project is acted on. A copy that cannot be taken away stays pending, with what it is recognized by, until storage lets it
   go. One that was changed meanwhile is kept.
+- *A private directory that stays* *(MR-5-WP3, accepted)*. Where every file is back and only the directory cannot be taken away, nothing is
+  protected and the operation stays open. The session tries three times; the next session or "Check again" tries again. It is never told as resolved before.
 - *A file with two names.* It is recognized as one that was given its second name by this process only where the storage says it has at least two
   names. One name that answers to two spellings, as on storage that disregards case, is never taken away.
 - *Guard.* Move, copy and delete hold the coordinator together with Core's other actions. The queued Rename does not take it, because
@@ -8321,6 +8524,10 @@ connected" above for every scan but the scheduled one).**
   RECEIVERS, uncommitted. That closes the last limit MR-1-WP4 had left to the scan, a hold that begins and ends
   within one traversal. The fence above stays until Stage 4, the class of scheduled scans until Stage 6
   ([record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-3-close-01--formal-stage-3-acceptance-and-documentation-closeout)).
+  *What a preview read of a source (MR-5-WP4; not accepted):* the two writes of
+  [`source-animation-service.js`](src/services/source-animation-service.js) no longer go through that module. Each is one statement that
+  carries the condition itself: no unsettled operation protects the path, a directory above it or anything beneath it, with
+  names compared as Core compares them, beyond ASCII (`cc_paths_overlap` of [`db.js`](src/db.js)).
 
 ## 11. Processing invariants
 
@@ -8330,6 +8537,7 @@ system. The rules below hold across all of it.
 
 ### Serialization
 
+*(Gone since MR-5-WP14, with every caller; see the standing at the top.)*
 [`project-operation-coordinator.js`](src/services/project-operation-coordinator.js)
 is a **process-local, per-project mutual exclusion primitive**. One instance
 is created per application context and shared by the scanner, the asset
@@ -8460,6 +8668,69 @@ entry per selected asset. Its planner normalizes the mapping into selected-asset
 order and delegates single-file validation/destination derivation to the asset
 action service's capability-gated read-only adapter. A plan is advisory by
 construction.
+
+*What a plan reads (MR-5-WP4 with MR-5-WP4-C1; implemented and corrected, uncommitted over `e566a62c`, not accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp4--what-processing-reads-the-rename-routes-and-the-sql-seam)).* Core reads all of it
+for a plan but the ownership token of the directory
+([`catalogue-client.js`](src/native/catalogue-client.js), two reads of `catalogue_assets`):
+
+- `processing_scope`: the project, its categories and the assets of the scope, in one snapshot. The
+  [scope service](src/services/asset-processing-scope-service.js) puts them in the submitted order, each once.
+- `processing_destinations`: what is recorded at exactly the paths the plan would write to, assets and other
+  generated files with their provenance, and which sources a published Release has.
+- A category is processed by its whole membership (`category`), whatever a page of it sorts by or shows.
+
+A scope that one request cannot name whole is read in several, and each is then a snapshot of its own. The
+workflow metadata of an asset is found through the same client.
+Execution reads the project's categories from Core when it begins, under the authority of the request that
+started the job. Where Core refuses that, or cannot answer, the job fails before it changes anything.
+Every other statement of execution stays with this process until its operation moves to Core.
+
+*Rename with a native processing client (prepared by MR-5-WP4, dormant).* No deployment has one. With one, the Rename
+routes stay as they are, and the job Core renames the files in (`asset_change`, `rename_batch`) is itself the job that
+is polled and cancelled. Core ends such a job in order although it refused what was asked, so the client
+tells by its result whether it failed. A composition that offers Rename without that job is refused when it is built.
+
+*Convert in Core (MR-5-WP6, dormant; not accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp6--dormant-native-convert-staging-and-publication)).* No deployment uses it:
+the service below still converts. Core's Convert ([`convert.rs`](native/creatorcrate-native/src/convert.rs)) differs from it in
+where files are made and how they are published:
+
+- Each source is read once and its converted image is staged in Core's own workspace of the operation, never in
+  `.creatorcrate-convert-staging` in the project. Nothing is published before every selected source is converted.
+- A new file is published by a hard link of its closed stage, which replaces nothing. A source converted in its
+  own format is captured whole, only while it holds the bytes it was converted from, and is kept until the registration of its replacement commits.
+- Size, modification time and provenance are read from the published name, and whether a GIF or WebP is animated is
+  told by the renderer, so that a scan right after finds nothing to update.
+- The pictures are those of the service, byte for byte. [`conversion-image.js`](src/services/conversion-image.js) renders them without
+  the service's authority, as the operation `convert_render` of [`codec-adapter.js`](src/native/codec-adapter.js).
+
+*Originals, registration and recovery of Convert in Core (MR-5-WP7, dormant; not accepted;
+[record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp7--dormant-native-convert-originals-registration-and-recovery)).* Still no deployment uses it. With it, Core's Convert
+is whole, and leaves the files and catalogue rows the service below leaves:
+
+- **Originals.** Once every image is public, originals are kept, moved into `originals` beside where they were, or deleted. Each is
+  read again right before, and stays where it is unless it holds what its image was made from. One that a published release has
+  refuses the whole conversion: before anything is rendered, as it is taken out, and in the registration itself.
+- **All or none.** One transaction registers a conversion: rows of moved originals keep their id, tags and release attachments,
+  rows of deleted ones go, a replaced source becomes a new source, and each new file gets a row. Anything that keeps it from that,
+  a stop and a killed process included, takes everything back: files, folders and rows are as before.
+- **Recovery** decides by the receipt of that transaction alone. With it, what is left is private and is cleaned up. Without it,
+  the conversion is taken back from its records and never registered later. What a user saved over an image meanwhile stays; an original
+  that cannot go back to its name is kept, protected, and tried again.
+- The service keeps an empty `.creatorcrate-convert-staging` and any `originals` it made; Core makes no such staging folder, and removes
+  an `originals` it made for a conversion that it takes back.
+
+*Workflow Prompt in Core (MR-5-WP8, dormant; not accepted; [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp8--dormant-native-workflow-prompt)).*
+No deployment uses it: the service below still edits prompts. To Core a prompt edit is a conversion of every selected PNG in its own place, so
+it is staged, published, registered and taken back by the same code, and leaves the files and catalogue rows the service leaves:
+
+- Each image keeps its name, its row and everything that refers to it, and becomes a new source. There is nothing to keep, move or delete:
+  the original is held privately until the edit is registered, and goes back if it is not. As in the service, an image of a published release may be edited.
+- All images or none. One that the rules do not change is not written, recorded or registered, and the result says why it was left alone.
+- The prompt is edited by [`workflow-prompt-editor.js`](src/services/workflow-prompt-editor.js), as the operation `prompt_edit` of
+  [`codec-adapter.js`](src/native/codec-adapter.js), byte for byte as in the service, for `tEXt`, `zTXt` and `iTXt`.
+- Recovery records of earlier prompt edits of the service are classified and settled as before, whatever happens to native edits of the same image.
 
 [`asset-processing-service.js`](src/services/asset-processing-service.js)
 and the asset action service provide the operation executors. The processing-job
@@ -8705,6 +8976,9 @@ migration receives it
 ([MS-WP2B-F02](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f02)),
 investigating it before any correction.
 
+*Closed (MR-5-CLOSE-01; [closure](docs/native/NATIVE-ARCHITECTURE-DECISIONS.md#ms-wp2b-f02-closure)).* FUNC03-F02 is closed with the formal acceptance of MR-5-WP14.
+The Node.js way it concerned is gone, and Core's Convert published 28 of 28 images, in all six formats, on a live Debian 12 CIFS share.
+
 ### Recovery over compensation
 
 Some sequences cannot be safely undone, and the codebase says so explicitly
@@ -8923,6 +9197,29 @@ candidate, upserts the parent, replaces both derivative rows, and deletes the
 intent. An intent is writer/recovery coordination state only; it never hides
 the committed snapshot.
 
+*The index in Core (MR-5-WP9; not accepted; [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp9--generated-image-publication-in-core)). It supersedes what this
+section and the next say of a repository, of synchronous transactions of this process, and of decisions that cover the index and the
+lifecycle record in one transaction.* `generated-image-publication-repository.js` no longer exists. CreatorCrate Core alone reads and writes the
+three tables (`native/creatorcrate-native/src/publications.rs`, `persistence/publications.rs`), with the same rules, and the Preview Service and
+the lifecycle service ask it through [`generated-image-publication-client.js`](src/native/generated-image-publication-client.js). What a publication is, is written in
+[`generated-image-publication.js`](src/services/generated-image-publication.js).
+
+- *The seam.* Two internal requests, `publication_read` and `publication_change`, with a closed set of operations. They act for no web request:
+  one that carries an authority is refused, and no route, browser or Helper reaches them. Each names the database generation its graph serves and
+  is refused in another, where it arrives, in the snapshot and in the transaction. It is transitional and goes with Stage 6.
+- *Protected sources.* Core records an intent, finalizes and installs only while no unsettled native operation protects the asset's file, a
+  directory above it or something beneath it, and decides that in the transaction that writes. The Preview Service also asks before it
+  generates and before it switches `current.json`. Such a request is answered as unavailable until the operation is settled; what is published
+  already is served as ever, and no other work of the project holds a preview up. A protection that begins after `current.json` was switched
+  leaves the candidate and its intent to recovery.
+- *Two stores.* The lifecycle record is still this process's. A repair need is recorded before the intent that gives rise to it is cleared, and
+  the backfill advances only past an asset whose import is settled, so an interruption between the two is only done again: an asset
+  imported just before one is then counted as `alreadyPublished`.
+- *Comic covers.* The acceptance that proves a comic's source stays synchronous and switches `current.json`; the finalization follows it. The
+  last check of a comic derivative may not wait either, so it compares the publication with what this process, its only writer, last made it.
+- *Startup.* `prepare()` no longer reads the intents; every background run does. Core being unreachable is no failure of an asset: the
+  lifecycle and a rebuild are taken up again.
+
 **Journaled publication (writer only).** The Preview Service receives this
 repository from application construction (`app.js`; direct constructions bind
 one to their `db`) and journals every new publication around the unchanged
@@ -8950,6 +9247,27 @@ reported as an unresolved publication rather than success; background
 recovery (below) resolves it. The writer notifies the lifecycle service of
 such a journal error (and of a `pending` refusal) so recovery runs in the
 background; the failing request itself recovers nothing.
+
+*The lifecycle and the rebuild in Core (MR-5-WP10; not accepted; [record](docs/native/NATIVE-MIGRATION-PROGRESS.md#mr-5-wp10--generated-image-lifecycle-and-rebuild-in-core)). It supersedes
+what this section and the next ones say of a lifecycle or a rebuild repository, of two stores, and of `prepare()`, `recover()`, `queueRepair()` and
+`isPublicationIndexReady()` as synchronous steps.* `generated-image-publication-lifecycle-repository.js` and `generated-image-rebuild-repository.js`
+no longer exist. CreatorCrate Core alone writes `images.publication_lifecycle.v1`
+(`native/creatorcrate-native/src/persistence/publications/lifecycle.rs`) and `images.project_rebuild.v1` (`persistence/settings/rebuild.rs`), each in
+one form, which the Settings save, the rebuild a user asks for and a Restore write as well. This process still looks at the cache, makes the images
+and drives both loops, and asks for each step through
+[`generated-image-publication-client.js`](src/native/generated-image-publication-client.js).
+
+- *One transaction for each step.* An import is installed with the cursor that passes it; a candidate is given up with the repair need that causes;
+  a need is settled with the rebuild that answers it. So an interrupted step was made or was not.
+- *Fenced runs.* The worker's claim, checkpoint and end each name their run and are written only while it is the recorded one and its policy is the
+  one in effect. A checkpoint states where the run stands, so it may be written twice. Between two steps of one image, which may not wait, the worker
+  reads the policy itself and knows the run from its last question: a run replaced by another of the same policy may finish the image it is at.
+- *Startup.* `recover()` and `prepare()` make work due. The first background run of either service does it, once: first the rebuild's record, then the
+  lifecycle's, then an open repair, and only then does a run begin. Until that, a few milliseconds after the graph is built, a record that is none is
+  still there. A failure no longer fails the start; it is tried again.
+- *Readiness.* Whether an asset without a publication has none is asked of Core until the answer is yes, which then holds for the graph's life.
+- *Status.* The Settings page reads the stored record as before; its form is described in
+  [`generated-image-rebuild-record.js`](src/services/generated-image-rebuild-record.js).
 
 **Publication lifecycle (backfill, intent recovery, restore, repair).**
 [`generated-image-publication-lifecycle-service.js`](src/services/generated-image-publication-lifecycle-service.js)
@@ -9369,6 +9687,8 @@ The timer stays in Node until Stage 6; everything it causes is carried out by Cr
   end. It never goes on in another graph, and Core refuses it in another database.
 - *Since MR-4-WP2* (implemented, uncommitted over `47a22a96`, reviewed (MR-4-WP2-R1 and MR-4-WP2-MAN-01-R1: PASS WITH ASSIGNED RECEIVERS) and formally ACCEPTED WITH ASSIGNED RECEIVERS by the user) the ownership adoption is Core's and no part of what a cycle is given: Core
   itself names no project before it is done (§9), and such a cycle is skipped and records no time.
+- *Since MR-5-WP11* (not accepted) a cycle scans projects only, and is given no Watermark service: Core scans the Watermarks by itself, in the
+  same interval.
 - *Maintenance.* The application context pauses the scheduler with its other background work before a Restore
   or an authentication change replaces the graph: no cycle begins, the one under way is cancelled, the scan
   Core carries out for it included, and the replacement waits until nothing of it is left. An interrupted cycle

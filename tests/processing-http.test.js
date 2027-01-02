@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import Database from 'better-sqlite3';
 import request from 'supertest';
 import { describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
@@ -13,14 +12,10 @@ import {
 import { AssetActionError } from '../src/native/asset-action-client.js';
 import { createAssetProcessingPlanner } from '../src/services/asset-processing-planner.js';
 import { createAssetRenamePlanner } from '../src/services/asset-rename-planner.js';
-import { AssetProcessingError } from '../src/services/asset-processing-service.js';
-import { createProcessingJobService } from '../src/services/processing-job-service.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import { AssetProcessingError } from '../src/services/asset-processing-contracts.js';
+import { jobMakersOver, processingClientDouble } from './helpers/processing-client-double.js';
 import { loggerOver } from './helpers/application-logs.js';
 import { closeDatabase } from '../src/db.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createProcessingRecoveryGateRepository } from '../src/data/processing-recovery-gate-repository.js';
-import { requireRecovery } from './helpers/processing-recovery-evidence.js';
 import { createWatermarkDefaultService } from '../src/services/watermark-default-service.js';
 import {
   WatermarkScaleMapServiceError,
@@ -31,9 +26,7 @@ import { NativeProcessingError } from '../src/native/processing-client.js';
 import { openTestDatabase } from './helpers/database.js';
 import { processingConfigurationOf } from './helpers/processing-configuration.js';
 
-async function settle() {
-  for (let index = 0; index < 6; index += 1) await Promise.resolve();
-}
+const settle = () => new Promise((resolve) => { setImmediate(resolve); });
 
 function createRealPlannerForAsset(relativePath) {
   const projectsRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'creatorcrate-processing-http-'));
@@ -55,17 +48,11 @@ function createRealPlannerForAsset(relativePath) {
         scope,
         assetIds: assets.map((asset) => asset.id),
         assets,
+        project: { id: 1, status: 'active', archived_at: null, project_dir: projectDirectory },
+        categories: [],
       }),
     },
-    projectRepository: {
-      findById: () => ({ id: 1, status: 'active', archived_at: null, project_dir: projectDirectory }),
-    },
-    assetRepository: {
-      findByProjectIdAndPath: () => null,
-      findPublishedReleaseAssetIds: () => [],
-    },
-    assetCategoryService: { listProjectCategories: () => [] },
-    generatedArtifactRepository: { findByProjectIdAndPath: () => null },
+    reads: { processingDestinations: async () => ({ assets: new Map(), artifacts: new Map(), published: new Set() }) },
     projectsRoot,
   });
   return {
@@ -75,49 +62,21 @@ function createRealPlannerForAsset(relativePath) {
   };
 }
 
-// The real app_meta-backed gate over a throwaway database; `db` lets tests
-// inject genuine SQLite write failures.
-function createRecoveryGate() {
-  const db = new Database(':memory:');
-  db.exec('CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-  return Object.assign(createProcessingRecoveryGateRepository(db), { db });
-}
-
-function failGateWrites(db, statements = ['INSERT', 'UPDATE', 'DELETE']) {
-  for (const statement of statements) {
-    db.exec(`CREATE TRIGGER fail_gate_${statement.toLowerCase()} BEFORE ${statement} ON app_meta
-      BEGIN SELECT RAISE(ABORT, 'disk I/O error at C:/private/creatorcrate.db'); END`);
-  }
-}
-
-function restoreGateWrites(db) {
-  for (const statement of ['insert', 'update', 'delete']) db.exec(`DROP TRIGGER IF EXISTS fail_gate_${statement}`);
-}
-
-function deferred() {
-  let resolve;
-  const promise = new Promise((done) => { resolve = done; });
-  return { promise, resolve };
-}
-
 function createHarness(overrides = {}) {
   const project = { id: 1, status: 'active', archived_at: null };
-  const processingJobService = overrides.processingJobService || createProcessingJobService({
-    applicationLogger: overrides.applicationLogger,
-    projectOperationCoordinator: createProjectOperationCoordinator(),
-  });
+  const processingClient = overrides.processingClient || processingClientDouble({ applicationLogger: overrides.applicationLogger });
   const convertAssets = vi.fn(async () => ({ changedCount: 1 }));
   const editWorkflowPrompts = vi.fn(async () => ({ changedCount: 1 }));
   const watermarkAssets = vi.fn(async () => ({ changedCount: 1 }));
   const createArchives = vi.fn(async () => ({ changedCount: 2 }));
   const renameAssets = vi.fn(async () => ({ requestedCount: 1, changedCount: 1 }));
+  // What the jobs do, by operation, where a test's client runs them.
+  const work = { convertAssets, editWorkflowPrompts, watermarkAssets, createArchives, renameAssets };
   const services = {
+    work,
     projectService: { find: vi.fn(async (id) => (id === 1 ? project : null)) },
-    assetRepository: {
-      findProjectAssetsByCategoryInBrowserOrder: vi.fn(() => [
-        { id: 4, is_present: 1 },
-        { id: 5, is_present: 0 },
-      ]),
+    assetReads: {
+      category: vi.fn(async () => ({ rows: [{ id: 4, is_present: 1 }, { id: 5, is_present: 0 }] })),
     },
     assetProcessingScopeService: {
       resolveAssetProcessingScope: vi.fn((projectId, scope) => ({
@@ -135,22 +94,18 @@ function createHarness(overrides = {}) {
       })),
       planArchives: vi.fn(async (_id, scope, options) => ({ scope, options, assetIds: scope.assetIds || [9], items: [], archives: [{ status: 'ready' }] })),
     },
-    assetProcessingService: {
-      convertAssets,
-      editWorkflowPrompts,
-      watermarkAssets,
-      createArchives,
-    },
+    assetProcessingService: jobMakersOver(work),
     assetRenamePlanner: {
       planRename: vi.fn(async (_id, scope, options) => ({ scope, options, assetIds: scope.assetIds || [9], items: [] })),
     },
-    alreadyCoordinatedProcessingExecutor: {
-      convertAssets,
-      editWorkflowPrompts,
-      watermarkAssets,
-      createArchives,
-      renameAssets,
-    },
+    assetRenameJob: vi.fn((projectId, assetIds, options) => ({
+      kind: 'asset_change',
+      grant: 'asset-change',
+      plan: vi.fn(async () => ({ specification: '{}', paths: assetIds.length })),
+      present: (retained) => retained,
+      failure: () => null,
+      run: (updateProgress) => work.renameAssets(projectId, assetIds, options, updateProgress),
+    })),
     watermarkService: {
       listWatermarks: vi.fn(() => [{ id: 10, filename: 'mark.png', relativePath: 'mark.png', width: 1, height: 1 }]),
       scanWatermarks: vi.fn(async () => ({ added: 1, updated: 0, restored: 0, removed: 0, total: 1 })),
@@ -164,8 +119,7 @@ function createHarness(overrides = {}) {
       getScaleMap: vi.fn(() => ({ definition: { '1024x1024': 0.37, default: 0.1 } })),
       replaceScaleMap: vi.fn(async (definition) => ({ scaleMap: { definition }, entryCount: Object.keys(definition).length, changed: true })),
     },
-    processingJobService,
-    processingRecoveryGate: createRecoveryGate(),
+    processingClient,
     processingPresetService: {
       listPresets: vi.fn(() => []),
       renamePreset: vi.fn(async () => ({ preset: { id: 12, displayName: 'Renamed' }, changed: true })),
@@ -194,18 +148,18 @@ describe('processing HTTP routes', () => {
         fs.writeFileSync(path.join(real.projectDir, 'Final', filename), 'source bytes; planning does not render');
       }
       const { app, services } = createHarness({ assetProcessingPlanner: real.assetProcessingPlanner });
-      const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
-      const reserve = vi.spyOn(services.processingJobService, 'reserveSubmission');
+      const submit = vi.spyOn(services.processingClient, 'submit');
+      const reserve = vi.spyOn(services.processingClient, 'reserveSubmission');
       const body = { scope: { type: 'selected', assetIds: [9, 10] }, options };
       const preview = await request(app).post('/projects/1/assets/processing/archive/plan').send(body).expect(200);
       expect(preview.body.plan.operationBlockers).toContainEqual(expect.objectContaining({ code: 'ARCHIVE_ENTRY_COLLISION' }));
       expect(preview.body.plan.archives).toEqual([]);
       const apply = await request(app).post('/projects/1/assets/processing/archive/apply').send(body).expect(400);
       expect(apply.body.error.code).toBe('ARCHIVE_ENTRY_COLLISION');
-      expect(enqueue).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
       expect(reserve).toHaveBeenCalledOnce();
-      expect(services.alreadyCoordinatedProcessingExecutor.createArchives).not.toHaveBeenCalled();
-      expect(services.processingJobService.hasActiveJobs()).toBe(false);
+      expect(services.work.createArchives).not.toHaveBeenCalled();
+      expect(services.processingClient.hasActiveJobs()).toBe(false);
       expect(fs.readdirSync(path.join(real.projectDir, 'Final')).sort()).toEqual(['PAGE.webp', 'page.png']);
     } finally {
       real.cleanup();
@@ -218,8 +172,8 @@ describe('processing HTTP routes', () => {
       fs.writeFileSync(path.join(real.projectDir, 'source.png'), 'source bytes; Preview does not render');
       const planArchives = vi.spyOn(real.assetProcessingPlanner, 'planArchives');
       const { app, services } = createHarness({ assetProcessingPlanner: real.assetProcessingPlanner });
-      const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
-      const reserve = vi.spyOn(services.processingJobService, 'reserveSubmission');
+      const submit = vi.spyOn(services.processingClient, 'submit');
+      const reserve = vi.spyOn(services.processingClient, 'reserveSubmission');
       const body = { scope: { type: 'selected', assetIds: [9] }, options: { archives: [
         { archiveFormat: 'zip', imageFormat: 'jpeg', setName: 'First' },
         { archiveFormat: 'cb7', imageFormat: 'png', setName: 'Second' },
@@ -232,13 +186,13 @@ describe('processing HTTP routes', () => {
       const normalizedBody = { ...body, options: preview.body.plan.options };
       const apply = await request(app).post('/projects/1/assets/processing/archive/apply').send(normalizedBody).expect(202);
       expect(apply.body.jobId).toEqual(expect.any(String));
-      await services.processingJobService.waitForIdle();
+      await services.processingClient.waitForIdle();
       expect(planArchives).toHaveBeenCalledTimes(2);
       expect(reserve).toHaveBeenCalledTimes(1);
-      expect(services.processingJobService.hasActiveJobs()).toBe(false);
-      expect(enqueue).toHaveBeenCalledTimes(1);
-      expect(services.alreadyCoordinatedProcessingExecutor.createArchives).toHaveBeenCalledTimes(1);
-      expect(services.alreadyCoordinatedProcessingExecutor.createArchives).toHaveBeenCalledWith(
+      expect(services.processingClient.hasActiveJobs()).toBe(false);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(services.work.createArchives).toHaveBeenCalledTimes(1);
+      expect(services.work.createArchives).toHaveBeenCalledWith(
         1, [9], preview.body.plan.options, expect.any(Function),
       );
 
@@ -246,8 +200,8 @@ describe('processing HTTP routes', () => {
       const conflict = await request(app).post('/projects/1/assets/processing/archive/apply').send(normalizedBody).expect(409);
       expect(conflict.body.error.code).toBe('ARCHIVE_DESTINATION_CONFLICT');
       expect(planArchives).toHaveBeenCalledTimes(3);
-      expect(services.processingJobService.hasActiveJobs()).toBe(false);
-      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(services.processingClient.hasActiveJobs()).toBe(false);
+      expect(submit).toHaveBeenCalledTimes(1);
     } finally {
       real.cleanup();
     }
@@ -265,7 +219,7 @@ describe('processing HTTP routes', () => {
     try {
       fs.writeFileSync(path.join(real.projectDir, 'source.png'), 'source bytes');
       const { app, services } = createHarness({ assetProcessingPlanner: real.assetProcessingPlanner });
-      const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+      const submit = vi.spyOn(services.processingClient, 'submit');
       for (const mode of ['plan', 'apply']) {
         const response = await request(app).post(`/projects/1/assets/processing/archive/${mode}`)
           .send({ scope: { type: 'selected', assetIds: [9] }, options });
@@ -277,8 +231,8 @@ describe('processing HTTP routes', () => {
           expect(response.body.error.code).toBe(code);
         }
       }
-      expect(enqueue).not.toHaveBeenCalled();
-      expect(services.processingJobService.hasActiveJobs()).toBe(false);
+      expect(submit).not.toHaveBeenCalled();
+      expect(services.processingClient.hasActiveJobs()).toBe(false);
     } finally {
       real.cleanup();
     }
@@ -326,7 +280,7 @@ describe('processing HTTP routes', () => {
       { type: 'selected', assetIds: [9] },
       { format: 'webp', quality: 85, originalHandling: 'keep' },
     );
-    expect(services.assetProcessingService.convertAssets).not.toHaveBeenCalled();
+    expect(services.work.convertAssets).not.toHaveBeenCalled();
   });
 
   it('normalizes per-asset Rename mappings and reuses the common plan/apply job path', async () => {
@@ -353,13 +307,13 @@ describe('processing HTTP routes', () => {
       .expect(202);
     await settle();
 
-    expect(services.alreadyCoordinatedProcessingExecutor.renameAssets).toHaveBeenCalledWith(
+    expect(services.work.renameAssets).toHaveBeenCalledWith(
       1,
       [9],
       { renames: [{ assetId: 9, basename: 'renamed' }] },
       expect.any(Function),
     );
-    expect(services.processingJobService.getJob(submitted.body.jobId)).toMatchObject({
+    expect(services.processingClient.peek(submitted.body.jobId)).toMatchObject({
       state: 'succeeded',
       result: {
         result: { requestedCount: 1, changedCount: 1 },
@@ -387,7 +341,7 @@ describe('processing HTTP routes', () => {
       services.assetRenamePlanner.planRename.mockImplementation(planRename);
       const response = await request(app).post(`/projects/1/assets/processing/rename/${route}`).send(body);
       await settle();
-      expect(services.alreadyCoordinatedProcessingExecutor.renameAssets).not.toHaveBeenCalled();
+      expect(services.work.renameAssets).not.toHaveBeenCalled();
       return response;
     };
 
@@ -443,7 +397,7 @@ describe('processing HTTP routes', () => {
     expect(apply.status).toBe(202);
     expect(apply.body.jobId).toEqual(expect.any(String));
     await settle();
-    expect(services.assetProcessingService.watermarkAssets).toHaveBeenCalledWith(1, [9], options, expect.any(Function));
+    expect(services.work.watermarkAssets).toHaveBeenCalledWith(1, [9], options, expect.any(Function));
 
   });
 
@@ -462,7 +416,7 @@ describe('processing HTTP routes', () => {
     expect(services.assetProcessingPlanner.renderWatermarkPreview).toHaveBeenCalledWith(
       1, { type: 'selected', assetIds: [9] }, options,
     );
-    expect(services.assetProcessingService.watermarkAssets).not.toHaveBeenCalled();
+    expect(services.work.watermarkAssets).not.toHaveBeenCalled();
   });
 
   it('plans and applies the standalone Archive operation through explicit routes', async () => {
@@ -481,7 +435,7 @@ describe('processing HTTP routes', () => {
       { type: 'selected', assetIds: [9] },
       { makeArchives: true, archiveFormat: '7z' },
     );
-    expect(services.assetProcessingService.createArchives).not.toHaveBeenCalled();
+    expect(services.work.createArchives).not.toHaveBeenCalled();
 
     const apply = await request(app)
       .post('/projects/1/assets/processing/archive/apply')
@@ -494,7 +448,7 @@ describe('processing HTTP routes', () => {
     expect(apply.body).toMatchObject({ ok: true, operation: 'archive', jobId: expect.any(String) });
     await settle();
     expect(services.assetProcessingScopeService.resolveAssetProcessingScope).not.toHaveBeenCalled();
-    expect(services.assetProcessingService.createArchives).toHaveBeenCalledWith(
+    expect(services.work.createArchives).toHaveBeenCalledWith(
       1,
       [4],
       { makeCbz: true },
@@ -513,7 +467,7 @@ describe('processing HTTP routes', () => {
     await settle();
     expect(services.processingPresetService.resolvePresetForExecution).toHaveBeenCalledWith(12, {});
     expect(services.assetProcessingScopeService.resolveAssetProcessingScope).not.toHaveBeenCalled();
-    expect(services.assetProcessingService.convertAssets).toHaveBeenCalledWith(
+    expect(services.work.convertAssets).toHaveBeenCalledWith(
       1,
       [9],
       { format: 'webp', quality: 85, originalHandling: 'keep' },
@@ -554,7 +508,7 @@ describe('processing HTTP routes', () => {
         field: 'scaleMapId',
       },
     });
-    expect(services.assetProcessingPlanner[method] ?? services.assetProcessingService[method]).not.toHaveBeenCalled();
+    expect(services.assetProcessingPlanner[method] ?? services.work[method]).not.toHaveBeenCalled();
   });
 
   it('adapts category scope to present assets in canonical repository order', async () => {
@@ -757,14 +711,16 @@ describe('processing HTTP routes', () => {
     const { app, services } = createHarness();
     let releaseBlocker;
     const blocker = new Promise((resolve) => { releaseBlocker = resolve; });
-    services.processingJobService.enqueue({ projectId: 1, execute: () => blocker });
+    await services.processingClient.submit({
+      projectId: 1, operation: 'convert', assetCount: 1, plan: async () => null, run: () => blocker,
+    });
     await settle();
 
     let beginProcessing;
     const processingStarted = new Promise((resolve) => { beginProcessing = resolve; });
     let releaseProcessing;
     const processingGate = new Promise((resolve) => { releaseProcessing = resolve; });
-    services.assetProcessingService.convertAssets.mockImplementation(async (_projectId, _assetIds, _options, updateProgress) => {
+    services.work.convertAssets.mockImplementation(async (_projectId, _assetIds, _options, updateProgress) => {
       updateProgress({ completed: 0, total: 1 });
       beginProcessing();
       await processingGate;
@@ -778,7 +734,7 @@ describe('processing HTTP routes', () => {
       .expect(202);
 
     expect(submitted.body).toEqual({ ok: true, operation: 'convert', jobId: expect.any(String) });
-    expect(services.assetProcessingService.convertAssets).not.toHaveBeenCalled();
+    expect(services.work.convertAssets).not.toHaveBeenCalled();
     const queued = await request(app).get(`/processing/jobs/${submitted.body.jobId}`).expect(200);
     expect(queued.body.job).toMatchObject({ id: submitted.body.jobId, state: 'queued', progress: null, result: null, error: null });
 
@@ -786,7 +742,7 @@ describe('processing HTTP routes', () => {
     await processingStarted;
     const running = await request(app).get(`/processing/jobs/${submitted.body.jobId}`).expect(200);
     expect(running.body.job).toMatchObject({ id: submitted.body.jobId, state: 'running', progress: { completed: 0, total: 1 }, result: null, error: null });
-    expect(services.assetProcessingService.convertAssets).toHaveBeenCalledWith(
+    expect(services.work.convertAssets).toHaveBeenCalledWith(
       1,
       [9],
       { format: 'webp', quality: 85, originalHandling: 'keep' },
@@ -800,70 +756,14 @@ describe('processing HTTP routes', () => {
       id: submitted.body.jobId,
       state: 'succeeded',
       progress: { completed: 1, total: 1 },
-      result: { result: { changedCount: 3 }, refreshUrl: '/projects/1/assets' },
+      result: null,
       error: null,
+      planned: { requested: 1, format: 'webp', originals: 'keep' },
+      report: { state: 'published', summary: { changedCount: 3 }, detail: 'available' },
     });
   });
 
-  it('completes two same-project jobs in FIFO order without nested coordinator acquisition', async () => {
-    const coordinator = createProjectOperationCoordinator();
-    const processingJobService = createProcessingJobService({
-      projectOperationCoordinator: coordinator,
-    });
-    const { app, services } = createHarness({ processingJobService });
-    let releaseFirst;
-    const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
-    let firstStarted;
-    const firstStartedPromise = new Promise((resolve) => { firstStarted = resolve; });
-    const order = [];
-
-    // This is the old apply-path behavior: acquiring the coordinator inside a
-    // job callback. The route must not invoke it for background jobs.
-    const apply = async (_projectId, _assetIds, _options, updateProgress) => {
-      const position = order.filter((entry) => entry.endsWith('-start')).length + 1;
-      order.push(`job-${position}-start`);
-      updateProgress({ completed: 0, total: 1 });
-      if (position === 1) {
-        firstStarted();
-        await firstGate;
-      }
-      updateProgress({ completed: 1, total: 1 });
-      order.push(`job-${position}-end`);
-      return { changedCount: position };
-    };
-    services.assetProcessingService.convertAssets.mockImplementation((...args) => (
-      coordinator.runAsync(1, () => apply(...args))
-    ));
-    services.alreadyCoordinatedProcessingExecutor.convertAssets = vi.fn(apply);
-
-    const first = await request(app)
-      .post('/projects/1/assets/processing/convert/apply')
-      .send({ scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } })
-      .expect(202);
-    await firstStartedPromise;
-    const second = await request(app)
-      .post('/projects/1/assets/processing/convert/apply')
-      .send({ scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } })
-      .expect(202);
-
-    expect(services.assetProcessingService.convertAssets).not.toHaveBeenCalled();
-    expect(processingJobService.getJob(second.body.jobId)?.state).toBe('queued');
-    expect(coordinator.isActive(1)).toBe(true);
-
-    releaseFirst();
-    for (let index = 0; index < 12 && processingJobService.hasActiveJobs(); index += 1) {
-      await Promise.resolve();
-    }
-    await settle();
-
-    expect(processingJobService.getJob(first.body.jobId)?.state).toBe('succeeded');
-    expect(processingJobService.getJob(second.body.jobId)?.state).toBe('succeeded');
-    expect(order).toEqual(['job-1-start', 'job-1-end', 'job-2-start', 'job-2-end']);
-    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledTimes(2);
-    expect(coordinator.isActive(1)).toBe(false);
-  });
-
-  describe('processing recovery gate', () => {
+  describe('a project that recovery keeps closed', () => {
     const RECOVERY_REQUIRED = {
       ok: false,
       error: {
@@ -872,278 +772,82 @@ describe('processing HTTP routes', () => {
       },
     };
     const convertBody = { scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } };
+    const previewBody = {
+      scope: { type: 'selected', assetIds: [9] },
+      options: { mode: 'patreon', outputFormat: 'png', deleteSource: false, watermarkId: 10 },
+    };
+    const requests = ['convert', 'workflow-prompt', 'watermark', 'archive', 'rename']
+      .flatMap((operation) => ['plan', 'apply'].map((mode) => `${operation}/${mode}`))
+      .concat('watermark/preview-image');
 
-    function createTwoProjectHarness() {
+    function createTwoProjectHarness(recoveryRestriction) {
       const projects = new Map([1, 2].map((id) => [id, { id, status: 'active', archived_at: null }]));
-      return createHarness({ projectService: { find: vi.fn(async (id) => projects.get(id) || null) } });
+      return createHarness({ projectService: { find: vi.fn(async (id) => projects.get(id) || null) }, recoveryRestriction });
     }
 
-    it('gates only the project whose job reported RECOVERY_REQUIRED; a verified rollback stays retryable', async () => {
-      const { app, services } = createTwoProjectHarness();
-      const gate = services.processingRecoveryGate;
-      services.alreadyCoordinatedProcessingExecutor.convertAssets.mockImplementation(async (projectId) => {
-        if (projectId === 1) throw Object.assign(new Error('Could not restore C:/private/a.png'), { code: 'RECOVERY_REQUIRED' });
-        throw Object.assign(new Error('Rolled back C:/private/b.png'), { code: 'FILESYSTEM_OPERATION_FAILED' });
-      });
-
-      const failedA = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      const failedB = await request(app).post('/projects/2/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-
-      const jobA = (await request(app).get(`/processing/jobs/${failedA.body.jobId}`).expect(200)).body.job;
-      expect(jobA).toMatchObject({ state: 'failed', error: RECOVERY_REQUIRED.error });
-      const jobB = (await request(app).get(`/processing/jobs/${failedB.body.jobId}`).expect(200)).body.job;
-      expect(jobB).toMatchObject({ state: 'failed', error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' } });
-      expect([1, 2].map((projectId) => gate.isRecoveryRequired(projectId))).toEqual([true, false]);
-
-      // Project B retries immediately; project A is refused before planning.
-      services.alreadyCoordinatedProcessingExecutor.convertAssets.mockImplementation(async () => ({ changedCount: 1 }));
-      await request(app).post('/projects/2/assets/processing/convert/plan').send(convertBody).expect(200);
-      await request(app).post('/projects/2/assets/processing/convert/apply').send(convertBody).expect(202);
-      services.assetProcessingPlanner.planConvert.mockClear();
-      expect((await request(app).post('/projects/1/assets/processing/convert/plan').send(convertBody).expect(409)).body).toEqual(RECOVERY_REQUIRED);
-      expect(services.assetProcessingPlanner.planConvert).not.toHaveBeenCalled();
-      await services.processingJobService.waitForIdle();
-    });
-
-    it('refuses direct Preview and Apply submissions for a gated project regardless of client-supplied inputs', async () => {
-      const { app, services } = createTwoProjectHarness();
-      requireRecovery(services.processingRecoveryGate.db, 1);
-
-      for (const operation of ['convert', 'workflow-prompt', 'watermark', 'archive', 'rename']) {
-        for (const mode of ['plan', 'apply']) {
-          const res = await request(app)
-            .post(`/projects/1/assets/processing/${operation}/${mode}`)
-            .send({ ...convertBody, recovered: true, previewValid: true, presetId: 1 })
-            .expect(409);
-          expect(res.body).toEqual(RECOVERY_REQUIRED);
-        }
-      }
+    function expectNothingProcessed(services) {
       for (const method of Object.values(services.assetProcessingPlanner)) expect(method).not.toHaveBeenCalled();
-      for (const method of Object.values(services.alreadyCoordinatedProcessingExecutor)) expect(method).not.toHaveBeenCalled();
-      expect(services.processingJobService.hasActiveJobs()).toBe(false);
-      expect(services.processingRecoveryGate.isRecoveryRequired(1)).toBe(true);
+      expect(services.assetRenamePlanner.planRename).not.toHaveBeenCalled();
+      for (const method of Object.values(services.work)) expect(method).not.toHaveBeenCalled();
+      expect(services.processingClient.hasActiveJobs()).toBe(false);
+    }
 
+    it('is refused every Preview and Apply, whatever the client supplies, while another project is not', async () => {
+      const recoveryRestriction = vi.fn(async (projectId) => projectId === 1);
+      const { app, services } = createTwoProjectHarness(recoveryRestriction);
+      for (const requested of requests) {
+        const res = await request(app)
+          .post(`/projects/1/assets/processing/${requested}`)
+          .send({ ...convertBody, recovered: true, previewValid: true, presetId: 1 })
+          .expect(409);
+        expect(res.body, requested).toEqual(RECOVERY_REQUIRED);
+      }
+      expect(recoveryRestriction).toHaveBeenCalledTimes(requests.length);
+      expectNothingProcessed(services);
+
+      await request(app).post('/projects/2/assets/processing/watermark/preview-image').send(previewBody).expect(200);
       await request(app).post('/projects/2/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-      expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledTimes(1);
+      await services.processingClient.waitForIdle();
+      expect(services.work.convertAssets).toHaveBeenCalledTimes(1);
     });
 
-    it('hands the evidence of a finished job over only once its hold has settled, naming that hold, and never waits for it', async () => {
-      const projects = new Map([1, 2].map((id) => [id, { id, status: 'active', archived_at: null }]));
-      const handed = [];
-      const warn = vi.fn();
-      let gate;
-      const row = (projectId) => createAppMetaRepository(gate.db).getValue(`processing.recovery_required.v1.project.${projectId}`);
-      const { app, services } = createHarness({
-        projectService: { find: vi.fn(async (id) => projects.get(id) || null) },
-        applicationLogger: { warn },
-        // Never settles for project 1; fails for project 2.
-        legacyEvidenceHandoff: (projectId, { hold }) => {
-          handed.push({ projectId, hold, row: row(projectId) });
-          return projectId === 1
-            ? new Promise(() => {})
-            : Promise.reject(Object.assign(new Error('refused'), { code: 'native_busy' }));
+    it('processes nothing while whether recovery restricts it cannot be told', async () => {
+      const { app, services } = createTwoProjectHarness(async () => { throw new Error('C:/private/creatorcrate.db'); });
+      for (const requested of requests) {
+        const res = await request(app).post(`/projects/1/assets/processing/${requested}`).send(convertBody).expect(503);
+        expect(res.body.error.code, requested).toBe('PROCESSING_RECOVERY_UNCONFIRMED');
+        expect(res.headers['retry-after']).toBe('1');
+        expect(res.text).not.toContain('private');
+      }
+      expectNothingProcessed(services);
+    });
+
+    it('is named by the status of the job whose files could not be confirmed', async () => {
+      const { app, services } = createHarness();
+      services.work.convertAssets.mockRejectedValueOnce(Object.assign(new Error('C:/private/a.png'), { code: 'RECOVERY_REQUIRED' }));
+      const { body } = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
+      await services.processingClient.waitForIdle();
+      const status = await request(app).get(`/processing/jobs/${body.jobId}`).expect(200);
+      expect(status.body.job).toMatchObject({ state: 'failed', result: null, error: RECOVERY_REQUIRED.error });
+    });
+
+    it('is not one whose job a path under recovery held up, which is told where to look', async () => {
+      const { app, services } = createHarness();
+      services.work.convertAssets.mockRejectedValueOnce(
+        Object.assign(new Error('C:/private/a.png'), { code: 'NATIVE_PATH_PENDING', nothingChanged: true }),
+      );
+      const { body } = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
+      await services.processingClient.waitForIdle();
+      const status = await request(app).get(`/processing/jobs/${body.jobId}`).expect(200);
+      expect(status.body.job).toMatchObject({
+        state: 'failed', result: null,
+        error: {
+          code: 'NATIVE_PATH_PENDING',
+          message: 'One or more affected files have pending recovery, so nothing was changed. Check Recovery Details for this project first, then try again.',
         },
       });
-      gate = services.processingRecoveryGate;
-      const during = [];
-      services.alreadyCoordinatedProcessingExecutor.convertAssets.mockImplementation(async (projectId) => {
-        during.push({ hold: JSON.parse(row(projectId)).hold, handed: handed.length });
-        if (projectId === 1) throw Object.assign(new Error('unresolved rollback'), { code: 'RECOVERY_REQUIRED' });
-        return { changedCount: 1 };
-      });
-
-      const failed = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-      const succeeded = await request(app).post('/projects/2/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-      await settle();
-
-      expect(services.processingJobService.getJob(failed.body.jobId)).toMatchObject({ state: 'failed', error: RECOVERY_REQUIRED.error });
-      expect(services.processingJobService.getJob(succeeded.body.jobId)).toMatchObject({ state: 'succeeded' });
-      expect(during.map((seen) => seen.handed)).toEqual([0, 1]);
-      expect(handed.map(({ projectId, hold }) => [projectId, hold])).toEqual([[1, during[0].hold], [2, during[1].hold]]);
-      // A retained row still carries that writer's hold; a released one is gone.
-      expect(JSON.parse(handed[0].row).hold).toBe(during[0].hold);
-      expect(handed[1].row).toBeUndefined();
-      expect(gate.isRecoveryRequired(1)).toBe(true);
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(warn.mock.calls[0][0]).toMatchObject({
-        event: 'processing.evidence.handoff_failed', context: { projectId: 2, code: 'native_busy' },
-      });
-    });
-
-    it('names a writer as completed only after its hold settled, and not a later writer of the project', () => {
-      const { services } = createHarness();
-      const gate = services.processingRecoveryGate;
-      const first = gate.holdForProcessing(1);
-      expect(first.completed()).toBeNull();
-      first.release();
-      const second = gate.holdForProcessing(1);
-      expect(second.completed()).toBeNull();
-      expect(first.completed()).toEqual({ projectId: 1, hold: expect.any(String) });
-      second.retain();
-      expect(second.completed().hold).not.toBe(first.completed().hold);
-    });
-
-    it('fails a job queued behind the recovery failure without running it', async () => {
-      const { app, services } = createHarness();
-      let releaseFirst;
-      const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
-      services.alreadyCoordinatedProcessingExecutor.convertAssets.mockImplementationOnce(async () => {
-        await firstGate;
-        throw Object.assign(new Error('unresolved rollback'), { code: 'RECOVERY_REQUIRED' });
-      });
-
       await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      const queued = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      releaseFirst();
-      await services.processingJobService.waitForIdle();
-
-      expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledTimes(1);
-      expect(services.processingJobService.getJob(queued.body.jobId)).toMatchObject({
-        state: 'failed', error: { code: 'PROCESSING_RECOVERY_REQUIRED' },
-      });
-    });
-
-    it('keeps the project fail-closed across restart when every gate write fails after an unresolved rollback', async () => {
-      const { app, services } = createTwoProjectHarness();
-      const gate = services.processingRecoveryGate;
-      const executor = services.alreadyCoordinatedProcessingExecutor;
-      const releaseFirst = deferred();
-      let durableBeforeFileWork = null;
-      executor.convertAssets.mockImplementationOnce(async () => {
-        // A fresh repository (as after a restart) already sees the gate
-        // before the job changes any file.
-        durableBeforeFileWork = createProcessingRecoveryGateRepository(gate.db).isRecoveryRequired(1);
-        await releaseFirst.promise;
-        failGateWrites(gate.db);
-        throw Object.assign(new Error('Could not restore C:/private/a.png'), { code: 'RECOVERY_REQUIRED' });
-      });
-
-      const first = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      const queued = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      releaseFirst.resolve();
-      await services.processingJobService.waitForIdle();
-
-      expect(durableBeforeFileWork).toBe(true);
-      expect(services.processingJobService.getJob(first.body.jobId)).toMatchObject({ state: 'failed', error: RECOVERY_REQUIRED.error });
-      expect(services.processingJobService.getJob(queued.body.jobId)).toMatchObject({ state: 'failed', error: RECOVERY_REQUIRED.error });
-      expect(executor.convertAssets).toHaveBeenCalledTimes(1);
-
-      services.assetProcessingPlanner.planConvert.mockClear();
-      expect((await request(app).post('/projects/1/assets/processing/convert/plan').send(convertBody).expect(409)).body).toEqual(RECOVERY_REQUIRED);
-      expect((await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(409)).body).toEqual(RECOVERY_REQUIRED);
-      expect(services.assetProcessingPlanner.planConvert).not.toHaveBeenCalled();
-      expect(createProcessingRecoveryGateRepository(gate.db).isRecoveryRequired(1)).toBe(true);
-      expect(gate.isRecoveryRequired(1)).toBe(true);
-
-      restoreGateWrites(gate.db);
-      await request(app).post('/projects/2/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-      expect(executor.convertAssets).toHaveBeenCalledTimes(2);
-      expect(gate.isRecoveryRequired(2)).toBe(false);
-    });
-
-    it('fails a job before any file work when the gate cannot be written ahead, leaving it retryable', async () => {
-      const { app, services } = createHarness();
-      const gate = services.processingRecoveryGate;
-      failGateWrites(gate.db, ['INSERT']);
-
-      const failed = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-      const job = services.processingJobService.getJob(failed.body.jobId);
-      expect(job).toMatchObject({ state: 'failed', error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' } });
-      expect(JSON.stringify(job)).not.toContain('private');
-      expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).not.toHaveBeenCalled();
-      expect(gate.isRecoveryRequired(1)).toBe(false);
-
-      restoreGateWrites(gate.db);
-      const retried = await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-      expect(services.processingJobService.getJob(retried.body.jobId)).toMatchObject({ state: 'succeeded' });
-      expect(gate.isRecoveryRequired(1)).toBe(false);
-    });
-
-    it('stays gated when the gate cannot be removed after the job', async () => {
-      const { app, services } = createHarness();
-      const gate = services.processingRecoveryGate;
-      failGateWrites(gate.db, ['DELETE']);
-
-      await request(app).post('/projects/1/assets/processing/convert/apply').send(convertBody).expect(202);
-      await services.processingJobService.waitForIdle();
-      expect(gate.isRecoveryRequired(1)).toBe(true);
-      expect((await request(app).post('/projects/1/assets/processing/convert/plan').send(convertBody).expect(409)).body).toEqual(RECOVERY_REQUIRED);
-    });
-
-    it.each(['plan', 'apply'])('refuses %s when the gate appears while the planner is running', async (mode) => {
-      const { app, services } = createHarness();
-      const entered = deferred();
-      const release = deferred();
-      services.assetProcessingPlanner.planConvert.mockImplementationOnce(async (_id, scope, options) => {
-        entered.resolve();
-        await release.promise;
-        return { scope, options, assetIds: [9], items: [] };
-      });
-      const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
-
-      const pending = request(app).post(`/projects/1/assets/processing/convert/${mode}`).send(convertBody).then((res) => res);
-      await entered.promise;
-      requireRecovery(services.processingRecoveryGate.db, 1);
-      release.resolve();
-      const res = await pending;
-
-      expect(res.status).toBe(409);
-      expect(res.body).toEqual(RECOVERY_REQUIRED);
-      expect(enqueue).not.toHaveBeenCalled();
-      expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).not.toHaveBeenCalled();
-      expect(services.processingJobService.hasActiveJobs()).toBe(false);
-    });
-
-    it('refuses the Watermark preview image for a gated project without rendering', async () => {
-      const { app, services } = createTwoProjectHarness();
-      requireRecovery(services.processingRecoveryGate.db, 1);
-      const body = { scope: { type: 'selected', assetIds: [9] }, options: { mode: 'patreon', outputFormat: 'png', deleteSource: false, watermarkId: 10 } };
-
-      const gated = await request(app).post('/projects/1/assets/processing/watermark/preview-image').send(body).expect(409);
-      expect(gated.body).toEqual(RECOVERY_REQUIRED);
-      expect(services.assetProcessingPlanner.renderWatermarkPreview).not.toHaveBeenCalled();
-
-      await request(app).post('/projects/2/assets/processing/watermark/preview-image').send(body).expect(200);
-      expect(services.assetProcessingPlanner.renderWatermarkPreview).toHaveBeenCalledTimes(1);
-      expect(services.assetProcessingPlanner.renderWatermarkPreview.mock.calls[0][0]).toBe(2);
-    });
-
-    it.each([
-      ['an image (200)', { buffer: Buffer.from('preview-bytes'), contentType: 'image/png', filename: 'source.png', eligibleCount: 2, variant: 'resized' }],
-      ['no preview (204)', null],
-    ])('refuses the Watermark preview when the gate appears while rendering %s', async (_label, result) => {
-      const { app, services } = createTwoProjectHarness();
-      const entered = deferred();
-      const release = deferred();
-      services.assetProcessingPlanner.renderWatermarkPreview.mockImplementationOnce(async () => {
-        entered.resolve();
-        await release.promise;
-        return result;
-      });
-      const body = { scope: { type: 'selected', assetIds: [9] }, options: { mode: 'patreon', outputFormat: 'png', deleteSource: false, watermarkId: 10 } };
-
-      const pending = request(app).post('/projects/1/assets/processing/watermark/preview-image').send(body).then((res) => res);
-      await entered.promise;
-      requireRecovery(services.processingRecoveryGate.db, 1);
-      release.resolve();
-      const res = await pending;
-
-      expect(res.status).toBe(409);
-      expect(res.body).toEqual(RECOVERY_REQUIRED);
-      expect(res.headers['content-type']).not.toMatch(/image/);
-      expect(res.headers['x-creatorcrate-preview-source']).toBeUndefined();
-      expect(services.assetProcessingPlanner.renderWatermarkPreview).toHaveBeenCalledTimes(1);
-      expect(services.assetProcessingPlanner.renderWatermarkPreview.mock.calls[0][0]).toBe(1);
-      expect(services.processingRecoveryGate.isRecoveryRequired(1)).toBe(true);
-
-      await request(app).post('/projects/2/assets/processing/watermark/preview-image').send(body).expect(200);
+      await services.processingClient.waitForIdle();
     });
   });
 
@@ -1151,7 +855,9 @@ describe('processing HTTP routes', () => {
     const { app, services } = createHarness();
     let releaseBlocker;
     const blocker = new Promise((resolve) => { releaseBlocker = resolve; });
-    services.processingJobService.enqueue({ projectId: 1, execute: () => blocker });
+    await services.processingClient.submit({
+      projectId: 1, operation: 'convert', assetCount: 1, plan: async () => null, run: () => blocker,
+    });
     await settle();
 
     const queued = await request(app)
@@ -1163,13 +869,13 @@ describe('processing HTTP routes', () => {
 
     releaseBlocker();
     await settle();
-    expect(services.assetProcessingService.convertAssets).not.toHaveBeenCalled();
+    expect(services.work.convertAssets).not.toHaveBeenCalled();
 
     let beginProcessing;
     const started = new Promise((resolve) => { beginProcessing = resolve; });
     let releaseProcessing;
     const processingGate = new Promise((resolve) => { releaseProcessing = resolve; });
-    services.assetProcessingService.convertAssets.mockImplementation(async () => {
+    services.work.convertAssets.mockImplementation(async () => {
       beginProcessing();
       await processingGate;
       return { changedCount: 1 };
@@ -1189,7 +895,7 @@ describe('processing HTTP routes', () => {
 
   it('uses normal not-found errors for unknown jobs and validates before submission', async () => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
     const unknown = 'not-a-real-job';
     for (const response of [
       await request(app).get(`/processing/jobs/${unknown}`),
@@ -1207,12 +913,12 @@ describe('processing HTTP routes', () => {
       .send({ scope: { type: 'selected', assetIds: [9] }, runtimeResources: {} })
       .expect(400);
     expect(invalid.body.error.field).toBe('runtimeResources');
-    expect(enqueue).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it('rejects operation-specific invalid Apply data before it allocates a job', async () => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
     services.assetProcessingPlanner.planConvert.mockRejectedValueOnce(
       new AssetProcessingError('Quality must be an integer from 1 to 100.', { code: 'INVALID_QUALITY' }),
     );
@@ -1238,15 +944,15 @@ describe('processing HTTP routes', () => {
       error: { code: 'INVALID_PROMPT_OPTIONS', message: 'Prompt editing options are required.' },
     });
 
-    expect(enqueue).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
     expect(services.assetProcessingScopeService.resolveAssetProcessingScope).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.editWorkflowPrompts).not.toHaveBeenCalled();
+    expect(services.work.convertAssets).not.toHaveBeenCalled();
+    expect(services.work.editWorkflowPrompts).not.toHaveBeenCalled();
   });
 
   it('reports a planning ownership failure as a controlled 409 before it allocates a job', async () => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
     services.assetProcessingPlanner.planConvert.mockRejectedValue(new ProjectOwnershipError('MARKER_MISMATCH'));
 
     for (const endpoint of ['plan', 'apply']) {
@@ -1259,7 +965,7 @@ describe('processing HTTP routes', () => {
         error: { code: 'MARKER_MISMATCH', message: 'Project directory belongs to a different project.' },
       });
     }
-    expect(enqueue).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
   });
 
   it('rejects the real planner unsupported representation before it allocates or executes a job', async () => {
@@ -1267,7 +973,7 @@ describe('processing HTTP routes', () => {
     try {
       const planConvert = vi.spyOn(realPlanner.assetProcessingPlanner, 'planConvert');
       const { app, services } = createHarness({ assetProcessingPlanner: realPlanner.assetProcessingPlanner });
-      const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+      const submit = vi.spyOn(services.processingClient, 'submit');
 
       const unsupportedConvert = await request(app)
         .post('/projects/1/assets/processing/convert/apply')
@@ -1279,12 +985,12 @@ describe('processing HTTP routes', () => {
         error: { code: 'UNSUPPORTED_SOURCE_TYPE', message: 'The source type is not supported by this operation.' },
       });
       expect(planConvert).toHaveBeenCalledOnce();
-      expect(enqueue).not.toHaveBeenCalled();
-      expect(services.processingJobService.hasActiveJobs()).toBe(false);
-      expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).not.toHaveBeenCalled();
-      expect(services.alreadyCoordinatedProcessingExecutor.editWorkflowPrompts).not.toHaveBeenCalled();
-      expect(services.alreadyCoordinatedProcessingExecutor.watermarkAssets).not.toHaveBeenCalled();
-      expect(services.alreadyCoordinatedProcessingExecutor.createArchives).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+      expect(services.processingClient.hasActiveJobs()).toBe(false);
+      expect(services.work.convertAssets).not.toHaveBeenCalled();
+      expect(services.work.editWorkflowPrompts).not.toHaveBeenCalled();
+      expect(services.work.watermarkAssets).not.toHaveBeenCalled();
+      expect(services.work.createArchives).not.toHaveBeenCalled();
     } finally {
       realPlanner.cleanup();
     }
@@ -1294,7 +1000,7 @@ describe('processing HTTP routes', () => {
     const realPlanner = createRealPlannerForAsset(relativePath);
     try {
       const { app, services } = createHarness({ assetProcessingPlanner: realPlanner.assetProcessingPlanner });
-      const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+      const submit = vi.spyOn(services.processingClient, 'submit');
 
       const plan = await request(app)
         .post('/projects/1/assets/processing/convert/plan')
@@ -1308,8 +1014,8 @@ describe('processing HTTP routes', () => {
         .send({ scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } })
         .expect(400);
       expect(apply.body.error.code).toBe('UNSUPPORTED_SOURCE_TYPE');
-      expect(enqueue).not.toHaveBeenCalled();
-      expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+      expect(services.work.convertAssets).not.toHaveBeenCalled();
     } finally {
       realPlanner.cleanup();
     }
@@ -1317,7 +1023,7 @@ describe('processing HTTP routes', () => {
 
   it('rejects direct blocking and operation-blocker planner output before it enqueues a job', async () => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
 
     services.assetProcessingPlanner.planWorkflowPromptEdit.mockResolvedValueOnce({
       scope: { type: 'selected', assetIds: [9] },
@@ -1351,16 +1057,16 @@ describe('processing HTTP routes', () => {
       .send({ scope: { type: 'selected', assetIds: [9] }, options: { makeArchives: true } })
       .expect(409);
 
-    expect(enqueue).not.toHaveBeenCalled();
-    expect(services.assetProcessingService.convertAssets).not.toHaveBeenCalled();
-    expect(services.assetProcessingService.editWorkflowPrompts).not.toHaveBeenCalled();
-    expect(services.assetProcessingService.watermarkAssets).not.toHaveBeenCalled();
-    expect(services.assetProcessingService.createArchives).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(services.work.convertAssets).not.toHaveBeenCalled();
+    expect(services.work.editWorkflowPrompts).not.toHaveBeenCalled();
+    expect(services.work.watermarkAssets).not.toHaveBeenCalled();
+    expect(services.work.createArchives).not.toHaveBeenCalled();
   });
 
   it('rejects non-ready watermark archive output before enqueueing while allowing valid and absent archive output', async () => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
     const watermarkOptions = { mode: 'patreon', outputFormat: 'png', deleteSource: false, watermarkId: 10, makeArchives: true };
 
     services.assetProcessingPlanner.planWatermark.mockResolvedValueOnce({
@@ -1398,7 +1104,7 @@ describe('processing HTTP routes', () => {
       },
     });
 
-    expect(enqueue).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
 
     services.assetProcessingPlanner.planWatermark.mockResolvedValueOnce({
       scope: { type: 'selected', assetIds: [9] },
@@ -1426,14 +1132,14 @@ describe('processing HTTP routes', () => {
       .expect(202);
     await settle();
 
-    expect(enqueue).toHaveBeenCalledTimes(2);
-    expect(services.processingJobService.getJob(validArchive.body.jobId)).toMatchObject({ state: 'succeeded' });
-    expect(services.processingJobService.getJob(noArchive.body.jobId)).toMatchObject({ state: 'succeeded' });
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(services.processingClient.peek(validArchive.body.jobId)).toMatchObject({ state: 'succeeded' });
+    expect(services.processingClient.peek(noArchive.body.jobId)).toMatchObject({ state: 'succeeded' });
   });
 
   it('gives empty Watermark plans asset-selection precedence over archive output validation', async () => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
     const watermarkOptions = { mode: 'patreon', outputFormat: 'png', deleteSource: false, watermarkId: 10 };
     const emptyWatermarkCases = [
       watermarkOptions,
@@ -1459,8 +1165,8 @@ describe('processing HTTP routes', () => {
       });
     }
 
-    expect(enqueue).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.watermarkAssets).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(services.work.watermarkAssets).not.toHaveBeenCalled();
 
     services.assetProcessingPlanner.planArchives.mockResolvedValueOnce({
       scope: { type: 'project' },
@@ -1481,8 +1187,8 @@ describe('processing HTTP routes', () => {
         message: 'The processing plan does not contain an archive to create.',
       },
     });
-    expect(enqueue).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.createArchives).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(services.work.createArchives).not.toHaveBeenCalled();
   });
 
   it('accepts informational planner items that do not block Apply', async () => {
@@ -1500,8 +1206,8 @@ describe('processing HTTP routes', () => {
       .expect(202);
     await settle();
 
-    expect(services.processingJobService.getJob(submitted.body.jobId)).toMatchObject({ state: 'succeeded' });
-    expect(services.assetProcessingService.convertAssets).toHaveBeenCalledOnce();
+    expect(services.processingClient.peek(submitted.body.jobId)).toMatchObject({ state: 'succeeded' });
+    expect(services.work.convertAssets).toHaveBeenCalledOnce();
   });
 
   it('enqueues the planner-normalized Apply options and executes them successfully', async () => {
@@ -1519,13 +1225,13 @@ describe('processing HTTP routes', () => {
       .expect(202);
     await settle();
 
-    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledWith(
+    expect(services.work.convertAssets).toHaveBeenCalledWith(
       1,
       [9],
       { format: 'webp', quality: 85, originalHandling: 'keep' },
       expect.any(Function),
     );
-    expect(services.processingJobService.getJob(submitted.body.jobId)).toMatchObject({ state: 'succeeded' });
+    expect(services.processingClient.peek(submitted.body.jobId)).toMatchObject({ state: 'succeeded' });
   });
 
   it('executes exactly the planner-resolved IDs without re-resolving a dynamic scope', async () => {
@@ -1553,19 +1259,19 @@ describe('processing HTTP routes', () => {
       1,
       { type: 'directory', relativePath: '', recursive: true },
     );
-    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledWith(
+    expect(services.work.convertAssets).toHaveBeenCalledWith(
       1,
       [1],
       { format: 'webp', quality: 85, originalHandling: 'keep' },
       expect.any(Function),
     );
-    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).not.toHaveBeenCalledWith(
+    expect(services.work.convertAssets).not.toHaveBeenCalledWith(
       1,
       [1, 2],
       expect.anything(),
       expect.anything(),
     );
-    expect(services.processingJobService.getJob(submitted.body.jobId)).toMatchObject({ state: 'succeeded' });
+    expect(services.processingClient.peek(submitted.body.jobId)).toMatchObject({ state: 'succeeded' });
   });
 
   it.each([
@@ -1575,7 +1281,7 @@ describe('processing HTTP routes', () => {
     ['workflow-prompt scope', 'workflow-prompt', 'planWorkflowPromptEdit', { type: 'project' }, { positive: [], negative: [] }],
   ])('rejects an empty concrete plan for %s before job allocation', async (_label, operation, plannerMethod, scope, options) => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
     services.assetProcessingPlanner[plannerMethod].mockResolvedValueOnce({
       scope,
       options,
@@ -1592,15 +1298,15 @@ describe('processing HTTP routes', () => {
       ok: false,
       error: { code: 'NO_ASSETS_SELECTED', message: 'No assets selected.' },
     });
-    expect(enqueue).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.watermarkAssets).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.editWorkflowPrompts).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+    expect(services.work.convertAssets).not.toHaveBeenCalled();
+    expect(services.work.watermarkAssets).not.toHaveBeenCalled();
+    expect(services.work.editWorkflowPrompts).not.toHaveBeenCalled();
   });
 
   it('reports failed jobs with only the stable B2 error', async () => {
     const { app, services } = createHarness();
-    services.assetProcessingService.convertAssets.mockImplementation(async (_projectId, _assetIds, _options, updateProgress) => {
+    services.work.convertAssets.mockImplementation(async (_projectId, _assetIds, _options, updateProgress) => {
       updateProgress({ completed: 1, total: 2 });
       throw new Error('C:/secret/staging');
     });
@@ -1619,40 +1325,27 @@ describe('processing HTTP routes', () => {
         progress: { completed: 1, total: 2 },
         result: null,
         error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' },
+        planned: { requested: 1, format: 'webp', originals: 'keep' },
       },
     });
   });
 
-  it('returns the existing not-found response for an evicted job after normal completion polling', async () => {
-    const callbacks = [];
-    const processingJobService = createProcessingJobService({
-      projectOperationCoordinator: {
-        runAsync: (_projectId, callback) => {
-          callbacks.push(callback);
-          return Promise.resolve();
-        },
-      },
-      terminalJobTtlMs: 100,
-      maxTerminalJobs: 1,
-    });
-    const { app } = createHarness({ processingJobService });
-
-    const firstJobId = processingJobService.enqueue({ projectId: 1, execute: () => ({ changedCount: 1 }) });
-    await callbacks.shift()();
-    await request(app).get(`/processing/jobs/${firstJobId}`).expect(200);
-
-    processingJobService.enqueue({ projectId: 1, execute: () => ({ changedCount: 1 }) });
-    await callbacks.shift()();
-
-    const response = await request(app).get(`/processing/jobs/${firstJobId}`).expect(404);
+  it('answers that a job Core no longer retains is not found', async () => {
+    const { app, services } = createHarness();
+    const id = await services.processingClient.submit({ projectId: 1, operation: 'convert', assetCount: 1, plan: async () => null });
+    await services.processingClient.waitForIdle();
+    await request(app).get(`/processing/jobs/${id}`).expect(200);
+    services.processingClient.forget(id);
+    const response = await request(app).get(`/processing/jobs/${id}`).expect(404);
     expect(response.body).toEqual({
       ok: false,
       error: { code: 'PROCESSING_JOB_NOT_FOUND', message: 'Processing job not found.' },
     });
   });
+
   it('reserves a deferred Apply submission during planning and releases an invalid plan without enqueueing', async () => {
     const { app, services } = createHarness();
-    const enqueue = vi.spyOn(services.processingJobService, 'enqueue');
+    const submit = vi.spyOn(services.processingClient, 'submit');
     let beginPlanning;
     let releasePlanning;
     const planningStarted = new Promise((resolve) => { beginPlanning = resolve; });
@@ -1669,7 +1362,7 @@ describe('processing HTTP routes', () => {
     const responsePromise = submitted.then((response) => response);
 
     await planningStarted;
-    expect(services.processingJobService.hasActiveJobs()).toBe(true);
+    expect(services.processingClient.hasActiveJobs()).toBe(true);
 
     releasePlanning({
       scope: { type: 'selected', assetIds: [9] },
@@ -1683,8 +1376,8 @@ describe('processing HTTP routes', () => {
       ok: false,
       error: { code: 'NO_ASSETS_SELECTED', message: 'No assets selected.' },
     });
-    expect(enqueue).not.toHaveBeenCalled();
-    expect(services.processingJobService.hasActiveJobs()).toBe(false);
+    expect(submit).not.toHaveBeenCalled();
+    expect(services.processingClient.hasActiveJobs()).toBe(false);
     services.assetProcessingPlanner.planConvert.mockRejectedValueOnce(
       new AssetProcessingError('Planner failed.', { code: 'PLANNER_FAILED' }),
     );
@@ -1693,16 +1386,15 @@ describe('processing HTTP routes', () => {
       .send({ scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } });
 
     expect(plannerFailure.status).toBeGreaterThanOrEqual(400);
-    expect(enqueue).not.toHaveBeenCalled();
-    expect(services.processingJobService.hasActiveJobs()).toBe(false);
+    expect(submit).not.toHaveBeenCalled();
+    expect(services.processingClient.hasActiveJobs()).toBe(false);
   });
 });
 
-// The processing routes with a native processing client as the one job
-// authority, as the isolated acceptance composition supplies it: a recording
-// stand-in with the client's asynchronous methods. The client itself is
-// covered by tests/native-processing-client.test.js.
-describe('processing HTTP routes under native processing', () => {
+// What the routes hand the processing client and how they answer with it: a
+// recording stand-in with its methods. The client itself is covered by
+// tests/native-processing-client.test.js.
+describe('processing HTTP routes and the processing client', () => {
   function nativeClient() {
     const snapshots = new Map();
     const client = {
@@ -1714,7 +1406,7 @@ describe('processing HTTP routes under native processing', () => {
         return ticket;
       }),
       submit: vi.fn(async () => 'native-job'),
-      submitLegacyBody: vi.fn(async () => 'legacy-body-job'),
+      getJobReport: vi.fn(async () => null),
       getJob: vi.fn(async (id) => snapshots.get(id) ?? null),
       cancel: vi.fn(async () => false),
     };
@@ -1730,19 +1422,16 @@ describe('processing HTTP routes under native processing', () => {
     };
     const archiveCreateJob = vi.fn(() => nativeJob);
     const harness = createHarness({
-      nativeProcessingClient: client,
-      assetProcessingService: Object.fromEntries([
-        'convertAssets', 'editWorkflowPrompts', 'watermarkAssets', 'createArchives',
-      ].map((name) => [name, vi.fn()]).concat([['archiveCreateJob', archiveCreateJob]])),
+      processingClient: client,
+      assetProcessingService: { ...jobMakersOver({}), archiveCreateJob },
     });
-    const enqueue = vi.spyOn(harness.services.processingJobService, 'enqueue');
-    return { ...harness, client, nativeJob, archiveCreateJob, enqueue };
+    return { ...harness, client, nativeJob, archiveCreateJob };
   }
 
   const archiveBody = { scope: { type: 'selected', assetIds: [9] }, options: { archives: [{ archiveFormat: 'zip', imageFormat: 'jpeg' }] } };
 
-  it('submits Archive Apply as the native archive job, rebuilt at execution and completed in the existing envelope', async () => {
-    const { app, services, client, nativeJob, archiveCreateJob, enqueue } = nativeHarness();
+  it('submits Apply as the job its maker made, planned at execution and presented in the response envelope', async () => {
+    const { app, client, nativeJob, archiveCreateJob } = nativeHarness();
     const response = await request(app).post('/projects/1/assets/processing/archive/apply').send(archiveBody).expect(202);
     expect(response.body).toEqual({ ok: true, operation: 'archive', jobId: 'native-job' });
     expect(archiveCreateJob).toHaveBeenCalledWith(1, [9], archiveBody.options);
@@ -1753,8 +1442,6 @@ describe('processing HTTP routes under native processing', () => {
     });
     // Taken over by the submission: the route does not release it.
     expect(client.tickets[0].release).not.toHaveBeenCalled();
-    expect(enqueue).not.toHaveBeenCalled();
-    expect(services.alreadyCoordinatedProcessingExecutor.createArchives).not.toHaveBeenCalled();
 
     const context = { projectId: 1, project: { id: 1 } };
     await expect(submitted.plan(context)).resolves.toEqual({ specification: '{}', paths: 1 });
@@ -1763,30 +1450,47 @@ describe('processing HTTP routes under native processing', () => {
       result: { artifacts: ['a'] }, refreshUrl: '/projects/1/assets',
     });
     expect(submitted.present(null)).toBeNull();
+  });
 
-    // A job selected after another left the project gated is refused unplanned.
-    services.processingRecoveryGate.holdForProcessing(1).retain();
-    await expect(submitted.plan(context)).rejects.toMatchObject({ code: 'RECOVERY_REQUIRED' });
-    expect(nativeJob.plan).toHaveBeenCalledOnce();
+  it('submits a report-bearing native job to be presented by its report alone', async () => {
+    const { app, client, archiveCreateJob } = nativeHarness();
+    const reported = { kind: 'archive_create', presentation: 'report', plan: vi.fn(async () => ({ specification: '{}', paths: 1 })) };
+    archiveCreateJob.mockReturnValue(reported);
+    await request(app).post('/projects/1/assets/processing/archive/apply').send(archiveBody).expect(202);
+    const [submitted] = client.submit.mock.calls[0];
+    expect(submitted).toMatchObject({ kind: 'archive_create', presentation: 'report', projectId: 1 });
+    expect(submitted).not.toHaveProperty('present');
   });
 
   it('submits Watermark Apply as the native Watermark job and keeps its Preview offered', async () => {
     const client = nativeClient();
-    const watermarkJob = { kind: 'watermark_create', plan: vi.fn(), present: vi.fn(() => null) };
+    const watermarkJob = { kind: 'watermark_create', presentation: 'report', plan: vi.fn() };
     const watermarkCreateJob = vi.fn(() => watermarkJob);
-    const { app, services } = createHarness({
-      nativeProcessingClient: client,
-      assetProcessingService: Object.fromEntries([
-        'convertAssets', 'editWorkflowPrompts', 'watermarkAssets', 'createArchives',
-      ].map((name) => [name, vi.fn()]).concat([['watermarkCreateJob', watermarkCreateJob]])),
+    const { app } = createHarness({
+      processingClient: client,
+      assetProcessingService: { ...jobMakersOver({}), watermarkCreateJob },
     });
     const body = { scope: { type: 'selected', assetIds: [9] }, options: { mode: 'custom', watermarkId: 4 } };
     await request(app).post('/projects/1/assets/processing/watermark/plan').send(body).expect(200);
     await request(app).post('/projects/1/assets/processing/watermark/preview-image').send(body).expect(200);
     await request(app).post('/projects/1/assets/processing/watermark/apply').send(body).expect(202);
     expect(watermarkCreateJob).toHaveBeenCalledWith(1, [9], expect.objectContaining({ mode: 'custom', watermarkId: 4 }));
-    expect(client.submit.mock.calls[0][0]).toMatchObject({ operation: 'watermark', kind: 'watermark_create' });
-    expect(services.alreadyCoordinatedProcessingExecutor.watermarkAssets).not.toHaveBeenCalled();
+    expect(client.submit.mock.calls[0][0]).toMatchObject({ operation: 'watermark', kind: 'watermark_create', presentation: 'report' });
+    expect(client.submit.mock.calls[0][0]).not.toHaveProperty('present');
+  });
+
+  it('keeps Rename offered and submits its Apply as the job Core renames the files in', async () => {
+    const { app, services, client } = nativeHarness();
+    const body = { scope: { type: 'selected', assetIds: [9] }, options: { renames: [{ assetId: 9, basename: 'renamed' }] } };
+    await request(app).post('/projects/1/assets/processing/rename/plan').send(body).expect(200);
+    expect(client.submit).not.toHaveBeenCalled();
+    const applied = await request(app).post('/projects/1/assets/processing/rename/apply').send(body).expect(202);
+    expect(applied.body).toEqual({ ok: true, operation: 'rename', jobId: 'native-job' });
+    expect(services.assetRenameJob).toHaveBeenCalledExactlyOnceWith(1, [9], body.options);
+    const job = services.assetRenameJob.mock.results[0].value;
+    expect(client.submit.mock.calls).toEqual([[expect.objectContaining({
+      projectId: 1, operation: 'rename', assetCount: 1, reservation: client.tickets[0], kind: 'asset_change', grant: 'asset-change', failure: job.failure,
+    })]]);
   });
 
   it('polls and cancels through the native client\'s asynchronous methods', async () => {
@@ -1794,7 +1498,7 @@ describe('processing HTTP routes under native processing', () => {
     const envelope = { result: { artifacts: [] }, refreshUrl: '/projects/1/assets' };
     client.snapshots.set('done', {
       id: 'done', projectId: 1, state: 'failed', progress: { completed: 1, total: 2 }, result: envelope,
-      error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' },
+      presentation: 'result', error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' },
     });
     const polled = await request(app).get('/processing/jobs/done').expect(200);
     expect(polled.body).toEqual({ ok: true, job: {
@@ -1826,26 +1530,8 @@ describe('processing HTTP routes under native processing', () => {
     expect(busy.headers['retry-after']).toBe('1');
   });
 
-  it('runs Conversion as a legacy-body job, offers no operation it cannot execute, and reports a refused submission', async () => {
-    const { app, services, client, enqueue } = nativeHarness();
-    const body = { scope: { type: 'selected', assetIds: [9] }, options: { format: 'webp', quality: 85, originalHandling: 'keep' } };
-    await request(app).post('/projects/1/assets/processing/convert/apply').send(body).expect(202);
-    const [legacy] = client.submitLegacyBody.mock.calls[0];
-    expect(legacy).toMatchObject({ projectId: 1, operation: 'convert', assetCount: 1, reservation: client.tickets[0] });
-    const progress = vi.fn();
-    await expect(legacy.execute({ jobId: 'legacy-body-job', updateProgress: progress })).resolves.toEqual({
-      result: { changedCount: 1 }, refreshUrl: '/projects/1/assets',
-    });
-    expect(services.alreadyCoordinatedProcessingExecutor.convertAssets).toHaveBeenCalledOnce();
-    expect(enqueue).not.toHaveBeenCalled();
-
-    for (const operation of ['watermark', 'rename']) {
-      for (const mode of ['plan', 'apply']) {
-        await request(app).post(`/projects/1/assets/processing/${operation}/${mode}`).send({}).expect(404);
-      }
-    }
-    await request(app).post('/projects/1/assets/processing/watermark/preview-image').send({}).expect(404);
-
+  it('reports a submission the client refuses, and lets its reservation go', async () => {
+    const { app, client } = nativeHarness();
     client.submit.mockRejectedValue(new NativeProcessingError('native_unavailable', 'gone'));
     const failed = await request(app).post('/projects/1/assets/processing/archive/apply').send(archiveBody).expect(503);
     expect(failed.body.error.code).toBe('PROCESSING_UNAVAILABLE');
@@ -1869,7 +1555,7 @@ describe('processing HTTP routes under native processing', () => {
       const client = nativeClient();
       client.getJobReport = vi.fn(getJobReport);
       if (getJob) client.getJob = vi.fn(getJob);
-      const harness = createHarness({ nativeProcessingClient: client });
+      const harness = createHarness({ processingClient: client });
       return { ...harness, client };
     }
 
@@ -1954,7 +1640,7 @@ describe('processing HTTP routes under native processing', () => {
       const waiting = new Map();
       const client = nativeClient();
       client.getJobReport = vi.fn((id) => new Promise((resolve, reject) => { waiting.set(id, { resolve, reject }); }));
-      const listening = createHarness({ nativeProcessingClient: client, responseLedger: ledger }).app.listen(0);
+      const listening = createHarness({ processingClient: client, responseLedger: ledger }).app.listen(0);
       const { port } = listening.address();
       const write = vi.spyOn(http.ServerResponse.prototype, 'write');
       const idle = { readers: 0, bytes: 0, responses: 0 };
@@ -2008,7 +1694,7 @@ describe('processing HTTP routes under native processing', () => {
       const waiting = new Map();
       const client = nativeClient();
       client.getJobReport = vi.fn((id) => new Promise((resolve, reject) => { waiting.set(id, { resolve, reject }); }));
-      const listening = createHarness({ nativeProcessingClient: client, responseLedger: ledger }).app.listen(0);
+      const listening = createHarness({ processingClient: client, responseLedger: ledger }).app.listen(0);
       const { port } = listening.address();
       try {
         const refused = stalled(port, '/processing/jobs/r1/report?section=sources');
@@ -2030,103 +1716,43 @@ describe('processing HTTP routes under native processing', () => {
       }
     });
 
-    it('classifies status by the job\'s presentation contract: report-bearing and queued or running status within the allowance, an outgoing terminal result outside it', async () => {
-      // An allowance already full: nothing within it can be admitted now.
-      const ledger = createResponseLedger({ bytes: 1 });
+    it('charges the status of every job to the shared allowance, and answers one it cannot charge as busy before its text exists', async () => {
       const client = nativeClient();
-      const summary = { outputs: 2, identities: { state: 'recorded', count: 2 } };
-      const published = { state: 'published', summary, detail: 'available' };
-      const large = { items: 'x'.repeat(4 * RESPONSE_BYTES) };
+      const report = { state: 'published', summary: { outputs: 2, identities: { state: 'recorded', count: 2 } }, detail: 'available' };
       const jobs = {
-        // Permanent report-bearing in every state and publication.
-        'rb-queued': { state: 'queued', report: null },
-        'rb-running': { state: 'running', progress: { completed: 1, total: 2 }, report: null },
-        'rb-published': { state: 'succeeded', report: published },
-        'rb-expired': { state: 'succeeded', report: { ...published, detail: 'expired' } },
-        'rb-unpublished': { state: 'succeeded', report: null },
-        'rb-failed': { state: 'failed', report: null, error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' } },
-        // Outgoing: bounded while queued or running.
-        'out-queued': { state: 'queued' },
-        'out-running': { state: 'running', progress: { completed: 0, total: 3 } },
+        queued: { state: 'queued' },
+        running: { state: 'running', progress: { completed: 1, total: 2 }, planned: { requested: 2 } },
+        published: { state: 'succeeded', report, planned: { requested: 2 } },
+        unpublished: { state: 'succeeded', report: null },
+        renamed: { state: 'succeeded', result: { result: { requestedCount: 1, changedCount: 1 }, refreshUrl: '/projects/1/assets' } },
+        failed: { state: 'failed', error: { code: 'PROCESSING_FAILED', message: 'Processing failed.' } },
+        cancelled: { state: 'cancelled' },
       };
       for (const [id, fields] of Object.entries(jobs)) {
-        client.snapshots.set(id, {
-          id, progress: null, result: null, error: null, ...fields,
-          ...(id.startsWith('rb-') ? { presentation: 'report' } : { presentation: 'result' }),
-        });
+        client.snapshots.set(id, { id, progress: null, result: null, error: null, ...fields });
       }
-      for (const state of ['succeeded', 'failed', 'cancelled']) {
-        client.snapshots.set(`out-${state}`, {
-          id: `out-${state}`, state, progress: null, result: large, error: null, report: null, presentation: 'result',
-        });
-      }
-      // The legacy processing service's snapshot carries no contract: outgoing.
-      client.snapshots.set('legacy-done', { id: 'legacy-done', state: 'succeeded', progress: null, result: large, error: null });
+      // An allowance already full: nothing within it can be admitted now.
+      const full = createResponseLedger({ bytes: 1 });
       const stringify = vi.spyOn(JSON, 'stringify');
       try {
-        const { app } = createHarness({ nativeProcessingClient: client, responseLedger: ledger });
+        const { app } = createHarness({ processingClient: client, responseLedger: full });
         for (const id of Object.keys(jobs)) {
           const busy = await request(app).get(`/processing/jobs/${id}`).expect(503);
           expect(busy.body.error.code, id).toBe('PROCESSING_STATUS_BUSY');
           expect(busy.headers['retry-after'], id).toBeUndefined();
         }
-        // Refused before its projection or text existed: only the refusal
-        // itself was serialized.
         expect(stringify.mock.calls.every(([value]) => value?.ok === false)).toBe(true);
-        for (const id of ['out-succeeded', 'out-failed', 'out-cancelled', 'legacy-done']) {
-          const served = await request(app).get(`/processing/jobs/${id}`).expect(200);
-          expect(served.body.job.result).toEqual(large);
-        }
-        expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 });
       } finally {
         stringify.mockRestore();
       }
-      const { app } = createHarness({ nativeProcessingClient: client });
-      // Report-bearing status keeps its bounded summary-first form whatever
-      // its report's publication: never an outgoing result.
-      client.snapshots.set('rb-stray', {
-        id: 'rb-stray', state: 'succeeded', progress: null, result: large, error: null, report: published, presentation: 'report',
-      });
-      expect((await request(app).get('/processing/jobs/rb-stray').expect(200)).body.job).toEqual({
-        id: 'rb-stray', state: 'succeeded', progress: null, result: null, error: null, report: published,
-      });
-      expect((await request(app).get('/processing/jobs/rb-unpublished').expect(200)).body.job).toEqual({
-        id: 'rb-unpublished', state: 'succeeded', progress: null, result: null, error: null,
-      });
-      expect((await request(app).get('/processing/jobs/rb-running').expect(200)).body.job).toEqual({
-        id: 'rb-running', state: 'running', progress: { completed: 1, total: 2 }, result: null, error: null,
-      });
-    });
-
-    it('serves a previously valid large outgoing result while eight detail readers hold the allowance, charging nothing to it, and still admits bounded status', async () => {
       const ledger = createResponseLedger();
-      const pending = [];
-      const client = nativeClient();
-      client.getJobReport = vi.fn(() => new Promise((resolve) => { pending.push(resolve); }));
-      const large = { result: { archives: Array.from({ length: 2000 }, (_, n) => ({ path: `out/${n}-${'é'.repeat(700)}.zip` })) } };
-      client.snapshots.set('archive-done', {
-        id: 'archive-done', state: 'succeeded', progress: null, result: large, error: null, report: null, presentation: 'result',
-      });
-      client.snapshots.set('running', { id: 'running', state: 'running', progress: null, result: null, error: null, presentation: 'result' });
-      const listening = createHarness({ nativeProcessingClient: client, responseLedger: ledger }).app.listen(0);
-      try {
-        const agent = request(listening);
-        const held = Array.from({ length: 8 }, (_, n) => agent.get(`/processing/jobs/j${n}/report?section=sources`).then((r) => r));
-        await vi.waitFor(() => expect(pending).toHaveLength(8));
-        const occupied = { readers: 8, bytes: 8 * REPORT_PAGE_RESPONSE_BYTES, responses: 8 };
-        expect(ledger.usage).toEqual(occupied);
-        const outgoing = await agent.get('/processing/jobs/archive-done').expect(200);
-        expect(Buffer.byteLength(outgoing.text)).toBeGreaterThan(RESPONSE_BYTES);
-        expect(outgoing.body.job.result).toEqual(large);
-        expect(ledger.usage).toEqual(occupied);
-        const status = await agent.get('/processing/jobs/running').expect(200);
-        expect(status.body.job).toEqual({ id: 'running', state: 'running', progress: null, result: null, error: null });
-        for (const resolve of pending.splice(0)) resolve(served());
-        expect((await Promise.all(held)).map((r) => r.status)).toEqual(Array(8).fill(200));
-        await vi.waitFor(() => expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 }));
-      } finally {
-        await new Promise((resolve) => { listening.close(resolve); });
+      const { app } = createHarness({ processingClient: client, responseLedger: ledger });
+      for (const [id, { report: own, planned, ...fields }] of Object.entries(jobs)) {
+        expect((await request(app).get(`/processing/jobs/${id}`).expect(200)).body.job, id).toEqual({
+          id, progress: null, result: null, error: null, ...fields, ...(own ? { report: own } : {}), ...(planned ? { planned } : {}),
+        });
       }
+      await vi.waitFor(() => expect(ledger.usage).toEqual({ readers: 0, bytes: 0, responses: 0 }));
     });
 
     it('serves the identities section as the worker encoded it, full-width identities and roles byte for byte', async () => {
@@ -2179,7 +1805,7 @@ describe('processing HTTP routes under native processing', () => {
       expect(ledger.admitDetail()).toBeNull();
       const status = ledger.admitStatus(1000);
       expect(status.bytes).toBe(statusResponseBytes(1000));
-      expect(statusResponseBytes(1000)).toBe(4 * 1000 + RESPONSE_METADATA_BYTES);
+      expect(statusResponseBytes(1000)).toBe(5 * 1000 + RESPONSE_METADATA_BYTES);
       expect(ledger.usage).toEqual({ readers: 2, bytes: 2 * REPORT_PAGE_RESPONSE_BYTES + statusResponseBytes(1000), responses: 3 });
       expect(ledger.admitStatus(REPORT_PAGE_RESPONSE_BYTES)).toBeNull();
       permits[0].release();
@@ -2216,10 +1842,10 @@ describe('processing HTTP routes under native processing', () => {
     it('presents a report summary only where one was published, and a job without one exactly as before', async () => {
       const { app, client } = reportHarness(async () => served());
       const summary = { outputs: 2, identities: { state: 'recorded', count: 2 } };
-      client.snapshots.set('plain', { id: 'plain', state: 'succeeded', progress: null, result: { a: 1 }, error: null, report: null });
+      client.snapshots.set('plain', { id: 'plain', state: 'succeeded', progress: null, result: { a: 1 }, error: null, report: null, presentation: 'result' });
       client.snapshots.set('reported', {
         id: 'reported', state: 'succeeded', progress: null, result: null, error: null,
-        report: { state: 'published', summary, detail: 'expired' },
+        report: { state: 'published', summary, detail: 'expired' }, presentation: 'report',
       });
       expect((await request(app).get('/processing/jobs/plain').expect(200)).body.job)
         .toEqual({ id: 'plain', state: 'succeeded', progress: null, result: { a: 1 }, error: null });

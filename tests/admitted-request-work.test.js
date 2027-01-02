@@ -149,9 +149,9 @@ describe('automatic scan scheduler retirement', () => {
       clearIntervalFn: () => {},
       logger: { log() {}, error() {} },
       getScanDependencies: () => ({
-        watermarkService: { scanWatermarks: () => reading.promise },
         scheduledScans: {
-          listEligibleProjects: async () => { writes.push('projects'); return []; },
+          listEligibleProjects: async () => { await reading.promise; return [1]; },
+          scanScheduledProject: async () => { writes.push('scan'); return {}; },
           recordScheduleTiming: async () => { writes.push('timing'); },
         },
       }),

@@ -224,7 +224,7 @@ fn covers(reservation: &Reservation, needs: &[(Resource, Need)]) -> bool {
 
 /// The recovered registration of `operation` followed by its cleanup, made
 /// as the first step of the job it is entered or handed over as.
-fn recovering(
+pub(crate) fn recovering(
     kind: &'static Kind,
     operation: OperationId,
     authority: Authority,
@@ -547,6 +547,9 @@ impl Checking {
         // A change of an asset's file is resolved by its own recovery, which
         // delivers the same result.
         let asset = extent.label == crate::persistence::assets::LABEL;
+        // A conversion or prompt edit is taken back unless it is registered, and
+        // only then cleaned up as the others are.
+        let conversion = crate::persistence::conversions::rewrites(&extent.label);
         let kind = match kind_of(&extent.label)
             .or(category.then_some(&crate::category::KIND))
             .or(creation.then_some(&crate::category::creation::KIND))
@@ -617,6 +620,18 @@ impl Checking {
                     authority,
                     scope,
                     (request, reservation),
+                    report,
+                ));
+                return settling;
+            }
+            if conversion {
+                let settling: Box<dyn Continuation> = Box::new(crate::convert::recovery::Settling::recovered(
+                    kind,
+                    entered_operation,
+                    authority,
+                    (scope, dispositions),
+                    (request, reservation),
+                    extent,
                     report,
                 ));
                 return settling;

@@ -40,6 +40,7 @@ pub mod books;
 pub mod browsing;
 pub mod catalogue;
 pub mod category;
+pub mod conversions;
 pub mod covers;
 pub mod creation;
 pub mod default_categories;
@@ -63,6 +64,7 @@ pub mod presets;
 pub mod projects;
 pub mod previews;
 pub mod primary_images;
+pub mod publications;
 pub mod records;
 pub mod registration;
 pub mod releases;
@@ -99,8 +101,8 @@ pub(crate) const GENERATION_KEY: &str = "creation_operation_generation";
 /// managed Restore's stage alone.
 pub const WORKSPACE_TOKEN_KEY: &str = "native_workspace_ownership_token";
 /// The `app_meta` key of the generated-image publication lifecycle record
-/// (`GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY`), whose mode says that a
-/// Restore reset the publications.
+/// ([`publications::lifecycle`]), whose mode says that a Restore reset the
+/// publications.
 pub(crate) const PUBLICATION_LIFECYCLE_KEY: &str = "images.publication_lifecycle.v1";
 pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 

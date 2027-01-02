@@ -1,15 +1,17 @@
 //! Accounting of the memory a gated continuation job's specification holds
 //! (`crate::jobs::Resource::Specifications`).
 //!
-//! A specification passes through three representations, all within one
-//! reservation that its job holds from its selection at the gate:
+//! A specification passes through three representations, the last two within
+//! one reservation, which its job holds before its first step:
 //!
 //! 1. **Incoming storage.** The delivered bytes, in a buffer the gate
-//!    allocates once for the declared size.
+//!    allocates once for the declared size. The claim the job was selected
+//!    with holds that of an ordinary specification; that of a larger one is
+//!    covered on its own until the job is authorized (`crate::jobs`).
 //! 2. **Decoding.** The bytes are decoded beside the buffer: first checked as
 //!    JSON, then the typed request built from the spans of the text
-//!    ([`json`]), with no generic tree of the whole document. The job was
-//!    selected with its kind's complete decoding claim
+//!    ([`json`]), with no generic tree of the whole document. The job starts
+//!    with its kind's complete decoding claim
 //!    (`crate::jobs::Continuation::specification_claim`): what the buffer and
 //!    every allocation decoding and validation make at once can hold, for
 //!    any text of its size. For an Archive specification that is
@@ -146,7 +148,7 @@ impl std::fmt::Debug for Shown<'_> {
 
 /// A validated specification and exactly the specification capacity its
 /// retained representation holds (see the module documentation): one unit,
-/// and its measured bytes, from the reservation its job was selected with.
+/// and its measured bytes, from the reservation its job started with.
 /// Moving it transfers both; dropping it drops the value and then releases
 /// them.
 #[derive(Debug)]

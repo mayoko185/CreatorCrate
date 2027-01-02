@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import path from 'node:path';
 import sharp from 'sharp';
 import { CatalogueReadError } from '../native/catalogue-client.js';
@@ -10,9 +9,7 @@ import { deriveExtensionFromFilename } from './asset-metadata.js';
 import { classifyAssetPath } from './asset-path-classification.js';
 import { isProjectArchived } from './project-state.js';
 import {
-  currentFileMatchesGeneratedOutputProvenance,
   generatedOutputSizeMismatch,
-  nativeWatermarkScopeBlockers,
   isOwnedWatermarkDestination as isOwnedWatermarkDestinationShared,
   isValidGeneratedOutputSha256,
   resolveTrustedWatermarkFile,
@@ -240,28 +237,16 @@ function resolveContained(projectDir, relativePath, code, label) {
   }
 }
 
-function hashRegularFile(absolutePath, code = 'OUTPUT_PATH_UNSAFE', label = 'Output') {
-  inspectRequiredFile(absolutePath, code, label);
-  try {
-    return createHash('sha256').update(fs.readFileSync(absolutePath)).digest('hex');
-  } catch (err) {
-    throw plannerError(`${label} file cannot be hashed.`, code, err);
-  }
-}
-
 // Every plan inspects project files, so planning verifies ownership once at
 // its boundary: early, correct ownership errors, and never a plan built from
-// a substituted root. That is no execution authority: Apply verifies again.
-function resolveProjectContext(projectRepository, projectId, ownershipVerifier) {
-  const project = projectRepository.findById(projectId);
-  if (!project) throw plannerError(`Project ${projectId} not found.`, 'PROJECT_NOT_FOUND');
+// a substituted root. That is no execution authority: Core verifies again.
+function resolveProjectDirectory(project, ownershipVerifier) {
   if (isProjectArchived(project)) {
-    throw plannerError(`Project ${projectId} is archived and cannot be modified.`, 'PROJECT_ARCHIVED');
+    throw plannerError(`Project ${project.id} is archived and cannot be modified.`, 'PROJECT_ARCHIVED');
   }
   if (!project.project_dir) throw plannerError('Project has no stored directory path.', 'PROJECT_DIRECTORY_UNSAFE');
 
-  const projectDir = ownershipVerifier.beginOperation().verifyProject(project).absPath;
-  return { project, projectDir };
+  return ownershipVerifier.beginOperation().verifyProject(project).absPath;
 }
 
 function resolveTrustedWatermarkPath(watermarkPath, watermarkRoot) {
@@ -272,9 +257,9 @@ function resolveTrustedWatermarkPath(watermarkPath, watermarkRoot) {
   }
 }
 
-// `native`: native Watermark execution verifies a replaced output's recorded digest once,
-// when it establishes eligibility, so planning reads no content and requires no recorded
-// filesystem identity; a recorded size that differs refuses it at once.
+// Core verifies a replaced output's recorded digest once, where it captures it,
+// so planning reads no content and requires no recorded filesystem identity; a
+// recorded size that differs refuses it at once.
 function watermarkDestinationOwnership({
   watermarkId,
   destinationAsset,
@@ -286,22 +271,9 @@ function watermarkDestinationOwnership({
   outputNestedPath,
   variant,
   options,
-  projectDir,
-  assetRepository,
-  outputAbsPath,
-  native = false,
 }) {
-  let destinationHash = null;
-  try {
-    if (destinationStats && !native) destinationHash = hashRegularFile(outputAbsPath);
-  } catch {
-    return { owned: false, reasonCode: 'FOREIGN_DESTINATION' };
-  }
-
   const owned = isOwnedWatermarkDestinationShared({
     destinationAsset,
-    destinationStats: native ? null : destinationStats,
-    destinationHash,
     sourceAsset,
     sourceRelativePath,
     outputRelativePath,
@@ -309,27 +281,16 @@ function watermarkDestinationOwnership({
     outputNestedPath,
     variant,
     options,
-    assetRepository,
+    assetExists: () => destinationAsset.generated_source_exists === 1,
     watermarkId,
   });
-  if (!owned || (native && destinationStats && generatedOutputSizeMismatch(destinationAsset, destinationStats))) {
+  if (!owned || (destinationStats && generatedOutputSizeMismatch(destinationAsset, destinationStats))) {
     return {
       owned: false,
       reasonCode: isValidGeneratedOutputSha256(destinationAsset?.generated_output_sha256)
         ? 'FOREIGN_DESTINATION'
         : 'MALFORMED_PROVENANCE',
     };
-  }
-  // Metadata and hash prove only expected content. Replacing an existing output unlinks
-  // it, which Apply allows only for the exact object CreatorCrate published (persisted
-  // provenance), so Preview reports that permanent blocker too. Apply re-checks freshly.
-  if (destinationStats && options.overwrite && !native) {
-    const provenance = typeof assetRepository.findGeneratedOutputProvenance === 'function'
-      ? assetRepository.findGeneratedOutputProvenance(destinationAsset.project_id, destinationAsset.id)
-      : null;
-    if (!currentFileMatchesGeneratedOutputProvenance(outputAbsPath, provenance)) {
-      return { owned: false, reasonCode: 'FOREIGN_DESTINATION', unprovenReplacement: true };
-    }
   }
   return {
     owned: true,
@@ -409,14 +370,27 @@ function markIntraPlanCollisions(candidates) {
   }
 }
 
+// The paths `pathsOf` derives for each of `assets`. What cannot be derived is
+// left out here and told where that asset is planned.
+function pathsPlanned(assets, pathsOf) {
+  return assets.flatMap((asset) => {
+    try {
+      return pathsOf(asset);
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * Plans processing without changing anything. What it says of the database is
+ * read by CreatorCrate Core: the scope with its project and categories, then
+ * what is recorded at the paths the plan would write to.
+ */
 export function createAssetProcessingPlanner({
   scopeService,
-  assetProcessingScopeService,
-  projectRepository,
-  projectService,
-  assetRepository,
-  generatedArtifactRepository,
-  assetCategoryService,
+  // The asset reads of CreatorCrate Core (native/catalogue-client.js).
+  reads,
   projectsRoot,
   sharpImplementation = sharp,
   watermarkPath,
@@ -425,30 +399,12 @@ export function createAssetProcessingPlanner({
   scaleMapService,
   watermarkScaleMap,
   projectDirectoryOwnershipRepository,
-  // Native Archive execution establishes replacement eligibility itself, verifying the
-  // incumbent's recorded digest once where it captures it, after rendering, so its
-  // planning reads no content and needs no historical filesystem identity.
-  nativeArchiveReplacement = false,
-  // Native Watermark execution reads the managed Watermark as it is now and establishes
-  // replacement eligibility itself; Preview plans for it and reports the workflows it does
-  // not perform yet.
-  nativeWatermark = false,
 } = {}) {
-  const resolvedScopeService = scopeService || assetProcessingScopeService;
-  const resolvedProjectRepository = projectRepository || projectService?.repository;
-  if (!resolvedScopeService || typeof resolvedScopeService.resolveAssetProcessingScope !== 'function') {
+  if (typeof scopeService?.resolveAssetProcessingScope !== 'function') {
     throw new Error('createAssetProcessingPlanner requires an asset processing scope service.');
   }
-  if (!resolvedProjectRepository || typeof resolvedProjectRepository.findById !== 'function') {
-    throw new Error('createAssetProcessingPlanner requires a project repository.');
-  }
-  if (!assetRepository
-    || typeof assetRepository.findByProjectIdAndPath !== 'function'
-    || typeof assetRepository.findPublishedReleaseAssetIds !== 'function') {
-    throw new Error('createAssetProcessingPlanner requires an asset repository.');
-  }
-  if (!assetCategoryService || typeof assetCategoryService.listProjectCategories !== 'function') {
-    throw new Error('createAssetProcessingPlanner requires an asset category service.');
+  if (typeof reads?.processingDestinations !== 'function') {
+    throw new Error('createAssetProcessingPlanner requires the asset reads of CreatorCrate Core.');
   }
   if (!projectsRoot) throw new Error('createAssetProcessingPlanner requires a projectsRoot dependency.');
   if (!projectDirectoryOwnershipRepository) {
@@ -462,10 +418,9 @@ export function createAssetProcessingPlanner({
     throw new Error('createAssetProcessingPlanner requires a Sharp implementation.');
   }
 
-  function resolveScope(projectId, scope) {
-    const resolved = resolvedScopeService.resolveAssetProcessingScope(projectId, scope);
-    const context = resolveProjectContext(resolvedProjectRepository, projectId, ownershipVerifier);
-    return { ...resolved, ...context };
+  async function resolveScope(projectId, scope) {
+    const resolved = await scopeService.resolveAssetProcessingScope(projectId, scope);
+    return { ...resolved, projectDir: resolveProjectDirectory(resolved.project, ownershipVerifier) };
   }
 
   // Read for the request the plan is made for: the operation then runs with
@@ -483,29 +438,22 @@ export function createAssetProcessingPlanner({
     }
   }
 
-  function resolveWatermarkInput(rawOptions) {
+  async function resolveWatermarkInput(rawOptions) {
     const input = rawOptions ?? {};
     if (input.watermarkId !== undefined) {
       const watermarkId = input.watermarkId;
       if (!isPositiveSafeInteger(watermarkId)) {
         throw plannerError('watermarkId must be a positive integer.', 'INVALID_WATERMARK_ID');
       }
-      if (!watermarkService || typeof watermarkService.resolveForProcessing !== 'function') {
+      if (!watermarkService || typeof watermarkService.readForNativePreview !== 'function') {
         throw plannerError('Global Watermark processing is unavailable.', 'WATERMARK_SERVICE_UNAVAILABLE');
       }
 
       try {
-        if (nativeWatermark) {
-          const current = watermarkService.readForNativePreview(watermarkId);
-          return { input: current.bytes, watermarkId, metadata: current.watermark };
-        }
-        const resolvedWatermark = watermarkService.resolveForProcessing(watermarkId);
-        return {
-          filePath: resolvedWatermark.filePath,
-          watermarkId,
-          metadata: resolvedWatermark.watermark,
-        };
+        const current = await watermarkService.readForNativePreview(watermarkId);
+        return { input: current.bytes, watermarkId, metadata: current.watermark };
       } catch (cause) {
+        if (cause instanceof CatalogueReadError || refusesAuthority(cause)) throw cause;
         throw plannerError(cause?.message || 'The global Watermark is unavailable.', cause?.code || 'WATERMARK_FILE_INVALID', cause);
       }
     }
@@ -524,7 +472,7 @@ export function createAssetProcessingPlanner({
     }
   }
 
-  function planWatermarkArchives(projectId, resolved, options, candidates, watermarkIdentity = {}) {
+  async function planWatermarkArchives(projectId, resolved, options, candidates, watermarkIdentity = {}) {
     const { watermarkId } = watermarkIdentity;
     if (!options.makeArchives && !options.makeCbz) return { archives: [], blockers: [] };
     if (options.archiveResizedOnlyBlocked) {
@@ -535,12 +483,6 @@ export function createAssetProcessingPlanner({
           reason: 'Refusing to create archives from resized-only output unless resized archive inclusion is explicitly enabled.',
           preventsSourceDeletion: options.deleteSource,
         }],
-      };
-    }
-    if (!generatedArtifactRepository || typeof generatedArtifactRepository.findByProjectIdAndPath !== 'function') {
-      return {
-        archives: [],
-        blockers: [{ code: 'ARTIFACT_PERSISTENCE_UNAVAILABLE', reason: 'Generated artifact persistence is unavailable.', preventsSourceDeletion: options.deleteSource }],
       };
     }
     let plans;
@@ -558,6 +500,7 @@ export function createAssetProcessingPlanner({
       return { archives: [], blockers: [{ code: err.code || 'ARCHIVE_PRECHECK_FAILED', reason, preventsSourceDeletion: options.deleteSource }] };
     }
     if (plans.some((plan) => plan.entries.length === 0)) return { archives: [], blockers: [] };
+    const { artifacts } = await reads.processingDestinations(projectId, { paths: plans.map((plan) => plan.relativePath) });
     const archives = [];
     for (const plan of plans) {
       let status = 'ready';
@@ -566,7 +509,7 @@ export function createAssetProcessingPlanner({
       try {
         const outputPath = resolveContained(resolved.projectDir, plan.relativePath, 'ARCHIVE_PATH_UNSAFE', 'Archive');
         const stats = inspectOptionalFile(outputPath, 'ARCHIVE_PATH_UNSAFE', 'Archive');
-        const artifact = generatedArtifactRepository.findByProjectIdAndPath(projectId, plan.relativePath) || null;
+        const artifact = artifacts.get(plan.relativePath) ?? null;
         if (!artifact && stats) {
           status = 'conflict'; reasonCode = 'ARCHIVE_DESTINATION_CONFLICT'; ownership = 'foreign';
         } else if (artifact) {
@@ -576,13 +519,10 @@ export function createAssetProcessingPlanner({
             status = 'conflict'; reasonCode = 'ARCHIVE_DESTINATION_CONFLICT'; ownership = 'invalid-provenance';
           } else if (!stats) {
             ownership = 'missing-owned-artifact';
-          } else if (hashRegularFile(outputPath) !== artifact.sha256.toLowerCase()) {
+          } else if (generatedOutputSizeMismatch(artifact, stats)) {
             status = 'conflict'; reasonCode = 'ARCHIVE_DESTINATION_CONFLICT'; ownership = 'externally-replaced';
           } else if (!options.replaceExistingArchives) {
             status = 'conflict'; reasonCode = 'ARCHIVE_DESTINATION_CONFLICT'; ownership = 'replace-disabled';
-          } else if (!currentFileMatchesGeneratedOutputProvenance(outputPath, artifact.output_provenance)) {
-            // Row and hash prove only content; Apply replaces only the exact published object.
-            status = 'conflict'; reasonCode = 'ARCHIVE_DESTINATION_CONFLICT'; ownership = 'invalid-provenance';
           } else {
             ownership = 'creatorcrate-owned-replace';
           }
@@ -619,8 +559,16 @@ export function createAssetProcessingPlanner({
 
   async function planConvert(projectId, scope, rawOptions) {
     const options = normalizeConversionOptions(rawOptions);
-    const resolved = resolveScope(projectId, scope);
-    const categories = assetCategoryService.listProjectCategories(projectId);
+    const resolved = await resolveScope(projectId, scope);
+    const { categories } = resolved;
+    const sources = resolved.assets.filter((asset) => isSupportedConversionSource(deriveExtensionFromFilename(baseItem(asset).filename ?? '')));
+    const recorded = await reads.processingDestinations(projectId, {
+      paths: pathsPlanned(sources, (asset) => {
+        const derived = deriveConversionOutputPlan(baseItem(asset).relativePath, options);
+        return [derived.outputRelativePath, ...(derived.originalRelativePath ? [derived.originalRelativePath] : [])];
+      }),
+      assetIds: options.originalHandling === 'delete' ? sources.map((asset) => asset.id) : [],
+    });
     const items = [];
     const candidates = [];
 
@@ -649,7 +597,7 @@ export function createAssetProcessingPlanner({
         const sourceAbsPath = resolveContained(resolved.projectDir, derived.sourceRelativePath, 'SOURCE_PATH_UNSAFE', 'Source');
         const sourceStats = inspectRequiredFile(sourceAbsPath, 'SOURCE_PATH_UNSAFE', 'Source');
         const outputAbsPath = resolveContained(resolved.projectDir, derived.outputRelativePath, 'OUTPUT_PATH_UNSAFE', 'Output');
-        const destinationAsset = assetRepository.findByProjectIdAndPath(projectId, derived.outputRelativePath) || null;
+        const destinationAsset = recorded.assets.get(derived.outputRelativePath) ?? null;
         const destinationStats = derived.sameExtension
           ? sourceStats
           : inspectOptionalFile(outputAbsPath, 'OUTPUT_PATH_UNSAFE', 'Output');
@@ -730,7 +678,7 @@ export function createAssetProcessingPlanner({
           );
           inspectOptionalDirectory(originalsDirAbsPath);
           const originalStats = inspectOptionalFile(originalAbsPath, 'ORIGINAL_PATH_UNSAFE', 'Original');
-          const originalAsset = assetRepository.findByProjectIdAndPath(projectId, derived.originalRelativePath);
+          const originalAsset = recorded.assets.get(derived.originalRelativePath);
           candidate.originalAbsPath = originalAbsPath;
           candidate.originalStats = originalStats;
           candidate.item.plannedSourceAction = {
@@ -755,9 +703,7 @@ export function createAssetProcessingPlanner({
     }
 
     markIntraPlanCollisions(candidates);
-    const protectedIds = options.originalHandling === 'delete'
-      ? new Set(assetRepository.findPublishedReleaseAssetIds(projectId, candidates.map((candidate) => candidate.asset.id)))
-      : new Set();
+    const protectedIds = recorded.published;
 
     for (const candidate of candidates) {
       let result = candidate.item;
@@ -795,7 +741,7 @@ export function createAssetProcessingPlanner({
     } catch (err) {
       throw plannerError(err.message || 'Prompt editing options are invalid.', err.code || 'INVALID_PROMPT_OPTIONS', err);
     }
-    const resolved = resolveScope(projectId, scope);
+    const resolved = await resolveScope(projectId, scope);
     const items = [];
 
     for (const asset of resolved.assets) {
@@ -876,7 +822,7 @@ export function createAssetProcessingPlanner({
     return completePlan('workflowPromptEdit', projectId, resolved.scope, resolved.assetIds, items, options);
   }
 
-  function planArchives(projectId, scope, rawOptions) {
+  async function planArchives(projectId, scope, rawOptions) {
     let options;
     try {
       options = normalizeArchiveOptions(rawOptions);
@@ -884,7 +830,7 @@ export function createAssetProcessingPlanner({
       throw plannerError(err.message || 'Archive options are invalid.', err.code || 'INVALID_ARCHIVE_OPTIONS', err);
     }
 
-    const resolved = resolveScope(projectId, scope);
+    const resolved = await resolveScope(projectId, scope);
     const items = [];
     const sources = [];
     const imageFormats = options.archives
@@ -954,14 +900,7 @@ export function createAssetProcessingPlanner({
       plans = [];
     }
 
-    if (plans.length > 0
-      && (!generatedArtifactRepository || typeof generatedArtifactRepository.findByProjectIdAndPath !== 'function')) {
-      operationBlockers.push({
-        code: 'ARTIFACT_PERSISTENCE_UNAVAILABLE',
-        reason: 'Generated artifact persistence is unavailable.',
-      });
-    }
-
+    const { artifacts } = await reads.processingDestinations(projectId, { paths: plans.map((plan) => plan.relativePath) });
     const archives = [];
     const destinationPaths = new Map();
     const destinationIdentities = new Map();
@@ -991,7 +930,7 @@ export function createAssetProcessingPlanner({
         }
         destinationPaths.set(destinationKey, archives.length);
         if (identityKey) destinationIdentities.set(identityKey, archives.length);
-        const artifact = generatedArtifactRepository?.findByProjectIdAndPath(projectId, plan.relativePath) || null;
+        const artifact = artifacts.get(plan.relativePath) ?? null;
         if (reasonCode === 'INTRA_BATCH_COLLISION') {
           ownership = 'aliased-destination';
         } else if (!artifact && stats) {
@@ -1010,9 +949,7 @@ export function createAssetProcessingPlanner({
             ownership = 'invalid-provenance';
           } else if (!stats) {
             ownership = 'missing-owned-artifact';
-          } else if (nativeArchiveReplacement
-            ? generatedOutputSizeMismatch(artifact, stats)
-            : hashRegularFile(outputPath) !== artifact.sha256.toLowerCase()) {
+          } else if (generatedOutputSizeMismatch(artifact, stats)) {
             status = 'conflict';
             reasonCode = 'ARCHIVE_DESTINATION_CONFLICT';
             ownership = 'externally-replaced';
@@ -1020,12 +957,6 @@ export function createAssetProcessingPlanner({
             status = 'conflict';
             reasonCode = 'ARCHIVE_DESTINATION_CONFLICT';
             ownership = 'replace-disabled';
-          } else if (!nativeArchiveReplacement
-            && !currentFileMatchesGeneratedOutputProvenance(outputPath, artifact.output_provenance)) {
-            // Row and hash prove only content; Apply replaces only the exact published object.
-            status = 'conflict';
-            reasonCode = 'ARCHIVE_DESTINATION_CONFLICT';
-            ownership = 'invalid-provenance';
           } else {
             ownership = 'creatorcrate-owned-replace';
           }
@@ -1082,8 +1013,8 @@ export function createAssetProcessingPlanner({
       throw plannerError(err.message || 'Watermark options are invalid.', err.code || 'INVALID_OPTIONS', err);
     }
 
-    const resolved = resolveScope(projectId, scope);
-    const watermarkSelection = resolveWatermarkInput(rawOptions);
+    const resolved = await resolveScope(projectId, scope);
+    const watermarkSelection = await resolveWatermarkInput(rawOptions);
     const watermarkId = watermarkSelection.watermarkId;
     const options = watermarkId === undefined
       ? normalizedOptions
@@ -1102,8 +1033,16 @@ export function createAssetProcessingPlanner({
       throw plannerError('The trusted watermark file is invalid.', 'WATERMARK_FILE_INVALID', err);
     }
 
-    const categories = assetCategoryService.listProjectCategories(projectId);
+    const { categories } = resolved;
     resolveWatermarkOutputCategory(categories, options.outputCategorySlug);
+    const sources = resolved.assets.filter((asset) => WATERMARK_SOURCE_IMAGE_EXTENSIONS.has(deriveExtensionFromFilename(baseItem(asset).filename ?? '')));
+    const recorded = await reads.processingDestinations(projectId, {
+      paths: pathsPlanned(sources, (asset) => {
+        const derived = deriveWatermarkOutputPlan(baseItem(asset).relativePath, options);
+        return [derived.outputRelativePath, ...derived.outputs.map((output) => output.outputRelativePath)];
+      }),
+      assetIds: options.deleteSource ? sources.map((asset) => asset.id) : [],
+    });
     const items = [];
     const candidates = [];
 
@@ -1134,7 +1073,7 @@ export function createAssetProcessingPlanner({
         const geometry = deriveWatermarkGeometry(sourceMetadata, watermarkInput, options);
         const outputAbsPath = resolveContained(resolved.projectDir, derived.outputRelativePath, 'OUTPUT_PATH_UNSAFE', 'Output');
         const outputStats = inspectOptionalFile(outputAbsPath, 'OUTPUT_PATH_UNSAFE', 'Output');
-        const destinationAsset = assetRepository.findByProjectIdAndPath(projectId, derived.outputRelativePath) || null;
+        const destinationAsset = recorded.assets.get(derived.outputRelativePath) ?? null;
         const classification = classifyAssetPath(derived.outputRelativePath, categories);
         const destination = {
           relativePath: derived.outputRelativePath,
@@ -1181,7 +1120,7 @@ export function createAssetProcessingPlanner({
           const outputs = derived.outputs.filter((output) => output.variant === variant).map((output) => {
             const outputPath = resolveContained(resolved.projectDir, output.outputRelativePath, 'OUTPUT_PATH_UNSAFE', 'Output');
             const outputStatsForVariant = inspectOptionalFile(outputPath, 'OUTPUT_PATH_UNSAFE', 'Output');
-            const outputAsset = assetRepository.findByProjectIdAndPath(projectId, output.outputRelativePath) || null;
+            const outputAsset = recorded.assets.get(output.outputRelativePath) ?? null;
             let status = 'planned';
             let reasonCode = null;
             if (outputAsset?.id === asset.id) {
@@ -1196,8 +1135,7 @@ export function createAssetProcessingPlanner({
                 destinationAsset: outputAsset, destinationStats: outputStatsForVariant, sourceAsset: asset,
                 sourceRelativePath: derived.sourceRelativePath, outputRelativePath: output.outputRelativePath,
                 outputCategoryId: outputClassification.categoryId, outputNestedPath: outputClassification.nestedPath,
-                watermarkId, variant: output.variant, options, projectDir: resolved.projectDir, assetRepository, outputAbsPath: outputPath,
-                native: nativeWatermark,
+                watermarkId, variant: output.variant, options,
               });
               if (!ownership.owned) { status = 'conflict'; reasonCode = ownership.reasonCode; }
             }
@@ -1250,19 +1188,13 @@ export function createAssetProcessingPlanner({
             watermarkId,
             variant: derived.variant,
             options,
-            projectDir: resolved.projectDir,
-            assetRepository,
-            outputAbsPath,
-            native: nativeWatermark,
           });
           if (!candidate.candidateOwnership.owned) {
             candidate.preflightConflicts.push({
               code: candidate.candidateOwnership.reasonCode,
               reason: candidate.candidateOwnership.reasonCode === 'MALFORMED_PROVENANCE'
                 ? 'The indexed watermark destination has malformed provenance.'
-                : candidate.candidateOwnership.unprovenReplacement
-                  ? 'CreatorCrate cannot safely replace the existing watermark output.'
-                  : 'The existing watermark destination is not owned by CreatorCrate.',
+                : 'The existing watermark destination is not owned by CreatorCrate.',
             });
           }
         }
@@ -1278,9 +1210,7 @@ export function createAssetProcessingPlanner({
     }
 
     markIntraPlanCollisions(candidates);
-    const protectedIds = options.deleteSource
-      ? new Set(assetRepository.findPublishedReleaseAssetIds(projectId, candidates.map((candidate) => candidate.asset.id)))
-      : new Set();
+    const protectedIds = recorded.published;
 
     for (const candidate of candidates) {
       let result = candidate.item;
@@ -1317,9 +1247,7 @@ export function createAssetProcessingPlanner({
       candidate.result = result;
     }
 
-    const archivePlan = nativeWatermark
-      ? { archives: [], blockers: nativeWatermarkScopeBlockers(options) }
-      : planWatermarkArchives(projectId, resolved, options, candidates, { watermarkId });
+    const archivePlan = await planWatermarkArchives(projectId, resolved, options, candidates, { watermarkId });
     const archiveBlocked = archivePlan.blockers.length > 0 || archivePlan.archives.some((archive) => archive.status !== 'ready');
     const finalItems = archiveBlocked && options.deleteSource
       ? items.map((item) => (item.destructive ? {

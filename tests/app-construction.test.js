@@ -1,9 +1,8 @@
 /**
  * Phase: asset actions chunk 3 — app.js construction wiring.
  *
- * Focused, non-HTTP checks that createApp wires the project operation
- * coordinator into the asset action service, and exposes the constructed
- * service to the asset router.
+ * Focused, non-HTTP checks of which service createApp gives to which other, and
+ * to which router.
  * Deliberately calls createApp directly (no supertest) — this is a
  * construction-time fact, not application behavior.
  */
@@ -295,11 +294,7 @@ import { createProjectAssetCategoryManagementRouter } from '../src/routes/projec
 import { createProjectAssetCategoriesRouter } from '../src/routes/project-asset-categories.js';
 import { createSettingsRouter } from '../src/routes/settings.js';
 import { closeDatabase, databaseGeneration } from '../src/db.js';
-import { createAssetCategoryRepository } from '../src/data/asset-category-repository.js';
 import { createProjectRepository, createProjectService } from './helpers/project-records.js';
-import { createAssetCategoryService } from '../src/services/asset-category-service.js';
-import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { requestSettings } from '../src/native/request-settings.js';
 import { NOTE_REVISION_RETENTION_KEY } from '../src/services/note-revision-settings-service.js';
@@ -339,7 +334,7 @@ describe('app construction — asset actions chunk 3 wiring', () => {
   it('gives every asset action to CreatorCrate Core alone', () => {
     const app = buildApp();
     expect(app.locals).not.toHaveProperty('assetActionService');
-    for (const action of ['renameAsset', 'renameAssetBasename', 'moveAsset', 'moveAssets', 'copyAssets', 'deleteAssets', 'renameAssets', 'removeMissingAssets']) {
+    for (const action of ['renameAsset', 'renameAssetBasename', 'moveAsset', 'moveAssets', 'copyAssets', 'deleteAssets', 'renameJob', 'removeMissingAssets']) {
       expect(typeof app.locals.assetActionClient[action]).toBe('function');
     }
   });
@@ -646,12 +641,12 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(workflowDependencies.pageDefaultsService).toBe(app.locals.pageDefaultsService);
   });
 
-  it('constructs the native asset processing service without route wiring', () => {
+  it('constructs what plans processing and what makes its jobs, for the processing routes alone', () => {
     const app = buildApp();
 
     expect(app.locals.assetProcessingService).toBeTruthy();
-    expect(typeof app.locals.assetProcessingService.convertAssets).toBe('function');
-    expect(typeof app.locals.assetProcessingService.editWorkflowPrompts).toBe('function');
+    expect(Object.keys(app.locals.assetProcessingService).sort())
+      .toEqual(['archiveCreateJob', 'convertCreateJob', 'watermarkCreateJob', 'workflowPromptEditJob']);
     expect(app.locals.assetProcessingScopeService).toBeTruthy();
     expect(typeof app.locals.assetProcessingScopeService.resolveAssetProcessingScope).toBe('function');
     expect(app.locals.assetProcessingPlanner).toBeTruthy();
@@ -662,26 +657,9 @@ describe('app construction — asset actions chunk 3 wiring', () => {
     expect(dependencyInstrumentation.assetRouters[0].args[0]).not.toHaveProperty('assetProcessingPlanner');
   });
 
-  it('wires the recovery evidence recorder over the shared connection into asset processing', () => {
-    const app = buildApp();
-    const recorder = app.locals.processingRecoveryEvidenceRecorder;
-
-    expect(recorder).toBeTruthy();
-    expect(app.locals.assetProcessingService.recoveryEvidenceRecorder).toBe(recorder);
-    // Same connection: a group written through the app's recorder is visible to a
-    // repository over the test's own handle, and to the app's evidence repository.
-    const projectId = Number(db.prepare(`
-      INSERT INTO projects (title, slug, status, project_type) VALUES ('Wired', 'wired', 'tbd', 'images')
-    `).run().lastInsertRowid);
-    const group = recorder.startMutationGroup({ projectId, operation: 'convert', runId: 'job-wired' });
-    expect(db.prepare('SELECT run_id FROM processing_recovery_mutation_groups WHERE group_id = ?')
-      .pluck().get(group.groupId)).toBe('job-wired');
-    expect(app.locals.processingRecoveryEvidenceRepository.findMutationGroup(projectId, group.groupId))
-      .toMatchObject({ runId: 'job-wired', checkpoint: null });
-  });
-
-  it('preserves an injected native asset processing service', () => {
-    const injected = { convertAssets: vi.fn() };
+  it('preserves an injected asset processing service', () => {
+    const job = () => null;
+    const injected = { archiveCreateJob: job, watermarkCreateJob: job, convertCreateJob: job, workflowPromptEditJob: job };
     const app = buildApp({ assetProcessingService: injected });
 
     expect(app.locals.assetProcessingService).toBe(injected);
@@ -838,55 +816,5 @@ describe('app construction — asset actions chunk 3 wiring', () => {
 
   it('does not throw constructing the app (proves the assets router accepts its dependencies)', () => {
     expect(() => buildApp()).not.toThrow();
-  });
-
-  it('gives the asset action client the supplied coordinator instance', async () => {
-    const coordinator = createProjectOperationCoordinator();
-    const app = buildApp({ projectOperationCoordinator: coordinator });
-
-    const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
-    const projectService = createProjectService(db, projectsRoot, {
-      assetCategoryService,
-      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
-    });
-    const project = projectService.create({
-      title: 'Coordinator Sharing', description: '', notes: '', status: 'tbd', priority: 'normal',
-      plannedDate: null, publishedDate: null, patreonUrl: null,
-    });
-
-    let answered;
-    coordinator.run(project.id, () => { answered = app.locals.assetActionClient.deleteAssets(project.id, [1]).catch((err) => err); });
-
-    // Refused only because THIS externally-held coordinator instance is the
-    // one the client checks: another one would not know of the operation.
-    expect(await answered).toMatchObject({ name: 'AssetActionError', code: 'PROJECT_BUSY' });
-    // The coordinator is free again once the outer .run() above returns.
-    expect(coordinator.isActive(project.id)).toBe(false);
-  });
-
-  it('defaults to its own coordinator when none is injected', async () => {
-    const app = buildApp();
-
-    const assetCategoryService = createAssetCategoryService(createAssetCategoryRepository(db));
-    const projectService = createProjectService(db, projectsRoot, {
-      assetCategoryService,
-      projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
-    });
-    const project = projectService.create({
-      title: 'Default Coordinator', description: '', notes: '', status: 'tbd', priority: 'normal',
-      plannedDate: null, publishedDate: null, patreonUrl: null,
-    });
-
-    // A move of an unknown asset is refused quickly — enough to prove the
-    // default coordinator accepted and released the project without requiring
-    // real concurrent contention: a second one is refused for the same
-    // reason, not because the project is busy.
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      // Asked for beside no web request, Core refuses it itself.
-      // eslint-disable-next-line no-await-in-loop
-      const refused = await app.locals.assetActionClient.moveAssets(project.id, [999999], 1).catch((err) => err);
-      expect(refused).toBeInstanceOf(Error);
-      expect(refused.code).not.toBe('PROJECT_BUSY');
-    }
   });
 });

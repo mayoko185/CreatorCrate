@@ -11,9 +11,9 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createProcessingJobService } from '../../src/services/processing-job-service.js';
-import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { openTestDatabase } from '../helpers/database.js';
+import { jobMakersOver, processingClientDouble, processingCompositionDouble } from '../helpers/processing-client-double.js';
+import { servedProcessing } from '../helpers/served-processing.js';
 
 let buildRoot;
 let viteDistRoot;
@@ -40,8 +40,9 @@ async function createFixture(page, { sourceNames = ['source.png'], executeArchiv
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   const db = openTestDatabase(path.join(root, 'test.db'));
-  const projectOperationCoordinator = createProjectOperationCoordinator();
-  const processingJobService = createProcessingJobService({ projectOperationCoordinator });
+  // Core makes the archives, unless a test says what becomes of the job.
+  const served = executeArchive ? null : await servedProcessing(db, projectsRoot);
+  const processing = executeArchive ? processingClientDouble() : null;
   let server;
 
   try {
@@ -52,8 +53,8 @@ async function createFixture(page, { sourceNames = ['source.png'], executeArchiv
       useViteAssets: true,
       viteDistRoot,
       authentication,
-      projectOperationCoordinator, processingJobService,
-      alreadyCoordinatedProcessingExecutor: executeArchive ? { createArchives: executeArchive } : undefined,
+      nativeRecoveryComposition: served?.composition ?? processingCompositionDouble(processing),
+      ...(executeArchive ? { assetProcessingService: jobMakersOver({ createArchives: executeArchive }) } : {}),
     });
     const project = app.locals.projectService.create({
       title: 'Archive Editor Browser',
@@ -78,14 +79,15 @@ async function createFixture(page, { sourceNames = ['source.png'], executeArchiv
 
     return {
       project,
-      app, db, baseURL, projectDir, originalFiles, processingJobService,
+      app, db, baseURL, projectDir, originalFiles,
       async close() {
-        await processingJobService.waitForIdle();
+        await app.locals.processingClient.waitForIdle();
         if (server) {
           server.closeAllConnections();
           await new Promise((resolve) => server.close(resolve));
           server = null;
         }
+        await served?.close();
         closeDatabase(db);
         fs.rmSync(root, { recursive: true, force: true });
       },
@@ -95,6 +97,7 @@ async function createFixture(page, { sourceNames = ['source.png'], executeArchiv
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }
+    await served?.close();
     closeDatabase(db);
     fs.rmSync(root, { recursive: true, force: true });
     throw error;
@@ -352,7 +355,7 @@ test('one mixed batch freezes submission, survives polling interruption and reop
     if (polls === 1) { pollInterrupted.resolve(); return route.abort(); }
     if (!finishPolling) return route.fulfill({ json: { ok: true, job: { id: jobId, state: 'running', progress: { completed: 8, total: 8 } } } });
     const response = await route.fetch();
-    terminalResult = (await response.json()).job.result;
+    terminalResult = (await response.json()).job;
     await route.fulfill({ response });
   });
   try {
@@ -398,12 +401,11 @@ test('one mixed batch freezes submission, survives polling interruption and reop
     finishPolling = true;
     await expect(dialog.locator('[data-processing-status]')).toHaveText('Applied.');
     await expect(dialog.locator('[data-processing-error]')).toBeHidden();
-    await expect(dialog.locator('[data-processing-result-body] li')).toHaveCount(4);
-    await expect(dialog.locator('[data-processing-result-body]')).toContainText('WebP lossless');
+    await expect(dialog.locator('[data-processing-result-body]')).toContainText('Generated 4 archives from 2 source assets.');
     await expect(dialog.locator('[data-archive-add]')).toBeEnabled();
     await expect(field(entries(page).nth(3), 'webpQuality')).toBeDisabled();
     expect(applyCount).toBe(1);
-    expect(terminalResult.result.sources.map((source) => source.assetId)).toEqual(ids);
+    expect(terminalResult).toMatchObject({ result: null, planned: { requested: 2, archives: 4 }, report: { summary: { outputs: 4, counts: { published: 4 } } } });
     const rows = fixture.db.prepare('SELECT * FROM generated_artifacts WHERE project_id = ?').all(fixture.project.id);
     expect(rows).toHaveLength(4);
     for (const archive of payload.plan.archives) {
@@ -413,7 +415,6 @@ test('one mixed batch freezes submission, survives polling interruption and reop
       expect(row.generated_by).toBe('archives');
       expect(row.sha256).toBe(createHash('sha256').update(bytes).digest('hex'));
       expect(archive.containerFormat === '7z' ? await read7zEntryNames(bytes) : await zipEntryNames(filename)).toEqual(archive.entryNames);
-      await expect(dialog.locator('[data-processing-result-body]')).toContainText(archive.filename);
     }
     for (const [filename, bytes] of fixture.originalFiles) expect(fs.readFileSync(filename)).toEqual(bytes);
     const resultText = await dialog.locator('[data-processing-result-body]').textContent();
@@ -731,7 +732,13 @@ test('one untouched entry previews and applies exactly one JPEG archive without 
     await expect(dialog.locator('[data-processing-status]')).toHaveText('Applied.');
     expect(archiveRequests).toHaveLength(2);
     expect(archiveRequests[1]).toEqual(archiveRequests[0]);
-    await expect(dialog.locator('[data-processing-result-body] li')).toHaveCount(1);
+    const result = dialog.locator('[data-processing-result-body]');
+    await expect(result.locator(':scope > p')).toHaveText(['Generated 1 archive from 1 source asset.']);
+    // Its outputs are read only once their section is opened.
+    await expect(result.locator('li')).toHaveCount(0);
+    await result.locator('details[data-processing-report-section="artifacts"] > summary').click();
+    await expect(result.locator('li')).toHaveCount(1);
+    await expect(result.locator('li')).toHaveText('archive_jpg_q80.zip: published');
     const artifacts = fixture.db.prepare('SELECT * FROM generated_artifacts WHERE project_id = ?').all(fixture.project.id);
     expect(artifacts).toHaveLength(1);
     expect(artifacts[0].relative_path).toBe('archive_jpg_q80.zip');

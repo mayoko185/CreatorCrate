@@ -15,7 +15,7 @@ import { closeDatabase } from '../src/db.js';
 import { createApp, shelfOf, pagesOf } from './helpers/app.js';
 import { graphCreation, installationAuthentication } from './helpers/native-authentication-double.js';
 import { createNativeRestoreDouble } from './helpers/native-restore-double.js';
-import { readCreationGeneration } from '../src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '../src/db.js';
 import {
   NOTE_PAGE_CREATE_OPERATION as PAGE, PROJECT_NOTE_CREATE_OPERATION as PROJECT_NOTE,
 } from '../src/services/note-creation-operations.js';

@@ -1562,6 +1562,42 @@ pub enum Kept {
     Neighbour,
 }
 
+/// The records of the application's former processing writers that recovery has
+/// not taken over ([`super::Store::unadopted_legacy`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnadoptedLegacy {
+    pub groups: u64,
+    /// The files they name as evidence.
+    pub files: u64,
+    /// A writer that ended without establishing the state of the project's files
+    /// left the project closed to processing. Nothing but an adoption opens it.
+    pub gated: bool,
+}
+
+impl super::Store {
+    /// What the application's former processing writers recorded of `project`
+    /// and no adoption has taken over.
+    pub fn unadopted_legacy(&self, project: Option<i64>) -> Result<UnadoptedLegacy, PersistenceError> {
+        let count = |table: &str| -> Result<u64, PersistenceError> {
+            let found: i64 = self.conn.query_row(&format!("SELECT count(*) FROM {table} WHERE project_id = ?1"), [project], |row| row.get(0))?;
+            Ok(found.unsigned_abs())
+        };
+        let gated = match project {
+            Some(project) => self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM app_meta WHERE key = ?1)",
+                [format!("{}{project}", super::legacy::GATE_PREFIX)],
+                |row| row.get(0),
+            )?,
+            None => false,
+        };
+        Ok(UnadoptedLegacy {
+            groups: count("processing_recovery_mutation_groups")?,
+            files: count("processing_recovery_evidence")?,
+            gated,
+        })
+    }
+}
+
 impl Write<'_> {
     /// One item of `id` as a cleanup's planning reads it (D2-READ01): found
     /// `at`, keeping what `kept` says, its registration context only where it
@@ -1642,3 +1678,6 @@ impl Write<'_> {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;

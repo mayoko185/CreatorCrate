@@ -137,7 +137,7 @@ describe('correlated native worker transport', () => {
     const reply = (jobId, gate) => `{"type":"job","id":$ID,"job_id":${jobId},"kind":"k","project":"p","state":"running",`
       + `"stop_requested":false,"progress":{"completed":0,"total":1},"gate":{"state":"${gate}"}}`;
     // What each asks beside its job, and the gate its reply must then report.
-    const SHAPES = { job_registration: [{}, 'attempted'], job_report: [{ outcome: 'completed' }, 'reported'] };
+    const SHAPES = { job_registration: [{}, 'attempted'] };
     const request = (type, jobId, { owned = true } = {}) => {
       const [fields, gate] = SHAPES[type] ?? [type.endsWith('_proceed') ? { proceed: true } : {}, 'authorized'];
       return worker.jobRequest(type, { job_id: jobId, ...fields, reply: reply(jobId, gate) }, { owner: owned ? String(jobId) : undefined });
@@ -157,7 +157,7 @@ describe('correlated native worker transport', () => {
 
     // With no control exchange free, what follows a waiting request waits too.
     const control = Array.from({ length: 8 }, (_, i) => worker.jobRequest('job_cancel', { job_id: 40 + i, hold: true }, { owner: String(40 + i) }));
-    const types = ['job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon', 'job_registration', 'job_report'];
+    const types = ['job_proceed', 'notification_proceed', 'scan_proceed', 'job_cancel', 'job_abandon', 'job_registration'];
     const waiting = types.flatMap((type, i) => [request(type, 200 + i), request('job_release', 200 + i)]);
     await tick();
     expect(types.map((_, i) => of(200 + i))).toEqual(types.map(() => []));

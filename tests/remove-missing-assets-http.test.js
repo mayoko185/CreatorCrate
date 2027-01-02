@@ -5,9 +5,7 @@ import path from 'node:path';
 import request from 'supertest';
 import sharp from 'sharp';
 import { createApp } from './helpers/app.js';
-import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
 import { closeDatabase } from '../src/db.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { openTestDatabase } from './helpers/database.js';
 import { catalogueRecords } from './helpers/catalogue-records.js';
@@ -27,7 +25,6 @@ describe('Remove missing assets — enhanced JSON', () => {
   let app;
   let agent;
   let csrfToken;
-  let coordinator;
   let rebuild;
   let fixtureCount = 0;
 
@@ -38,10 +35,9 @@ describe('Remove missing assets — enhanced JSON', () => {
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    coordinator = createProjectOperationCoordinator();
     rebuild = async (options = {}) => {
       app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-        authConfig: AUTH_CONFIG, projectOperationCoordinator: coordinator, ...options,
+        authConfig: AUTH_CONFIG, ...options,
       });
       ({ agent, csrfToken } = await authenticate(app));
     };
@@ -349,80 +345,6 @@ describe('Remove missing assets — enhanced JSON', () => {
     const scan = (f) => agent.post(`/projects/${f.projectId}/scan/manual`).type('form').send({ _csrf: csrfToken });
     const apply = (f) => agent.post(`/projects/${f.projectId}/assets/processing/watermark/apply`)
       .set('Accept', 'application/json').set('X-CSRF-Token', csrfToken).send({});
-
-    it('refuses a busy project (a real held project lock) at once with nothing removed, and a scan goes on beside it', async () => {
-      const f = await createProject({ wip: ['a.png', 'b.png'], missing: ['wip/a.png'] });
-      let release;
-      const held = coordinator.runAsync(f.projectId, () => new Promise((resolve) => { release = resolve; }));
-      try {
-        const response = await postJson(f).expect(409);
-        expect(response.body).toEqual({
-          status: 'error', outcome: 'refused', code: 'PROJECT_BUSY', message: `${busy} Nothing was removed.`,
-        });
-        const native = await postNative(f).expect(409);
-        expect(native.headers['content-type']).toMatch(/text\/html/);
-        expect(native.text).toContain(busy);
-        expect(missingIds(f.projectId)).toHaveLength(1);
-
-        fs.rmSync(path.join(f.directory, 'wip', 'b.png'));
-        const scanned = await scan(f).expect(302);
-        expect(scanned.headers.location).toContain('scan_result=ok');
-        expect(missingIds(f.projectId)).toHaveLength(2);
-      } finally {
-        release();
-        await held;
-      }
-      expect(removalLogs(f.projectId)).toEqual([]);
-      // Refused, not queued: the end of the other operation removes nothing.
-      expect(missingIds(f.projectId)).toHaveLength(2);
-      await postJson(f).expect(200);
-      expect(missingIds(f.projectId)).toEqual([]);
-    });
-
-    it('is not refused for the lock of another project', async () => {
-      const f = await createProject({ wip: ['a.png'], missing: ['wip/a.png'] });
-      const other = await createProject({ wip: ['b.png'], missing: ['wip/b.png'] });
-      let release;
-      const held = coordinator.runAsync(other.projectId, () => new Promise((resolve) => { release = resolve; }));
-      try {
-        const response = await postJson(f).expect(200);
-        expect(response.body).toMatchObject({ outcome: 'removed', removedCount: 1 });
-      } finally {
-        release();
-        await held;
-      }
-      expect([missingIds(f.projectId), missingIds(other.projectId).length]).toEqual([[], 1]);
-    });
-
-    it('while Core removes, refuses the application\'s own operations of that project alone, and neither a scan nor work accepted earlier', async () => {
-      let answer;
-      const removeMissingAssets = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
-      // The application's own client, over its hold of the project.
-      await rebuild({ catalogueChanges: { ...catalogueChangesOf(db), removeMissingAssets } });
-      const f = await createProject({ wip: ['a.png', 'b.png'], missing: ['wip/a.png'] });
-      const other = await createProject({ wip: ['c.png'] });
-      const removal = postJson(f).then((response) => response);
-      await vi.waitFor(() => expect(removeMissingAssets).toHaveBeenCalledTimes(1));
-
-      expect((await postJson(f).expect(409)).body.code).toBe('PROJECT_BUSY');
-      expect((await apply(f).expect(409)).body).toEqual({ ok: false, error: { code: 'PROJECT_BUSY', message: busy } });
-      // Another of Core's goes on beside it, and is asked for.
-      await expect(app.locals.assetActionClient.deleteAssets(f.projectId, [f.id('b.png')])).rejects.toMatchObject({ code: 'authority_required' });
-      expect((await apply(other)).body.error.code).not.toBe('PROJECT_BUSY');
-      expect((await scan(f).expect(302)).headers.location).toContain('scan_result=ok');
-      const accepted = vi.fn();
-      const job = coordinator.runAsync(f.projectId, accepted);
-      await Promise.resolve();
-      expect(accepted).not.toHaveBeenCalled();
-
-      answer({ removed: { count: 1, ids: Buffer.from([2]).toString('base64') }, published: { count: 0, ids: '' } });
-      expect((await removal).body).toMatchObject({ outcome: 'removed', removedCount: 1 });
-      await job;
-      expect(accepted).toHaveBeenCalledTimes(1);
-      expect(removeMissingAssets).toHaveBeenCalledTimes(1);
-      expect((await apply(f)).body.error.code).not.toBe('PROJECT_BUSY');
-      expect(coordinator.isActive(f.projectId)).toBe(false);
-    });
 
     it.each([
       ['Core is busy', () => new CatalogueChangeError('not_performed', { busy: true }), 503, 'REMOVE_MISSING_UNAVAILABLE',

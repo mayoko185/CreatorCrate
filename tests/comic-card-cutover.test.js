@@ -7,7 +7,7 @@ import request from 'supertest';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { createComicAdmission } from '../src/services/comic-admission.js';
 import { createComicRenditionSupervisor } from '../src/services/comic-rendition-process.js';
 import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';

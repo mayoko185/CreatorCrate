@@ -157,15 +157,15 @@ fn what_a_private_directory_holds_is_told_by_its_name() {
     set_aside(&dir.1, ".private").unwrap();
     assert!(set_aside(&dir.1, ".private").is_err());
     assert!(matches!(relocate(&dir.1, "a.png", ".private/0", &file), Moved::There(_)));
-    assert_eq!(clear_aside(&dir.1, ".private", false, || Flow::Continue), Some(false), "a file of the project's keeps it");
+    assert_eq!(clear_aside(&dir.1, ".private", false, || Flow::Continue), Some(Cleared::Refused), "a file of the project's keeps it");
     // Another file that looks the same has its old name.
     dir.file("a.png", "two");
     std::fs::File::options().write(true).open(dir.at("a.png")).unwrap().set_modified(std::fs::metadata(dir.at(".private/0")).unwrap().modified().unwrap()).unwrap();
     assert_eq!(put_back_private(&dir.1, "a.png", ".private/0", false, &file), Returned::Astray);
     std::fs::remove_file(dir.at("a.png")).unwrap();
     assert_eq!(put_back_private(&dir.1, "a.png", ".private/0", false, &file), Returned::Back);
-    assert_eq!((dir.text("a.png").as_deref(), clear_aside(&dir.1, ".private", false, || Flow::Continue)), (Some("one"), Some(true)));
-    assert_eq!(clear_aside(&dir.1, ".private", true, || Flow::Continue), Some(true), "it is gone already");
+    assert_eq!((dir.text("a.png").as_deref(), clear_aside(&dir.1, ".private", false, || Flow::Continue)), (Some("one"), Some(Cleared::Gone)));
+    assert_eq!(clear_aside(&dir.1, ".private", true, || Flow::Continue), Some(Cleared::Gone), "it is gone already");
 }
 
 #[test]

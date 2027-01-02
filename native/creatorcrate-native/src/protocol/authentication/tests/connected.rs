@@ -718,7 +718,7 @@ fn evidence(session: &str, visitor: &str, csrf: &str) -> Value {
 
 /// An authorization's action and target (F04): new work of `submission`.
 fn for_submit(submission: u64) -> Value {
-    json!({ "action": "job_submit", "target_submission": submission, "target_kind": "legacy_convert", "target_project": "p" })
+    json!({ "action": "job_submit", "target_submission": submission, "target_kind": "test_held_body", "target_project": "p" })
 }
 
 /// An authorization of `action` for job `job`.
@@ -744,7 +744,7 @@ impl Peer {
     }
 
     fn submit_under(&mut self, submission: u64, authority: Option<&Held>) -> Value {
-        let mut request = json!({ "type": "job_submit", "submission": submission, "job": { "kind": "legacy_convert", "project": "p" } });
+        let mut request = json!({ "type": "job_submit", "submission": submission, "job": { "kind": "test_held_body", "project": "p" } });
         if let Some(held) = authority {
             request["authority"] = held.auth_id.into();
             request["authority_owner"] = held.owner.clone().into();
@@ -1004,7 +1004,7 @@ fn protected_boundaries_admit_only_verified_owners_and_their_own_action_and_targ
         assert_eq!(peer.receive()["capabilities"], json!(["jobs"]));
         for request in [
             json!({ "type": "job_query", "job_id": 1, "owner": "12345" }),
-            json!({ "type": "job_submit", "submission": 1, "job": { "kind": "legacy_convert", "project": "p" }, "authority": 1, "authority_owner": "1" }),
+            json!({ "type": "job_submit", "submission": 1, "job": { "kind": "test_held_body", "project": "p" }, "authority": 1, "authority_owner": "1" }),
             json!({ "type": "report_read", "job_id": 1, "result": { "session": "1", "job": "1" }, "section": "sources" }),
         ] {
             assert_eq!(error(&peer.call(request.clone())), "authority_required", "{request}");
@@ -1187,6 +1187,7 @@ mod issuance;
 mod notes;
 mod notifications;
 mod observations;
+mod publications;
 mod ownership;
 mod projects;
 mod scans;

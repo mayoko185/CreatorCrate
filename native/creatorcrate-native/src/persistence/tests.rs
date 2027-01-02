@@ -11,8 +11,13 @@ pub(crate) const GENERATION: &str = "0123456789abcdef0123456789abcdef";
 /// (https://sqlite.org/wal.html, "The WAL-Reset Bug").
 const WAL_RESET_FIX: i32 = 3_051_003;
 
-/// A disposable database shaped like the application's: WAL mode and the
-/// `app_meta` table of migration 001 holding a database generation.
+/// The tables of the application that Recovery Details counts, empty.
+pub(crate) const LEGACY_TABLES: &str = "CREATE TABLE processing_recovery_mutation_groups (group_id TEXT PRIMARY KEY, project_id INTEGER NOT NULL);
+    CREATE TABLE processing_recovery_evidence (evidence_id TEXT PRIMARY KEY, project_id INTEGER NOT NULL);";
+
+/// A disposable database shaped like the application's: WAL mode, the
+/// `app_meta` table of migration 001 holding a database generation, and
+/// [`LEGACY_TABLES`].
 pub(crate) fn database(scratch: &Scratch, name: &str, schema: Option<&str>) -> PathBuf {
     let path = scratch.path.join(name);
     let conn = Connection::open(&path).unwrap();
@@ -26,6 +31,7 @@ pub(crate) fn database(scratch: &Scratch, name: &str, schema: Option<&str>) -> P
         [GENERATION_KEY, GENERATION],
     )
     .unwrap();
+    conn.execute_batch(LEGACY_TABLES).unwrap();
     if let Some(sql) = schema {
         conn.execute_batch(sql).unwrap();
     }

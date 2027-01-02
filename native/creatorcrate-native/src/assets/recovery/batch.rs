@@ -5,7 +5,9 @@
 //! far it came, each of its files goes back to where they say it is, from the
 //! last step to the first; a copy goes away. Nothing is registered here that
 //! nobody was told of. What cannot go back stays protected where it is and is
-//! looked at again, and holds up no other file of the batch.
+//! looked at again, and holds up no other file of the batch. A private directory
+//! that alone is left protects nothing: taking it away is tried again a few times,
+//! and then where the user asks or a session begins.
 //!
 //! **Finished.** Where the assets are deleted, their files go for good.
 //!
@@ -19,7 +21,7 @@ use std::time::Instant;
 
 use super::{KIND, Settling};
 use crate::assets::batch::{SLICE, back};
-use crate::assets::storage::{self, Discarded};
+use crate::assets::storage::{self, Cleared, Discarded};
 use crate::durable::Names;
 use crate::filesystem::workspace::Flow;
 use crate::generated::cleanup::End;
@@ -29,6 +31,7 @@ use crate::persistence::PersistenceError;
 use crate::persistence::assets::Ending;
 use crate::persistence::assets::batch::{Interruption, Kind, Leg, Unreturned};
 use crate::persistence::records::Write;
+use crate::recovery::Condition;
 
 /// The claim of the names of one page.
 struct Page {
@@ -82,8 +85,10 @@ pub(super) struct Returning {
     endings: Vec<(u32, Ending)>,
     /// Every page was worked on, and what is left is the private directory.
     clearing: bool,
-    /// Something is left that a later check looks at again.
+    /// A file is left that a later check looks at again.
     left: bool,
+    /// What became of the private directory.
+    cleared: Cleared,
 }
 
 impl Returning {
@@ -102,6 +107,7 @@ impl Returning {
             endings: Vec::new(),
             clearing: false,
             left: false,
+            cleared: Cleared::Unknown,
         };
         Box::new(this).send(execution, Step::Page)
     }
@@ -131,6 +137,7 @@ impl Returning {
             if self.interrupted.registered {
                 self.left |= ending != Ending::Undone;
             } else {
+                self.left |= ending == Ending::Astray;
                 self.endings.push((file.ordinal, ending));
             }
             self.at += 1;
@@ -171,7 +178,7 @@ impl Returning {
         match storage::clear_aside(self.base.scope.root(), &aside, self.interrupted.kind == Kind::Copy, decide) {
             None => Next::Await(self, Wait::Yield),
             Some(cleared) => {
-                self.left |= !cleared;
+                self.cleared = cleared;
                 self.send(execution, Step::End)
             }
         }
@@ -210,6 +217,13 @@ impl Returning {
             },
             Step::End => match decision.take::<Option<&'static str>>() {
                 Some(Some(outcome)) => self.base.end(execution, End::Settled { outcome, replayed: false }, None),
+                // No file waits any more, and the storage answers. Taking that for
+                // storage that does not would try again for as long as it lasts.
+                Some(None) if !self.left && self.cleared == Cleared::Refused => {
+                    let aside = self.interrupted.kind.aside(&self.base.operation);
+                    let residue = Condition::Residue(format!("{aside}: the private directory could not be taken away; no file of the project waits for it"));
+                    self.base.end(execution, End::Unresolved, Some(residue))
+                }
                 Some(None) => self.base.unavailable(execution, "a file could not be put back or taken away"),
                 None => self.base.withheld(execution, "nothing was decided"),
             },
@@ -251,7 +265,7 @@ impl Continuation for Returning {
                 Decision::new(w.unreturned_asset_files(id, self.interrupted.registered, self.beyond)?)
             }
             Step::End => {
-                let ended = w.end_asset_batch(id, self.left)?;
+                let ended = w.end_asset_batch(id, self.left || self.cleared != Cleared::Gone)?;
                 if let Some(outcome) = ended {
                     w.log_batch_resolved(&self.interrupted, outcome);
                 }

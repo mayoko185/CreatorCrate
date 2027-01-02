@@ -88,7 +88,7 @@ describe('Processing job report', () => {
     offerProcessingJobReport(root, body, { id: 'job-1', report: { ...PUBLISHED, detail: 'expired' } });
     const texts = all(body).map((node) => node.textContent).filter(Boolean);
     expect(texts).toEqual([
-      'Detailed report: 1 archive, 3 sources, 0 members, 2 registered identities, 1 diagnostic.',
+      'Detailed report: 1 output, 3 sources, 2 registered identities, 1 diagnostic.',
       'The detailed report is no longer available.',
     ]);
     expect(fetch).not.toHaveBeenCalled();

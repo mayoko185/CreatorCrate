@@ -1,37 +1,39 @@
 /**
- * Thin Node.js client of native processing over the production worker
- * composition. Nothing in production composes it yet.
+ * Processing as CreatorCrate Core carries it out: Archive, Watermark, Convert,
+ * Workflow Prompt and queued Rename. This thin client submits their jobs,
+ * delivers what a selected job needs (src/native/job-delivery.js) and presents
+ * them as GET /processing/jobs/:id tells them
+ * (src/services/processing-job-contract.js). No other implementation of them
+ * exists to fall back to.
  *
- * The worker is the authority for admission, ordering, execution, project
- * grants and terminal outcomes; this client submits jobs, delivers what a
- * selected job needs (src/native/job-delivery.js) and presents the worker's
- * snapshots in the existing processing job contract
- * (src/services/processing-job-service.js, GET /processing/jobs/:id). It
- * keeps no job state of its own: every snapshot is read from the worker, and
- * the per-job bookkeeping here only correlates public job IDs, carries the
- * submission's planning seam and records what this client asked the worker.
+ * The worker is the authority for admission, ordering, execution, what each job
+ * may touch and how it ended. It alone keeps jobs apart, by the paths each
+ * reads and writes, so nothing here holds a project or waits for its other
+ * work. Every snapshot is read from the worker: the per-job bookkeeping here
+ * only correlates public job IDs, carries the submission's planning seam and
+ * records what this client asked the worker. It belongs to the process
+ * (`createProcessingJobs`), as a job's status is still asked for once a Restore
+ * or an authentication change replaced the graph that submitted it.
  *
- * A job is submitted with its kind, project and options alone, without the
- * project's coordination, and waits in the worker's queue. Once selected it
- * waits at its execution gate, still presented as queued, while this client
- * takes the project's coordination, validates the project and builds the
+ * A job is submitted with its kind, project and options alone and waits in the
+ * worker's queue. Once selected it waits at its execution gate, still
+ * presented as queued, while this client validates the project and builds the
  * specification through the submission's `plan` from the application's
  * current state, then declares and delivers it and authorizes execution. A
  * plan that differs from an earlier preview is delivered as it is now; the
- * worker validates its declared size and paths against its limits. Until
- * the authorization a cancellation stops the job; afterwards it is refused,
- * as for any running processing job. A stopped job is presented as queued
- * until the worker reports it settled.
+ * worker validates its declared size and paths against its limits, and decides
+ * every fact of it again. Until the authorization a cancellation stops the job;
+ * afterwards it is refused, as for any running processing job. A stopped job is
+ * presented as queued until the worker reports it settled.
  *
- * The existing Conversion and Workflow Prompt bodies, until their migration,
- * are submitted the same way as transitional legacy-body jobs
- * (`submitLegacyBody`): the worker admits, orders, selects and grants them
- * as any other job, and once one is authorized at its gate and the worker
- * reports it executing, its existing body runs here inside the project's
- * coordination, exactly as the existing processing queue would run it. Its
- * progress and outcome are reported to the worker, which settles the job;
- * the body's result stays here only to be presented once the worker reports
- * that settlement.
+ * A report-bearing job (`presentation: 'report'`) is presented by the report
+ * the worker publishes of it. Once it settled, its complete result is read
+ * through, its report published by the worker and the result acknowledged,
+ * which frees what the worker held for it and lets the report be evicted once
+ * its room is needed. Until then an authorized job is still presented as
+ * running, so a settled one is never seen without what became of its report.
+ * A job the worker ended before it recorded or staged anything has none: its
+ * reason is told instead (`failureBeforeEffects`).
  *
  * Only a session of the production composition, which gates every job, is
  * served. Once the worker session ends, every request is refused as
@@ -41,31 +43,81 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
-  PROCESSING_FAILURE, PROCESSING_JOB_STATES, assertProgress, clientFailureFor, logProcessingJobLifecycle,
-} from '../services/processing-job-service.js';
+  PROCESSING_FAILURE, PROCESSING_JOB_STATES, clientFailureFor, failureBeforeEffects, logProcessingJobLifecycle,
+} from '../services/processing-job-contract.js';
 import { isProjectArchived } from '../services/project-state.js';
 import {
   NativeJobError, absent, contradicted, nativeJobChannel, overloaded,
 } from './job-delivery.js';
 import { WorkerErrorResponse } from './worker-protocol.js';
 
-const { QUEUED, SUCCEEDED, FAILED, CANCELLED } = PROCESSING_JOB_STATES;
+const {
+  QUEUED, RUNNING, SUCCEEDED, FAILED, CANCELLED,
+} = PROCESSING_JOB_STATES;
+const SETTLED = new Set([SUCCEEDED, FAILED, CANCELLED]);
+// Where a report-bearing job's complete result is delivered: the worker's own
+// report store keeps what is presented of it, so reading it through here
+// validates and releases it and keeps nothing.
+const REPORTED_BY_WORKER = Object.freeze({
+  segment() {}, page() {}, finish() {}, restart() {},
+});
+// Refusals that pass by themselves and changed nothing: every consumer of the
+// session is in use, or the worker has sent a page and not yet put back the
+// result's one reader.
+const RESULT_BUSY = new Set(['result_consumers', 'result_reading']);
 // The approved terminal retention, as the worker retains its own records: the
 // correlation of a public ID outlives no record it could still read.
 const TERMINAL_RETENTION_MS = 5 * 60 * 1000;
 const RETAINED_TERMINAL = 100;
-// The worker's job kind for each operation whose existing body it grants.
-const LEGACY_KINDS = Object.freeze({
-  convert: 'legacy_convert',
-  'workflow-prompt': 'legacy_workflow_prompt',
-});
-
 export class NativeProcessingError extends Error {
   constructor(code, message, { cause } = {}) {
     super(message, cause === undefined ? undefined : { cause });
     this.name = 'NativeProcessingError';
     this.code = code;
   }
+}
+
+/**
+ * The bookkeeping of the jobs of one process, whichever graph submitted them,
+ * and whether any is under way: what replaces the database, and the end of the
+ * process, wait for it.
+ */
+export function createProcessingJobs() {
+  const entries = new Map();
+  // Finished jobs, oldest first.
+  const finished = new Map();
+  const underWay = new Set();
+  const waiting = new Set();
+  let following = null;
+  return {
+    entries,
+    finished,
+    /** Accounts for one submission from before its planning until its job ended; returns its end. */
+    begin() {
+      const one = {};
+      underWay.add(one);
+      return () => {
+        if (!underWay.delete(one) || underWay.size > 0) return;
+        for (const resolve of waiting) resolve();
+        waiting.clear();
+      };
+    },
+    /** Keeps what `channel` learns of the jobs' reports with them, once for each channel. */
+    follow(channel) {
+      if (following === channel) return;
+      following = channel;
+      // Each presented job keeps its own record of its report (summary, result
+      // identity, expiry), for as long as the job is presented: bounded by the
+      // presented jobs, and never lost to the channel's own bounded index.
+      channel.observeReports?.((record) => {
+        for (const entry of entries.values()) {
+          if (entry.jobId === record.jobId) entry.report = record;
+        }
+      });
+    },
+    hasActiveJobs: () => underWay.size > 0,
+    waitForIdle: () => (underWay.size === 0 ? Promise.resolve() : new Promise((resolve) => { waiting.add(resolve); })),
+  };
 }
 
 function assertProjectId(projectId) {
@@ -93,7 +145,7 @@ function refusal(err) {
   if (err instanceof WorkerErrorResponse) {
     return new NativeProcessingError(err.code, `The native worker refused the job: ${err.message}`, { cause: err });
   }
-  if (err instanceof NativeJobError && (err.code === 'coordination_held' || err.code === 'invalid_request')) return err;
+  if (err instanceof NativeJobError && err.code === 'invalid_request') return err;
   return unavailable(err);
 }
 
@@ -103,20 +155,34 @@ function atInitialGate(reply) {
   return reply.state === 'running' && (reply.gate?.state === 'waiting' || reply.gate?.state === 'closed');
 }
 
+// Whether a report-bearing job that ran has settled and its result is still
+// being taken from the worker.
+function reporting(entry, reply) {
+  return entry.presentation === 'report' && !entry.done && entry.delivery.authorized && SETTLED.has(reply.state);
+}
+
 // The public state of a worker snapshot. A selected job that was never
 // authorized has not started, so it stays queued, even once stopped, until
 // the worker reports it settled: only that settlement is terminal. A job this
 // client refused settles cancelled and is presented as failed.
+// Nor did a job that settled in order but whose result tells of a failure do
+// what it was submitted for.
 function publicState(entry, reply) {
   if (atInitialGate(reply)) return QUEUED;
+  if (reporting(entry, reply)) return RUNNING;
   if (reply.state === 'cancelled' && entry.delivery.refusal !== undefined) return FAILED;
+  if (reply.state === SUCCEEDED && toldFailure(entry, reply) !== null) return FAILED;
   return reply.state;
 }
 
-// A legacy body's result is its own return value, presented only once the
-// worker reports the job succeeded from its reported outcome.
+// The error the retained result of a job that ran tells of, by the
+// submission's own `failure`; null for none, and for a job without one.
+function toldFailure(entry, reply) {
+  if (!entry.failure || !entry.delivery.authorized || (reply.state !== SUCCEEDED && reply.state !== FAILED)) return null;
+  return entry.failure(reply.result ?? null);
+}
+
 function presentedResult(entry, reply) {
-  if (entry.legacy) return entry.delivery.outcome?.value ?? null;
   return entry.present ? entry.present(reply.result ?? null) : null;
 }
 
@@ -125,17 +191,21 @@ function presentedResult(entry, reply) {
 // success, so the caller sees what was applied, registered or left uncertain.
 function settledResult(entry, reply, state) {
   if (state === SUCCEEDED) return presentedResult(entry, reply);
-  if ((state === FAILED || state === CANCELLED) && !entry.legacy && reply.result != null) {
+  if ((state === FAILED || state === CANCELLED) && reply.result != null) {
     return presentedResult(entry, reply);
   }
   return null;
 }
 
-// As the existing processing queue presents a failed body; any other failure
-// is presented as a processing failure.
-function presentedFailure(entry) {
-  const { outcome } = entry.delivery;
-  return outcome?.failed ? clientFailureFor(outcome.error) : PROCESSING_FAILURE;
+// A job refused before it began tells its refusal, one whose result tells of a
+// failure that, and one the worker ended before it did anything why it did; any
+// other failure is presented as a processing failure.
+function presentedFailure(entry, reply) {
+  const { refusal: refused } = entry.delivery;
+  if (refused !== undefined) return clientFailureFor(refused);
+  const told = toldFailure(entry, reply);
+  if (told !== null) return clientFailureFor(told);
+  return entry.beforeEffects ? failureBeforeEffects(reply.failure) : PROCESSING_FAILURE;
 }
 
 // The public report state of a job (summary first, EA-15): null for a job
@@ -149,6 +219,16 @@ function publicReport(entry) {
   return { state: 'published', summary: record.summary, detail: record.expired ? 'expired' : 'available' };
 }
 
+// The counts of a report, as the log keeps them of a job that ended.
+function reportedCounts(report) {
+  if (!report) return undefined;
+  const { outputs, counts } = report.summary;
+  const unfinished = outputs - counts.published - counts.replaced - counts.unchanged;
+  return {
+    outputCount: outputs, publishedCount: counts.published, replacedCount: counts.replaced, unchangedCount: counts.unchanged, unfinishedCount: unfinished,
+  };
+}
+
 function snapshot(entry, reply) {
   const state = publicState(entry, reply);
   const { completed, total } = reply.progress;
@@ -158,8 +238,9 @@ function snapshot(entry, reply) {
     state,
     progress: state === QUEUED || (completed === 0 && total === 0) ? null : { completed, total },
     result: settledResult(entry, reply, state),
-    error: state === FAILED ? { ...presentedFailure(entry) } : null,
+    error: state === FAILED ? { ...presentedFailure(entry, reply) } : null,
     report: publicReport(entry),
+    planned: state === QUEUED ? null : entry.planned,
     presentation: entry.presentation,
   };
 }
@@ -169,40 +250,30 @@ function snapshot(entry, reply) {
  * @param {object} deps.worker - a production-composition connection from
  *   `startNativeWorker`, shared with the native recovery client
  * @param {{ findById(id: number): object|undefined }} deps.projects
- * @param {object} deps.projectOperationCoordinator - the application's coordinator
  * @param {object} deps.ownershipVerifier - `createProjectDirectoryOwnershipVerifier`
  *   over the projects root the worker was granted
  * @param {(gate: object) => 'committed'|'refused'|'failed'} [deps.registration] -
- *   attempts a presented registration round, as `attemptRegistration` over the
- *   application's receipts and its domain registration
+ *   attempts a presented registration round and tells how the attempt ended; the
+ *   worker settles the round from its receipt alone
  * @param {object} [deps.applicationLogger]
  * @param {number} [deps.pollMs] - interval between job status requests
+ * @param {ReturnType<typeof createProcessingJobs>} [deps.jobs] - the process's jobs; its own by default
  * @param {object} [deps.channel] - the job channel over `worker`, made here by default
  */
 export function createNativeProcessingClient({
-  worker, projects, projectOperationCoordinator, ownershipVerifier,
-  registration = null, applicationLogger = null, pollMs = 20, now = Date.now, channel: given = null,
+  worker, projects, ownershipVerifier,
+  registration = null, applicationLogger = null, pollMs = 20, now = Date.now, channel: given = null, jobs = createProcessingJobs(),
 }) {
   if (!worker?.jobs || worker.gated !== true) {
     throw new Error('createNativeProcessingClient requires a production worker, which gates every job.');
   }
-  for (const [name, value] of Object.entries({ projects, projectOperationCoordinator, ownershipVerifier })) {
+  for (const [name, value] of Object.entries({ projects, ownershipVerifier })) {
     if (!value) throw new Error(`createNativeProcessingClient requires ${name}.`);
   }
   // The job channel over `worker`; a given one (tests) must be over it.
   const channel = given ?? nativeJobChannel(worker);
-  const entries = new Map();
-  // Finished jobs, oldest first.
-  const finished = new Map();
-  // Each presented job keeps its own record of its report (summary, result
-  // identity, expiry) once its publication is confirmed, for as long as the
-  // job is presented: bounded by the presented jobs, and never lost to the
-  // channel's own bounded index.
-  channel.observeReports?.((record) => {
-    for (const entry of entries.values()) {
-      if (entry.jobId === record.jobId) entry.report = record;
-    }
-  });
+  const { entries, finished } = jobs;
+  jobs.follow(channel);
   // Submission reservations neither released nor taken over by a submission,
   // each with the delivery reservation it accounts for.
   const issued = new WeakMap();
@@ -211,9 +282,8 @@ export function createNativeProcessingClient({
     logProcessingJobLifecycle(applicationLogger, level, event, entry, details);
   }
 
-  // A public read or cancellation holds no coordination, so it does not wait
-  // for the exit: each outstanding delivery holds its own until it observes
-  // the retirement and the exit is confirmed.
+  // A public read or cancellation does not wait for the exit: each outstanding
+  // delivery does, until the exit is confirmed.
   function endIfContradicted(err) {
     if (contradicted(err)) channel.retire();
   }
@@ -229,14 +299,23 @@ export function createNativeProcessingClient({
 
   function reserve(projectId) {
     assertProjectId(projectId);
+    let held;
     try {
-      return channel.reserve(projectId);
+      held = channel.reserve(projectId);
     } catch (err) {
       throw overloaded(err) ? busy(err) : unavailable(err);
     }
+    const end = jobs.begin();
+    return {
+      release() {
+        const released = held.release();
+        end();
+        return released;
+      },
+    };
   }
 
-  // Inside the project's coordination, with the job selected at its gate.
+  // With the job selected at its gate.
   async function prepare(entry) {
     const project = projects.findById(entry.projectId);
     if (!project) throw new NativeProcessingError('project_not_found', `Project ${entry.projectId} does not exist.`);
@@ -257,44 +336,74 @@ export function createNativeProcessingClient({
     if (!Number.isSafeInteger(paths) || paths < 0) {
       throw new NativeProcessingError('specification_invalid', 'The planned specification has no valid affected-path count.');
     }
+    entry.planned = planned.planned ?? null;
     return { text, paths };
   }
 
+  // Takes the complete result of a settled report-bearing job from the
+  // worker (see the module comment). Whatever is only busy is asked again for
+  // as long as the session lasts; a result that cannot be read is given up,
+  // so that it never keeps its place in the worker.
+  async function takeReport(entry) {
+    const { result } = entry.delivery;
+    // It ended before it was authorized to do anything of its own.
+    if (result === null) return;
+    while (result.disposition === 'retained') {
+      try {
+        await result.consume(REPORTED_BY_WORKER);
+      } catch (err) {
+        if (result.disposition !== 'retained' || !channel.connected()) throw err;
+        if (!overloaded(err) && !RESULT_BUSY.has(err?.code)) {
+          await result.surrender();
+          throw err;
+        }
+        await new Promise((resolve) => { setTimeout(resolve, pollMs); });
+      }
+    }
+    entry.beforeEffects = result.report?.state === 'absent';
+  }
+
   async function drive(entry, reservation) {
-    const { delivery, execute } = entry;
+    const { delivery } = entry;
+    const reports = entry.presentation === 'report';
+    let settled = null;
+    let failure = null;
+    const ended = () => {
+      if (settled === SUCCEEDED) {
+        log('info', 'processing.job.succeeded', entry, { result: reports ? reportedCounts(entry.report) : entry.logged });
+      } else if (settled === FAILED) {
+        log('error', 'processing.job.failed', entry, { error: failure, ...(reports ? { result: reportedCounts(entry.report) } : {}) });
+      } else {
+        log('info', 'processing.job.cancelled', entry);
+      }
+    };
     try {
-      // The terminal reply is consumed here, by its logging, while it is
-      // still charged to the connection's decoding allowance.
+      // What is kept of the terminal reply is taken here, while it is still
+      // charged to the connection's decoding allowance.
       await channel.follow(delivery, {
         projectId: entry.projectId,
         jobId: entry.jobId,
-        projectOperationCoordinator,
         prepare: () => prepare(entry),
-        execute: execute && ((updateProgress) => execute({
-          jobId: entry.id,
-          updateProgress: (progress) => updateProgress(assertProgress(progress)),
-        })),
         registration,
         pollMs,
         consume: (reply) => {
-          const state = publicState(entry, reply);
-          if (state === SUCCEEDED) {
-            log('info', 'processing.job.succeeded', entry, { result: presentedResult(entry, reply) });
-          } else if (state === FAILED) {
-            log('error', 'processing.job.failed', entry, {
-              error: delivery.refusal ?? delivery.outcome?.error ?? reply.failure ?? null,
-            });
-          } else {
-            log('info', 'processing.job.cancelled', entry);
-          }
+          const state = reporting(entry, reply) ? reply.state : publicState(entry, reply);
+          if (state === SUCCEEDED && !reports) entry.logged = presentedResult(entry, reply) ?? undefined;
+          failure = delivery.refusal ?? toldFailure(entry, reply) ?? reply.failure ?? null;
+          settled = state;
         },
       });
+      if (reports) await takeReport(entry);
+      ended();
     } catch (err) {
-      if (err instanceof NativeJobError && err.code === 'not_executed') log('info', 'processing.job.cancelled', entry);
+      // What became of the job is known and told; only its report is not.
+      if (settled !== null) {
+        ended();
+        log('warn', 'processing.job.report_unavailable', entry, { error: err });
+      } else if (err instanceof NativeJobError && err.code === 'not_executed') log('info', 'processing.job.cancelled', entry);
       else log('error', 'processing.job.failed', entry, { error: err });
     } finally {
       entry.plan = null;
-      entry.execute = null;
       entry.done = true;
       finished.set(entry.id, now());
       reservation.release();
@@ -303,7 +412,7 @@ export function createNativeProcessingClient({
   }
 
   async function admitEntry({
-    projectId, operation, assetCount, kind, fields, plan, present, execute, reservation, presentation = 'result',
+    projectId, operation, assetCount, kind, grant = null, fields, plan, present, failure = null, reservation, presentation = 'result',
   }) {
     if (reservation !== undefined && (!issued.has(reservation) || reservation.projectId !== projectId)) {
       throw new TypeError('reservation must be an active submission reservation for projectId.');
@@ -318,12 +427,11 @@ export function createNativeProcessingClient({
     }
     let jobId;
     try {
-      jobId = await channel.admit(projectId, { kind, project: String(projectId), ...fields });
+      jobId = await channel.admit(projectId, { kind, project: grant ?? String(projectId), ...fields });
     } catch (err) {
       held.release();
       throw refusal(err);
     }
-    const started = () => log('info', 'processing.job.started', entry);
     const entry = {
       id: randomUUID(),
       projectId,
@@ -332,9 +440,12 @@ export function createNativeProcessingClient({
       jobId,
       plan,
       present,
-      execute,
+      failure,
       presentation,
-      legacy: execute !== null,
+      // What the plan that was delivered is to make, for its page.
+      planned: null,
+      // Whether the worker said that it ended the job before anything was done.
+      beforeEffects: false,
       done: false,
       cancelRejectedLogged: false,
       delivery: {
@@ -343,9 +454,7 @@ export function createNativeProcessingClient({
         authorized: false,
         refusal: undefined,
         release: true,
-        // A legacy body starts once the worker reports it executing.
-        onAuthorized: execute === null ? started : null,
-        onStarted: execute === null ? null : started,
+        onAuthorized: () => log('info', 'processing.job.started', entry),
       },
     };
     entries.set(entry.id, entry);
@@ -356,9 +465,9 @@ export function createNativeProcessingClient({
 
   return {
     /**
-     * Accounts for a submission from before its planning. `submit` or
-     * `submitLegacyBody` takes it over once, after which only that submission releases what it
-     * accounts for; until then, its holder releases it.
+     * Accounts for a submission from before its planning. `submit` takes it
+     * over once, after which only that submission releases what it accounts
+     * for; until then, its holder releases it.
      */
     reserveSubmission(projectId) {
       const held = reserve(projectId);
@@ -379,35 +488,37 @@ export function createNativeProcessingClient({
      * Submits one processing job and resolves with its public job ID once
      * the worker has admitted it. `fields` are the job's bounded native
      * fields besides its kind and project. `plan({ projectId, project })`
-     * builds the detailed specification once the job is selected, inside
-     * the project's coordination, and resolves with `{ specification, paths
-     * }`: well-formed text and the most paths it may affect, which bounds
-     * the delivery and is no evidence of the operation's actual footprint.
+     * builds the detailed specification once the job is selected and resolves
+     * with `{ specification, paths, planned }`: well-formed text, the most
+     * paths it may affect, which bounds the delivery and is no evidence of the
+     * operation's actual footprint, and a few flat facts of what it is to
+     * make, which the job's status tells beside its counts.
      * `present` maps the worker's retained result to the public result.
      * `presentation` is the job's presentation contract (EA-10A), fixed
-     * here for its whole life: `result` (the default), its outgoing result
-     * presentation; or `report`, a permanent report-bearing job, presented
-     * by its bounded report summary and pages and never by an outgoing
-     * result graph, so it takes no `present`.
+     * here for its whole life: `result` (the default), what `present` makes of
+     * its small retained result; or `report`, presented by its bounded report summary and
+     * pages and never by a result, so it takes no `present`.
+     *
+     * `grant` is the engine label of a kind the worker submits under one of
+     * its own instead of the project's, since it claims only the paths it
+     * concerns. `failure(retained)` gives the error the retained result (null
+     * for a lost one) of a job that ran tells of, or null: such a kind settles
+     * in order although it refused what was asked, and is presented as failed.
      */
     async submit({
-      projectId, operation, assetCount, kind, fields = {}, plan, present = null, reservation,
+      projectId, operation, assetCount, kind, grant = null, fields = {}, plan, present = null, failure = null, reservation,
       presentation = 'result',
     }) {
       assertProjectId(projectId);
       if (typeof kind !== 'string' || kind === '') throw new TypeError('A native processing job requires a kind.');
-      // Only submitLegacyBody supplies the body the worker waits on once a
-      // legacy-body job executes; without it the job would hold its grants
-      // until the session retires.
-      if (Object.values(LEGACY_KINDS).includes(kind)) {
-        throw new TypeError('A legacy-body job is submitted through submitLegacyBody.');
-      }
       if (fields === null || typeof fields !== 'object' || Array.isArray(fields)
         || Object.hasOwn(fields, 'kind') || Object.hasOwn(fields, 'project')) {
         throw new TypeError('Native job fields must be an object without "kind" or "project".');
       }
       if (typeof plan !== 'function') throw new TypeError('A native processing job requires its planning seam.');
       if (present !== null && typeof present !== 'function') throw new TypeError('present must be a function.');
+      if (failure !== null && typeof failure !== 'function') throw new TypeError('failure must be a function.');
+      if (grant !== null && (typeof grant !== 'string' || grant === '')) throw new TypeError('grant must be an engine label.');
       if (presentation !== 'result' && presentation !== 'report') {
         throw new TypeError('presentation must be "result" or "report".');
       }
@@ -415,35 +526,7 @@ export function createNativeProcessingClient({
         throw new TypeError('A report-bearing job is presented by its report, never by present.');
       }
       return admitEntry({
-        projectId, operation, assetCount, kind, fields, plan, present, execute: null, reservation, presentation,
-      });
-    },
-
-    /**
-     * Submits the existing body of a Conversion or Workflow Prompt job
-     * (`operation` `convert` or `workflow-prompt`) as a legacy-body job and
-     * resolves with its public job ID once the worker has admitted it.
-     * `execute({ jobId, updateProgress })` is that body, with the contract of
-     * the existing processing queue's `execute`; it is called only once the
-     * worker reports the selected and authorized job executing, inside the
-     * project's coordination, after the project was validated and the
-     * optional `validate({ projectId, project })` did not refuse it there.
-     */
-    async submitLegacyBody({
-      projectId, operation, assetCount, execute, validate = null, reservation,
-    }) {
-      assertProjectId(projectId);
-      const kind = Object.hasOwn(LEGACY_KINDS, operation) ? LEGACY_KINDS[operation] : null;
-      if (kind === null) throw new TypeError('A legacy-body job is a Conversion or Workflow Prompt job.');
-      if (typeof execute !== 'function') throw new TypeError('A legacy-body job requires its execute function.');
-      if (validate !== null && typeof validate !== 'function') throw new TypeError('validate must be a function.');
-      // The worker carries no specification for a legacy body.
-      const plan = async (context) => {
-        await validate?.(context);
-        return { specification: '', paths: 0 };
-      };
-      return admitEntry({
-        projectId, operation, assetCount, kind, fields: {}, plan, present: null, execute, reservation,
+        projectId, operation, assetCount, kind, grant, fields, plan, present, failure, reservation, presentation,
       });
     },
 
@@ -548,14 +631,10 @@ export function createNativeProcessingClient({
       return stopped && delivery.refusal === undefined;
     },
 
-    /** True while any delivery over this worker, recovery included, is outstanding. */
-    hasActiveJobs() {
-      return channel.busy();
-    },
+    /** Whether a submission of this process, or a job of one, has not ended. */
+    hasActiveJobs: jobs.hasActiveJobs,
 
-    waitForIdle() {
-      return channel.idle();
-    },
+    waitForIdle: jobs.waitForIdle,
 
     /**
      * Connected shutdown of the worker session within one budget

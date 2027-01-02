@@ -4,13 +4,15 @@
 // As in the worker, a stop at a waiting gate leaves the job running until
 // its execution thread settles it (`settle`).
 import { describe, expect, it, vi } from 'vitest';
-import { nativeJobChannel } from '../src/native/job-delivery.js';
-import { createNativeProcessingClient } from '../src/native/processing-client.js';
+import { createAssetActionClient } from '../src/native/asset-action-client.js';
+import { NativeJobError, nativeJobChannel } from '../src/native/job-delivery.js';
+import { createNativeProcessingClient, createProcessingJobs } from '../src/native/processing-client.js';
 import { runWithRequestAuthority } from '../src/native/request-authority.js';
 import { WorkerErrorResponse, encodeFrame, jobRequestMessage } from '../src/native/worker-protocol.js';
 import { NativeWorkerError } from '../src/native/worker-supervisor.js';
-import { PROCESSING_RECOVERY_REQUIRED_FAILURE } from '../src/services/processing-job-service.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
+import {
+  PROCESSING_FAILURE, PROCESSING_PATH_PENDING_FAILURE, PROCESSING_PATH_PENDING_UNCHANGED_FAILURE, PROCESSING_RECOVERY_REQUIRED_FAILURE,
+} from '../src/services/processing-job-contract.js';
 import { createCategoryCatalogueClient } from '../src/native/category-catalogue-client.js';
 
 const OP = 'ab'.repeat(16);
@@ -116,12 +118,6 @@ function fakeWorker({ specificationBytes = 32 << 20, owners = false } = {}) {
         if (job.gate?.state !== 'registration') throw refusal('gate_unavailable');
         job.gate = { state: 'attempted' };
       }
-      if (type === 'job_report') {
-        if (job.gate?.state !== 'executing') throw refusal('gate_unavailable');
-        if (fields.token !== job.gate.token) throw refusal('gate_mismatch');
-        if (fields.progress) job.progress = { ...fields.progress };
-        if (fields.outcome) Object.assign(job, { outcome: fields.outcome, gate: { state: 'reported' } });
-      }
       return snapshot(fields.job_id);
     },
   };
@@ -136,10 +132,6 @@ function fakeWorker({ specificationBytes = 32 << 20, owners = false } = {}) {
     // The execution thread settles a job stopped at its gate.
     settle(id) {
       Object.assign(jobs.get(id), { state: 'cancelled', gate: { state: 'closed' } });
-    },
-    // The authorized job's body presents its legacy body as executing.
-    execute(id) {
-      jobs.get(id).gate = { state: 'executing', token: token(id) };
     },
     present(id, round) {
       jobs.get(id).gate = { state: 'registration', token: token(id), ...round };
@@ -169,25 +161,14 @@ function deferred(fake, type) {
   return held;
 }
 
-// Records whether the project's coordination was held at each request.
-function observed(fake, coordinator) {
-  const held = [];
-  const relay = fake.worker.jobRequest;
-  fake.worker.jobRequest = (type, fields, options) => {
-    held.push([type, coordinator.isActive(7)]);
-    return relay(type, fields, options);
-  };
-  return held;
-}
-
-function processing(fake, { coordinator, owned = () => {}, registration, events = [] } = {}) {
+function processing(fake, { owned = () => {}, registration, events = [], jobs } = {}) {
   const log = (entry) => events.push(entry.event);
   return createNativeProcessingClient({
     worker: fake.worker,
     projects: { findById: (id) => (id === 7 ? { id, project_dir: '7-p', status: 'active', archived_at: null } : undefined) },
-    projectOperationCoordinator: coordinator,
     ownershipVerifier: { verifyProject: owned },
     registration,
+    jobs,
     applicationLogger: { info: log, warn: log, error: log },
     pollMs: 1,
   });
@@ -403,39 +384,30 @@ describe('authority of the category changes and of a keyed category creation', (
 });
 
 describe('native processing client', () => {
-  it('holds no coordination while queued, then validates, plans from the current state, declares and authorizes once selected', async () => {
+  it('validates nothing while queued, then validates, plans from the current state, declares and authorizes once selected', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
-    const held = observed(fake, coordinator);
     const events = [];
     const steps = [];
     // The application's state when the job was submitted; it changes while the job waits.
     let current = { specification: SPEC, paths: 2 };
-    const client = processing(fake, {
-      coordinator, events, owned: () => steps.push(['verify', coordinator.isActive(7)]),
-    });
-    const id = await client.submit(submission({
-      plan: () => { steps.push(['plan', coordinator.isActive(7)]); return current; },
-    }));
+    const client = processing(fake, { events, owned: () => steps.push('verify') });
+    const id = await client.submit(submission({ plan: () => { steps.push('plan'); return current; } }));
     // Submission names the job alone; nothing of its specification.
     expect(fake.sent[0]).toEqual({ type: 'job_submit', submission: 1, job: { kind: 'watermark', project: '7' } });
     // Large enough for several pages, with text JSON must escape.
     const spec = JSON.stringify({ items: Array.from({ length: 12000 }, (_, i) => `asset "${i}" \\ é😀`) });
-    current = { specification: spec, paths: 12000 };
+    current = { specification: spec, paths: 12000, planned: { requested: 12000, skipped: 3 } };
 
-    // Queued: polled without coordination, nothing validated.
-    await vi.waitFor(() => expect(held.filter(([type]) => type === 'job_query').length).toBeGreaterThan(3));
-    expect(coordinator.isActive(7)).toBe(false);
-    expect(held.every(([, active]) => !active)).toBe(true);
+    await vi.waitFor(() => expect(fake.sent.filter(({ type }) => type === 'job_query').length).toBeGreaterThan(3));
     expect(steps).toEqual([]);
     expect(await client.getJob(id)).toEqual({
-      id, projectId: 7, state: 'queued', progress: null, result: null, error: null, report: null, presentation: 'result',
+      id, projectId: 7, state: 'queued', progress: null, result: null, error: null, report: null, planned: null, presentation: 'result',
     });
     expect(client.hasActiveJobs()).toBe(true);
 
     fake.select(1);
     await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('authorized'));
-    expect(steps).toEqual([['verify', true], ['plan', true]]);
+    expect(steps).toEqual(['verify', 'plan']);
     const pages = fake.sent.filter((request) => request.type === 'job_proceed');
     expect(pages.length).toBeGreaterThan(2);
     // The changed plan is delivered whole, declared once by its first page.
@@ -448,19 +420,17 @@ describe('native processing client', () => {
       expect(fields.token).toBe(token(1));
       expect(() => encodeFrame(jobRequestMessage(2 ** 53 - 1, type, fields))).not.toThrow();
     }
-    expect(held.filter(([type]) => type === 'job_proceed').every(([, active]) => active)).toBe(true);
 
-    // Held while it runs, and released only after its terminal state and the release of its result.
-    expect(await client.getJob(id)).toMatchObject({ state: 'running' });
+    // Accounted for until its terminal state and the release of its result.
+    expect(await client.getJob(id)).toMatchObject({ state: 'running', planned: { requested: 12000, skipped: 3 } });
     await new Promise((resolve) => { setTimeout(resolve, 10); });
-    expect(coordinator.isActive(7)).toBe(true);
+    expect(client.hasActiveJobs()).toBe(true);
     fake.finish(1, 'succeeded', { status: 'done', convertedCount: 2 });
     await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
-    expect(held.at(-1)).toEqual(['job_release', true]);
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
+    expect(fake.sent.at(-1)).toMatchObject({ type: 'job_release', job_id: 1 });
     expect(await client.getJob(id)).toEqual({
       id, projectId: 7, state: 'succeeded', progress: null, result: { result: { status: 'done', convertedCount: 2 } }, error: null, report: null,
-      presentation: 'result',
+      planned: { requested: 12000, skipped: 3 }, presentation: 'result',
     });
     // One lifecycle event per transition, however often the same state was polled.
     expect(events).toEqual(['processing.job.queued', 'processing.job.started', 'processing.job.succeeded']);
@@ -468,7 +438,7 @@ describe('native processing client', () => {
 
   it('presents the retained result of a native job that failed or was stopped after it began', async () => {
     const fake = fakeWorker();
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const client = processing(fake);
     const cases = [
       ['failed', { archives: ['published', 'uncertain'] }, { result: { archives: ['published', 'uncertain'] } }],
       ['cancelled', { archives: ['published', 'stopped'] }, { result: { archives: ['published', 'stopped'] } }],
@@ -484,31 +454,64 @@ describe('native processing client', () => {
     }
   });
 
-  it('never proceeds a job cancelled while it waits for coordination, and refuses cancellation once authorized', async () => {
+  it('submits a kind of Core\'s own under its label and presents what its result tells, as failed where it refused', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
-    let unblock;
-    const blocker = coordinator.runAsync(7, () => new Promise((resolve) => { unblock = resolve; }));
-    const entered = [];
-    const runAsync = coordinator.runAsync;
-    coordinator.runAsync = (projectId, callback) => { entered.push(projectId); return runAsync(projectId, callback); };
     const events = [];
-    const client = processing(fake, {
-      coordinator, events, owned: () => { throw new Error('never validated'); },
+    const errors = [];
+    const log = (entry) => { events.push(entry.event); if (entry.error) errors.push(entry.error.code); };
+    const client = createNativeProcessingClient({
+      worker: fake.worker,
+      projects: { findById: (id) => ({ id, project_dir: '7-p', status: 'active', archived_at: null }) },
+      ownershipVerifier: { verifyProject() {} },
+      applicationLogger: { info: log, warn: log, error: log },
+      pollMs: 1,
     });
-    const id = await client.submit(submission({ plan: () => { throw new Error('never planned'); } }));
-    fake.select(1);
-    await vi.waitFor(() => expect(entered).toEqual([7]));
-    // Selected, but still waiting for the project's coordination.
-    expect(await client.getJob(id)).toMatchObject({ state: 'queued' });
+    const { renameJob } = createAssetActionClient({ changes: {} });
+    const cases = [
+      ['succeeded', { outcome: 'done', count: 2 }, { state: 'succeeded', result: { requestedCount: 2, changedCount: 2 }, error: null }],
+      ['succeeded', { outcome: 'done', count: 1 }, { state: 'failed', result: null, error: PROCESSING_RECOVERY_REQUIRED_FAILURE }, 'RECOVERY_REQUIRED'],
+      ['succeeded', { outcome: 'refused', code: 'DESTINATION_CONFLICT', count: 0 }, { state: 'failed', result: null, error: PROCESSING_FAILURE }, 'DESTINATION_CONFLICT'],
+      ['succeeded', { outcome: 'refused', code: 'NATIVE_PATH_PENDING', count: 0 }, { state: 'failed', result: null, error: PROCESSING_PATH_PENDING_UNCHANGED_FAILURE }, 'NATIVE_PATH_PENDING'],
+      ['failed', { outcome: 'failed', code: null, count: 0 }, { state: 'failed', result: null, error: PROCESSING_FAILURE }, 'FILESYSTEM_OPERATION_FAILED'],
+      ['failed', { outcome: 'recovery_required', code: null, count: 0 }, { state: 'failed', result: null, error: PROCESSING_RECOVERY_REQUIRED_FAILURE }, 'RECOVERY_REQUIRED'],
+      ['failed', null, { state: 'failed', result: null, error: PROCESSING_RECOVERY_REQUIRED_FAILURE }, 'RECOVERY_REQUIRED'],
+    ];
+    for (const [index, [state, told, presented]] of cases.entries()) {
+      const number = index + 1;
+      const id = await client.submit({
+        projectId: 7, operation: 'rename', assetCount: 2, ...renameJob(7, [4, 5], { renames: [{ assetId: 5, basename: 'b' }, { assetId: 4, basename: 'a' }] }),
+      });
+      expect(fake.sent.filter(({ type }) => type === 'job_submit').at(-1).job).toEqual({ kind: 'asset_change', project: 'asset-change' });
+      expect(await client.getJob(id)).toMatchObject({ state: 'queued', error: null });
+      fake.select(number);
+      await vi.waitFor(() => expect(fake.jobs.get(number).gate.state).toBe('authorized'));
+      expect(JSON.parse(fake.jobs.get(number).received)).toEqual({ operation: 'rename_batch', project: 7, assets: [4, 5], names: ['a', 'b'] });
+      fake.finish(number, state, told && { asset_change: { operation: 'rename_batch', code: null, ...told } });
+      await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
+      expect(await client.getJob(id)).toMatchObject(presented);
+    }
+    expect(errors).toEqual(cases.map(([, , , code]) => code).filter(Boolean));
+    expect(events.filter((event) => event === 'processing.job.succeeded')).toHaveLength(1);
+
+    // One never started is cancelled, whatever its result would have told.
+    const id = await client.submit({ projectId: 7, operation: 'rename', assetCount: 1, ...renameJob(7, [4], { renames: [{ assetId: 4, basename: 'a' }] }) });
     expect(await client.cancel(id)).toBe(true);
-    // Stopped, but queued until the worker reports it settled.
-    expect(await client.getJob(id)).toMatchObject({ state: 'queued', error: null });
-    fake.settle(1);
-    expect(await client.getJob(id)).toMatchObject({ state: 'cancelled' });
+    await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
+    expect(await client.getJob(id)).toMatchObject({ state: 'cancelled', result: null, error: null });
+
+    expect(() => renameJob(7, [4], { renames: [{ assetId: 5, basename: 'a' }] })).toThrow(expect.objectContaining({ code: 'INVALID_RENAME_MAPPING' }));
+    await expect(client.submit(submission({ grant: '' }))).rejects.toThrow('grant must be an engine label.');
+    await expect(client.submit(submission({ failure: 'x' }))).rejects.toThrow('failure must be a function.');
+  });
+
+  it('never plans or proceeds a job cancelled while it is queued, and refuses cancellation once authorized', async () => {
+    const fake = fakeWorker();
+    const events = [];
+    const client = processing(fake, { events, owned: () => { throw new Error('never validated'); } });
+    const id = await client.submit(submission({ plan: () => { throw new Error('never planned'); } }));
+    expect(await client.cancel(id)).toBe(true);
+    expect(await client.getJob(id)).toMatchObject({ state: 'cancelled', error: null });
     expect(await client.cancel(id)).toBe(false);
-    unblock();
-    await blocker;
     await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
     expect(fake.sent.some((request) => request.type === 'job_proceed')).toBe(false);
     expect(events).toEqual(['processing.job.queued', 'processing.job.cancelled']);
@@ -516,7 +519,7 @@ describe('native processing client', () => {
     // Once authorized, a cancellation is refused without stopping the job.
     const running = fakeWorker();
     const runningEvents = [];
-    const second = processing(running, { coordinator: createProjectOperationCoordinator(), events: runningEvents });
+    const second = processing(running, { events: runningEvents });
     const runningId = await second.submit(submission());
     running.select(1);
     await vi.waitFor(() => expect(running.jobs.get(1).gate.state).toBe('authorized'));
@@ -530,9 +533,8 @@ describe('native processing client', () => {
 
   it('never declares or delivers a specification planned after a cancellation, nor one the worker refuses', async () => {
     const fake = fakeWorker({ specificationBytes: SPEC.length - 1 });
-    const coordinator = createProjectOperationCoordinator();
     const events = [];
-    const client = processing(fake, { coordinator, events });
+    const client = processing(fake, { events });
     let finishPlan;
     const id = await client.submit(submission({ plan: () => new Promise((resolve) => { finishPlan = resolve; }) }));
     fake.select(1);
@@ -566,124 +568,65 @@ describe('native processing client', () => {
     expect(events).toEqual(['processing.job.queued', 'processing.job.failed']);
   });
 
-  it('runs a legacy body only once the worker reports it executing, inside the coordination, until its reported outcome settles', async () => {
+  it('presents a job its plan refused as that refusal, and any other refusal as a processing failure', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
-    const held = observed(fake, coordinator);
-    const events = [];
-    const client = processing(fake, { coordinator, events });
-    const runs = [];
-    let finishBody;
-    const execute = vi.fn(({ jobId, updateProgress }) => {
-      runs.push({ jobId, held: coordinator.isActive(7) });
-      updateProgress({ completed: 1, total: 2 });
-      return new Promise((resolve) => { finishBody = resolve; });
-    });
-    const validate = vi.fn(() => { if (!coordinator.isActive(7)) throw new Error('validated without coordination'); });
-    const id = await client.submitLegacyBody({ projectId: 7, operation: 'convert', assetCount: 2, execute, validate });
-    expect(fake.sent[0]).toEqual({ type: 'job_submit', submission: 1, job: { kind: 'legacy_convert', project: '7' } });
-
-    // Queued: polled without coordination; nothing validated or run.
-    await vi.waitFor(() => expect(held.filter(([type]) => type === 'job_query').length).toBeGreaterThan(3));
-    expect(held.every(([, active]) => !active)).toBe(true);
-    expect(validate).not.toHaveBeenCalled();
-
-    // Selected: validated and authorized with no specification, yet the body
-    // waits until the worker reports it executing; cancellation is refused.
-    fake.select(1);
-    await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('authorized'));
-    expect(validate).toHaveBeenCalledTimes(1);
-    expect(fake.sent.filter((request) => request.type === 'job_proceed')).toEqual([
-      { type: 'job_proceed', job_id: 1, token: token(1), offset: 0, proceed: true },
-    ]);
-    await new Promise((resolve) => { setTimeout(resolve, 10); });
-    expect(execute).not.toHaveBeenCalled();
-    expect(await client.cancel(id)).toBe(false);
-
-    fake.execute(1);
-    await vi.waitFor(() => expect(fake.jobs.get(1).progress).toEqual({ completed: 1, total: 2 }));
-    expect(runs).toEqual([{ jobId: id, held: true }]);
-    expect(await client.getJob(id)).toMatchObject({ state: 'running', progress: { completed: 1, total: 2 } });
-
-    // Its own outcome is reported; the coordination is kept until the worker settles the job.
-    const result = { result: { convertedCount: 2 }, refreshUrl: '/projects/7/assets' };
-    finishBody(result);
-    await vi.waitFor(() => expect(fake.jobs.get(1).gate).toEqual({ state: 'reported' }));
-    expect(fake.sent.filter((request) => request.type === 'job_report').at(-1)).toEqual({
-      type: 'job_report', job_id: 1, token: token(1), outcome: 'succeeded',
-    });
-    await new Promise((resolve) => { setTimeout(resolve, 10); });
-    expect(coordinator.isActive(7)).toBe(true);
-    fake.finish(1, 'succeeded');
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
-    expect(held.filter(([type]) => type === 'job_report').every(([, active]) => active)).toBe(true);
-    expect(await client.getJob(id)).toEqual({
-      id, projectId: 7, state: 'succeeded', progress: { completed: 1, total: 2 }, result, error: null, report: null,
-      presentation: 'result',
-    });
-    expect(events).toEqual([
-      'processing.job.queued', 'processing.job.cancel_rejected', 'processing.job.started', 'processing.job.succeeded',
-    ]);
+    const client = processing(fake);
+    const refusals = [
+      [{ code: 'NATIVE_PATH_PENDING', nothingChanged: true }, PROCESSING_PATH_PENDING_UNCHANGED_FAILURE],
+      [{ code: 'NATIVE_PATH_PENDING' }, PROCESSING_PATH_PENDING_FAILURE],
+      [{ code: 'RECOVERY_REQUIRED' }, PROCESSING_RECOVERY_REQUIRED_FAILURE],
+      [{ code: 'SOURCE_CHANGED' }, { code: 'PROCESSING_FAILED', message: 'Processing failed.' }],
+    ];
+    for (const [index, [refused, error]] of refusals.entries()) {
+      const id = await client.submit(submission({ plan: () => { throw Object.assign(new Error('private'), refused); } }));
+      fake.select(index + 1);
+      await vi.waitFor(() => expect(fake.jobs.get(index + 1).stop).toBe(true));
+      fake.settle(index + 1);
+      await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
+      expect(await client.getJob(id)).toMatchObject({ state: 'failed', result: null, error });
+    }
   });
 
-  it('keeps the coordination until a legacy body finishes when the worker exits under it, taking no outcome from the exit', async () => {
+  it('tells why a report-bearing job ended before it did anything, and no more than that it failed where it may have', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
-    const client = processing(fake, { coordinator });
-    // A failed body is presented as the existing processing queue presents it.
-    const failed = await client.submitLegacyBody({
-      projectId: 7,
-      operation: 'workflow-prompt',
-      execute: () => { throw Object.assign(new Error('rollback unresolved'), { code: 'RECOVERY_REQUIRED' }); },
-    });
-    fake.select(1);
-    await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('authorized'));
-    fake.execute(1);
-    await vi.waitFor(() => expect(fake.jobs.get(1).outcome).toBe('failed'));
-    fake.finish(1, 'failed');
-    await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
-    expect(await client.getJob(failed)).toMatchObject({ state: 'failed', error: PROCESSING_RECOVERY_REQUIRED_FAILURE });
+    const reasons = [
+      ['absent', 'unresolved recovery dependency: x', PROCESSING_PATH_PENDING_UNCHANGED_FAILURE],
+      ['absent', 'anything else', expect.objectContaining({ code: 'PROCESSING_FAILED', message: expect.stringContaining('nothing was changed') })],
+      ['recorded', 'unresolved recovery dependency: x', PROCESSING_FAILURE],
+    ];
+    for (const [state, failure, error] of reasons) {
+      const { channel, result } = reportingChannel(fake, { state: 'failed', failure, consume: () => {} });
+      result.report = { state };
+      const client = reportingClient(fake, channel);
+      // eslint-disable-next-line no-await-in-loop
+      const id = await client.submit({ ...submission({ present: null }), presentation: 'report' });
+      // eslint-disable-next-line no-await-in-loop
+      await client.waitForIdle();
+      // eslint-disable-next-line no-await-in-loop
+      expect(await client.getJob(id)).toMatchObject({ state: 'failed', result: null, error });
+    }
+  });
 
-    let finishBody;
-    const id = await client.submitLegacyBody({
-      projectId: 7,
-      operation: 'convert',
-      // Progress keeps arriving after the first report has failed.
-      execute: ({ updateProgress }) => new Promise((resolve) => {
-        finishBody = async () => {
-          updateProgress({ completed: 1, total: 2 });
-          await new Promise((wait) => { setTimeout(wait, 5); });
-          updateProgress({ completed: 2, total: 2 });
-          resolve({});
-        };
-      }),
-    });
-    fake.select(2);
-    await vi.waitFor(() => expect(fake.jobs.get(2).gate.state).toBe('authorized'));
-    fake.execute(2);
-    await vi.waitFor(() => expect(finishBody).toBeTypeOf('function'));
-    // The worker exits while the body runs: no new operation is admitted,
-    // and the body keeps the project's coordination until it has finished.
-    fake.worker.failure = Object.assign(new Error('worker exited'), { code: 'not_connected' });
-    fake.worker.state = 'failed';
-    fake.exit();
-    await expect(client.submitLegacyBody({ projectId: 7, operation: 'convert', execute: () => {} }))
-      .rejects.toMatchObject({ code: 'native_unavailable' });
-    await new Promise((resolve) => { setTimeout(resolve, 20); });
-    expect(coordinator.isActive(7)).toBe(true);
-    expect(client.hasActiveJobs()).toBe(true);
-    finishBody();
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
-    expect(fake.sent.at(-1)).toEqual({ type: 'close' });
-    expect(fake.sent.some((request) => request.type === 'job_report' && request.job_id === 2 && request.outcome))
-      .toBe(false);
-    expect(client.hasActiveJobs()).toBe(false);
-    await expect(client.getJob(id)).rejects.toMatchObject({ code: 'native_unavailable' });
+  it('accounts for its jobs in the one registry it is given, whichever client of the process accepted them', async () => {
+    const jobs = createProcessingJobs();
+    const fake = fakeWorker();
+    const [before, after] = [processing(fake, { jobs }), processing(fake, { jobs })];
+    const id = await before.submit(submission());
+    expect([jobs.hasActiveJobs(), after.hasActiveJobs()]).toEqual([true, true]);
+    // A graph built again tells of what its predecessor accepted.
+    expect(await after.getJob(id)).toMatchObject({ id, state: 'queued' });
+    let idle = false;
+    jobs.waitForIdle().then(() => { idle = true; });
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+    expect(idle).toBe(false);
+    expect(await after.cancel(id)).toBe(true);
+    await vi.waitFor(() => expect(idle).toBe(true));
+    expect(jobs.hasActiveJobs()).toBe(false);
   });
 
   it('leaves admission to the worker, whose refusal for capacity is answered as busy after a bounded wait', async () => {
     const fake = fakeWorker();
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const client = processing(fake);
     // More outstanding reservations than the worker queues and runs at once.
     const reservations = Array.from({ length: 150 }, () => client.reserveSubmission(7));
     expect(client.hasActiveJobs()).toBe(true);
@@ -701,7 +644,7 @@ describe('native processing client', () => {
 
   it('answers a status request it cannot queue as busy, and shares one still waiting for the same job', async () => {
     const fake = fakeWorker();
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const client = processing(fake);
     const id = await client.submit(submission());
     const queries = deferred(fake, 'job_query');
     // The delivery's own poll holds the exchange; status requests wait behind it.
@@ -716,23 +659,21 @@ describe('native processing client', () => {
     expect(fake.sent.slice(asked).filter((request) => request.type === 'job_query').length).toBeLessThanOrEqual(2);
   });
 
-  it('keeps coordination until the worker exit is confirmed and its own Node.js work has finished', async () => {
+  it('accounts for a job until the worker exit is confirmed and its own Node.js work has finished', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
     let finishPlan;
-    const client = processing(fake, { coordinator });
+    const client = processing(fake);
     const id = await client.submit(submission({ plan: () => new Promise((resolve) => { finishPlan = resolve; }) }));
     fake.select(1);
     await vi.waitFor(() => expect(finishPlan).toBeTypeOf('function'));
-    // The worker exits while the planning seam still runs inside the coordination.
+    // The worker exits while the planning seam still runs.
     fake.worker.failure = Object.assign(new Error('worker exited'), { code: 'not_connected' });
     fake.worker.state = 'failed';
     fake.exit();
     await new Promise((resolve) => { setTimeout(resolve, 20); });
-    expect(coordinator.isActive(7)).toBe(true);
     expect(client.hasActiveJobs()).toBe(true);
     finishPlan({ specification: SPEC, paths: 2 });
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
+    await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
     expect(fake.sent.at(-1)).toEqual({ type: 'close' });
     // Nothing planned after the worker failed was declared or authorized.
     expect(fake.jobs.get(1).gate).toEqual({ state: 'waiting', token: token(1), received: 0 });
@@ -741,23 +682,18 @@ describe('native processing client', () => {
     await expect(client.submit(submission())).rejects.toMatchObject({ code: 'native_unavailable' });
   });
 
-  it('services registration in the coordination it holds, without acquiring it again, through a connected shutdown', async () => {
+  it('services registration through a connected shutdown', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
-    const entered = [];
-    const runAsync = coordinator.runAsync;
-    coordinator.runAsync = (projectId, callback) => { entered.push(projectId); return runAsync(projectId, callback); };
     const attempts = [];
     const registration = (gate) => {
-      attempts.push({ gate, held: coordinator.isActive(7) });
+      attempts.push(gate);
       return 'committed';
     };
-    const client = processing(fake, { coordinator, registration });
+    const client = processing(fake, { registration });
     await client.submit(submission());
     fake.select(1);
     await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('authorized'));
-    // Another job of the project queues behind the one holding its coordination.
-    expect(coordinator.isActive(7)).toBe(true);
+    // Another job of the project queues in the worker.
     const queuedId = await client.submit(submission());
     expect(await client.getJob(queuedId)).toMatchObject({ state: 'queued' });
 
@@ -769,16 +705,15 @@ describe('native processing client', () => {
     const round = { operation_id: OP, generation: GENERATION, round: 1, permit_token: PERMIT };
     fake.present(1, round);
     await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('attempted'));
-    expect(attempts).toEqual([{ gate: { state: 'registration', token: token(1), ...round }, held: true }]);
+    expect(attempts).toEqual([{ state: 'registration', token: token(1), ...round }]);
     const report = fake.sent.findIndex((request) => request.type === 'job_registration');
     expect(fake.sent[report]).toEqual({
       type: 'job_registration', job_id: 1, token: token(1), operation_id: OP, round: 1, attempt: 'committed',
     });
     expect(report).toBeGreaterThan(fake.sent.findIndex((request) => request.type === 'engine_shutdown'));
-    expect(entered).toEqual([7]);
     // Still connected while the job runs.
     expect(fake.sent.some((request) => request.type === 'close')).toBe(false);
-    expect(coordinator.isActive(7)).toBe(true);
+    expect(client.hasActiveJobs()).toBe(true);
 
     fake.finish(1, 'cancelled');
     fake.exit();
@@ -790,7 +725,7 @@ describe('native processing client', () => {
     expect(budget).toBeGreaterThan(8000);
     expect(budget).toBeLessThanOrEqual(8500);
     expect(fake.sent.at(-1)).toEqual({ type: 'close' });
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
+    await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
   });
 
   it('decides a cancellation made while the authorizing page is in flight by the worker\'s answer to that page', async () => {
@@ -798,7 +733,7 @@ describe('native processing client', () => {
     const fake = fakeWorker({ specificationBytes: SPEC.length - 1 });
     const pages = deferred(fake, 'job_proceed');
     const events = [];
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator(), events });
+    const client = processing(fake, { events });
     const id = await client.submit(submission());
     fake.select(1);
     await vi.waitFor(() => expect(pages).toHaveLength(1));
@@ -814,7 +749,7 @@ describe('native processing client', () => {
     // The worker accepts it: the cancellation is refused and no stop is sent.
     const accepted = fakeWorker();
     const acceptedPages = deferred(accepted, 'job_proceed');
-    const second = processing(accepted, { coordinator: createProjectOperationCoordinator() });
+    const second = processing(accepted);
     const runningId = await second.submit(submission());
     accepted.select(1);
     await vi.waitFor(() => expect(acceptedPages).toHaveLength(1));
@@ -831,7 +766,7 @@ describe('native processing client', () => {
   it('keeps a cancellation the worker accepted when planning fails after it', async () => {
     const fake = fakeWorker();
     const events = [];
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator(), events });
+    const client = processing(fake, { events });
     let rejectPlan;
     const id = await client.submit(submission({ plan: () => new Promise((_, reject) => { rejectPlan = reject; }) }));
     fake.select(1);
@@ -851,7 +786,6 @@ describe('native processing client', () => {
     const fake = fakeWorker();
     const rounds = [];
     const client = processing(fake, {
-      coordinator: createProjectOperationCoordinator(),
       registration: (gate) => { rounds.push(gate.round); return 'committed'; },
     });
     const serving = await client.submit(submission());
@@ -881,7 +815,7 @@ describe('native processing client', () => {
 
   it('answers a cancellation that races the expiry of a settled record as stopping nothing, keeping the session', async () => {
     const fake = fakeWorker();
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const client = processing(fake);
     const id = await client.submit(submission());
     const stops = deferred(fake, 'job_cancel');
     const cancelling = client.cancel(id);
@@ -902,26 +836,23 @@ describe('native processing client', () => {
     await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
   });
 
-  it('ends the session when the worker denies a job it admitted, keeping coordination until its exit is confirmed', async () => {
+  it('ends the session when the worker denies a job it admitted, accounting for it until its exit is confirmed', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
-    const client = processing(fake, { coordinator });
+    const client = processing(fake);
     const id = await client.submit(submission());
     fake.select(1);
     await vi.waitFor(() => expect(fake.jobs.get(1).gate.state).toBe('authorized'));
     fake.deny(1);
     await vi.waitFor(() => expect(fake.sent.at(-1)).toEqual({ type: 'close' }));
     await new Promise((resolve) => { setTimeout(resolve, 20); });
-    expect(coordinator.isActive(7)).toBe(true);
     expect(client.hasActiveJobs()).toBe(true);
     fake.exit();
-    await vi.waitFor(() => expect(coordinator.isActive(7)).toBe(false));
-    expect(client.hasActiveJobs()).toBe(false);
+    await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
     await expect(client.getJob(id)).rejects.toMatchObject({ code: 'native_unavailable' });
 
     // A read of a finished job the worker denies ends the session as well.
     const read = fakeWorker();
-    const reader = processing(read, { coordinator: createProjectOperationCoordinator() });
+    const reader = processing(read);
     const finished = await reader.submit(submission());
     expect(await reader.cancel(finished)).toBe(true);
     await vi.waitFor(() => expect(reader.hasActiveJobs()).toBe(false));
@@ -932,7 +863,7 @@ describe('native processing client', () => {
 
   it('fails only a submission the supervisor refused unsent, without ending the session', async () => {
     const fake = fakeWorker();
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const client = processing(fake);
     const ticket = client.reserveSubmission(7);
     await expect(client.submit(submission({ fields: { note: 'x'.repeat(70 * 1024) }, reservation: ticket })))
       .rejects.toMatchObject({ code: 'invalid_request', cause: { name: 'NativeWorkerError' } });
@@ -945,23 +876,9 @@ describe('native processing client', () => {
     expect(fake.sent.some((request) => request.type === 'close')).toBe(false);
   });
 
-  it('refuses a legacy-body kind through generic submit before sending it, leaving the reservation with its holder', async () => {
-    const fake = fakeWorker();
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
-    const ticket = client.reserveSubmission(7);
-    for (const kind of ['legacy_convert', 'legacy_workflow_prompt']) {
-      await expect(client.submit(submission({ kind }))).rejects.toThrow(TypeError);
-      await expect(client.submit(submission({ kind, reservation: ticket }))).rejects.toThrow(TypeError);
-    }
-    expect(fake.sent).toEqual([]);
-    expect(client.hasActiveJobs()).toBe(true);
-    expect(ticket.release()).toBe(true);
-    expect(client.hasActiveJobs()).toBe(false);
-  });
-
   it('lets a submission reservation authorize one submission at most, and only while it is held', async () => {
     const fake = fakeWorker();
-    const client = processing(fake, { coordinator: createProjectOperationCoordinator() });
+    const client = processing(fake);
     const released = client.reserveSubmission(7);
     expect(released.release()).toBe(true);
     expect(released.release()).toBe(false);
@@ -995,7 +912,6 @@ describe('native processing client', () => {
 
   it('presents a report summary first, reads its detail by page from its own record, and maps every refusal (N1)', async () => {
     const fake = fakeWorker();
-    const coordinator = createProjectOperationCoordinator();
     const real = nativeJobChannel(fake.worker);
     let observer = null;
     const answers = [];
@@ -1014,7 +930,6 @@ describe('native processing client', () => {
     const client = createNativeProcessingClient({
       worker: fake.worker,
       projects: { findById: (id) => (id === 7 ? { id, project_dir: '7-p', status: 'active', archived_at: null } : undefined) },
-      projectOperationCoordinator: coordinator,
       ownershipVerifier: { verifyProject: () => {} },
       pollMs: 1,
       channel,
@@ -1045,12 +960,93 @@ describe('native processing client', () => {
     expect(channel.readReport).toHaveBeenCalledTimes(3);
   });
 
-  it('fixes each job\'s presentation contract at submission: outgoing by default, report-bearing only without present (EA-10A)', async () => {
+  // The channel's part of a report-bearing job, as a stand-in: it settles as
+  // told, and its result is taken as `consume` decides.
+  function reportingChannel(fake, { state = 'succeeded', failure = 'x', consume }) {
+    const calls = { follow: [], consumed: 0, surrendered: 0 };
+    const result = {
+      disposition: 'retained',
+      async consume(sink) {
+        calls.consumed += 1;
+        for (const method of ['segment', 'page', 'finish', 'restart']) expect(sink[method]()).toBeUndefined();
+        await consume(calls.consumed);
+        result.disposition = 'acknowledged';
+      },
+      async surrender() {
+        calls.surrendered += 1;
+        result.disposition = 'surrendered';
+      },
+    };
+    const reply = { state, progress: { completed: 2, total: 2 }, gate: { state: 'authorized' }, ...(state === 'failed' ? { failure } : {}) };
+    return {
+      calls,
+      result,
+      channel: {
+        ...nativeJobChannel(fake.worker),
+        connected: () => true,
+        query: async (_jobId, consumeReply) => consumeReply(reply),
+        follow: async (delivery, options) => {
+          calls.follow.push(options);
+          delivery.authorized = true;
+          delivery.result = result;
+          return options.consume(reply);
+        },
+      },
+    };
+  }
+
+  function reportingClient(fake, channel, log = []) {
+    return createNativeProcessingClient({
+      worker: fake.worker,
+      projects: { findById: () => undefined },
+      ownershipVerifier: { verifyProject: () => {} },
+      applicationLogger: Object.fromEntries(['info', 'warn', 'error'].map((level) => [level, (entry) => log.push(`${level} ${entry.event}`)])),
+      pollMs: 1,
+      channel,
+    });
+  }
+
+  it('presents a report-bearing job as running until its result was taken', async () => {
+    const fake = fakeWorker();
+    let taken;
+    const until = new Promise((resolve) => { taken = resolve; });
+    const { channel, calls } = reportingChannel(fake, { consume: () => until });
+    const client = reportingClient(fake, channel);
+    const id = await client.submit({ ...submission({ present: null }), presentation: 'report' });
+    await vi.waitFor(() => expect(calls.consumed).toBe(1));
+    expect(await client.getJob(id)).toMatchObject({ state: 'running', result: null, error: null, presentation: 'report' });
+    expect(client.hasActiveJobs()).toBe(true);
+    taken();
+    await vi.waitFor(() => expect(client.hasActiveJobs()).toBe(false));
+    expect(await client.getJob(id)).toMatchObject({ state: 'succeeded', result: null });
+  });
+
+  it('asks again while taking a result is only busy, and gives up one that cannot be read', async () => {
+    const fake = fakeWorker();
+    const busy = [new NativeJobError('native_busy', 'busy'), new NativeJobError('result_consumers', 'all in use'),
+      new WorkerErrorResponse({ code: 'result_reading', message: 'one reader' }, 1)];
+    const first = reportingChannel(fake, { consume: (call) => { if (call <= busy.length) throw busy[call - 1]; } });
+    const one = reportingClient(fake, first.channel);
+    await one.submit({ ...submission({ present: null }), presentation: 'report' });
+    await vi.waitFor(() => expect(one.hasActiveJobs()).toBe(false));
+    expect([first.calls.consumed, first.calls.surrendered, first.result.disposition]).toEqual([4, 0, 'acknowledged']);
+
+    const log = [];
+    const second = reportingChannel(fake, { state: 'failed', consume: () => { throw new Error('unreadable'); } });
+    const two = reportingClient(fake, second.channel, log);
+    const id = await two.submit({ ...submission({ present: null }), presentation: 'report' });
+    await vi.waitFor(() => expect(two.hasActiveJobs()).toBe(false));
+    expect([second.calls.consumed, second.calls.surrendered]).toEqual([1, 1]);
+    // What became of the job stands; only its report is missing.
+    expect(await two.getJob(id)).toMatchObject({ state: 'failed', report: null, error: { code: 'PROCESSING_FAILED' } });
+    expect(log.slice(-2)).toEqual(['error processing.job.failed', 'warn processing.job.report_unavailable']);
+  });
+
+  it('fixes each job\'s presentation contract at submission: a result by default, a report only without present', async () => {
     const fake = fakeWorker();
     const client = createNativeProcessingClient({
       worker: fake.worker,
       projects: { findById: (id) => (id === 7 ? { id, project_dir: '7-p', status: 'active', archived_at: null } : undefined) },
-      projectOperationCoordinator: createProjectOperationCoordinator(),
       ownershipVerifier: { verifyProject: () => {} },
       pollMs: 1,
     });

@@ -1,26 +1,19 @@
 /**
- * The permanent native recovery composition of one application graph, over the
- * host's own session (`creatorcrate-native-worker --serve`).
+ * What one application graph asks of CreatorCrate Core over the host's own
+ * session (`creatorcrate-native-worker --serve`) that belongs to its database:
+ * recovery, and every processing job.
  *
  * The connection belongs to the process and outlives every graph; everything
  * built here belongs to one graph and its database. A Restore or an
- * authentication change builds a new graph, and with it a new reader, client
- * and handoff, bound to the generation of the database that graph was given.
- * Building them sends the worker nothing, so a candidate graph that is never
- * published has asked nothing of recovery.
- *
- * It offers recovery only. Native processing stays with a composition that
- * supplies `createProcessing` (src/app.js), which no deployment does. The
- * categories of a project, their directories included, need neither
- * (category-catalogue-client.js, category-directory-client.js).
+ * authentication change builds a new graph, and with it new clients, bound to
+ * the generation of the database that graph was given. Building them sends the
+ * worker nothing, so a candidate graph that is never published has asked
+ * nothing of Core.
  */
+import { databaseGeneration } from '../db.js';
 import { createProjectDirectoryOwnershipVerifier } from '../services/project-directory-ownership.js';
-import { createNativePendingPaths } from './pending-paths.js';
+import { createNativeProcessingClient } from './processing-client.js';
 import { createNativeRecovery } from './recovery.js';
-
-// The root label the host's composition records project directories under
-// (`Composition::open_production`).
-const PROJECT_ROOT_LABEL = 'projects';
 
 /**
  * @param {object} deps
@@ -28,23 +21,24 @@ const PROJECT_ROOT_LABEL = 'projects';
  * @param {import('better-sqlite3').Database} deps.db - the graph's database
  */
 export function createConnectedRecovery({ connection, db }) {
-  const pendingPaths = createNativePendingPaths(db, { rootLabel: PROJECT_ROOT_LABEL });
+  const verifier = ({ projectsRoot, projectDirectoryOwnershipRepository }) => createProjectDirectoryOwnershipVerifier({
+    ownershipRepository: projectDirectoryOwnershipRepository, projectsRoot,
+  });
   return Object.freeze({
     connection,
-    pendingPaths,
-    // The host's composition takes over what this graph's outgoing
-    // processing writers leave (`LegacyAdoption::Active`).
-    adoptsLegacyRecords: true,
-    createRecovery({ projects, projectsRoot, projectDirectoryOwnershipRepository, scanClient }) {
+    createRecovery({ scanClient, projects, ...ownership }) {
       return createNativeRecovery({
         worker: connection,
-        generation: pendingPaths.generation(),
+        generation: databaseGeneration(db),
+        currentGeneration: () => databaseGeneration(db),
         projects,
-        ownershipVerifier: createProjectDirectoryOwnershipVerifier({
-          ownershipRepository: projectDirectoryOwnershipRepository, projectsRoot,
-        }),
+        ownershipVerifier: verifier(ownership),
         scanClient,
-        pendingPaths,
+      });
+    },
+    createProcessing({ applicationLogger, jobs, projects, ...ownership }) {
+      return createNativeProcessingClient({
+        worker: connection, projects, ownershipVerifier: verifier(ownership), applicationLogger, jobs,
       });
     },
   });

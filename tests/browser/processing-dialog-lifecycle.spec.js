@@ -8,10 +8,8 @@ import { createApp } from '../helpers/app.js';
 import { createAssetManifest } from '../../src/asset-manifest.js';
 import { installationAuthentication } from '../helpers/native-authentication-double.js';
 import { closeDatabase } from '../../src/db.js';
-import { createProcessingRecoveryGateRepository } from '../../src/data/processing-recovery-gate-repository.js';
-import { requireRecovery } from '../helpers/processing-recovery-evidence.js';
-import { createProcessingJobService } from '../../src/services/processing-job-service.js';
-import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
+import { assetActionClientOf } from '../helpers/catalogue-changes-core.js';
+import { jobMakersOver, processingClientDouble, processingCompositionDouble, reportSummary } from '../helpers/processing-client-double.js';
 import { createPngChunk } from '../../src/services/workflow-prompt-editor.js';
 import { openTestDatabase } from '../helpers/database.js';
 import { processingServicesOf, storePreset } from '../helpers/processing-configuration.js';
@@ -79,8 +77,9 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
   fs.mkdirSync(projectsRoot);
   fs.mkdirSync(appDataRoot);
   const db = openTestDatabase(path.join(root, 'test.db'));
-  const projectOperationCoordinator = createProjectOperationCoordinator();
-  const processingJobService = createProcessingJobService({ projectOperationCoordinator });
+  const processing = processingClientDouble();
+  // Whether recovery keeps the project closed to processing.
+  const recovery = { required: false };
   const executionCalls = [];
   const renameExecutionCalls = [];
   const workflowExecutionCalls = [];
@@ -88,7 +87,7 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
 
   try {
     const authentication = installationAuthentication(appDataRoot);
-    const alreadyCoordinatedProcessingExecutor = {
+    const work = {
       async convertAssets(...args) {
         executionCalls.push(args);
         return executeConvert(...args);
@@ -101,7 +100,12 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
       },
       async editWorkflowPrompts(projectId, assetIds, options, updateProgress) {
         workflowExecutionCalls.push({ assetIds, options });
-        return executeWorkflowPrompt(projectId, assetIds, options, updateProgress, workflowExecutionCalls.length);
+        try {
+          return await executeWorkflowPrompt(projectId, assetIds, options, updateProgress, workflowExecutionCalls.length);
+        } catch (error) {
+          recovery.required = error.code === 'RECOVERY_REQUIRED';
+          throw error;
+        }
       },
     };
     const app = createApp({ appName: 'CreatorCrate', db, projectsRoot }, {
@@ -110,9 +114,18 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
       useViteAssets: true,
       viteDistRoot,
       authentication,
-      projectOperationCoordinator,
-      processingJobService,
-      alreadyCoordinatedProcessingExecutor,
+      nativeRecoveryComposition: processingCompositionDouble(processing, () => recovery.required),
+      assetProcessingService: jobMakersOver(work),
+      // Core looks at the names; only the renaming itself is recorded instead.
+      assetActionClient: {
+        ...assetActionClientOf(db, projectsRoot),
+        renameJob: (projectId, assetIds, options) => ({
+          kind: 'asset_change',
+          plan: async () => ({ specification: '{}', paths: assetIds.length }),
+          present: (retained) => retained,
+          run: (updateProgress) => work.renameAssets(projectId, assetIds, options, updateProgress),
+        }),
+      },
     });
     const project = app.locals.projectService.create({
       title: 'Processing Browser Lifecycle',
@@ -153,9 +166,9 @@ async function createFixture(page, executeConvert, { executeWorkflowPrompt, work
       dialog,
       executionCalls,
       presets,
-      processingJobService,
+      processing,
       project,
-      projectOperationCoordinator,
+      recovery,
       renameExecutionCalls,
       root,
       secondSourcePath,
@@ -201,20 +214,17 @@ async function openAndPreviewConvert(page, fixture) {
   await expect(fixture.dialog.getByRole('button', { name: 'Apply', exact: true })).toBeEnabled();
 }
 
-function startCoordinatorHolder(fixture) {
+async function startJobAhead(fixture) {
   const release = deferred();
-  const jobId = fixture.processingJobService.enqueue({
-    projectId: fixture.project.id,
-    operation: 'browser-test-holder',
-    assetCount: 0,
-    execute: () => release.promise,
+  const jobId = await fixture.processing.submit({
+    projectId: fixture.project.id, operation: 'convert', assetCount: 1, plan: async () => null, run: () => release.promise,
   });
   return { jobId, release };
 }
 
 test('Project Assets scan notices keep compact readable spacing at desktop and narrow widths', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const fixture = await createFixture(page, async () => ({ convertedCount: 0 }));
+  const fixture = await createFixture(page, async () => reportSummary('convert_create'));
 
   try {
     await Promise.all([
@@ -269,7 +279,7 @@ test('Project Assets scan notices keep compact readable spacing at desktop and n
 
 test('Project Assets action cards and Rename dialog remain contained across desktop and narrow widths', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  const fixture = await createFixture(page, async () => ({ convertedCount: 0 }));
+  const fixture = await createFixture(page, async () => reportSummary('convert_create'));
 
   try {
     const category = fixture.db.prepare(`
@@ -660,7 +670,7 @@ test('Project Assets action cards and Rename dialog remain contained across desk
 
 test('Rename populates current selections and reuses plan, apply, polling, rescan, and live refresh', async ({ page }) => {
   const requests = [];
-  const fixture = await createFixture(page, async () => ({ convertedCount: 0 }));
+  const fixture = await createFixture(page, async () => reportSummary('convert_create'));
   page.on('request', (request) => requests.push({
     method: request.method(),
     path: requestPath(request),
@@ -763,16 +773,8 @@ test('close and reopen before a delayed 202 keeps only the reopened generation p
   const releaseApplyResponse = deferred();
   const applyFulfilled = deferred();
   const requests = [];
-  const fixture = await createFixture(page, async () => ({
-    convertedCount: 1,
-    requestedCount: 1,
-    convertedAssetIds: [],
-    assets: [],
-    format: 'webp',
-    quality: 85,
-    originalHandling: 'keep',
-  }));
-  const holder = startCoordinatorHolder(fixture);
+  const fixture = await createFixture(page, async () => reportSummary('convert_create', { published: 1 }));
+  const holder = await startJobAhead(fixture);
   const applyPath = `/projects/${fixture.project.id}/assets/processing/convert/apply`;
 
   page.on('request', (request) => requests.push({ method: request.method(), path: requestPath(request) }));
@@ -792,13 +794,13 @@ test('close and reopen before a delayed 202 keeps only the reopened generation p
   });
 
   try {
-    await expect.poll(() => fixture.processingJobService.getJob(holder.jobId)?.state).toBe('running');
+    await expect.poll(() => fixture.processing.peek(holder.jobId)?.state).toBe('running');
     await openAndPreviewConvert(page, fixture);
     await fixture.dialog.getByRole('button', { name: 'Apply', exact: true }).click();
     const captured = await applyCaptured.promise;
     expect(captured.status).toBe(202);
     expect(captured.payload.jobId).toEqual(expect.any(String));
-    await expect.poll(() => fixture.processingJobService.getJob(captured.payload.jobId)?.state).toBe('queued');
+    await expect.poll(() => fixture.processing.peek(captured.payload.jobId)?.state).toBe('queued');
 
     await fixture.dialog.getByRole('button', { name: 'Close Convert', exact: true }).click();
     await expect(fixture.dialog).toBeHidden();
@@ -807,7 +809,7 @@ test('close and reopen before a delayed 202 keeps only the reopened generation p
     expect((await processingState(page)).submission).toMatchObject({ closed: false });
 
     holder.release.resolve({ held: true });
-    await expect.poll(() => fixture.processingJobService.getJob(captured.payload.jobId)?.state).toBe('succeeded');
+    await expect.poll(() => fixture.processing.peek(captured.payload.jobId)?.state).toBe('succeeded');
     expect(fixture.executionCalls).toHaveLength(1);
     releaseApplyResponse.resolve();
     await applyFulfilled.promise;
@@ -833,12 +835,12 @@ test('close and reopen before a delayed 202 keeps only the reopened generation p
 
 test('closing a genuinely queued job cancels once and prevents delayed execution', async ({ page }) => {
   const requests = [];
-  const fixture = await createFixture(page, async () => ({ convertedCount: 1 }));
-  const holder = startCoordinatorHolder(fixture);
+  const fixture = await createFixture(page, async () => reportSummary('convert_create', { published: 1 }));
+  const holder = await startJobAhead(fixture);
   page.on('request', (request) => requests.push({ method: request.method(), path: requestPath(request) }));
 
   try {
-    await expect.poll(() => fixture.processingJobService.getJob(holder.jobId)?.state).toBe('running');
+    await expect.poll(() => fixture.processing.peek(holder.jobId)?.state).toBe('running');
     await openAndPreviewConvert(page, fixture);
     const applyResponsePromise = page.waitForResponse((response) => (
       response.request().method() === 'POST'
@@ -848,7 +850,7 @@ test('closing a genuinely queued job cancels once and prevents delayed execution
     const applyResponse = await applyResponsePromise;
     expect(applyResponse.status()).toBe(202);
     const { jobId } = await applyResponse.json();
-    await expect.poll(() => fixture.processingJobService.getJob(jobId)?.state).toBe('queued');
+    await expect.poll(() => fixture.processing.peek(jobId)?.state).toBe('queued');
 
     const cancelPath = `/processing/jobs/${jobId}/cancel`;
     const cancellationResponse = page.waitForResponse((response) => (
@@ -856,11 +858,11 @@ test('closing a genuinely queued job cancels once and prevents delayed execution
     ));
     await fixture.dialog.getByRole('button', { name: 'Close Convert', exact: true }).click();
     expect((await cancellationResponse).status()).toBe(200);
-    await expect.poll(() => fixture.processingJobService.getJob(jobId)?.state).toBe('cancelled');
+    await expect.poll(() => fixture.processing.peek(jobId)?.state).toBe('cancelled');
 
     holder.release.resolve({ held: true });
-    await expect.poll(() => fixture.processingJobService.getJob(holder.jobId)?.state).toBe('succeeded');
-    expect(fixture.processingJobService.getJob(jobId)?.state).toBe('cancelled');
+    await expect.poll(() => fixture.processing.peek(holder.jobId)?.state).toBe('succeeded');
+    expect(fixture.processing.peek(jobId)?.state).toBe('cancelled');
     expect(fixture.executionCalls).toHaveLength(0);
     expect(fs.existsSync(fixture.sourcePath.replace(/\.png$/u, '.webp'))).toBe(false);
     expect(requests.filter(({ method, path }) => method === 'POST' && path === cancelPath)).toHaveLength(1);
@@ -892,15 +894,7 @@ test('overlapping stale and current polls complete, rescan, and refresh exactly 
     executionStarted.resolve();
     await releaseExecution.promise;
     updateProgress({ completed: 1, total: 1 });
-    return {
-      convertedCount: 1,
-      requestedCount: 1,
-      convertedAssetIds: [],
-      assets: [],
-      format: 'webp',
-      quality: 85,
-      originalHandling: 'keep',
-    };
+    return reportSummary('convert_create', { published: 1 });
   });
   let jobId;
   let jobPollCount = 0;
@@ -966,7 +960,7 @@ test('overlapping stale and current polls complete, rescan, and refresh exactly 
     await secondPollArrived.promise;
 
     releaseExecution.resolve();
-    await expect.poll(() => fixture.processingJobService.getJob(jobId)?.state).toBe('succeeded');
+    await expect.poll(() => fixture.processing.peek(jobId)?.state).toBe('succeeded');
     allowSecondPollFetch.resolve();
     const secondPoll = await secondPollFulfilled.promise;
     expect(secondPoll.job).toMatchObject({ id: jobId, state: 'succeeded' });
@@ -1052,12 +1046,10 @@ async function selectWorkflowPreset(dialog, displayName) {
 
 const RECOVERY_STATUS = 'Recovery required. Review Recovery Details, then run Preview again before applying.';
 
-// The outgoing gate, once recovery has taken it over: nothing of the
-// application itself removes it.
-function settleGate(fixture) {
-  const gate = createProcessingRecoveryGateRepository(fixture.db);
-  expect(gate.isRecoveryRequired(fixture.project.id)).toBe(true);
-  fixture.db.prepare('DELETE FROM app_meta WHERE key = ?').run(`processing.recovery_required.v1.project.${fixture.project.id}`);
+// Recovery, and it alone, opens the project again.
+function settleRecovery(fixture) {
+  expect(fixture.recovery.required).toBe(true);
+  fixture.recovery.required = false;
 }
 
 async function previewWorkflow(page, dialog, fixture) {
@@ -1069,6 +1061,18 @@ async function previewWorkflow(page, dialog, fixture) {
   expect((await planResponse).status()).toBe(200);
   await expect(dialog.locator('[data-processing-status]')).toHaveText('Preview ready.');
   await expect(dialog.getByRole('button', { name: 'Apply', exact: true })).toBeEnabled();
+}
+
+// The whole result of one run: its single summary line, and beside it the way
+// into the report of that very job, of which nothing is read before it is asked for.
+async function expectWorkflowResult(dialog, jobId, changed) {
+  const body = dialog.locator('[data-processing-result-body]');
+  await expect(body.locator(':scope > p')).toHaveText([`Changed: ${changed}`]);
+  await expect(body.locator(':scope > *')).toHaveCount(2);
+  const report = body.locator(`:scope > [data-processing-report="${jobId}"]`);
+  const images = (word) => `${changed} ${word}${changed === 1 ? '' : 's'}`;
+  await expect(report.locator(':scope > p')).toHaveText([`Detailed report: ${images('output')}, ${images('source')}, 0 diagnostics.`]);
+  await expect(report.locator('li')).toHaveCount(0);
 }
 
 async function applyWorkflow(page, dialog, fixture) {
@@ -1095,11 +1099,11 @@ function workflowRequestLog(page) {
 }
 
 test('consecutive Workflow Prompt success → success in one open dialog tracks a fresh job with the current preset', async ({ page }) => {
-  const fixture = await createFixture(page, async () => ({ convertedCount: 0 }), {
+  const fixture = await createFixture(page, async () => reportSummary('convert_create'), {
     workflowPresets: [WORKFLOW_PRESET_A, WORKFLOW_PRESET_B],
     executeWorkflowPrompt: async (_projectId, assetIds, _options, updateProgress, run) => {
       updateProgress({ completed: assetIds.length, total: assetIds.length });
-      return { requestedCount: assetIds.length, changedCount: run, unchangedCount: 0 };
+      return reportSummary('workflow_prompt_edit', { replaced: run });
     },
   });
   const requests = workflowRequestLog(page);
@@ -1116,7 +1120,7 @@ test('consecutive Workflow Prompt success → success in one open dialog tracks 
     await previewWorkflow(page, dialog, fixture);
     const jobA = await applyWorkflow(page, dialog, fixture);
     await expect(status).toHaveText('Applied.');
-    await expect(dialog.locator('[data-processing-result-body]')).toHaveText('Changed: 1');
+    await expectWorkflowResult(dialog, jobA, 1);
     expect(await processingState(page, 'processing-workflow-dialog')).toMatchObject({
       busy: false, jobId: null, polling: false, timer: false, submission: null,
     });
@@ -1133,7 +1137,7 @@ test('consecutive Workflow Prompt success → success in one open dialog tracks 
     const jobB = await applyWorkflow(page, dialog, fixture);
     expect(jobB).not.toBe(jobA);
     await expect(status).toHaveText('Applied.');
-    await expect(dialog.locator('[data-processing-result-body]')).toHaveText('Changed: 2');
+    await expectWorkflowResult(dialog, jobB, 2);
     expect(await processingState(page, 'processing-workflow-dialog')).toMatchObject({
       busy: false, jobId: null, polling: false, timer: false, submission: null,
     });
@@ -1141,8 +1145,8 @@ test('consecutive Workflow Prompt success → success in one open dialog tracks 
     await expect(applyButton).toBeDisabled();
     await expectSameOpenWorkflowDialog(page, dialog);
 
-    expect(fixture.processingJobService.getJob(jobA)?.state).toBe('succeeded');
-    expect(fixture.processingJobService.getJob(jobB)?.state).toBe('succeeded');
+    expect(fixture.processing.peek(jobA)?.state).toBe('succeeded');
+    expect(fixture.processing.peek(jobB)?.state).toBe('succeeded');
     expect(requests.filter(({ method, path }) => method === 'GET' && path === jobAPath)).toHaveLength(jobAPolls);
     expect(requests.some(({ method, path }) => method === 'GET' && path === `/processing/jobs/${jobB}`)).toBe(true);
 
@@ -1163,11 +1167,11 @@ test('consecutive Workflow Prompt success → success in one open dialog tracks 
 });
 
 test('consecutive Workflow Prompt success → failure → retry keeps the same open dialog usable', async ({ page }) => {
-  const fixture = await createFixture(page, async () => ({ convertedCount: 0 }), {
+  const fixture = await createFixture(page, async () => reportSummary('convert_create'), {
     workflowPresets: [WORKFLOW_PRESET_A, WORKFLOW_PRESET_B],
     executeWorkflowPrompt: async (_projectId, assetIds, _options, _updateProgress, run) => {
       if (run === 2) throw new Error('Injected Workflow Prompt failure for run B.');
-      return { requestedCount: assetIds.length, changedCount: run, unchangedCount: 0 };
+      return reportSummary('workflow_prompt_edit', { replaced: run });
     },
   });
   const requests = workflowRequestLog(page);
@@ -1192,7 +1196,7 @@ test('consecutive Workflow Prompt success → failure → retry keeps the same o
     await expect(error).toBeVisible();
     await expect(error).toHaveText('Processing failed.');
     await expect(status).toHaveText('');
-    expect(fixture.processingJobService.getJob(jobB)?.state).toBe('failed');
+    expect(fixture.processing.peek(jobB)?.state).toBe('failed');
     expect(await processingState(page, 'processing-workflow-dialog')).toMatchObject({
       busy: false, jobId: null, polling: false, timer: false, submission: null,
     });
@@ -1210,7 +1214,7 @@ test('consecutive Workflow Prompt success → failure → retry keeps the same o
     const jobC = await applyWorkflow(page, dialog, fixture);
     expect(new Set([jobA, jobB, jobC]).size).toBe(3);
     await expect(status).toHaveText('Applied.');
-    await expect(dialog.locator('[data-processing-result-body]')).toHaveText('Changed: 3');
+    await expectWorkflowResult(dialog, jobC, 3);
     await expect(error).toBeHidden();
     expect(await processingState(page, 'processing-workflow-dialog')).toMatchObject({
       busy: false, jobId: null, polling: false, timer: false, submission: null,
@@ -1239,13 +1243,13 @@ test('consecutive Workflow Prompt success → failure → retry keeps the same o
 });
 
 test('consecutive Workflow Prompt recovery required failure blocks Apply until recovery settles it and a fresh Preview in the same open dialog', async ({ page }) => {
-  const fixture = await createFixture(page, async () => ({ convertedCount: 0 }), {
+  const fixture = await createFixture(page, async () => reportSummary('convert_create'), {
     workflowPresets: [WORKFLOW_PRESET_A],
     executeWorkflowPrompt: async (_projectId, assetIds, _options, _updateProgress, run) => {
       if (run === 1) {
         throw Object.assign(new Error('Injected unrecoverable failure at C:/private/source.png'), { code: 'RECOVERY_REQUIRED' });
       }
-      return { requestedCount: assetIds.length, changedCount: run, unchangedCount: 0 };
+      return reportSummary('workflow_prompt_edit', { replaced: run });
     },
   });
   const requests = workflowRequestLog(page);
@@ -1264,7 +1268,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until r
     await expect(error).toBeVisible();
     await expect(error).toContainText('Review Recovery Details');
     await expect(error).not.toContainText('private');
-    expect(fixture.processingJobService.getJob(jobA)?.error?.code).toBe('PROCESSING_RECOVERY_REQUIRED');
+    expect(fixture.processing.peek(jobA)?.error?.code).toBe('PROCESSING_RECOVERY_REQUIRED');
     expect(await processingState(page, 'processing-workflow-dialog')).toMatchObject({
       busy: false, jobId: null, polling: false, timer: false, submission: null,
     });
@@ -1293,7 +1297,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until r
       headers: { Accept: 'application/json', 'X-CSRF-Token': csrf },
     })).status, { projectId: fixture.project.id, csrf: await dialog.locator('[data-processing-root]').getAttribute('data-csrf') });
     expect(scanStatus).toBe(200);
-    settleGate(fixture);
+    settleRecovery(fixture);
     await expect(applyButton).toBeDisabled();
 
     await previewWorkflow(page, dialog, fixture);
@@ -1306,7 +1310,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until r
     // Race: this dialog holds a valid Preview when another run gates the
     // project, so the server refuses the direct Apply itself.
     await previewWorkflow(page, dialog, fixture);
-    requireRecovery(fixture.db, fixture.project.id);
+    fixture.recovery.required = true;
     const gatedApply = page.waitForResponse((response) => (
       response.request().method() === 'POST' && requestPath(response.request()) === applyPath
     ));
@@ -1326,7 +1330,7 @@ test('consecutive Workflow Prompt recovery required failure blocks Apply until r
     expect(appliesFor()).toHaveLength(3);
     expect(fixture.workflowExecutionCalls).toHaveLength(2);
 
-    settleGate(fixture);
+    settleRecovery(fixture);
     await expect(applyButton).toBeDisabled();
     await previewWorkflow(page, dialog, fixture);
     const jobC = await applyWorkflow(page, dialog, fixture);

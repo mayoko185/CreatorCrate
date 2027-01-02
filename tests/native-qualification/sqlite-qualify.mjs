@@ -18,7 +18,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import readline from 'node:readline';
 import { openDatabase, closeDatabase } from '/app/src/db.js';
-import { readCreationGeneration } from '/app/src/data/creation-operation-repository.js';
+import { databaseGeneration as readCreationGeneration } from '/app/src/db.js';
 import { createProjectRepository } from './project-records.mjs';
 import { createBackupService } from '/app/reference/src/services/backup-service.js';
 import { managedUploadTracker } from '/app/reference/src/services/managed-upload-tracker.js';

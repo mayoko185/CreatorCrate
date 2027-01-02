@@ -29,7 +29,7 @@ import { OpenLocallySettingsValidationError } from '../services/open-locally-set
 import { SocialPrepSettingsValidationError } from '../services/social-prep-settings-service.js';
 import { NoteRevisionSettingsValidationError } from '../services/note-revision-settings-service.js';
 import { PROJECT_IMAGE_FIELDS, PROJECT_IMAGE_SETTINGS } from '../services/project-image-settings-service.js';
-import { parseGeneratedImageRebuildRecord } from '../data/generated-image-rebuild-repository.js';
+import { parseGeneratedImageRebuildRecord } from '../services/generated-image-rebuild-record.js';
 import { presentGeneratedImageRebuild } from '../static/client/generated-image-rebuild-presenter.js';
 import {
   ProjectOptionCatalogueConflictError,
@@ -1617,7 +1617,7 @@ export function createSettingsRouter({
   assetCategoryDefaultService,
   backupService,
   maintenanceState,
-  processingJobService,
+  processingJobs,
   generatedImageRebuildService,
   beginReplacement,
   beginReplacementAfterRebuild,
@@ -2439,7 +2439,7 @@ export function createSettingsRouter({
     let owner = null;
     try {
       owner = await (beginReplacementAfterRebuild || beginReplacement)();
-      if (processingJobService?.hasActiveJobs?.()) {
+      if (processingJobs?.hasActiveJobs()) {
         owner.release();
         owner = null;
       }

@@ -9,14 +9,8 @@ import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
-import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
-import {
-  createGeneratedImagePublicationLifecycleRepository,
-  GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY,
-} from '../src/data/generated-image-publication-lifecycle-repository.js';
-import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
-import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
+import { createQueuedRebuildService, rebuildRecords } from './helpers/rebuild-queue.js';
 import { createGeneratedImagePublicationLifecycleService } from '../src/services/generated-image-publication-lifecycle-service.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import { createPreviewService, PreviewPublicationJournalError } from '../src/services/preview-service.js';
@@ -37,7 +31,7 @@ import {
   metaSourceGeneration,
 } from '../src/storage/preview-cache.js';
 import { openTestDatabase } from './helpers/database.js';
-import { duringCompetingWrite } from './helpers/write-lock.js';
+import { publicationsOf, lifecycleRecords, GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY } from './helpers/generated-image-publications.js';
 
 const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 
@@ -94,8 +88,8 @@ function makeHarness() {
       h.projectRepo = createProjectRepository(db);
       h.assetRepo = createAssetRepository(db);
       h.appMeta = createAppMetaRepository(db);
-      h.lifecycleRepo = createGeneratedImagePublicationLifecycleRepository(db);
-      h.publications = createGeneratedImagePublicationRepository(db);
+      h.lifecycleRepo = lifecycleRecords(db);
+      h.publications = publicationsOf(db);
       h.imageSettings = createProjectImageSettingsService({ settings: h.appMeta });
       h.preview = h.makePreview();
     },
@@ -103,8 +97,8 @@ function makeHarness() {
       return createPreviewService({
         db, projectsRoot, previewRoot,
         projectImageSettingsService: h.imageSettings,
-        generatedImagePublicationRepository: h.publications,
-        publicationIndexReady: h.lifecycleRepo.isPublicationIndexReady,
+        generatedImagePublications: h.publications,
+        publicationIndexReady: h.publications.isIndexComplete,
         ...overrides,
       });
     },
@@ -180,12 +174,14 @@ function rewriteLegacyGeneration(h, projectId, assetId, mutate) {
 }
 
 function fakeRebuild() {
-  return { queueRepair: vi.fn(() => 'queued'), signal: vi.fn() };
+  return { signal: vi.fn() };
 }
+
+/** Whether a repair was admitted: the rebuild it records stays queued, as no worker takes it up. */
+const repairAdmitted = (h) => rebuildRecords(h.db).get()?.reason === 'publication-repair';
 
 function makeLifecycle(h, overrides = {}) {
   return createGeneratedImagePublicationLifecycleService({
-    repository: h.lifecycleRepo,
     publications: h.publications,
     previewService: h.preview,
     rebuildService: fakeRebuild(),
@@ -230,7 +226,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
 
   it('imports a populated legacy publication exactly as current.json and meta.json describe it', async () => {
     const { project, asset } = await legacyAsset(h);
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
+    expect((await h.publications.findPublication(project.id, asset.id))).toBeNull();
     const { pointer, meta } = publishedMeta(h, project.id, asset.id);
 
     const readiness = await runLifecycle(makeLifecycle(h));
@@ -238,7 +234,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     expect(readiness.publicationIndexReady).toBe(true);
     expect(readiness.backfill).toMatchObject({ mode: 'upgrade', phase: 'completed', repairRequired: false });
     expect(readiness.backfill.counts.imported).toBe(1);
-    expect(h.publications.findPublication(project.id, asset.id)).toEqual({
+    expect((await h.publications.findPublication(project.id, asset.id))).toEqual({
       projectId: project.id, assetId: asset.id,
       directoryName: pointer.dir, revision: pointer.revision, generatedAt: meta.generatedAt,
       cacheSchemaVersion: meta.schemaVersion, derivativeConfigVersion: meta.derivativeConfigVersion,
@@ -271,7 +267,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     const { project, asset } = await legacyAsset(h, { projectStatus: 'archived' });
     const readiness = await runLifecycle(makeLifecycle(h));
     expect(readiness.backfill.counts.imported).toBe(1);
-    expect(h.publications.findPublication(project.id, asset.id)).not.toBeNull();
+    expect((await h.publications.findPublication(project.id, asset.id))).not.toBeNull();
   });
 
   it('fabricates nothing for a missing pointer, and records the repair need', async () => {
@@ -284,7 +280,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     expect(readiness.backfill.counts.missing).toBe(1);
     expect(rowCounts(h.db).publications).toBe(0);
     // Admitted to the existing rebuild machinery once the index completed.
-    expect(rebuildService.queueRepair).toHaveBeenCalledTimes(1);
+    expect(repairAdmitted(h)).toBe(true);
     expect(rebuildService.signal).toHaveBeenCalled();
     expect(h.lifecycleRepo.get().repairRequired).toBe(false);
   });
@@ -294,7 +290,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     fs.writeFileSync(path.join(cacheRoot(h, project.id, asset.id), CURRENT_POINTER_FILENAME), '{"dir":');
     const readiness = await runLifecycle(makeLifecycle(h));
     expect(readiness.backfill.counts.malformed).toBe(1);
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
+    expect((await h.publications.findPublication(project.id, asset.id))).toBeNull();
   });
 
   it('fabricates nothing for corrupt or non-corresponding meta.json', async () => {
@@ -318,7 +314,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     fs.rmSync(path.join(cacheRoot(h, project.id, asset.id), pointer.dir, PREVIEW_FILENAME));
     const readiness = await runLifecycle(makeLifecycle(h));
     expect(readiness.backfill.counts.incomplete).toBe(1);
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
+    expect((await h.publications.findPublication(project.id, asset.id))).toBeNull();
   });
 
   it('keeps legacy-absent fields null and legacy source generation zero', async () => {
@@ -335,7 +331,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     const readiness = await runLifecycle(makeLifecycle(h));
 
     expect(readiness.backfill.counts.imported).toBe(1);
-    expect(h.publications.findPublication(project.id, asset.id)).toMatchObject({
+    expect((await h.publications.findPublication(project.id, asset.id))).toMatchObject({
       directoryName: dir, revision, sourceGeneration: 0,
       animated: null, frameCount: null, generationIdentityVersion: null,
       derivatives: {
@@ -353,9 +349,9 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     const readiness = await runLifecycle(makeLifecycle(h));
 
     expect(readiness.backfill.counts).toMatchObject({ imported: 1, stale: 1 });
-    expect(h.publications.findPublication(prior.project.id, prior.asset.id).policyFingerprint)
+    expect((await h.publications.findPublication(prior.project.id, prior.asset.id)).policyFingerprint)
       .toBe('0123456789abcdef');
-    expect(h.publications.findPublication(stale.project.id, stale.asset.id)).toBeNull();
+    expect((await h.publications.findPublication(stale.project.id, stale.asset.id))).toBeNull();
     expect(readiness.backfill.repairRequired).toBe(false); // admitted to the fake rebuild
     // Presentation parity: the imported prior-policy pair is served as is.
     const served = publishedMeta(h, prior.project.id, prior.asset.id).pointer.dir;
@@ -376,8 +372,8 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     expect(readiness.backfill).toMatchObject({ phase: 'completed', repairRequired: false });
     expect(readiness.backfill.counts).toMatchObject({ imported: 0, stale: 1 });
     expect(h.lifecycleRepo.get().cursor).toBe(asset.id);
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
-    expect(rebuildService.queueRepair).toHaveBeenCalledTimes(1);
+    expect((await h.publications.findPublication(project.id, asset.id))).toBeNull();
+    expect(repairAdmitted(h)).toBe(true);
     // Presentation parity: the reader does not serve it either; it regenerates.
     await h.preview.getPreview(project.id, asset.id);
     expect(publishedMeta(h, project.id, asset.id).pointer.dir).not.toBe(dir);
@@ -391,8 +387,8 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     const readiness = await runLifecycle(makeLifecycle(h));
 
     expect(readiness.backfill.counts).toMatchObject({ imported: 1, stale: 1 });
-    expect(h.publications.findPublication(unrecorded.project.id, unrecorded.asset.id)).toBeNull();
-    expect(h.publications.findPublication(kept.project.id, kept.asset.id)).not.toBeNull();
+    expect((await h.publications.findPublication(unrecorded.project.id, unrecorded.asset.id))).toBeNull();
+    expect((await h.publications.findPublication(kept.project.id, kept.asset.id))).not.toBeNull();
   });
 
   it('rejects a recorded-fingerprint pair that is otherwise incompatible', async () => {
@@ -403,7 +399,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     });
     const readiness = await runLifecycle(makeLifecycle(h));
     expect(readiness.backfill.counts).toMatchObject({ imported: 0, stale: 1 });
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
+    expect((await h.publications.findPublication(project.id, asset.id))).toBeNull();
   });
 
   it('resumes an interrupted pass from its committed cursor', async () => {
@@ -419,7 +415,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     const interrupted = await runLifecycle(makeLifecycle(h, { previewService: failing }));
     expect(interrupted.publicationIndexReady).toBe(false);
     expect(h.lifecycleRepo.get()).toMatchObject({ phase: 'running', cursor: first.asset.id });
-    expect(h.publications.findPublication(first.project.id, first.asset.id)).not.toBeNull();
+    expect((await h.publications.findPublication(first.project.id, first.asset.id))).not.toBeNull();
 
     const counting = { ...h.preview, inspectLegacyPublication: vi.fn(h.preview.inspectLegacyPublication) };
     const resumed = await runLifecycle(makeLifecycle(h, { previewService: counting }));
@@ -429,23 +425,30 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     expect(resumed.backfill.counts.imported).toBe(2);
   });
 
-  it('advances the cursor only in the transaction that installs the import', async () => {
+  it('installs an import with the cursor that passes it, or neither', async () => {
     const { project, asset } = await legacyAsset(h);
+    h.db.exec(`CREATE TRIGGER rejects BEFORE UPDATE ON app_meta WHEN NEW.key = '${GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY}'
+      BEGIN SELECT RAISE(ABORT, 'no'); END`);
+    await runLifecycle(makeLifecycle(h));
+    expect(h.lifecycleRepo.get()).toMatchObject({ phase: 'running', cursor: 0 });
+    expect(rowCounts(h.db)).toEqual({ publications: 0, derivatives: 0, intents: 0 });
+    h.db.exec('DROP TRIGGER rejects');
+
+    // Interrupted once it was made: the next run goes on behind it.
     const publications = {
       ...h.publications,
-      installPublication: (snapshot) => {
-        h.publications.installPublication(snapshot);
-        throw new Error('crash after install, before commit');
+      importAsset: async (...step) => {
+        await h.publications.importAsset(...step);
+        throw new Error('crash after the import');
       },
     };
     await runLifecycle(makeLifecycle(h, { publications }));
-    expect(h.lifecycleRepo.get()).toMatchObject({ phase: 'running', cursor: 0 });
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
-
-    // A step for an asset the pass already committed is refused.
+    expect(h.lifecycleRepo.get()).toMatchObject({ cursor: asset.id, counts: { imported: 1 } });
+    expect(await h.publications.findPublication(project.id, asset.id)).not.toBeNull();
     await runLifecycle(makeLifecycle(h));
-    expect(h.lifecycleRepo.commitStep(asset.id, 'missing')).toBeNull();
-    expect(h.lifecycleRepo.get().counts).toMatchObject({ imported: 1, missing: 0 });
+    // A step for an asset the pass already committed is refused.
+    expect(await h.publications.importAsset(asset.id, 'missing')).toBeNull();
+    expect(h.lifecycleRepo.get()).toMatchObject({ phase: 'completed', counts: { alreadyPublished: 0, imported: 1, missing: 0 } });
   });
 
   it('does no filesystem publication scan once the pass is durably complete', async () => {
@@ -463,7 +466,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     expect(readiness.publicationIndexReady).toBe(true);
     expect(counting.inspectLegacyPublication).not.toHaveBeenCalled();
     expect(counting.inspectPublicationIntent).not.toHaveBeenCalled();
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
+    expect((await h.publications.findPublication(project.id, asset.id))).toBeNull();
   });
 
   it('never imports orphan cache directories without a DB-owned asset', async () => {
@@ -494,7 +497,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     await runLifecycle(makeLifecycle(h));
 
     expect(snapshot()).toEqual(before);
-    expect(h.publications.findPublication(imported.project.id, imported.asset.id)).not.toBeNull();
+    expect((await h.publications.findPublication(imported.project.id, imported.asset.id))).not.toBeNull();
   });
 
   it('republishes a row-less asset from a rebuild probe without consulting its legacy JSON', async () => {
@@ -506,7 +509,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     // through the journal, never served or imported from current.json/meta.json.
     const early = await h.preview.ensureTargetGeneration(project.id, asset.id, policy);
     expect(early.cacheState).toBe('regenerated');
-    const committed = h.publications.findPublication(project.id, asset.id);
+    const committed = await h.publications.findPublication(project.id, asset.id);
     expect(committed.directoryName).not.toBe(legacy.dir);
     expect(publishedMeta(h, project.id, asset.id).pointer.dir).toBe(committed.directoryName);
 
@@ -515,7 +518,7 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     expect(readiness.backfill.counts).toMatchObject({ imported: 0, alreadyPublished: 1 });
     const settled = await h.preview.ensureTargetGeneration(project.id, asset.id, policy);
     expect(settled.cacheState).toBeUndefined();
-    expect(h.publications.findPublication(project.id, asset.id)).toEqual(committed);
+    expect((await h.publications.findPublication(project.id, asset.id))).toEqual(committed);
   });
 
   // A GIF legacy publication generated from a (still or animated) source,
@@ -559,14 +562,14 @@ describe('generated-image publication backfill (one-time upgrade import)', () =>
     const readiness = await runLifecycle(makeLifecycle(h, { rebuildService }));
 
     expect(readiness.backfill.counts).toMatchObject({ [outcome]: 1 });
-    const row = h.publications.findPublication(project.id, asset.id);
+    const row = await h.publications.findPublication(project.id, asset.id);
     if (outcome === 'imported') {
       expect(row).toMatchObject({ animated: pairAnimated });
-      expect(rebuildService.queueRepair).not.toHaveBeenCalled();
+      expect(repairAdmitted(h)).toBe(false);
     } else {
       // Classified for repair through the existing rebuild machinery.
       expect(row).toBeNull();
-      expect(rebuildService.queueRepair).toHaveBeenCalledTimes(1);
+      expect(repairAdmitted(h)).toBe(true);
     }
     // Generated metadata never overwrites the row's animation authority.
     expect(h.assetRepo.findById(asset.id).source_animated).toBe(asset.source_animated);
@@ -589,18 +592,18 @@ describe('generated-image publication intent recovery', () => {
     const ctx = h.createProject(`Recovery ${name} ${crypto.randomBytes(3).toString('hex')}`);
     const asset = await h.addAsset(ctx, name, color);
     await h.preview.getPreview(ctx.project.id, asset.id);
-    const committed = h.publications.findPublication(ctx.project.id, asset.id);
+    const committed = await h.publications.findPublication(ctx.project.id, asset.id);
     return { project: ctx.project, asset, committed, root: cacheRoot(h, ctx.project.id, asset.id) };
   }
 
   // A crash after promotion: a complete candidate (same revision token,
   // different directory) plus its intent; `pointer` selects current.json.
-  function crashedCandidate({ project, asset, committed, root }, { pointer = 'previous' } = {}) {
+  async function crashedCandidate({ project, asset, committed, root }, { pointer = 'previous' } = {}) {
     const candidate = buildRevisionDirName(committed.revision);
     fs.cpSync(path.join(root, committed.directoryName), path.join(root, candidate), { recursive: true });
     const staging = `tmp-${crypto.randomBytes(6).toString('hex')}`;
     fs.mkdirSync(path.join(root, staging));
-    const intent = h.publications.acquireIntent({
+    const intent = await h.publications.acquireIntent({
       projectId: project.id, assetId: asset.id, candidateDirectoryName: candidate,
       stagingDirectoryName: staging, expectedRevision: committed.revision,
       previousDirectoryName: committed.directoryName,
@@ -612,37 +615,37 @@ describe('generated-image publication intent recovery', () => {
   it('finalizes a candidate current.json names, from its own meta.json', async () => {
     const state = await published();
     const failing = { ...h.publications, finalizePublication: () => { throw new Error('database unavailable'); } };
-    const writer = h.makePreview({ generatedImagePublicationRepository: failing });
+    const writer = h.makePreview({ generatedImagePublications: failing });
     await expect(writer.ensureTargetGeneration(state.project.id, state.asset.id, h.imageSettings.getPolicy(),
       () => true, { force: true })).rejects.toBeInstanceOf(PreviewPublicationJournalError);
-    const intent = h.publications.findIntent(state.project.id, state.asset.id);
+    const intent = await h.publications.findIntent(state.project.id, state.asset.id);
     const { pointer, meta } = publishedMeta(h, state.project.id, state.asset.id);
     expect(pointer.dir).toBe(intent.candidateDirectoryName);
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
 
     const readiness = await runLifecycle(makeLifecycle(h));
 
     expect(readiness.recovery.unresolvedAssetIds).toEqual([]);
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toMatchObject({
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toMatchObject({
       directoryName: intent.candidateDirectoryName, revision: pointer.revision, generatedAt: meta.generatedAt,
     });
   });
 
   it('preserves the committed publication when current.json still names the previous directory', async () => {
     const state = await published();
-    const { intent, candidate, staging } = crashedCandidate(state, { pointer: 'previous' });
+    const { intent, candidate, staging } = await crashedCandidate(state, { pointer: 'previous' });
     const rebuildService = fakeRebuild();
 
     await runLifecycle(makeLifecycle(h, { rebuildService }));
 
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
     // Operation-owned remnants removed; the previous generation untouched.
     expect(fs.existsSync(path.join(state.root, candidate))).toBe(false);
     expect(fs.existsSync(path.join(state.root, staging))).toBe(false);
     expect(fs.existsSync(path.join(state.root, state.committed.directoryName, PREVIEW_FILENAME))).toBe(true);
-    expect(rebuildService.queueRepair).not.toHaveBeenCalled();
+    expect(repairAdmitted(h)).toBe(false);
     expect(intent.previousDirectoryName).toBe(state.committed.directoryName);
   });
 
@@ -656,7 +659,7 @@ describe('generated-image publication intent recovery', () => {
     }],
   ])('never chooses the newest directory when current.json is %s', async (_label, breakPointer) => {
     const state = await published();
-    const { candidate } = crashedCandidate(state);
+    const { candidate } = await crashedCandidate(state);
     breakPointer(state.root, state.committed.revision);
     const pointerBefore = fs.existsSync(path.join(state.root, CURRENT_POINTER_FILENAME))
       ? fs.readFileSync(path.join(state.root, CURRENT_POINTER_FILENAME)) : null;
@@ -667,43 +670,43 @@ describe('generated-image publication intent recovery', () => {
 
     await runLifecycle(makeLifecycle(h, { rebuildService }));
 
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
     expect(fs.existsSync(path.join(state.root, candidate))).toBe(true);
     const pointerAfter = fs.existsSync(path.join(state.root, CURRENT_POINTER_FILENAME))
       ? fs.readFileSync(path.join(state.root, CURRENT_POINTER_FILENAME)) : null;
     expect(pointerAfter).toEqual(pointerBefore);
-    expect(rebuildService.queueRepair).toHaveBeenCalledTimes(1);
+    expect(repairAdmitted(h)).toBe(true);
   });
 
   it('does not erase the independently usable previous publication for invalid candidate metadata', async () => {
     const state = await published();
-    const { candidate } = crashedCandidate(state, { pointer: 'candidate' });
+    const { candidate } = await crashedCandidate(state, { pointer: 'candidate' });
     fs.writeFileSync(path.join(state.root, candidate, META_FILENAME), '{ corrupt');
 
     await runLifecycle(makeLifecycle(h));
 
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
     expect(fs.readdirSync(path.join(state.root, state.committed.directoryName)).sort())
       .toEqual([META_FILENAME, PREVIEW_FILENAME, 'thumbnail.webp'].sort());
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
     expect(h.lifecycleRepo.get().repairRequired).toBe(false); // admitted
   });
 
   it('does not finalize a candidate with an incomplete derivative pair', async () => {
     const state = await published();
-    const { candidate } = crashedCandidate(state, { pointer: 'candidate' });
+    const { candidate } = await crashedCandidate(state, { pointer: 'candidate' });
     fs.rmSync(path.join(state.root, candidate, PREVIEW_FILENAME));
 
     await runLifecycle(makeLifecycle(h));
 
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
   });
 
   it('never finalizes or clears through a stale intent ID', async () => {
     const state = await published();
-    const { intent: stale, candidate } = crashedCandidate(state, { pointer: 'candidate' });
+    const { intent: stale, candidate } = await crashedCandidate(state, { pointer: 'candidate' });
     let newer = null;
     // A newer operation replaces the intent after recovery listed it but
     // before recovery inspected it.
@@ -711,8 +714,8 @@ describe('generated-image publication intent recovery', () => {
       ...h.preview,
       inspectPublicationIntent: vi.fn(async (intent) => {
         if (!newer) {
-          h.publications.clearIntent(state.project.id, state.asset.id, stale.intentId);
-          newer = h.publications.acquireIntent({
+          await h.publications.clearIntent(state.project.id, state.asset.id, stale.intentId);
+          newer = await h.publications.acquireIntent({
             projectId: state.project.id, assetId: state.asset.id, candidateDirectoryName: candidate,
             stagingDirectoryName: stale.stagingDirectoryName, expectedRevision: stale.expectedRevision,
             previousDirectoryName: stale.previousDirectoryName,
@@ -725,13 +728,13 @@ describe('generated-image publication intent recovery', () => {
     await runLifecycle(makeLifecycle(h, { previewService: racing }));
 
     expect(racing.inspectPublicationIntent).toHaveBeenCalledTimes(1);
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toEqual(newer);
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toEqual(newer);
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
     // Repository guards: a stale ID can neither finalize nor clear.
-    expect(h.publications.finalizePublication(stale.intentId, { ...state.committed, directoryName: candidate }))
+    expect((await h.publications.finalizePublication(stale.intentId, { ...state.committed, directoryName: candidate })))
       .toBe(false);
-    expect(h.publications.clearIntent(state.project.id, state.asset.id, stale.intentId)).toBe(false);
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toEqual(newer);
+    expect((await h.publications.clearIntent(state.project.id, state.asset.id, stale.intentId))).toBe(false);
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toEqual(newer);
   });
 
   it('recovers an intent left behind in-process in the background, without a restart', async () => {
@@ -741,7 +744,7 @@ describe('generated-image publication intent recovery', () => {
     const failing = { ...h.publications, finalizePublication: () => { throw new Error('database busy'); } };
     const signal = vi.spyOn(lifecycle, 'signal');
     const writer = h.makePreview({
-      generatedImagePublicationRepository: failing,
+      generatedImagePublications: failing,
       onPublicationUnresolved: () => lifecycle.signal(),
     });
 
@@ -752,16 +755,16 @@ describe('generated-image publication intent recovery', () => {
     expect(error.state).toBe('unresolved');
     expect(signal).toHaveBeenCalledTimes(1);
     await lifecycle.waitForIdle();
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
-    expect(h.publications.findPublication(state.project.id, state.asset.id).directoryName)
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id)).directoryName)
       .toBe(error.candidateDirectoryName);
   });
 
   it('is idempotent when interrupted and rerun', async () => {
     const reverted = await published('reverted.png');
     const finalized = await published('finalized.png', { r: 200, g: 20, b: 20 });
-    const revertState = crashedCandidate(reverted, { pointer: 'previous' });
-    const finalizeState = crashedCandidate(finalized, { pointer: 'candidate' });
+    const revertState = await crashedCandidate(reverted, { pointer: 'previous' });
+    const finalizeState = await crashedCandidate(finalized, { pointer: 'candidate' });
     // Interrupted after removing remnants, before clearing the intent.
     h.preview.removeIntentRemnants(revertState.intent);
     const flaky = {
@@ -773,26 +776,26 @@ describe('generated-image publication intent recovery', () => {
     };
     const first = await runLifecycle(makeLifecycle(h, { previewService: flaky }));
     expect(first.recovery.unresolvedAssetIds).toEqual([finalized.asset.id]);
-    expect(h.publications.findIntent(reverted.project.id, reverted.asset.id)).toBeNull();
+    expect((await h.publications.findIntent(reverted.project.id, reverted.asset.id))).toBeNull();
 
     await runLifecycle(makeLifecycle(h));
-    const afterSecond = h.publications.findPublication(finalized.project.id, finalized.asset.id);
+    const afterSecond = await h.publications.findPublication(finalized.project.id, finalized.asset.id);
     expect(afterSecond.directoryName).toBe(finalizeState.candidate);
     await runLifecycle(makeLifecycle(h));
-    expect(h.publications.findPublication(finalized.project.id, finalized.asset.id)).toEqual(afterSecond);
-    expect(h.publications.findPublication(reverted.project.id, reverted.asset.id)).toEqual(reverted.committed);
+    expect((await h.publications.findPublication(finalized.project.id, finalized.asset.id))).toEqual(afterSecond);
+    expect((await h.publications.findPublication(reverted.project.id, reverted.asset.id))).toEqual(reverted.committed);
     expect(rowCounts(h.db).intents).toBe(0);
   });
 
   it('decides by directory identity when previous and candidate share a revision token', async () => {
     const state = await published();
-    const { candidate } = crashedCandidate(state, { pointer: 'candidate' });
+    const { candidate } = await crashedCandidate(state, { pointer: 'candidate' });
     expect(candidate).not.toBe(state.committed.directoryName);
     expect(candidate.startsWith(`r-${state.committed.revision}-`)).toBe(true);
 
     await runLifecycle(makeLifecycle(h));
 
-    expect(h.publications.findPublication(state.project.id, state.asset.id))
+    expect((await h.publications.findPublication(state.project.id, state.asset.id)))
       .toEqual({ ...state.committed, directoryName: candidate });
   });
 
@@ -800,8 +803,8 @@ describe('generated-image publication intent recovery', () => {
     const broken = await published('broken.png');
     const healthy = await published('healthy.png', { r: 20, g: 200, b: 20 });
     const untouched = await published('untouched.png', { r: 20, g: 20, b: 200 });
-    crashedCandidate(broken, { pointer: 'candidate' });
-    const healthyState = crashedCandidate(healthy, { pointer: 'candidate' });
+    await crashedCandidate(broken, { pointer: 'candidate' });
+    const healthyState = await crashedCandidate(healthy, { pointer: 'candidate' });
     const flaky = {
       ...h.preview,
       inspectPublicationIntent: vi.fn(async (intent) => {
@@ -818,25 +821,25 @@ describe('generated-image publication intent recovery', () => {
     expect(lifecycle.isAssetRecoverySettled(broken.asset.id)).toBe(false);
     expect(lifecycle.isAssetRecoverySettled(healthy.asset.id)).toBe(true);
     expect(lifecycle.isAssetRecoverySettled(untouched.asset.id)).toBe(true);
-    expect(h.publications.findPublication(healthy.project.id, healthy.asset.id).directoryName)
+    expect((await h.publications.findPublication(healthy.project.id, healthy.asset.id)).directoryName)
       .toBe(healthyState.candidate);
     // The retained intent stays actionable; the previous snapshot stays servable.
-    expect(h.publications.findIntent(broken.project.id, broken.asset.id)).not.toBeNull();
-    expect(h.publications.findPublication(broken.project.id, broken.asset.id)).toEqual(broken.committed);
-    expect(h.publications.findPublication(untouched.project.id, untouched.asset.id)).toEqual(untouched.committed);
+    expect((await h.publications.findIntent(broken.project.id, broken.asset.id))).not.toBeNull();
+    expect((await h.publications.findPublication(broken.project.id, broken.asset.id))).toEqual(broken.committed);
+    expect((await h.publications.findPublication(untouched.project.id, untouched.asset.id))).toEqual(untouched.committed);
   });
 
   it('is never performed by an ordinary request', async () => {
     const state = await published();
-    const { intent } = crashedCandidate(state, { pointer: 'candidate' });
+    const { intent } = await crashedCandidate(state, { pointer: 'candidate' });
 
     const served = await h.preview.getPreview(state.project.id, state.asset.id);
 
     expect(served.status).toBe('ready');
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toEqual(intent);
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toEqual(intent);
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
     await runLifecycle(makeLifecycle(h));
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
   });
 
   it.each([
@@ -851,7 +854,7 @@ describe('generated-image publication intent recovery', () => {
   ])('retains the intent through a transient %s failure and resolves it on a later run',
     async (_label, method, target, reason) => {
       const state = await published();
-      const { intent, candidate } = crashedCandidate(state, { pointer: 'candidate' });
+      const { intent, candidate } = await crashedCandidate(state, { pointer: 'candidate' });
       const rebuildService = fakeRebuild();
       const lifecycle = makeLifecycle(h, { rebuildService });
       const fault = injectIoFault(method, target(state.root, candidate));
@@ -866,19 +869,19 @@ describe('generated-image publication intent recovery', () => {
       // Unsettled, never abandoned: intent, candidate, and previous publication all kept.
       expect(readiness.recovery.retained).toEqual([{ assetId: state.asset.id, reason }]);
       expect(lifecycle.isAssetRecoverySettled(state.asset.id)).toBe(false);
-      expect(h.publications.findIntent(state.project.id, state.asset.id)).toEqual(intent);
-      expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
+      expect((await h.publications.findIntent(state.project.id, state.asset.id))).toEqual(intent);
+      expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
       expect(fs.readdirSync(path.join(state.root, candidate)).sort())
         .toEqual([META_FILENAME, PREVIEW_FILENAME, 'thumbnail.webp'].sort());
       expect(h.lifecycleRepo.get().repairRequired).toBe(false);
-      expect(rebuildService.queueRepair).not.toHaveBeenCalled();
+      expect(repairAdmitted(h)).toBe(false);
 
       // A later run, with the filesystem readable again, resolves the same intent.
       lifecycle.signal();
       await lifecycle.waitForIdle();
       expect(lifecycle.isAssetRecoverySettled(state.asset.id)).toBe(true);
-      expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
-      expect(h.publications.findPublication(state.project.id, state.asset.id))
+      expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
+      expect((await h.publications.findPublication(state.project.id, state.asset.id)))
         .toEqual({ ...state.committed, directoryName: candidate });
     });
 
@@ -893,7 +896,7 @@ describe('generated-image publication intent recovery', () => {
     }],
   ])('still abandons the intent for %s', async (_label, reason, breakState) => {
     const state = await published();
-    const { candidate } = crashedCandidate(state, { pointer: 'candidate' });
+    const { candidate } = await crashedCandidate(state, { pointer: 'candidate' });
     breakState(state.root, candidate);
     const applicationLogger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
     const rebuildService = fakeRebuild();
@@ -904,10 +907,10 @@ describe('generated-image publication intent recovery', () => {
       event: 'generated_images.publication.recovered',
       context: { assetId: state.asset.id, outcome: 'abandoned', reason },
     }));
-    expect(h.publications.findIntent(state.project.id, state.asset.id)).toBeNull();
-    expect(h.publications.findPublication(state.project.id, state.asset.id)).toEqual(state.committed);
+    expect((await h.publications.findIntent(state.project.id, state.asset.id))).toBeNull();
+    expect((await h.publications.findPublication(state.project.id, state.asset.id))).toEqual(state.committed);
     expect(fs.existsSync(path.join(state.root, candidate))).toBe(true);
-    expect(rebuildService.queueRepair).toHaveBeenCalledTimes(1);
+    expect(repairAdmitted(h)).toBe(true);
   });
 });
 
@@ -932,8 +935,8 @@ describe('generated-image publication state across database restore', () => {
     const other = await h.addAsset(ctx, 'intent.png', { r: 10, g: 10, b: 10 });
     await h.preview.getPreview(ctx.project.id, asset.id);
     await h.preview.getPreview(ctx.project.id, other.id);
-    const committed = h.publications.findPublication(ctx.project.id, other.id);
-    h.publications.acquireIntent({
+    const committed = await h.publications.findPublication(ctx.project.id, other.id);
+    await h.publications.acquireIntent({
       projectId: ctx.project.id, assetId: other.id,
       candidateDirectoryName: buildRevisionDirName(committed.revision),
       stagingDirectoryName: 'tmp-abcdef012345', expectedRevision: committed.revision,
@@ -959,22 +962,20 @@ describe('generated-image publication state across database restore', () => {
     expect(counting.inspectLegacyPublication).not.toHaveBeenCalled();
     expect(readiness.publicationIndexReady).toBe(true);
     expect(readiness.backfill).toMatchObject({ mode: 'restore', repairRequired: false });
-    expect(rebuildService.queueRepair).toHaveBeenCalledTimes(1);
-    expect(h.publications.findPublication(project.id, asset.id)).toBeNull();
+    expect(repairAdmitted(h)).toBe(true);
+    expect((await h.publications.findPublication(project.id, asset.id))).toBeNull();
 
     // The existing rebuild machinery republishes the row-less fresh pair.
-    const rebuild = createQueuedRebuildService({
-      repository: createGeneratedImageRebuildRepository(h.db, h.appMeta),
+    const rebuild = createQueuedRebuildService({ store: rebuildRecords(h.db), publications: h.publications,
       imageSettings: h.imageSettings, previewService: h.preview,
       maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker(),
       schedule: () => null,
     });
-    expect(rebuild.queueRepair()).toBe('queued');
     rebuild.signal();
     await rebuild.waitForIdle();
     expect(rebuild.readStatus()).toMatchObject({ phase: 'completed', reason: 'publication-repair' });
     const { pointer } = publishedMeta(h, project.id, asset.id);
-    expect(h.publications.findPublication(project.id, asset.id).directoryName).toBe(pointer.dir);
+    expect((await h.publications.findPublication(project.id, asset.id)).directoryName).toBe(pointer.dir);
   });
 
 });
@@ -984,66 +985,58 @@ describe('generated-image publication lifecycle record', () => {
   beforeEach(() => { h = makeHarness(); });
   afterEach(() => h.cleanup());
 
-  it('treats an untrusted record as regeneration, never as an unfinished import', () => {
+  it('treats an untrusted record as regeneration, never as an unfinished import', async () => {
+    const { project, asset } = await legacyAsset(h);
     h.appMeta.setValue(GENERATED_IMAGE_PUBLICATION_LIFECYCLE_KEY, '{"version":1,"mode":"upgrade"}');
-    expect(h.lifecycleRepo.initialize()).toMatchObject({ mode: 'reset', phase: 'completed', repairRequired: true });
+    expect(await makeLifecycle(h).readiness()).toMatchObject({ publicationIndexReady: false, backfill: null });
+    await expect(h.publications.isIndexComplete()).rejects.toMatchObject({ reason: 'invalid' });
+    expect(await runLifecycle(makeLifecycle(h))).toMatchObject({ publicationIndexReady: true, backfill: { mode: 'reset', repairRequired: false } });
+    expect(repairAdmitted(h)).toBe(true);
+    expect(await h.publications.findPublication(project.id, asset.id)).toBeNull();
   });
 
-  it('takes the record a Restore leaves as a ready, regenerating index', () => {
+  it('takes the record a Restore leaves as a ready, regenerating index', async () => {
     resetRestoredPublications(h.db);
     expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'restore', phase: 'completed' });
-    expect(h.lifecycleRepo.isPublicationIndexReady()).toBe(true);
+    expect(await h.publications.isIndexComplete()).toBe(true);
   });
 
-  describe('while another process writes the database', () => {
-    const during = (operation) => duringCompetingWrite(h.databasePath, operation);
+  it('a new installation completes its pass at once and reports no failure', async () => {
+    const events = [];
+    const record = (entry) => events.push(entry.event);
+    const lifecycle = makeLifecycle(h, { applicationLogger: { info: record, warn: record, error: record } });
+    expect(await h.publications.isIndexComplete()).toBe(false);
+    expect(await runLifecycle(lifecycle)).toMatchObject({ publicationIndexReady: true });
+    expect(events).toEqual(['generated_images.publication.backfill_completed']);
+  });
 
-    it('initialize waits for the other write and starts the pass', async () => {
-      expect(await during(() => h.lifecycleRepo.initialize()))
-        .toMatchObject({ value: { mode: 'upgrade', phase: 'running' }, waited: true });
-      expect(h.lifecycleRepo.get()).toMatchObject({ mode: 'upgrade', phase: 'running' });
-    });
-
-    it('commitStep waits for the other write and advances the cursor', async () => {
-      const asset = await h.addAsset(h.createProject('Step'), 'step.png');
-      h.lifecycleRepo.initialize();
-      expect(await during(() => h.lifecycleRepo.commitStep(asset.id, 'missing')))
-        .toMatchObject({ value: { cursor: asset.id, repairRequired: true }, waited: true });
-      expect(h.lifecycleRepo.get()).toMatchObject({ cursor: asset.id, counts: { missing: 1 } });
-    });
-
-    it('complete waits for the other write and makes the index ready', async () => {
-      h.lifecycleRepo.initialize();
-      expect(await during(() => h.lifecycleRepo.complete()))
-        .toMatchObject({ value: { phase: 'completed' }, waited: true });
-      expect(h.lifecycleRepo.isPublicationIndexReady()).toBe(true);
-    });
-
-    it('a repair need waits for the other write and is recorded', async () => {
-      h.lifecycleRepo.initialize();
-      expect(await during(() => h.lifecycleRepo.markRepairRequired()))
-        .toMatchObject({ value: { repairRequired: true }, waited: true });
-      expect(h.lifecycleRepo.get().repairRequired).toBe(true);
-    });
-
-    it('a decision that reads first waits for the other write', async () => {
-      h.lifecycleRepo.initialize();
-      h.lifecycleRepo.markRepairRequired();
-      const decide = () => (h.lifecycleRepo.get().repairRequired ? h.lifecycleRepo.clearRepairRequired() : null);
-      expect(await during(() => h.lifecycleRepo.transaction(decide)))
-        .toMatchObject({ value: { repairRequired: false }, waited: true });
-      expect(h.lifecycleRepo.get().repairRequired).toBe(false);
-    });
-
-    it('a new installation completes its pass at once and reports no failure', async () => {
-      const events = [];
-      const record = (entry) => events.push(entry.event);
-      const lifecycle = makeLifecycle(h, { applicationLogger: { info: record, warn: record, error: record } });
-      lifecycle.prepare();
-      await during(() => { lifecycle.signal(); return lifecycle.waitForIdle(); });
-      expect(events).toEqual(['generated_images.publication.backfill_completed']);
-      expect(lifecycle.isPublicationIndexReady()).toBe(true);
-    });
+  it('prepares once, for whichever work comes first, and again until it succeeds', async () => {
+    const calls = [];
+    let failures = 1;
+    const publications = {
+      ...h.publications,
+      initializeLifecycle: async () => {
+        calls.push('initialize');
+        if (failures-- > 0) throw Object.assign(new Error('no room'), { reason: 'busy' });
+        return h.publications.initializeLifecycle();
+      },
+    };
+    const rebuildService = { recovered: async () => { calls.push('recovered'); }, signal: vi.fn() };
+    const timers = [];
+    const lifecycle = makeLifecycle(h, { publications, rebuildService, schedule: (callback) => { timers.push(callback); return null; } });
+    await lifecycle.prepared();
+    expect(calls).toEqual([]);
+    lifecycle.prepare();
+    expect(h.lifecycleRepo.get()).toBeNull();
+    lifecycle.signal();
+    await lifecycle.waitForIdle();
+    expect(h.lifecycleRepo.get()).toBeNull();
+    expect(timers).toHaveLength(1);
+    timers.shift()();
+    await Promise.all([lifecycle.prepared(), lifecycle.waitForIdle()]);
+    await lifecycle.prepared();
+    expect(calls).toEqual(['recovered', 'initialize', 'recovered', 'initialize']);
+    expect(h.lifecycleRepo.get()).toMatchObject({ phase: 'completed' });
   });
 });
 
@@ -1052,8 +1045,7 @@ describe('rebuild repair admission', () => {
   beforeEach(() => { h = makeHarness(); });
   afterEach(() => h.cleanup());
 
-  const rebuild = () => createQueuedRebuildService({
-    repository: createGeneratedImageRebuildRepository(h.db, h.appMeta),
+  const rebuild = () => createQueuedRebuildService({ store: rebuildRecords(h.db), publications: h.publications,
     imageSettings: h.imageSettings, previewService: h.preview,
     maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker(),
     schedule: () => null,
@@ -1061,26 +1053,28 @@ describe('rebuild repair admission', () => {
 
   it('coalesces with an unstarted repair pass and defers to a started manual run', async () => {
     const service = rebuild();
-    expect(service.queueRepair()).toBe('queued');
-    expect(service.readStatus()).toMatchObject({ mode: 'automatic', phase: 'queued', reconcileAll: true });
-    expect(service.queueRepair()).toBe('covered');
-
-    service.queueManual();
-    const repository = createGeneratedImageRebuildRepository(h.db, h.appMeta);
-    repository.save({ ...repository.get(), phase: 'running', started: true });
-    expect(service.queueRepair()).toBe('deferred');
-
-    // The lifecycle keeps a deferred need durable for a later admission.
     h.lifecycleRepo.initialize();
     h.lifecycleRepo.complete();
-    const lifecycle = makeLifecycle(h, { rebuildService: service });
-    expect(lifecycle.requestRepair()).toBe('deferred');
+    const lifecycle = makeLifecycle(h);
+    expect(await lifecycle.requestRepair()).toBe('queued');
+    expect(service.readStatus()).toMatchObject({ mode: 'automatic', phase: 'queued', reconcileAll: true });
+    expect(await lifecycle.requestRepair()).toBe('covered');
+
+    service.queueManual();
+    const repository = rebuildRecords(h.db);
+    repository.save({ ...repository.get(), phase: 'running', started: true });
+    // A deferred need stays durable for a later admission.
+    expect(await lifecycle.requestRepair()).toBe('deferred');
+    expect(h.lifecycleRepo.get().repairRequired).toBe(true);
+
+    // Nothing rebuilds images here: the need stays as well.
+    expect(await makeLifecycle(h, { rebuildService: null }).requestRepair()).toBeNull();
     expect(h.lifecycleRepo.get().repairRequired).toBe(true);
   });
 
   // A completed index, published assets, and a real rebuild service whose
   // terminal-run hook signals the real lifecycle, as app.js wires it.
-  async function deferredRepairFixture({ names = ['target.png'], previewService = null, repository = null,
+  async function deferredRepairFixture({ names = ['target.png'], previewService = null, publications = h.publications,
     schedule = () => null, onTerminal = null } = {}) {
     h.lifecycleRepo.initialize();
     h.lifecycleRepo.complete();
@@ -1093,16 +1087,20 @@ describe('rebuild repair admission', () => {
     }
     let lifecycle = null;
     const service = createQueuedRebuildService({
-      repository: repository ?? createGeneratedImageRebuildRepository(h.db, h.appMeta),
+      store: rebuildRecords(h.db), publications,
       imageSettings: h.imageSettings, previewService: previewService ?? h.preview,
       maintenanceState: { active: false }, managedUploadTracker: createManagedUploadTracker(),
       schedule,
       onRunTerminal: (run) => { onTerminal?.(run, service); lifecycle.signal(); },
     });
-    const queueRepair = vi.spyOn(service, 'queueRepair');
-    lifecycle = makeLifecycle(h, { rebuildService: service });
-    lifecycle.prepare();
-    return { project: ctx.project, assets, service, lifecycle, queueRepair };
+    const admissions = [];
+    const admitRepair = async () => {
+      const admission = await h.publications.admitRepair();
+      admissions.push(admission);
+      return admission;
+    };
+    lifecycle = makeLifecycle(h, { rebuildService: service, publications: { ...h.publications, admitRepair } });
+    return { project: ctx.project, assets, service, lifecycle, admissions };
   }
 
   it('re-admits a repair deferred to a started manual run once that run completes', async () => {
@@ -1120,7 +1118,7 @@ describe('rebuild repair admission', () => {
       },
     };
     fixture = await deferredRepairFixture({ names: ['target.png', 'later.png'], previewService });
-    const { project, assets: [target], service, lifecycle, queueRepair } = fixture;
+    const { project, assets: [target], service, lifecycle, admissions } = fixture;
 
     service.queueManual();
     service.signal();
@@ -1130,34 +1128,33 @@ describe('rebuild repair admission', () => {
     expect(manual).toMatchObject({ mode: 'manual', phase: 'running', cursor: target.id });
 
     h.db.prepare('DELETE FROM generated_image_publications WHERE asset_id = ?').run(target.id);
-    expect(lifecycle.requestRepair()).toBe('deferred');
+    expect(await lifecycle.requestRepair()).toBe('deferred');
     expect(h.lifecycleRepo.get().repairRequired).toBe(true);
 
     releaseLater();
     await settleAll(service, lifecycle);
 
-    expect(queueRepair.mock.results.map((result) => result.value)).toEqual(['deferred', 'queued']);
+    expect(admissions).toEqual(['deferred', 'queued']);
     expect(h.lifecycleRepo.get().repairRequired).toBe(false);
     const repair = service.readStatus();
     expect(repair).toMatchObject({ mode: 'automatic', reason: 'publication-repair', reconcileAll: true,
       phase: 'completed' });
     expect(repair.runId).not.toBe(manual.runId);
     const { pointer } = publishedMeta(h, project.id, target.id);
-    expect(h.publications.findPublication(project.id, target.id).directoryName).toBe(pointer.dir);
+    expect((await h.publications.findPublication(project.id, target.id)).directoryName).toBe(pointer.dir);
   });
 
   it('re-admits a deferred repair when the blocking manual run ends failed', async () => {
-    const base = createGeneratedImageRebuildRepository(h.db, h.appMeta);
     // Every page read of the manual run is a control fault: the bounded
     // runner retry policy ends that run 'failed'.
-    const repository = { ...base, page: (...args) => {
-      if (base.get()?.mode === 'manual') throw new Error('volume unavailable');
-      return base.page(...args);
+    const publications = { ...h.publications, rebuildPage: async (...args) => {
+      if (rebuildRecords(h.db).get()?.mode === 'manual') throw new Error('volume unavailable');
+      return h.publications.rebuildPage(...args);
     } };
     const timers = [];
     const terminal = [];
-    const { project, assets: [target], service, lifecycle, queueRepair } = await deferredRepairFixture({
-      repository, schedule: (callback) => { timers.push(callback); return null; },
+    const { project, assets: [target], service, lifecycle, admissions } = await deferredRepairFixture({
+      publications, schedule: (callback) => { timers.push(callback); return null; },
       onTerminal: (run) => terminal.push(run),
     });
 
@@ -1166,7 +1163,7 @@ describe('rebuild repair admission', () => {
     await service.waitForIdle();
     expect(service.readStatus()).toMatchObject({ mode: 'manual', phase: 'running', started: true });
     h.db.prepare('DELETE FROM generated_image_publications WHERE asset_id = ?').run(target.id);
-    expect(lifecycle.requestRepair()).toBe('deferred');
+    expect(await lifecycle.requestRepair()).toBe('deferred');
 
     let retries = 0;
     while (timers.length) {
@@ -1177,29 +1174,29 @@ describe('rebuild repair admission', () => {
 
     expect(retries).toBe(3);
     expect(terminal[0]).toMatchObject({ mode: 'manual', phase: 'failed' });
-    expect(queueRepair.mock.results.map((result) => result.value)).toEqual(['deferred', 'queued']);
+    expect(admissions).toEqual(['deferred', 'queued']);
     expect(h.lifecycleRepo.get().repairRequired).toBe(false);
     expect(service.readStatus()).toMatchObject({ reason: 'publication-repair', phase: 'completed' });
-    expect(h.publications.findPublication(project.id, target.id)).not.toBeNull();
+    expect((await h.publications.findPublication(project.id, target.id))).not.toBeNull();
   });
 
   it('admits no second run when a pending run already covers the deferred repair', async () => {
     let followUp = null;
-    const { service, lifecycle, queueRepair } = await deferredRepairFixture({
+    const { service, lifecycle, admissions } = await deferredRepairFixture({
       // A new manual rebuild is queued the moment the blocking one ends.
       onTerminal: (run, rebuild) => {
         if (run.mode === 'manual' && !followUp) { rebuild.queueManual(); followUp = rebuild.readStatus().runId; }
       },
     });
     service.queueManual();
-    const repository = createGeneratedImageRebuildRepository(h.db, h.appMeta);
+    const repository = rebuildRecords(h.db);
     repository.save({ ...repository.get(), phase: 'running', started: true });
-    expect(lifecycle.requestRepair()).toBe('deferred');
+    expect(await lifecycle.requestRepair()).toBe('deferred');
 
     service.signal();
     await settleAll(service, lifecycle);
 
-    expect(queueRepair.mock.results.map((result) => result.value)).toEqual(['deferred', 'covered']);
+    expect(admissions).toEqual(['deferred', 'covered']);
     expect(h.lifecycleRepo.get().repairRequired).toBe(false);
     expect(service.readStatus()).toMatchObject({ runId: followUp, mode: 'manual', phase: 'queued' });
   });

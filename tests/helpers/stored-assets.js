@@ -2,7 +2,8 @@
  * The asset repository of a test's database with the writes only a test makes
  * directly: assets as a scan would record them, assets that went missing or
  * came back, and one recorded elsewhere. CreatorCrate Core does these in its own
- * transactions.
+ * transactions. And with ways to look at many rows at once, which the
+ * application asks Core for.
  */
 import { createAssetRepository as createApplicationAssetRepository } from '../../src/data/asset-repository.js';
 
@@ -27,8 +28,20 @@ export function createAssetRepository(db) {
     WHERE project_id = ? AND is_present = 1 ${where}
   `).run(projectId, ...paths).changes;
 
+  const rowsWhere = (where, params) => (
+    db.prepare(`SELECT id FROM assets WHERE ${where} ORDER BY filename COLLATE NOCASE ASC, id ASC`).pluck().all(...params)
+      .map((id) => repository.findById(id))
+  );
+
   return {
     ...repository,
+
+    /** Every asset of a project, by filename. */
+    findByProjectId: (projectId) => rowsWhere('project_id = ?', [projectId]),
+    findByIds: (ids) => rowsWhere('id IN (SELECT value FROM json_each(?))', [JSON.stringify(ids)]),
+    findByProjectIdAndPath: (projectId, relativePath) => rowsWhere('project_id = ? AND relative_path = ?', [projectId, relativePath])[0],
+    /** Every asset of a category in the browser's default order. */
+    findProjectAssetsByCategoryInBrowserOrder: (projectId, categoryId) => rowsWhere('project_id = ? AND category_id = ?', [projectId, categoryId]),
 
     /** Records one asset, or records it anew under its path. */
     upsert(projectId, relativePath, data) {

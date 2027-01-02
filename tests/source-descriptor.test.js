@@ -32,6 +32,7 @@ import {
   _lockCountForTests,
 } from '../src/services/preview-service.js';
 import { openTestDatabase } from './helpers/database.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 // ─── Fixture helpers ──────────────────────────────────────────────────────
 
@@ -123,7 +124,7 @@ function makeHarness() {
     );
   }
 
-  const service = createPreviewService({ db, projectsRoot, previewRoot });
+  const service = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot });
 
   return {
     tmpDir,
@@ -143,7 +144,7 @@ function makeHarness() {
 }
 
 function makeHookedService(h, hooks) {
-  return createPreviewService({
+  return createPreviewService({ generatedImagePublications: publicationsOf(h.db),
     db: h.db,
     projectsRoot: h.projectsRoot,
     previewRoot: h.previewRoot,

@@ -27,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 import slugify from '@sindresorhus/slugify';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createAssetRepository } from '../src/data/asset-repository.js';
+import { createAssetRepository } from './helpers/stored-assets.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { keyedReleasesPost } from './helpers/keyed-creation-post.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';

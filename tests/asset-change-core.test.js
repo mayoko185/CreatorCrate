@@ -11,14 +11,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { closeDatabase } from '../src/db.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAssetCategoryRepository } from './helpers/category-records.js';
-import { createAssetCategoryService } from '../src/services/asset-category-service.js';
+import { assetCategoriesOf, createAssetCategoryRepository } from './helpers/category-records.js';
 import { createProjectRepository, createProjectService } from './helpers/project-records.js';
 import { createTestProjectOptionCatalogueReader } from './helpers/project-option-catalogue.js';
 import { primaryImagesOf, storedPrimaryImages } from './helpers/project-primary-images.js';
 import { createWorkflowQueryService } from './helpers/workflow-queries.js';
 import { AssetActionError, UNCATEGORIZED } from '../src/native/asset-action-client.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { resolveProjectDir } from '../src/storage/project-storage.js';
 import { getCacheDir } from '../src/storage/preview-cache.js';
 import { MANIFEST_FILENAME } from './helpers/legacy-manifest.js';
@@ -69,7 +67,6 @@ describe('renaming and moving one asset', () => {
   let workflowQueryService;
   let assetCategoryRepository;
   let projectService;
-  let projectOperationCoordinator;
   let client;
   let project;
   let absPath;
@@ -141,13 +138,12 @@ describe('renaming and moving one asset', () => {
     projectRepository = createProjectRepository(db);
     assetCategoryRepository = createAssetCategoryRepository(db);
     assetRepository = createAssetRepository(db);
-    const assetCategoryService = createAssetCategoryService(assetCategoryRepository);
+    const assetCategoryService = assetCategoriesOf(db);
     projectService = createProjectService(db, projectsRoot, {
       assetCategoryService,
       projectOptionCatalogueService: createTestProjectOptionCatalogueReader(db),
     });
-    projectOperationCoordinator = createProjectOperationCoordinator();
-    client = assetActionClientOf(db, projectsRoot, { projectOperationCoordinator });
+    client = assetActionClientOf(db, projectsRoot);
     primaryImageService = primaryImagesOf(db);
     workflowQueryService = createWorkflowQueryService({
       catalogueReads: catalogueReadsOf(db),

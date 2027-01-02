@@ -2,7 +2,7 @@
 //! archiving a project, the tag catalogue and the tags of projects and
 //! assets, the Project option catalogues, the settings and saved page
 //! defaults, the default asset categories, the processing presets, the
-//! Watermark names, default and scale maps, the Books, Chapters and Pages of
+//! default Watermark and the scale maps, the Books, Chapters and Pages of
 //! the Notes, their orders, revisions and deletion, what a Book previews, its
 //! cover and a project's primary image as far as the database alone decides
 //! them, the removal of the records of a project's missing assets, the import
@@ -88,7 +88,7 @@ use crate::jobs::{
 };
 use crate::persistence::PersistenceError;
 use crate::persistence::category::ledger::{Capability, Fingerprint, ROW_TEXT_BYTES};
-use crate::persistence::category::management::{self, MAX_SAFE_INTEGER, PreferenceValue};
+use crate::persistence::category::management::MAX_SAFE_INTEGER;
 use crate::persistence::creation::{self, Admission, Catalogue, Claims, Decided, Entity, FieldMessage, Kind, Refusal, Resolved, Settled};
 use crate::persistence::defaults::{Page, Scope, Submitted, Values};
 use crate::persistence::records::Write;
@@ -450,7 +450,6 @@ pub enum Request {
     SetNsfwFilter { enabled: bool },
     SetOpenLocally { folder: Option<String> },
     SetBrowserDefault { value: String },
-    SetProjectBrowserDefault { project: i64, value: String },
     SetPreviewCategory { value: String },
     EditDefaultCategory { category: i64, name: String, slug: String, reviewed: [String; 2] },
     EnableDefaultCategory { category: i64, enabled: bool },
@@ -469,7 +468,6 @@ pub enum Request {
     /// Without a `map`, the canonical one's.
     ReplaceScaleMap { map: Option<i64>, definition: String },
     DeleteScaleMap { map: i64 },
-    RenameWatermark { watermark: i64, name: String },
     /// Or none.
     ChooseWatermark { watermark: Option<i64> },
     /// Without a title, the one it has.
@@ -548,7 +546,6 @@ impl Request {
             Request::SetNsfwFilter { .. } => "set_nsfw_filter",
             Request::SetOpenLocally { .. } => "set_open_locally",
             Request::SetBrowserDefault { .. } => "set_browser_default",
-            Request::SetProjectBrowserDefault { .. } => "set_project_browser_default",
             Request::SetPreviewCategory { .. } => "set_preview_category",
             Request::EditDefaultCategory { .. } => "edit_default_category",
             Request::EnableDefaultCategory { .. } => "enable_default_category",
@@ -563,7 +560,6 @@ impl Request {
             Request::RenameScaleMap { .. } => "rename_scale_map",
             Request::ReplaceScaleMap { .. } => "replace_scale_map",
             Request::DeleteScaleMap { .. } => "delete_scale_map",
-            Request::RenameWatermark { .. } => "rename_watermark",
             Request::ChooseWatermark { .. } => "choose_watermark",
             Request::UpdateBook { .. } => "update_book",
             Request::ReorderBooks { .. } => "reorder_books",
@@ -737,7 +733,6 @@ impl Request {
             // A preset's settings are read to refuse one that has none.
             Request::RenamePreset { name, .. } => 2 * string(name) + stored::WORKING_BYTES,
             Request::RenameScaleMap { name, .. } => 2 * string(name) + stored::WORKING_BYTES,
-            Request::RenameWatermark { name, .. } => 2 * string(name),
             Request::UpdateBook { title, .. } | Request::UpdateChapter { title, .. } => title.as_ref().map_or(0, one),
             Request::ReorderBooks { books: ids } | Request::ReorderChapters { chapters: ids, .. } => order(ids),
             Request::ReorderContents { items, .. } => order(items),
@@ -751,9 +746,7 @@ impl Request {
                     + settings::WORKING_BYTES
             }
             Request::SetOpenLocally { folder } => folder.as_ref().map_or(0, |folder| 3 * string(folder)),
-            Request::SetBrowserDefault { value }
-            | Request::SetProjectBrowserDefault { value, .. }
-            | Request::SetPreviewCategory { value } => string(value),
+            Request::SetBrowserDefault { value } | Request::SetPreviewCategory { value } => string(value),
             Request::EditDefaultCategory { name, slug, reviewed, .. } => {
                 2 * (string(name) + string(slug)) + reviewed.iter().map(string).sum::<u64>()
             }
@@ -968,9 +961,6 @@ impl Request {
                 Request::SetOpenLocally { folder: member("folder").map(|folder| text(Some(folder), "folder")).transpose()? }
             }
             "set_browser_default" => Request::SetBrowserDefault { value: text(member("value"), "value")? },
-            "set_project_browser_default" => {
-                Request::SetProjectBrowserDefault { project: id(member("project"), "project")?, value: text(member("value"), "value")? }
-            }
             "set_preview_category" => Request::SetPreviewCategory { value: text(member("value"), "value")? },
             "edit_default_category" => {
                 let details = |node: &Node<'_>| {
@@ -1021,9 +1011,6 @@ impl Request {
                 definition: text(member("definition"), "definition")?,
             },
             "delete_scale_map" => Request::DeleteScaleMap { map: id(member("map"), "map")? },
-            "rename_watermark" => {
-                Request::RenameWatermark { watermark: id(member("watermark"), "watermark")?, name: text(member("name"), "name")? }
-            }
             "choose_watermark" => {
                 Request::ChooseWatermark { watermark: member("watermark").map(|chosen| id(Some(chosen), "watermark")).transpose()? }
             }
@@ -1605,7 +1592,6 @@ enum Applied {
     Setting(bool),
     /// Likewise the NSFW filter's, with its tag if that was created.
     NsfwFilter(bool, Option<creation::TagRow>),
-    Preference(management::StoredPreference),
     DeletedCategory(default_categories::Deleted),
     /// A preset, and whether its name or settings are others than before.
     Preset(stored::PresetRow, bool),
@@ -1718,7 +1704,6 @@ fn applied_json(applied: &Applied) -> Value {
         Applied::NsfwFilter(changed, created) => {
             json!({ "changed": changed, "created_tag": created.as_ref().map(|tag| Entity::Tag(tag.clone()).json()) })
         }
-        Applied::Preference(preference) => json!({ "mode": preference.mode, "category_id": preference.category_id }),
         Applied::DeletedCategory(deleted) => json!({
             "category": Entity::DefaultCategory(deleted.category.clone()).json(),
             "browser_default": deleted.browser_default,
@@ -1815,17 +1800,6 @@ fn detail(text: &str) -> String {
         end -= 1;
     }
     text[..end].to_owned()
-}
-
-/// A refused project preference, as every other change tells a refusal.
-fn refused_preference(refused: management::Refused) -> Refusal {
-    let code = match &refused {
-        management::Refused::Invalid(_) => settings::VALUE_INVALID,
-        other => other.code(),
-    };
-    let errors = if let management::Refused::Invalid(errors) = refused { errors } else { Vec::new() };
-    let fields = errors.into_iter().map(|error| FieldMessage { field: error.field, message: error.message.to_owned() });
-    Refusal { code, fields: fields.collect() }
 }
 
 /// The command a job waits for.
@@ -2145,9 +2119,6 @@ impl Changing {
             }
             Request::SetOpenLocally { folder } => w.set_open_locally(folder.as_deref())?.map(Applied::Setting),
             Request::SetBrowserDefault { value } => w.set_browser_default(value)?.map(Applied::Setting),
-            Request::SetProjectBrowserDefault { project, value } => {
-                w.set_project_preference(*project, PreferenceValue::parse(value))?.map(Applied::Preference).map_err(refused_preference)
-            }
             Request::SetPreviewCategory { value } => w.set_preview_category(value)?.map(Applied::Setting),
             Request::EditDefaultCategory { category, name, slug, reviewed: [reviewed_name, reviewed_slug] } => {
                 w.edit_default_category(*category, name, slug, [reviewed_name, reviewed_slug])?.map(|()| Applied::Done)
@@ -2172,7 +2143,6 @@ impl Changing {
                 w.replace_scale_map(*map, definition)?.map(|(map, changed)| Applied::ScaleMap(map, changed))
             }
             Request::DeleteScaleMap { map } => w.delete_scale_map(*map)?.map(|()| Applied::Done),
-            Request::RenameWatermark { watermark, name } => w.rename_watermark(*watermark, name)?.map(|()| Applied::Done),
             Request::ChooseWatermark { watermark } => w.choose_watermark(*watermark)?.map(Applied::Setting),
             Request::UpdateBook { book, title } => {
                 w.update_book(*book, title.as_ref())?.map(|(book, changed)| Applied::Record(Entity::Book(book), changed))

@@ -1340,6 +1340,7 @@ fn serve(root: &Path, database: &Path, projects: &Path) -> (u8, String) {
         settings: Settings::default(),
         backup_retention: 10,
         debug_logs: false,
+        scan_interval: None,
         prepared: None,
         legacy_adoption: crate::recovery::legacy::adoption::LegacyAdoption::Dormant,
     };

@@ -13,12 +13,13 @@
 //!   neither parked (see "Synchronous settlement waits" below) nor waiting
 //!   between continuation steps (see "Continuations" below), so at most
 //!   `execution_threads` bodies or steps execute at once;
-//! - a project grant is a running job of that project, so at most one job per
-//!   project runs, and a project's jobs start in submission order.
+//! - a project grant is a running job of that project that acts under it, so
+//!   at most one such job per project runs; whoever asked first starts first.
 //!
 //! A job claims both grants atomically when an execution thread moves it from
-//! `queued` to `running`, and holds them until its body has returned and the
-//! job is settled. Stop requests, timeouts and a vanished client never release
+//! `queued` to `running` (a gated continuation its project's only with its
+//! first step, see "Execution gate" below), and holds them until its body has
+//! returned and the job is settled. Stop requests, timeouts and a vanished client never release
 //! them early; only a parked body or a waiting continuation leaves its
 //! execution slot to other work, and both keep the project grant.
 //!
@@ -41,15 +42,14 @@
 //! ([`Execution::claim_write`]), never waiting: it is refused where another
 //! job holds an incompatible read. A running job holding the project's grant,
 //! whose footprint the engine does not know, excludes every claim of its
-//! project both ways: a granted job is not selected while a footprint of the
-//! project is held, and claims are not granted while a granted job of the
-//! project runs. While its claims are not grantable, a waiter for them is no
+//! project both ways: a granted job is not selected while a footprint that
+//! names the project is held, whatever its holder was admitted under, and
+//! claims are not granted while a granted job of the project runs. While its
+//! claims are not grantable, a waiter for them is no
 //! capacity waiter at all (B1): it is not served, aged or counted ahead of
 //! another and keeps nothing from any request, so it never holds up the
 //! holder it waits for, nor other projects; an ageing it earned earlier is
-//! inert meanwhile and applies again once it is grantable. Queued jobs
-//! and waiters hold nothing, so no claim is granted or refused on their
-//! account: nothing orders conflicting requests beyond these rules. A stop
+//! inert meanwhile and applies again once it is grantable. A stop
 //! or the session's retirement ends the wait as any ordinary capacity wait.
 //! Reads are held until the job releases them ([`Execution::release_reads`]);
 //! writes, through registration, restoration and cleanup, until its last
@@ -58,6 +58,33 @@
 //! footprint is refused every call ([`Execution::issue`]) and every write
 //! claim.
 //!
+//! **Bounded progression.** What is held decides whether a request can be
+//! granted; of two requests that exclude each other, the older is passed at
+//! most once. Three kinds of request wait for authority: a job for its
+//! project's grant, queued or authorized at its gate; a phased job for its
+//! footprint ([`Wait::Authorize`]); and a write claim ([`Wait::Claim`]). Once
+//! authority that keeps such a waiter waiting is given to a newer request, or
+//! a write is claimed that excludes a footprint waited for, the waiter has
+//! been passed (`Job::passed`). From then on a newer request whose authority
+//! would keep it waiting again, counting the writes it only plans, is held
+//! back until the waiter is served or gives up: a wait goes on, and an
+//! immediate engagement ([`Execution::engage`]) is refused as it is where the
+//! authority is held. So a waiter waits for what was held when it was passed
+//! and for nothing that arrives later.
+//! - Only requests that concern each other are ordered: whatever would not
+//!   keep the waiter waiting is granted as if it were not there, in its
+//!   project as in any other. There is no queue all requests pass through.
+//! - A request concerns the project its footprint names, whatever its job was
+//!   admitted under; one that names none, its job's ([`concerned`]).
+//! - Only a job that holds nothing of what it asks for is ever held back. Write
+//!   claims, and whatever a job asks for that holds a footprint or a grant
+//!   covering it, are decided by what is held alone: a waiter may be waiting
+//!   for that very job. A grant narrower than its project's covers no read of
+//!   the binding, so a job under one is held back as one that holds nothing,
+//!   but never for a waiter for that same grant.
+//! - A waiter that lacks capacity which waiting jobs may hold themselves (a
+//!   started-continuation unit, specification storage) holds nothing back
+//!   until it is there, or the two could wait for each other.
 //! **Protected entry.** An obligation a running job already owns, such as the
 //! registration of a recovered operation's round, may continue as a
 //! continuation job of its own ([`Execution::enter_protected`]): the
@@ -95,7 +122,7 @@
 //! **Handover.** A recovery action that may act on storage
 //! (`Work::Recovery`) is a continuation from its selection on
 //! (`recovery::job::Entering`), so it waits at its gate holding no worker. It
-//! is selected with its project's grant, which it gives up with the first wait
+//! starts with its project's grant, which it gives up with the first wait
 //! of a continuation that no longer needs it
 //! ([`Continuation::keeps_grant`]), so its further waits and joins hold up
 //! none of its project's later jobs. The job keeps its unit and the operations
@@ -199,9 +226,10 @@
 //! run and release it, so synchronous bodies occupying every worker while
 //! they wait for that same capacity would never be served. Only callers that
 //! wait as continuations may therefore share a composition's codec capacity
-//! with codec continuations; a synchronous codec caller (`archive_create`,
-//! `watermark_create` and the qualification workloads) is acceptable only
-//! where the composition's actual submit mappings keep it apart from them.
+//! with codec continuations, and every job of the production composition that
+//! runs a codec is one. A synchronous codec caller (the qualification
+//! workloads) is acceptable only where the composition's actual submit
+//! mappings keep it apart from them, as `crate::protocol` does.
 //!
 //! **Staged validation eligibility (L4-WP3-D03).** A Backup creation's
 //! staged integrity check is one long synchronous step. Before it, the
@@ -213,21 +241,29 @@
 //! validations like any capacity waiter, and is resumed in AP-05 order once
 //! granted; validations together never occupy every slot, while no slot is
 //! dedicated to any kind of work. Snapshot copying and every other phase need
-//! no unit.
+//! no unit. A codec run is the other long synchronous step and takes one of
+//! the same units with its codec unit ([`codec_unit`]).
 //!
-//! A gated continuation job is selected only with its complete
-//! specification claim (`Resource::Specifications`): one unit and, for the
-//! largest specification the limits admit, the incoming buffer and
+//! The first step of a gated continuation job has its complete specification
+//! claim (`Resource::Specifications`): one unit, the incoming buffer and
 //! everything its decoding holds beside it
-//! ([`Continuation::specification_claim`]), reserved with its
-//! started-continuation unit, reduced to the claim for what its client
-//! declares once it declares it, and handed with the specification to its
-//! first step ([`Specification::reservation`]). The client's pages are
-//! therefore never refused for capacity, and the decoding never waits for
-//! more: the job was selected with all of it. A job whose claim does not fit
-//! is passed over for the next eligible one, holding nothing, until a
-//! release lets it fit; one whose claim no ordinary reservation could ever
-//! hold is refused at admission.
+//! ([`Continuation::specification_claim`]), handed over with the
+//! specification ([`Specification::reservation`]), so decoding never waits
+//! for more. How large a specification will be is not known until its client
+//! declares it, and a client may take any time to. A job is therefore
+//! selected with its started-continuation unit and the claim for a
+//! specification of [`GATE_SPECIFICATION_BYTES`] alone, so small that every
+//! gate there can be open leaves the largest claim free: a client that keeps
+//! its job waiting keeps no other job from its own, and a job that waits for a
+//! large claim is not bypassed by a selection and holds none back. The claim
+//! is reduced to what the client declares. For a larger declaration the buffer alone is
+//! reserved, from the share no other work uses, so its pages are not refused
+//! while others are received; the complete claim takes its place once the
+//! client has authorized the job, which waits for it as for any capacity,
+//! holding no worker. A job whose claim does not fit is passed over for the
+//! next eligible one, holding nothing, until a release lets it fit; one whose
+//! largest claim no ordinary reservation could ever hold is refused at
+//! admission.
 //!
 //! Lifecycle: `queued` → `running` → `succeeded` | `failed` | `cancelled`, or
 //! `queued` → `cancelled`. A terminal state is never changed. A body that
@@ -236,13 +272,14 @@
 //! as `cancelled` if a stop was accepted while it ran, else `succeeded`.
 //!
 //! **Execution gate.** A job admitted gated ([`Engine::submit_gated`]) stops
-//! at its gate as soon as an execution thread selects it, holding its
-//! execution slot and project grant, before its body runs at all. Only
+//! at its gate as soon as an execution thread selects it, before its body
+//! runs at all: a synchronous body holding its execution slot and project
+//! grant, a continuation neither. Only
 //! [`Engine::proceed`] opens the gate: it names the job and the gate's token
 //! and delivers the job's detailed specification in ordered bounded pages,
 //! the last of them authorizing execution. The specification is declared at
 //! the gate, not at admission, because the client builds it only once the
-//! job holds its grants: the first page declares its size and affected
+//! job was selected: the first page declares its size and affected
 //! paths, which are validated against the limits and then fixed for that
 //! gate, and every page is checked against them. Nothing is reserved for a
 //! queued job. A partly delivered specification never authorizes anything. A stop (cancellation
@@ -251,11 +288,14 @@
 //! settles `cancelled`, releasing its grants. Nothing here times out: the
 //! client that holds the job decides when it proceeds or cancels. The gate
 //! lets a client take further coordination of its own between the native
-//! grant and execution; queued jobs hold no such coordination. A gated
-//! continuation job waits at its gate in its own record, holding its project
-//! grant (a phased job, none) but no worker; the authorization makes its first step ready with
-//! the specification ([`Completion::Authorized`]), and a stop there settles
-//! it as cancelled without any step.
+//! grant of a synchronous body and its execution; queued jobs hold no such
+//! coordination. A gated continuation job waits at its gate in its own
+//! record, holding neither a worker nor any authority: how long it waits is
+//! its client's to decide, so nothing may wait for it. Only once authorized
+//! does it ask for its project's grant (a phased job, for none), waiting
+//! where it is held (see "Bounded progression"); with it its first step is
+//! ready with the specification ([`Completion::Authorized`]). A stop before
+//! that settles it as cancelled without any step, its gate closed.
 //!
 //! **Registration wait.** A running body that must have a registration round
 //! registered by its client presents the round's authority at the same gate
@@ -269,23 +309,8 @@
 //! the execution gate nothing times out, so the client that holds the job,
 //! and any coordination it took for it, decides when the wait ends.
 //!
-//! **Legacy bodies.** Until their migration, the Conversion and Workflow
-//! Prompt bodies still execute in Node.js (`Work::LegacyBody`), but are
-//! admitted, ordered, selected and granted here like every other job, so a
-//! project never runs a native job and a legacy body at once. Gated and
-//! without a specification, such a job is authorized at its gate as any
-//! other; its body then presents an executing wait at the same gate, under
-//! the same token, and only from then may the client start the legacy body.
-//! A stop accepted before that presentation keeps the legacy body from
-//! starting. Once presented, the wait holds every grant until the client
-//! reports the legacy body's own outcome ([`Engine::report`]), or until the
-//! session retires: a stop never interrupts a legacy body, so it neither ends
-//! the wait nor turns a reported success into `cancelled`. Progress is
-//! reported the same way while the body executes.
-//!
-//! A native body whose work completed declares it ([`Execution::complete`]),
-//! as a legacy body's report does: a stop accepted after that found nothing
-//! left to stop, so it no longer turns the body's success into `cancelled`.
+//! A native body whose work completed declares it ([`Execution::complete`]):
+//! a stop accepted after that found nothing left to stop, so it no longer turns the body's success into `cancelled`.
 //!
 //! A body may retain a result ([`Execution::retain`]), which is reported only
 //! once the job is terminal and is kept exactly as long as its terminal
@@ -502,6 +527,19 @@ impl Limits {
     }
 }
 
+/// What one codec run waits for: a codec unit ([`Resource::Codecs`]), and one
+/// of the units that never cover every execution slot
+/// ([`Resource::StagedValidations`]). A run keeps its slot until the adapter
+/// was reaped and there may be as many codec units as slots, so however many
+/// runs are wanted, one slot is left for everything else. Both are given back
+/// together.
+pub(crate) fn codec_unit() -> Wait {
+    Wait::Reserve {
+        class: Class::Ordinary,
+        needs: vec![(Resource::Codecs, Need::count(1)), (Resource::StagedValidations, Need::count(1))],
+    }
+}
+
 /// Staged Backup validations that may run at once on an engine of
 /// `execution_threads` slots (L4-WP3-D03, MS-D03-R1): every slot but one, so
 /// concurrent validations always leave a slot to other eligible work. With a
@@ -530,6 +568,13 @@ pub const SCAN_LANE: &str = "project-scan:";
 pub fn concurrent_scans(execution_threads: usize) -> usize {
     staged_validations(execution_threads)
 }
+
+/// The size of the specification a gated continuation job holds the complete
+/// claim of while its gate is open. Its client alone decides how long that
+/// is, so the claims of all gates that can be open at once must leave the
+/// largest claim the limits admit free (see "A gated continuation job" in the
+/// module documentation); almost every specification is smaller.
+pub(crate) const GATE_SPECIFICATION_BYTES: usize = 32 << 10;
 
 /// The approved production result slots (D3-DEC07).
 pub const PRODUCTION_RESULT_SLOTS: usize = 256;
@@ -771,31 +816,6 @@ pub enum Work {
         codec: Arc<crate::codec::Codec>,
         request: crate::watermark::WatermarkJob,
     },
-    /// Durable production Archive of project grant `project`, admitted only
-    /// gated by the production composition, which supplies the roots and the
-    /// codec: every planned archive is staged, then published or authorizedly
-    /// replaced and registered through one durable native operation
-    /// (`crate::archive::run_create`). An outgoing synchronous body, which
-    /// keeps its worker while it waits for a codec unit (see the module
-    /// documentation); the same composition submits the private Archive
-    /// staging (`archive_staging`) as a continuation
-    /// (`crate::archive::resumable::StagePrivately`).
-    #[cfg(target_os = "linux")]
-    ArchiveCreate {
-        composition: Arc<crate::recovery::job::Composition>,
-        codec: Arc<crate::codec::Codec>,
-        project: String,
-    },
-    /// Durable production Watermark of project grant `project`, admitted
-    /// only as `ArchiveCreate` is: every planned image is staged, then
-    /// published or authorizedly replaced and registered through one durable
-    /// native operation (`crate::watermark::production::run_create`).
-    #[cfg(target_os = "linux")]
-    WatermarkCreate {
-        composition: Arc<crate::recovery::job::Composition>,
-        codec: Arc<crate::codec::Codec>,
-        project: String,
-    },
     /// A native recovery action of one project that may act on its storage,
     /// admitted only by a composition granted recovery, which supplies the
     /// database and the roots. Queued as its request; from its selection on a
@@ -805,9 +825,6 @@ pub enum Work {
         composition: Arc<crate::recovery::job::Composition>,
         request: crate::recovery::job::Request,
     },
-    /// A transitional legacy body executed by Node.js under this job's grants
-    /// (see the module documentation). Admitted only gated.
-    LegacyBody(LegacyOperation),
     /// A job executed as continuation steps on the fixed workers (see the
     /// module documentation), starting with [`Completion::Started`].
     Continuation(Box<dyn Continuation>),
@@ -857,11 +874,12 @@ pub trait Continuation: Send + 'static {
     /// receive a specification of `declared` and decode it without asking
     /// for more: the incoming buffer and everything its decoding and
     /// validation hold at once beside it. It must never decrease as either
-    /// declared figure grows. The engine reserves it, with one unit, for the
-    /// largest declaration the limits admit when it selects the job, reduces
-    /// it to the actual declaration's, and hands it over with the
-    /// specification ([`Specification::reservation`]). By default the
-    /// buffer alone: a decoder whose decoding needs more says so here.
+    /// declared figure grows. The engine reserves it, with one unit, for a
+    /// specification of [`GATE_SPECIFICATION_BYTES`] when it selects the job,
+    /// makes it that of the actual declaration before the first step, and
+    /// hands it over with the specification
+    /// ([`Specification::reservation`]). By default the buffer alone: a
+    /// decoder whose decoding needs more says so here.
     fn specification_claim(&self, declared: Declared) -> u64 {
         declared.bytes as u64
     }
@@ -1055,9 +1073,9 @@ pub enum Completion {
     /// The job's first step.
     Started,
     /// The first step of a job admitted gated, once its client authorized
-    /// execution with this complete specification ([`Engine::proceed`]).
-    /// The job waited for it in its table record, holding its project grant
-    /// (a phased job, none) but no worker.
+    /// execution with this complete specification ([`Engine::proceed`]) and
+    /// the job has its project's grant (a phased job, none), which it did not
+    /// hold while it waited for its client.
     Authorized(
         Specification,
     ),
@@ -1156,50 +1174,6 @@ impl Drop for Authority {
     }
 }
 
-/// The legacy bodies granted here until their approved migration; no other
-/// operation runs outside native execution under a native grant.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LegacyOperation {
-    Convert,
-    WorkflowPrompt,
-}
-
-impl LegacyOperation {
-    pub const KINDS: [&'static str; 2] = ["legacy_convert", "legacy_workflow_prompt"];
-
-    pub fn from_kind(kind: &str) -> Option<LegacyOperation> {
-        match kind {
-            "legacy_convert" => Some(LegacyOperation::Convert),
-            "legacy_workflow_prompt" => Some(LegacyOperation::WorkflowPrompt),
-            _ => None,
-        }
-    }
-
-    pub fn kind(self) -> &'static str {
-        match self {
-            LegacyOperation::Convert => Self::KINDS[0],
-            LegacyOperation::WorkflowPrompt => Self::KINDS[1],
-        }
-    }
-}
-
-/// The outcome of a legacy body, as the client that executed it reports it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LegacyOutcome {
-    Succeeded,
-    Failed,
-}
-
-/// How a legacy body's executing wait ended.
-enum LegacyWait {
-    /// A stop was accepted before the wait was presented: the legacy body
-    /// never started.
-    Stopped,
-    Reported(LegacyOutcome),
-    /// The session ended with the outcome unreported.
-    Retired,
-}
-
 impl Work {
     pub fn kind(&self) -> &'static str {
         // Dereferenced so the match stays exhaustive where no variant exists.
@@ -1211,12 +1185,8 @@ impl Work {
             #[cfg(target_os = "linux")]
             Work::Watermark { .. } => "watermark",
             #[cfg(target_os = "linux")]
-            Work::ArchiveCreate { .. } => "archive_create",
-            #[cfg(target_os = "linux")]
-            Work::WatermarkCreate { .. } => "watermark_create",
             #[cfg(target_os = "linux")]
             Work::Recovery { .. } => "recovery",
-            Work::LegacyBody(operation) => operation.kind(),
             Work::Continuation(ref continuation) => continuation.kind(),
             #[cfg(test)]
             Work::Test(_) => "test",
@@ -1266,29 +1236,6 @@ impl Work {
                 codec,
                 request,
             } => crate::watermark::watermark(&staging, &codec, &request, execution),
-            #[cfg(target_os = "linux")]
-            Work::ArchiveCreate {
-                composition,
-                codec,
-                project,
-            } => crate::archive::run_create(&composition, &codec, &project, execution),
-            #[cfg(target_os = "linux")]
-            Work::WatermarkCreate {
-                composition,
-                codec,
-                project,
-            } => crate::watermark::production::run_create(&composition, &codec, &project, execution),
-            Work::LegacyBody(_) => match execution.await_legacy_body() {
-                // Settles cancelled, as the stop was accepted.
-                LegacyWait::Stopped | LegacyWait::Reported(LegacyOutcome::Succeeded) => Ok(()),
-                LegacyWait::Reported(LegacyOutcome::Failed) => {
-                    Err("the legacy body failed".to_owned())
-                }
-                LegacyWait::Retired => Err(
-                    "the session ended before the legacy body reported; its outcome is unknown"
-                        .to_owned(),
-                ),
-            },
             // The engine steps a continuation itself (`execute`).
             #[cfg(target_os = "linux")]
             Work::Recovery { .. } => Err("a recovery action is not a synchronous body".to_owned()),
@@ -1415,7 +1362,8 @@ enum Gate {
         received: Vec<u8>,
     },
     /// Execution authorized; the execution thread has yet to take the
-    /// specification.
+    /// specification, or a continuation waits with it for what it starts with
+    /// ([`Job::starting`]).
     Authorized(Specification),
     Passed,
     /// A stop ended the wait before execution; the gate never opens again.
@@ -1431,12 +1379,6 @@ enum Gate {
     },
     /// The client reported its attempt; the body has yet to take it.
     Attempted { attempt: Attempt, gated: bool },
-    /// A legacy body may execute in the client, which reports its progress
-    /// and outcome under `token`. A stop does not end the wait.
-    Executing { token: String },
-    /// The client reported the legacy body's outcome; the body has yet to
-    /// take it.
-    Reported(LegacyOutcome),
 }
 
 /// The authority of one registration round, exactly as the client's
@@ -1492,20 +1434,12 @@ pub enum GateView {
     },
     /// The client's report awaits the body.
     Attempted,
-    /// A legacy body may execute in the client.
-    Executing { token: String },
-    /// The legacy body's reported outcome awaits the body.
-    Reported,
 }
 
 impl Gate {
     fn view(&self) -> Option<GateView> {
         match self {
             Gate::Pending => None,
-            Gate::Executing { token } => Some(GateView::Executing {
-                token: token.clone(),
-            }),
-            Gate::Reported(_) => Some(GateView::Reported),
             Gate::Registering {
                 token,
                 registration,
@@ -1537,7 +1471,7 @@ pub enum ProceedError {
     Unknown(UnknownJob),
     /// The job is not waiting at an open gate: it was never gated, is still
     /// queued, already proceeded, or a stop closed its gate; for a report,
-    /// it is not waiting for a registration or for its legacy body.
+    /// it is not waiting for a registration.
     NotWaiting,
     /// The token is not the one of this job's gate, or a report names
     /// another operation or round than the one awaited.
@@ -2379,8 +2313,7 @@ struct Job {
     owned: Option<Owned>,
     /// Present only for a gated job.
     gate: Option<Gate>,
-    /// Set once the job's work completed: its legacy body reported its
-    /// outcome, as no stop interrupts one, or its native body declared it
+    /// Set once the job's body declared its work completed
     /// ([`Execution::complete`]).
     completed: bool,
     /// Whether the job executes as a continuation.
@@ -2401,12 +2334,18 @@ struct Job {
     /// ([`Execution::issue`]).
     issuing: usize,
     /// Whether the job holds its project's grant while it runs: every
-    /// admitted job does, one that hands over only until then (`handover`); a protected entry ([`Execution::enter_protected`])
-    /// and a phased job never do.
+    /// admitted job does, one that hands over only until then (`handover`), a
+    /// gated continuation only from its first step on ([`Table::start`]); a
+    /// protected entry ([`Execution::enter_protected`]) and a phased job
+    /// never do.
     grant: bool,
     /// Whether it acts under exact operation authority instead of the grant
     /// ([`Continuation::phased`]).
     phased: bool,
+    /// Set while it waits for authority and a newer request, or a write
+    /// claimed meanwhile, has kept it waiting: it is not passed again (see
+    /// "Bounded progression" in the module documentation).
+    passed: bool,
     /// The footprint whose claims a phased job holds (see "Exact operation
     /// authority" in the module documentation), from the transition that
     /// grants it ([`Wait::Authorize`]) until its last step has returned.
@@ -2459,7 +2398,8 @@ enum Suspension {
     /// Ready for a worker, with how its wait ended; its job is in
     /// `Table::ready`.
     Ready(Box<dyn Continuation>, Completion),
-    /// Waiting for capacity; its job is in `Table::reserving`.
+    /// Waiting for capacity, or, authorized at its gate, for what it starts
+    /// with ([`Job::starting`]); its job is in `Table::reserving`.
     Reserving {
         continuation: Box<dyn Continuation>,
         class: Class,
@@ -2476,7 +2416,8 @@ enum Suspension {
         footprint: Option<Arc<dyn Footprint>>,
         /// Whether that footprint was authorizable as of the table's
         /// authority epoch `.0` ([`Table::authority`]): `None` if so, else
-        /// the running job found excluding it. Judged once per change of
+        /// the running job found excluding it, or the older waiter it is held
+        /// back for ([`Table::kept_back`]). Judged once per change of
         /// what is held, not once per look, narrowed within a look as each
         /// grant installs a footprint ([`Table::competing`]), and judged
         /// again only when the job excluding it gives authority up
@@ -2561,6 +2502,41 @@ impl Job {
     /// Whether it is a project scan, by its grant.
     fn scans(&self) -> bool {
         self.project.starts_with(SCAN_LANE)
+    }
+
+    /// Whether it is a gated continuation its client has authorized that
+    /// waits, in `Table::reserving`, for what its first step starts with: the
+    /// complete claim of a large specification, then its project's grant.
+    fn starting(&self) -> bool {
+        self.continuation
+            && matches!(self.gate, Some(Gate::Authorized(_)))
+            && matches!(self.step, Some(Suspension::Reserving { .. }))
+    }
+
+    /// Whether it waits for its project's grant: queued as a job that starts
+    /// with it, or [`Job::starting`].
+    fn wants_grant(&self) -> bool {
+        match self.state {
+            JobState::Queued => self.grant,
+            JobState::Running => !self.phased && self.starting(),
+            _ => false,
+        }
+    }
+
+    /// Whether it lacks nothing a job that waits may hold: a waiter that does
+    /// must hold no other back, which might be the one that holds it. A claim
+    /// for a large specification is always such a lack, however much is free,
+    /// since an older capacity waiter may be kept ahead of it.
+    fn servable(&self, ledger: &Ledger) -> bool {
+        let needs: &[(Resource, Need)] = match &self.step {
+            Some(Suspension::Reserving { needs, .. }) if self.starting() => return needs.is_empty(),
+            Some(Suspension::Reserving { needs, .. }) => needs,
+            None if self.continuation => &[(Resource::Continuations, Need::count(1))],
+            _ => &[],
+        };
+        let wanted = resources::wanted(needs);
+        let held = [Resource::Continuations, Resource::Specifications].map(|resource| (resource, wanted[resource.index()]));
+        ledger.check(Class::Ordinary, &held).is_ok()
     }
 
     fn snapshot(&self, id: u64) -> Snapshot {
@@ -2661,6 +2637,8 @@ struct Table {
     /// ownership ([`Wait::Settle`]): a settlement waiter that observed an
     /// older value may have missed one and reads the records again.
     settlements: u64,
+    /// The project scans that may run at once ([`concurrent_scans`]).
+    concurrent_scans: usize,
     /// Running continuation jobs whose continuation no worker executes: they
     /// hold no execution slot.
     suspended: usize,
@@ -2712,20 +2690,20 @@ impl Retirement {
     }
 }
 
-/// What a gated continuation job is selected with: its started-continuation
-/// unit and its specification claim for the largest declaration the limits
-/// admit ([`Continuation::specification_claim`]). Its client delivers the
-/// specification without any capacity wait (CAP-01: control of accepted
-/// work is never refused for capacity) and its decoding asks for nothing
-/// more, so all of it is reserved before the gate opens.
-fn gated_need(work: Option<&Work>, limits: &Limits) -> [(Resource, Need); 2] {
-    let largest = Declared {
-        bytes: limits.specification_bytes,
+/// A gated continuation job's started-continuation unit and its complete claim
+/// for a specification of `bytes` ([`Continuation::specification_claim`]). It
+/// is selected with that of the smaller of [`GATE_SPECIFICATION_BYTES`] and
+/// what the limits admit, so its client delivers such a specification without
+/// any capacity wait (CAP-01: control of accepted work is never refused for
+/// capacity) and its decoding asks for nothing more.
+fn gated_need(work: Option<&Work>, bytes: usize, limits: &Limits) -> [(Resource, Need); 2] {
+    let declared = Declared {
+        bytes,
         paths: limits.affected_paths,
     };
     let claim = match work {
-        Some(Work::Continuation(continuation)) => continuation.specification_claim(largest),
-        _ => largest.bytes as u64,
+        Some(Work::Continuation(continuation)) => continuation.specification_claim(declared),
+        _ => declared.bytes as u64,
     };
     [
         (Resource::Continuations, Need::count(1)),
@@ -2741,13 +2719,25 @@ fn stepped(job: &Job) -> bool {
     job.gate.is_some() && matches!(job.work, Some(Work::Continuation(_)))
 }
 
+/// What of `need`, a selection's ([`selection_need`]), competes with capacity
+/// waiters: not its specification claim, which every open gate can hold beside
+/// the largest one ([`GATE_SPECIFICATION_BYTES`]).
+fn competes(mut need: [(Resource, Need); 2]) -> [(Resource, Need); 2] {
+    for (resource, need) in &mut need {
+        if *resource == Resource::Specifications {
+            *need = Need::default();
+        }
+    }
+    need
+}
+
 /// What selecting queued continuation job `job` reserves: its
 /// started-continuation unit and, gated, its specification claim
 /// ([`gated_need`]). A result-bearing job is selected as any other: its
 /// result slot is no execution resource.
 fn selection_need(job: &Job, limits: &Limits) -> [(Resource, Need); 2] {
     if stepped(job) {
-        gated_need(job.work.as_ref(), limits)
+        gated_need(job.work.as_ref(), GATE_SPECIFICATION_BYTES.min(limits.specification_bytes), limits)
     } else {
         [
             (Resource::Continuations, Need::count(1)),
@@ -2919,6 +2909,53 @@ struct Owner {
     handoff: Option<String>,
 }
 
+/// The project that `footprint`, held or asked for by a job admitted under
+/// `project`, concerns: the one it names, which need not be the job's (a job
+/// under a label of its own claims names in any project,
+/// [`Execution::engage`]), or the job's where it names none.
+fn concerned<'a>(project: &'a str, footprint: &'a dyn Footprint) -> &'a str {
+    match footprint.binding().project {
+        "" => project,
+        named => named,
+    }
+}
+
+/// Whether `job`, which holds no footprint and asks for `footprint`, may be
+/// held back for a waiter that was passed ([`Table::kept_back`]): not where
+/// its grant covers what it asks for. A footprint that names no project lies
+/// beside a grant narrower than its project's, which covers nothing of it.
+fn held_back(job: &Job, footprint: &dyn Footprint) -> bool {
+    !job.grant || footprint.binding().project.is_empty()
+}
+
+/// Whether `waiting`, a job that waits for authority, is kept waiting by
+/// another job of `project` that holds `footprint`, or its project's grant
+/// (`None`); with `planned`, also by one that only plans to write what
+/// `waiting` reads. The rules are those authority is granted by
+/// ([`Table::project_free`], [`Table::excluder`], [`Table::write_excluded`]),
+/// asked of one job.
+fn keeps_waiting(project: &str, footprint: Option<&dyn Footprint>, waiting: &Job, planned: bool) -> bool {
+    if waiting.wants_grant() {
+        return footprint.map_or(project, |held| concerned(project, held)) == waiting.project;
+    }
+    match (&waiting.step, footprint) {
+        (
+            Some(Suspension::Reserving { footprint: Some(wanted), .. } | Suspension::Claiming { footprint: Some(wanted), .. }),
+            None,
+        ) => project == concerned(&waiting.project, wanted.as_ref()),
+        (Some(Suspension::Reserving { footprint: Some(wanted), .. }), Some(held)) => {
+            authority::conflict(held, wanted.as_ref()) || planned && authority::plans_against(held, wanted.as_ref())
+        }
+        (Some(Suspension::Claiming { index, footprint, .. }), Some(held)) => {
+            footprint.as_ref().or(waiting.footprint.as_ref()).is_some_and(|own| {
+                own.planned(*index)
+                    .is_some_and(|(path, vacates)| authority::excludes_write(held, own.as_ref(), path, vacates))
+            })
+        }
+        _ => false,
+    }
+}
+
 impl Table {
     fn job(&self, id: u64) -> Result<&Job, UnknownJob> {
         self.jobs.get(&id).ok_or(UnknownJob {
@@ -2926,16 +2963,117 @@ impl Table {
         })
     }
 
-    /// Whether queued job `job` may start as far as its project is concerned:
-    /// a phased job always (it takes no grant); a granted one only while no
-    /// running job holds its project's grant or a footprint of it, since the
-    /// engine does not know what a granted job touches.
+    /// Whether waiting job `job` may start as far as its project is concerned:
+    /// one that starts without the grant (a phased job, a gated continuation
+    /// at its selection) always; any other only while no
+    /// running job holds its project's grant or a footprint of it, whatever
+    /// that one was admitted under ([`concerned`]), since the engine does not
+    /// know what a granted job touches.
     fn project_free(&self, job: &Job) -> bool {
-        job.phased
+        !job.wants_grant()
             || !self.jobs.values().any(|other| {
                 other.state == JobState::Running
-                    && (other.project == job.project && (other.grant || other.footprint.is_some()) || other.has_whole(&job.project))
+                    && (other.grant && other.project == job.project
+                        || other.footprint.as_deref().is_some_and(|held| concerned(&other.project, held) == job.project))
             })
+    }
+
+    /// Whether waiting job `id` may start now as far as authority is
+    /// concerned: its project is free for it and no older waiter that was
+    /// passed holds it back.
+    fn startable(&self, id: u64, job: &Job, ledger: &Ledger) -> bool {
+        self.project_free(job)
+            && (!job.wants_grant() || self.kept_back(id, job.ready_at, &job.project, None, ledger).is_none())
+    }
+
+    /// The job at `position` among all that may wait for authority.
+    fn authority_waiter(&self, position: usize) -> Option<u64> {
+        let after_queue = position.checked_sub(self.queue.len());
+        match after_queue {
+            None => self.queue.get(position).copied(),
+            Some(position) => match position.checked_sub(self.reserving.len()) {
+                None => self.reserving.get(position).copied(),
+                Some(position) => self.claiming.get(position).copied(),
+            },
+        }
+    }
+
+    /// The waiter that keeps job `id` of `project` from being given
+    /// `footprint`, or its project's grant (`None`), now: one that waits since
+    /// before `since`, was passed already and would be kept waiting by it. Not
+    /// to be asked for a job that holds a footprint, which such a waiter may be
+    /// waiting for, or a grant that covers what it asks for ([`held_back`]). A
+    /// job under a narrower grant is held back, but never for a waiter of its
+    /// own project: that one waits for this very grant, and neither could go on.
+    fn kept_back(&self, id: u64, since: u64, project: &str, footprint: Option<&dyn Footprint>, ledger: &Ledger) -> Option<u64> {
+        let granted = self.jobs.get(&id).is_some_and(|job| job.state == JobState::Running && job.grant);
+        (0..).map_while(|position| self.authority_waiter(position)).find(|&waiter| {
+            waiter != id
+                && self.jobs.get(&waiter).is_some_and(|waiting| {
+                    waiting.passed
+                        && waiting.ready_at < since
+                        && !(granted && waiting.project == project)
+                        && waiting.servable(ledger)
+                        && keeps_waiting(project, footprint, waiting, true)
+                })
+        })
+    }
+
+    /// Job `id`, which asked at `since`, was given `footprint`, or its
+    /// project's grant (`None`): each waiter older than that which is kept
+    /// waiting by it has been passed.
+    fn passed_by(&mut self, id: u64, since: u64, footprint: Option<&dyn Footprint>) {
+        let mut position = 0;
+        let mut passed = false;
+        while let Some(waiter) = self.authority_waiter(position) {
+            position += 1;
+            let past = match (self.jobs.get(&waiter), self.jobs.get(&id)) {
+                (Some(waiting), Some(given)) => {
+                    waiter != id
+                        && !waiting.passed
+                        && waiting.ready_at < since
+                        && keeps_waiting(&given.project, footprint, waiting, false)
+                }
+                _ => false,
+            };
+            if past && let Some(waiting) = self.jobs.get_mut(&waiter) {
+                waiting.passed = true;
+                passed = true;
+            }
+        }
+        if passed {
+            self.reconsider();
+        }
+    }
+
+    /// A waiter was marked as passed, which may hold back others: those found
+    /// authorizable are judged again. One found excluded stays so until what
+    /// excludes it is given up, and is judged again then.
+    fn reconsider(&mut self) {
+        let stale = self.authority.wrapping_sub(1);
+        for &waiter in &self.reserving {
+            if let Some(Some(Suspension::Reserving {
+                footprint: Some(_),
+                eligible,
+                ..
+            })) = self.jobs.get_mut(&waiter).map(|job| &mut job.step)
+                && eligible.1.is_none()
+            {
+                eligible.0 = stale;
+            }
+        }
+    }
+
+    /// Job `id` no longer waits: whoever was held back for it is judged again.
+    fn wait_ended(&mut self, id: u64) {
+        if self.jobs.get_mut(&id).is_some_and(|job| std::mem::take(&mut job.passed)) {
+            self.authority_removed(id);
+        }
+    }
+
+    /// The project scans running now, by the lanes they hold.
+    fn scans_running(&self) -> usize {
+        self.jobs.values().filter(|job| job.state == JobState::Running && job.grant && job.scans()).count()
     }
 
     /// The running job, other than `id`, that excludes the claims of
@@ -2945,6 +3083,7 @@ impl Table {
     /// ([`authority::conflict`]). Only what is held counts: queued jobs and
     /// other waiters hold nothing.
     fn excluder(&self, id: u64, project: &str, footprint: &dyn Footprint) -> Option<u64> {
+        let project = concerned(project, footprint);
         self.jobs
             .iter()
             .find(|&(&other, job)| {
@@ -2960,35 +3099,56 @@ impl Table {
     /// waiter for authority only while it is authorizable (B1: one that is
     /// not is never served, aged or counted ahead of another, and keeps
     /// nothing; an aging it earned stays, inert, until it is authorizable
-    /// again); every other waiter always. Its authorizability is judged once
-    /// per authority epoch and kept in its record (`eligible` of
-    /// [`Suspension::Reserving`]).
-    fn competing(&mut self, id: u64) -> bool {
+    /// again); every other waiter always. The authorizability of a footprint
+    /// is judged once per authority epoch and kept in the waiter's record
+    /// (`eligible` of [`Suspension::Reserving`]).
+    fn competing(&mut self, id: u64, ledger: &Ledger) -> bool {
         let epoch = self.authority;
-        let stale = match self.jobs.get(&id).map(|job| &job.step) {
-            Some(Some(Suspension::Reserving {
-                footprint: Some(_),
-                eligible: (checked, _),
-                ..
-            })) => *checked != epoch,
-            _ => return true,
+        let Some(job) = self.jobs.get(&id) else {
+            return true;
         };
-        if stale {
-            let excluder = match self.jobs.get(&id) {
-                Some(job) => match &job.step {
-                    Some(Suspension::Reserving { footprint: Some(footprint), .. }) => {
-                        self.excluder(id, &job.project, footprint.as_ref())
-                    }
-                    _ => None,
-                },
-                None => None,
-            };
+        let Some(Suspension::Reserving {
+            needs,
+            footprint,
+            eligible: (checked, excluder),
+            ..
+        }) = &job.step
+        else {
+            return true;
+        };
+        let Some(footprint) = footprint else {
+            // One its client authorized waits for its specification's claim
+            // as for any capacity, and with that for its grant.
+            return !job.wants_grant()
+                || !needs.is_empty()
+                || (!job.scans() || self.scans_running() < self.concurrent_scans) && self.startable(id, job, ledger);
+        };
+        let judged = if *checked == epoch {
+            *excluder
+        } else {
+            let held = self.excluder(id, &job.project, footprint.as_ref());
+            let judged = held.or_else(|| {
+                held_back(job, footprint.as_ref())
+                    .then(|| self.kept_back(id, job.ready_at, &job.project, Some(footprint.as_ref()), ledger))
+                    .flatten()
+            });
             if let Some(Some(Suspension::Reserving { eligible, .. })) = self.jobs.get_mut(&id).map(|job| &mut job.step) {
-                *eligible = (epoch, excluder);
+                *eligible = (epoch, judged);
             }
+            judged
+        };
+        let Some(other) = judged else {
+            return true;
+        };
+        // Held back for a waiter that has come to lack what this one may
+        // hold itself: it must not wait for that.
+        if self.jobs.get(&other).is_none_or(|other| !other.passed || other.servable(ledger)) {
+            return false;
         }
-        match self.jobs.get(&id).map(|job| &job.step) {
-            Some(Some(Suspension::Reserving { eligible: (_, excluder), .. })) => excluder.is_none(),
+        match self.jobs.get(&id) {
+            Some(Job { project, step: Some(Suspension::Reserving { footprint: Some(footprint), .. }), .. }) => {
+                self.excluder(id, project, footprint.as_ref()).is_none()
+            }
             _ => true,
         }
     }
@@ -3124,6 +3284,7 @@ impl Table {
                 job.footprint = Some(Arc::clone(installing));
             }
             self.install(id, Arc::clone(installing));
+            self.passed_by(id, u64::MAX, Some(installing.as_ref()));
         } else {
             self.write_changed(id, own.as_ref(), path, vacates, true);
         }
@@ -3193,24 +3354,42 @@ impl Table {
         let before = self.authority;
         self.authority_changed();
         let after = self.authority;
+        let mut passed = false;
         for &waiter in &self.reserving {
-            let Some(Some(Suspension::Reserving {
-                footprint: Some(waiting),
-                eligible,
+            let Some(Job {
+                step:
+                    Some(Suspension::Reserving {
+                        footprint: Some(waiting),
+                        eligible,
+                        ..
+                    }),
+                passed: marked,
                 ..
-            })) = self.jobs.get_mut(&waiter).map(|job| &mut job.step)
+            }) = self.jobs.get_mut(&waiter)
             else {
                 continue;
             };
-            if eligible.0 != before {
+            // Judged anyway at the next look, but whether this claim passes it
+            // is decided now.
+            if eligible.0 != before && !(claimed && !*marked) {
                 continue;
             }
             let excluded = authority::excludes_write(waiting.as_ref(), holder, path, vacates);
+            if claimed && excluded && !*marked {
+                *marked = true;
+                passed = true;
+            }
+            if eligible.0 != before {
+                continue;
+            }
             if claimed {
                 *eligible = (after, eligible.1.or(excluded.then_some(holder_id)));
             } else if eligible.1 != Some(holder_id) || !excluded {
                 eligible.0 = after;
             }
+        }
+        if passed {
+            self.reconsider();
         }
     }
 
@@ -3342,6 +3521,29 @@ impl Table {
         // Its storage was allocated for every continuation that can start.
         debug_assert!(self.ready.len() < self.ready.capacity(), "the ready queue would grow");
         self.ready.push_back(id);
+        self.wait_ended(id);
+    }
+
+    /// Starts job `id`, which its client authorized at its gate and which now
+    /// has its complete specification claim: its first step is ready with the
+    /// specification, and, unless it is phased, with its project's grant,
+    /// taken in the same transition.
+    fn start(&mut self, id: u64) {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            fail_stop("a starting job has no record");
+        };
+        let (Some(Suspension::Reserving { continuation, .. }), Some(Gate::Authorized(specification))) =
+            (job.step.take(), job.gate.replace(Gate::Passed))
+        else {
+            fail_stop("a starting job holds no authorized continuation");
+        };
+        let since = job.ready_at;
+        if !job.phased {
+            job.grant = true;
+            self.grant_started(id);
+            self.passed_by(id, since, None);
+        }
+        self.make_ready(id, continuation, Completion::Authorized(specification));
     }
 
     /// Takes the next step for a worker, if one of the execution slots is
@@ -3368,12 +3570,14 @@ impl Table {
             return Claimed::Dispatch(None);
         }
         let (blocked, _) = self.grant_reservations(ledger);
-        let scans = self.jobs.values().filter(|job| job.state == JobState::Running && job.scans()).count();
-        let scans_full = scans >= concurrent_scans(limits.execution_threads);
+        let scans_full = self.scans_running() >= self.concurrent_scans;
         let position = self.queue.iter().position(|id| {
             self.jobs.get(id).is_some_and(|job| {
-                let selectable = !job.continuation || !blocked.holds(ledger, Class::Ordinary, &selection_need(job, limits));
-                self.project_free(job) && selectable && !(scans_full && job.scans())
+                let selectable = !job.continuation || {
+                    let need = selection_need(job, limits);
+                    ledger.check(Class::Ordinary, &need).is_ok() && !blocked.holds(ledger, Class::Ordinary, &competes(need))
+                };
+                selectable && !(scans_full && job.grant && job.scans()) && self.startable(*id, job, ledger)
             })
         });
         let fresh_at = position
@@ -3400,9 +3604,10 @@ impl Table {
                     .map(|job| (selection_need(job, limits), stepped(job)));
                 if let Some((need, gated)) = selected {
                     match Self::reserve_unaged(ledger, Class::Ordinary, &need) {
-                        Ok((mut unit, taken, left)) => {
+                        Ok((mut unit, mut taken, left)) => {
                             // Aged once the job runs with whatever grant it
                             // holds (F1).
+                            taken[Resource::Specifications.index()] = Need::default();
                             aging = Some((taken, left));
                             let specification = if gated {
                                 match unit.split(Resource::Specifications, need[1].1) {
@@ -3460,11 +3665,14 @@ impl Table {
         }
         self.queue.remove(position);
         job.state = JobState::Running;
-        if job.grant {
+        let (since, granted) = (job.ready_at, job.grant);
+        self.wait_ended(id);
+        if granted {
             self.grant_started(id);
+            self.passed_by(id, since, None);
         }
         if let Some((taken, left)) = aging {
-            self.age_past(Class::Ordinary, &taken, &left);
+            self.age_past(ledger, Class::Ordinary, &taken, &left);
         }
         let Some(job) = self.jobs.get_mut(&id) else {
             fail_stop("a queued job has no record");
@@ -3481,8 +3689,7 @@ impl Table {
         };
         match work.selected() {
             // A gated continuation waits for its authorization in its own
-            // record, holding its project grant (a phased one, none) and
-            // nothing else.
+            // record, holding no authority.
             Work::Continuation(continuation) if job.gate.is_some() => {
                 job.step = Some(Suspension::Gated(continuation));
                 self.suspended += 1;
@@ -3497,19 +3704,25 @@ impl Table {
         }
     }
 
-    /// Closes the gate of a gated continuation job waiting there, once its
+    /// Closes the gate of a gated continuation job waiting there, or
+    /// authorized and waiting to start ([`Job::starting`]), once its
     /// stop was accepted: it settles as cancelled without any step having
     /// run, and the continuation is returned to be dropped once the table is
     /// unlocked.
     fn close_gated(&mut self, id: u64, now: Instant) -> Option<Box<dyn Continuation>> {
         let job = self.jobs.get_mut(&id)?;
-        if !matches!(job.step, Some(Suspension::Gated(_))) {
+        let starting = job.starting();
+        if !starting && !matches!(job.step, Some(Suspension::Gated(_))) {
             return None;
         }
-        let Some(Suspension::Gated(continuation)) = job.step.take() else {
+        let Some(Suspension::Gated(continuation) | Suspension::Reserving { continuation, .. }) = job.step.take() else {
             unreachable!("matched above");
         };
         job.gate = Some(Gate::Closed);
+        job.passed = false;
+        if starting {
+            self.reserving.retain(|waiting| *waiting != id);
+        }
         self.suspended -= 1;
         self.settle_execution(id, Ok(()), now, false);
         Some(continuation)
@@ -3535,13 +3748,14 @@ impl Table {
         let mut pressure = 0u64;
         let mut index = 0;
         while let Some(&id) = self.reserving.get(index) {
-            if !self.competing(id) {
+            if !self.competing(id, ledger) {
                 index += 1;
                 continue;
             }
             let Some(job) = self.jobs.get(&id) else {
                 fail_stop("a capacity waiter has no job");
             };
+            let (starting, since) = (job.starting(), job.ready_at);
             let codec = matches!(job.codec, CodecWait::Waiting { .. });
             let (class, needs, aged): (Class, &[(Resource, Need)], bool) = match (&job.step, &job.codec) {
                 (Some(Suspension::Reserving { class, needs, aged, .. }), _) => (*class, needs, *aged),
@@ -3571,8 +3785,29 @@ impl Table {
                 continue;
             };
             let taken = Resource::ALL.map(|resource| reservation.holds(resource));
-            self.reserving.remove(index);
             granted = true;
+            if starting && !needs.is_empty() {
+                // Its specification's complete claim, in place of what covered
+                // the buffer. Looked at again, now for its grant alone.
+                if let Some(Job {
+                    gate: Some(Gate::Authorized(specification)),
+                    step: Some(Suspension::Reserving { needs, aged, .. }),
+                    ..
+                }) = self.jobs.get_mut(&id)
+                {
+                    specification.reservation = Some(reservation);
+                    needs.clear();
+                    *aged = false;
+                }
+                self.age_bypassed(ledger, index, &taken, &left, Some(&mut blocked));
+                continue;
+            }
+            self.reserving.remove(index);
+            if starting {
+                self.start(id);
+                blocked = self.kept_ahead(ledger, index);
+                continue;
+            }
             let Some(job) = self.jobs.get_mut(&id) else {
                 unreachable!("found above");
             };
@@ -3594,11 +3829,12 @@ impl Table {
             // neither aged by this grant nor kept ahead of later requests.
             let footprint = granting.as_ref().and_then(|(_, footprint, _)| footprint.clone());
             if let Some(footprint) = footprint {
-                self.install(id, footprint);
-                blocked = self.kept_ahead(index);
+                self.install(id, Arc::clone(&footprint));
+                self.passed_by(id, since, Some(footprint.as_ref()));
+                blocked = self.kept_ahead(ledger, index);
             }
             if class == Class::Ordinary {
-                self.age_bypassed(index, &taken, &left, Some(&mut blocked));
+                self.age_bypassed(ledger, index, &taken, &left, Some(&mut blocked));
             }
             if let Some((continuation, footprint, reservation)) = granting {
                 if let Some(job) = self.jobs.get_mut(&id) {
@@ -3617,11 +3853,11 @@ impl Table {
     /// requests as the look stands: each competing one waiting for protected
     /// or entry capacity, or aged (F1: rebuilt once a grant has changed which
     /// of them compete, so nothing an ineligible waiter needs is kept).
-    fn kept_ahead(&mut self, older: usize) -> Blocked {
+    fn kept_ahead(&mut self, ledger: &Ledger, older: usize) -> Blocked {
         let mut blocked = Blocked::default();
         for position in 0..older.min(self.reserving.len()) {
             let id = self.reserving[position];
-            if !self.competing(id) {
+            if !self.competing(id, ledger) {
                 continue;
             }
             let Some(job) = self.jobs.get(&id) else {
@@ -3639,7 +3875,6 @@ impl Table {
         blocked
     }
 
-
     /// Ages each ordinary capacity waiter among the `older` oldest that the
     /// ordinary reservation `taken`, which left `left` for ordinary work,
     /// bypassed ([`bypassed`], judged behind what is kept ahead of it): from
@@ -3652,6 +3887,7 @@ impl Table {
     /// ahead of the others.
     fn age_bypassed(
         &mut self,
+        ledger: &Ledger,
         older: usize,
         taken: &[Need; Resource::ALL.len()],
         left: &[Need; Resource::ALL.len()],
@@ -3660,7 +3896,7 @@ impl Table {
         let mut ahead = [Need::default(); Resource::ALL.len()];
         for position in 0..older.min(self.reserving.len()) {
             let id = self.reserving[position];
-            if !self.competing(id) {
+            if !self.competing(id, ledger) {
                 continue;
             }
             let Some(job) = self.jobs.get_mut(&id) else {
@@ -3700,7 +3936,7 @@ impl Table {
         needs: &[(Resource, Need)],
     ) -> Result<Reservation, Exhausted> {
         let (reservation, taken, left) = Self::reserve_unaged(ledger, class, needs)?;
-        self.age_past(class, &taken, &left);
+        self.age_past(ledger, class, &taken, &left);
         Ok(reservation)
     }
 
@@ -3721,9 +3957,15 @@ impl Table {
 
     /// Ages the ordinary waiters an ordinary reservation younger than all of
     /// them bypassed ([`Table::age_bypassed`]).
-    fn age_past(&mut self, class: Class, taken: &[Need; Resource::ALL.len()], left: &[Need; Resource::ALL.len()]) {
+    fn age_past(
+        &mut self,
+        ledger: &Ledger,
+        class: Class,
+        taken: &[Need; Resource::ALL.len()],
+        left: &[Need; Resource::ALL.len()],
+    ) {
         if class == Class::Ordinary {
-            self.age_bypassed(self.reserving.len(), taken, left, None);
+            self.age_bypassed(ledger, self.reserving.len(), taken, left, None);
         }
     }
 
@@ -3740,8 +3982,9 @@ impl Table {
             let Some(job) = self.jobs.get_mut(&id) else {
                 fail_stop("a capacity waiter has no job");
             };
-            // A synchronous body's codec wait ends with its own stop check.
-            if matches!(job.codec, CodecWait::Waiting { .. }) {
+            // A synchronous body's codec wait ends with its own stop check, a
+            // job that has not started with its gate ([`Table::close_gated`]).
+            if matches!(job.codec, CodecWait::Waiting { .. }) || job.starting() {
                 index += 1;
                 continue;
             }
@@ -3939,6 +4182,7 @@ impl Table {
     /// so the caller drops it after releasing the lock.
     fn cancel_queued(&mut self, id: u64, now: Instant) -> Option<Work> {
         self.queue.retain(|queued| *queued != id);
+        self.wait_ended(id);
         let job = self.jobs.get_mut(&id)?;
         job.settle(JobState::Cancelled, now);
         job.work.take()
@@ -4426,6 +4670,9 @@ impl Shared {
             }
             Wait::Reserve { class, needs } => self.reserve_or_wait(&mut table, id, continuation, class, needs, None),
             Wait::Authorize { needs, footprint } => {
+                // A footprint given up before is asked for again with its
+                // reads released; it is to be judged by what it would hold.
+                footprint.grant_reads(&Engaged::new());
                 self.reserve_or_wait(&mut table, id, continuation, Class::Ordinary, needs, Some(footprint))
             }
             #[cfg(target_os = "linux")]
@@ -4508,6 +4755,9 @@ impl Shared {
                 table.make_ready(id, continuation, completion);
             }
             suspension => {
+                // Since when it waits, which orders it with what else waits
+                // for authority.
+                let since = table.next_readiness();
                 match suspension {
                     Suspension::Reserving { .. } => table.reserving.push_back(id),
                     Suspension::Claiming { .. } => {
@@ -4525,6 +4775,7 @@ impl Shared {
                     if matches!(suspension, Suspension::Writing(_)) {
                         job.write = Some(WriteView::Accepted);
                     }
+                    job.ready_at = since;
                     job.step = Some(suspension);
                 }
             }
@@ -4555,10 +4806,12 @@ impl Shared {
         // Judged once, at the epoch it is judged in, and kept if it waits
         // (F3): its first look does not judge it again.
         let excluder = footprint.as_deref().and_then(|footprint| {
-            table
-                .jobs
-                .get(&id)
-                .and_then(|job| table.excluder(id, &job.project, footprint))
+            let job = table.jobs.get(&id)?;
+            table.excluder(id, &job.project, footprint).or_else(|| {
+                held_back(job, footprint)
+                    .then(|| table.kept_back(id, u64::MAX, &job.project, Some(footprint), &self.resources))
+                    .flatten()
+            })
         });
         let judged = (table.authority, excluder);
         let open = excluder.is_none();
@@ -4579,9 +4832,10 @@ impl Shared {
                 // F1: installed in the same transition and before aging, so
                 // no older waiter it excludes counts as bypassed.
                 if let Some(footprint) = footprint {
-                    table.install(id, footprint);
+                    table.install(id, Arc::clone(&footprint));
+                    table.passed_by(id, u64::MAX, Some(footprint.as_ref()));
                 }
-                table.age_past(class, &taken, &left);
+                table.age_past(&self.resources, class, &taken, &left);
                 Suspension::Ready(continuation, Completion::Reserved(reservation))
             }
             Some(Err(exhausted)) => {
@@ -4817,8 +5071,18 @@ impl Execution<'_> {
         self.id
     }
 
+    /// The session it executes in ([`Engine::session`]).
+    #[cfg(test)]
+    pub(crate) fn session(&self) -> u64 {
+        self.shared.lock().nonce
+    }
+
     /// Whether a job runs under the grant of `project` now, or has claimed all
-    /// of its storage.
+    /// of its storage. A claim of single names in it does not count, here as in
+    /// [`Engine::enter_background`]: who asks acts under no grant but under
+    /// claims and operations of its own, which are decided against those names
+    /// one by one, and would otherwise wait for as long as any file of the
+    /// project is being changed.
     #[cfg(target_os = "linux")]
     pub(crate) fn granted(&self, project: &str) -> bool {
         self.shared
@@ -4833,23 +5097,33 @@ impl Execution<'_> {
     /// running job has the grant of the binding's project, or `grant`, or holds
     /// a footprint of the binding. While it is held no job of the project is
     /// selected and no claim of the binding is given; it is given up with
-    /// [`Execution::release_footprint`] or as the job ends. Queued jobs hold
-    /// nothing, so none is in the way.
+    /// [`Execution::release_footprint`] or as the job ends. A waiting job holds
+    /// nothing and is in the way only where such a claim has passed it before,
+    /// so that claims that follow one another do not keep it waiting for ever
+    /// (see "Bounded progression" in the module documentation).
     #[cfg(target_os = "linux")]
     pub(crate) fn engage(&self, footprint: Arc<dyn Footprint>, grant: &str) -> bool {
         let mut table = self.shared.lock();
         let project = footprint.binding().project;
         let taken = |job: &Job| job.state == JobState::Running && job.grant && job.project == grant;
+        let kept_back = |job: &Job| {
+            held_back(job, footprint.as_ref())
+                && table
+                    .kept_back(self.id, u64::MAX, &job.project, Some(footprint.as_ref()), &self.shared.resources)
+                    .is_some()
+        };
         if table.retirement.is_some()
             || table.jobs.get(&self.id).is_none_or(|job| job.footprint.is_some())
             || table.excluder(self.id, project, footprint.as_ref()).is_some()
             || table.jobs.values().any(taken)
+            || table.jobs.get(&self.id).is_some_and(kept_back)
         {
             // Dropped after the table is unlocked (F8).
             drop(table);
             return false;
         }
-        table.install(self.id, footprint);
+        table.install(self.id, Arc::clone(&footprint));
+        table.passed_by(self.id, u64::MAX, Some(footprint.as_ref()));
         true
     }
 
@@ -4879,6 +5153,7 @@ impl Execution<'_> {
         not(any(test, target_os = "linux")),
         expect(dead_code, reason = "only Linux bodies read a specification")
     )]
+    #[cfg(test)]
     pub fn specification(&self) -> Option<Specification> {
         self.specification
             .lock()
@@ -4971,46 +5246,6 @@ impl Execution<'_> {
             drop(self.shared.resume(table));
         }
         ended
-    }
-
-    /// Presents the executing wait of a legacy body at the job's gate and
-    /// waits, holding every grant, until the client reports the legacy body's
-    /// outcome or the session retires. A stop accepted before the
-    /// presentation returns `Stopped` without presenting, so the client never
-    /// starts the legacy body. Once presented, the legacy body may be running
-    /// in the client, which no stop can interrupt: releasing the grants before
-    /// its report would let another job of the project run beside it.
-    fn await_legacy_body(&self) -> LegacyWait {
-        let mut table = self.shared.lock();
-        let token = table.token(self.id);
-        let Some(job) = table.jobs.get_mut(&self.id) else {
-            return LegacyWait::Retired;
-        };
-        if self.stop_requested() {
-            return LegacyWait::Stopped;
-        }
-        job.gate = Some(Gate::Executing { token });
-        loop {
-            // Checked under the lock that retirement and `report` hold, and
-            // they notify after it.
-            let retired = table.retired;
-            let Some(job) = table.jobs.get_mut(&self.id) else {
-                return LegacyWait::Retired;
-            };
-            match job.gate.take() {
-                Some(Gate::Reported(outcome)) => {
-                    job.gate = Some(Gate::Passed);
-                    job.completed = true;
-                    return LegacyWait::Reported(outcome);
-                }
-                Some(Gate::Executing { .. }) if retired => {
-                    job.gate = Some(Gate::Passed);
-                    return LegacyWait::Retired;
-                }
-                gate => job.gate = gate,
-            }
-            table = unpoisoned(self.shared.gate.wait(table));
-        }
     }
 
     /// Records progress. Completed work never decreases: an update below the
@@ -5360,7 +5595,6 @@ impl Execution<'_> {
     /// authorized, an installation by this job is never refused: what could
     /// refuse it was checked here, before any effect, so a refusal then
     /// would be a broken invariant and fail-stops.
-    #[cfg_attr(not(test), expect(dead_code, reason = "its callers, the live generated compositions, are not activated"))]
     pub fn authorize_result(&self, coverage: &Reservation) -> Result<bool, NotInstalled> {
         let foreign = self.foreign(coverage);
         let mut table = self.shared.lock();
@@ -5385,7 +5619,6 @@ impl Execution<'_> {
 
     /// Whether this job is authorized to install its owned result
     /// ([`Execution::authorize_result`]) and has not installed it yet.
-    #[cfg_attr(not(test), expect(dead_code, reason = "its callers, the live generated compositions, are not activated"))]
     pub fn bears_result(&self) -> bool {
         let table = self.shared.lock();
         table
@@ -5405,7 +5638,6 @@ impl Execution<'_> {
     /// share already, or for capacity that is not this engine's ordinary
     /// `Resource::Reports` alone.
     #[cfg(target_os = "linux")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "its callers, the live generated compositions, are not activated"))]
     pub fn reserve_report(
         &self,
         share: Box<crate::reports::ReportShare>,
@@ -5502,7 +5734,6 @@ impl Execution<'_> {
     /// is no longer running or already installed one, and for protected
     /// capacity, which a retained result never holds (D3-R1), or another
     /// engine's. An authorized job's installation is never refused.
-    #[cfg_attr(not(test), expect(dead_code, reason = "its callers, the live generated compositions, are not activated"))]
     pub fn install(
         &self,
         payload: Box<dyn Any + Send + Sync>,
@@ -5776,6 +6007,7 @@ impl Execution<'_> {
                 issuing: 0,
                 grant: false,
                 phased: false,
+                passed: false,
                 footprint: None,
                 released: None,
             },
@@ -6195,6 +6427,7 @@ impl Engine {
                 settling,
                 authority: 0,
                 settlements: 0,
+                concurrent_scans: concurrent_scans(limits.execution_threads),
                 suspended: 0,
                 continuations: 0,
                 readiness: 0,
@@ -6330,7 +6563,10 @@ impl Engine {
         if gated
             && matches!(work, Work::Continuation(_))
             && let Err(Exhausted { never: true, .. }) =
-                self.shared.resources.check(Class::Ordinary, &gated_need(Some(&work), &self.shared.limits))
+                self.shared.resources.check(
+                    Class::Ordinary,
+                    &gated_need(Some(&work), self.shared.limits.specification_bytes, &self.shared.limits),
+                )
         {
             return Err(AdmissionError::Invalid(
                 "its specification claim exceeds the engine's specification capacity",
@@ -6395,8 +6631,9 @@ impl Engine {
             completed: false,
             write: None,
             issuing: 0,
-            grant: !phased,
+            grant: !phased && !(gated && continuation),
             phased,
+            passed: false,
             footprint: None,
             released: None,
         };
@@ -6596,6 +6833,29 @@ impl Engine {
                 declared: declared.bytes,
             });
         }
+        // A declaration larger than the claim the job was selected with: its
+        // buffer is covered by the share of the specification capacity no
+        // other work takes from, so receiving it keeps nothing from any other
+        // job however long its client takes. The unit and the complete claim
+        // follow once it is authorized.
+        let claim = match &job.step {
+            Some(Suspension::Gated(continuation)) => continuation.specification_claim(declared),
+            _ => declared.bytes as u64,
+        };
+        let mut buffer = None;
+        if accepted.is_none()
+            && job.specification.as_ref().is_some_and(|storage| claim > storage.holds(Resource::Specifications).bytes)
+        {
+            let covered = crate::specification::allocation(declared.bytes as u64);
+            let reserved = self
+                .shared
+                .resources
+                .reserve(Class::Entry, &[(Resource::Specifications, Need::new(0, covered))])
+                .map_err(|_| ProceedError::Unavailable {
+                    declared: declared.bytes,
+                })?;
+            buffer = Some(reserved);
+        }
         // The first page that carries bytes reserves the whole declared
         // specification exactly once, so the buffer never grows past the
         // validated declaration: growth by `extend_from_slice` alone could
@@ -6607,17 +6867,14 @@ impl Engine {
                     declared: declared.bytes,
                 })?;
         }
-        // A gated continuation's claim, reserved for the largest
-        // specification at its selection, is reduced once, at its
-        // declaration, to its claim for what it declared, which is never
-        // larger.
-        if accepted.is_none()
+        // The claim the job was selected with is settled once, at its
+        // declaration: reduced to that of what it declared, or replaced by
+        // what covers a larger buffer.
+        if let Some(buffer) = buffer {
+            drop(job.specification.replace(buffer));
+        } else if accepted.is_none()
             && let Some(storage) = job.specification.as_mut()
         {
-            let claim = match &job.step {
-                Some(Suspension::Gated(continuation)) => continuation.specification_claim(declared),
-                _ => declared.bytes as u64,
-            };
             let excess = storage.holds(Resource::Specifications).bytes.saturating_sub(claim);
             drop(storage.split(Resource::Specifications, Need::new(0, excess)));
         }
@@ -6630,12 +6887,38 @@ impl Engine {
                 reservation: job.specification.take(),
                 admission,
             };
+            // Only a larger buffer is covered by the protected share.
+            let incomplete = specification
+                .reservation
+                .as_ref()
+                .is_some_and(|reservation| reservation.class() == Class::Protected);
             match job.step.take() {
-                // A continuation waiting at its gate is ready for its first
-                // step, with its specification.
-                Some(Suspension::Gated(continuation)) => {
+                // A phased continuation with its complete claim is ready for
+                // its first step, with its specification.
+                Some(Suspension::Gated(continuation)) if job.phased && !incomplete => {
                     job.gate = Some(Gate::Passed);
                     table.make_ready(id, continuation, Completion::Authorized(specification));
+                }
+                // Any other waits for what it lacks from here on, holding no
+                // worker: the claim, its project's grant, or both.
+                Some(Suspension::Gated(continuation)) => {
+                    let needs = if incomplete { vec![(Resource::Specifications, Need::new(1, claim))] } else { Vec::new() };
+                    job.gate = Some(Gate::Authorized(specification));
+                    job.step = Some(Suspension::Reserving {
+                        continuation,
+                        class: Class::Ordinary,
+                        needs,
+                        aged: false,
+                        footprint: None,
+                        eligible: (0, None),
+                    });
+                    let since = table.next_readiness();
+                    if let Some(job) = table.jobs.get_mut(&id) {
+                        job.ready_at = since;
+                    }
+                    table.reserving.push_back(id);
+                    table.grant_reservations(&self.shared.resources);
+                    self.shared.wake_codec_waits(&mut table);
                 }
                 step => {
                     job.step = step;
@@ -6691,47 +6974,6 @@ impl Engine {
         let snapshot = job.snapshot(id);
         drop(table);
         self.shared.gate.notify_all();
-        Ok(snapshot)
-    }
-
-    /// Reports, under the gate `token` of job `id`, the progress and, once it
-    /// has finished, the outcome of the legacy body the job is waiting for.
-    /// Completed work never decreases, as for [`Execution::progress`]. A
-    /// stop does not refuse the report: the legacy body ran regardless. A
-    /// refused report changes nothing.
-    pub fn report(
-        &self,
-        id: u64,
-        token: &str,
-        progress: Option<Progress>,
-        outcome: Option<LegacyOutcome>,
-    ) -> Result<Snapshot, ProceedError> {
-        let (mut table, _) = self.shared.lock_pruned();
-        let expired = id > 0 && id < table.next_id;
-        let job = table
-            .jobs
-            .get_mut(&id)
-            .ok_or(ProceedError::Unknown(UnknownJob { expired }))?;
-        let Some(Gate::Executing { token: expected }) = &job.gate else {
-            return Err(ProceedError::NotWaiting);
-        };
-        if token != expected {
-            return Err(ProceedError::Mismatch);
-        }
-        if let Some(progress) = progress
-            && progress.completed <= progress.total
-            && progress.completed >= job.progress.completed
-        {
-            job.progress = progress;
-        }
-        if let Some(outcome) = outcome {
-            job.gate = Some(Gate::Reported(outcome));
-        }
-        let snapshot = job.snapshot(id);
-        drop(table);
-        if outcome.is_some() {
-            self.shared.gate.notify_all();
-        }
         Ok(snapshot)
     }
 
@@ -7153,7 +7395,7 @@ impl Engine {
         for (id, job) in &table.jobs {
             if job.state == JobState::Running {
                 job.stop.store(true, Ordering::Release);
-                if matches!(job.step, Some(Suspension::Gated(_))) {
+                if matches!(job.step, Some(Suspension::Gated(_))) || job.starting() {
                     gated.push(*id);
                 }
             }
@@ -7269,7 +7511,23 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn eligible(&self, id: u64) -> Option<bool> {
         let mut table = self.shared.lock();
-        table.reserving.contains(&id).then(|| table.competing(id))
+        table.reserving.contains(&id).then(|| table.competing(id, &self.shared.resources))
+    }
+
+    /// Whether job `id` waits for authority and has been passed ("Bounded
+    /// progression" in the module documentation).
+    #[cfg(test)]
+    pub(crate) fn passed(&self, id: u64) -> Option<bool> {
+        self.shared.lock().jobs.get(&id).map(|job| job.passed)
+    }
+
+    /// Whether waiting job `id` may start now as far as authority is
+    /// concerned ([`Table::startable`]).
+    #[cfg(test)]
+    pub(crate) fn startable(&self, id: u64) -> Option<bool> {
+        let table = self.shared.lock();
+        let job = table.jobs.get(&id)?;
+        Some(table.startable(id, job, &self.shared.resources))
     }
 
     /// Whether queued job `id` may start as far as its project is concerned
@@ -7470,6 +7728,7 @@ impl Engine {
                 issuing: 0,
                 grant: false,
                 phased: false,
+                passed: false,
                 footprint: None,
                 released: None,
             },
@@ -7924,6 +8183,7 @@ fn execute(shared: &Shared) {
 #[cfg(test)]
 mod tests {
     mod abandonment;
+    mod progression;
 
     use super::*;
     use std::env;
@@ -9214,117 +9474,11 @@ mod tests {
         assert_eq!(reports.lock().unwrap().last(), Some(&RegistrationWait::Retired));
     }
 
-    /// The token of the executing gate job `id` presents for its legacy body.
-    fn executing_token(engine: &Engine, id: u64) -> String {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            if let Some(GateView::Executing { token }) = engine.status(id).unwrap().gate {
-                return token;
-            }
-            assert!(Instant::now() < deadline, "job {id} never executed its legacy body");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     /// Authorizes gated job `id`, which carries no specification, at its gate.
     fn authorize(engine: &Engine, id: u64) -> String {
         let token = waiting_token(engine, id);
         engine.proceed(id, &token, None, 0, b"", true).unwrap();
         token
-    }
-
-    #[test]
-    fn a_legacy_body_shares_the_project_grant_with_native_jobs_until_its_reported_outcome() {
-        use LegacyOperation::{Convert, WorkflowPrompt};
-        // Two threads, so only the project grant keeps same-project jobs apart.
-        let engine = engine(2, 16);
-        let legacy = |operation| Work::LegacyBody(operation);
-
-        // A running native job holds the project: a legacy body queued behind
-        // it is not selected, so it presents nothing its client could start.
-        let (native, body) = gated();
-        engine.submit_gated(1, "p", native).unwrap();
-        authorize(&engine, 1);
-        body.wait_started();
-        let admitted = engine.submit_gated(2, "p", legacy(Convert)).unwrap();
-        assert_eq!(admitted.kind, "legacy_convert");
-        thread::sleep(Duration::from_millis(50));
-        let queued = engine.status(2).unwrap();
-        assert_eq!((queued.state, queued.gate), (JobState::Queued, None));
-        body.finish(Ok(()));
-        wait_for_state(&engine, 1, JobState::Succeeded);
-
-        // Selected, the legacy body holds the project while waiting at its
-        // gate and while it executes: a native job submitted meanwhile waits.
-        let token = authorize(&engine, 2);
-        assert_eq!(executing_token(&engine, 2), token);
-        let ran = Arc::new(Mutex::new(None));
-        engine.submit_gated(3, "p", recording(&ran)).unwrap();
-        let progress = Progress {
-            completed: 1,
-            total: 2,
-        };
-        assert_eq!(
-            engine.report(2, &token, Some(progress), None).unwrap().progress,
-            progress
-        );
-        // A stop, as a shutdown requests, neither ends the execution nor
-        // releases the grant: only the legacy body's own outcome does.
-        assert!(engine.cancel(2).unwrap().stop_requested);
-        thread::sleep(Duration::from_millis(50));
-        assert_eq!(state(&engine, 2), JobState::Running);
-        assert_eq!(state(&engine, 3), JobState::Queued);
-        assert_eq!(
-            engine.report(2, &"0".repeat(32), None, Some(LegacyOutcome::Succeeded)),
-            Err(ProceedError::Mismatch)
-        );
-        let reported = engine
-            .report(2, &token, None, Some(LegacyOutcome::Succeeded))
-            .unwrap();
-        assert_eq!(reported.gate, Some(GateView::Reported));
-        // The reported success stands despite the stop.
-        wait_for_state(&engine, 2, JobState::Succeeded);
-        assert_eq!(
-            engine.report(2, &token, None, Some(LegacyOutcome::Failed)),
-            Err(ProceedError::NotWaiting)
-        );
-        authorize(&engine, 3);
-        wait_for_state(&engine, 3, JobState::Succeeded);
-        assert!(ran.lock().unwrap().is_some());
-
-        // A stop accepted at the gate settles the job before its legacy body
-        // was ever presented as executing.
-        engine.submit_gated(4, "p", legacy(WorkflowPrompt)).unwrap();
-        let token = waiting_token(&engine, 4);
-        engine.cancel(4).unwrap();
-        wait_for_state(&engine, 4, JobState::Cancelled);
-        assert_eq!(
-            engine.report(4, &token, None, Some(LegacyOutcome::Succeeded)),
-            Err(ProceedError::NotWaiting)
-        );
-
-        // A reported failure settles failed.
-        engine.submit_gated(5, "p", legacy(WorkflowPrompt)).unwrap();
-        let token = authorize(&engine, 5);
-        executing_token(&engine, 5);
-        engine
-            .report(5, &token, None, Some(LegacyOutcome::Failed))
-            .unwrap();
-        wait_for_state(&engine, 5, JobState::Failed("the legacy body failed".into()));
-
-        // Only the session's retirement ends an unreported execution, never
-        // with a success; until then the project stays held.
-        engine.submit_gated(6, "p", legacy(Convert)).unwrap();
-        let token = authorize(&engine, 6);
-        executing_token(&engine, 6);
-        engine.shutdown();
-        assert!(!engine.wait_settled(Duration::from_millis(50)).settled());
-        engine.join();
-        assert!(matches!(state(&engine, 6), JobState::Failed(_)));
-        assert_eq!(
-            engine.report(6, &token, None, Some(LegacyOutcome::Succeeded)),
-            Err(ProceedError::NotWaiting)
-        );
     }
 
     /// What the gate of waiting job `id` reports as declared.
@@ -11658,9 +11812,9 @@ mod tests {
     }
 
     /// AP-01 (WP1-R1 O1): a gated continuation job waits for its
-    /// specification in its record, holding its project grant but no worker,
-    /// and its first step receives the specification; a stop at the gate
-    /// settles it as cancelled without any step.
+    /// specification in its record, holding neither its project's grant nor a
+    /// worker, and its first step receives the specification; a stop at the
+    /// gate settles it as cancelled without any step.
     #[test]
     fn a_gated_continuation_waits_for_its_specification_without_a_worker() {
         let engine = engine(1, 16);
@@ -11673,22 +11827,21 @@ mod tests {
         let token = waiting_token(&engine, id);
         assert_eq!(engine.workers(), (1, 1, 1));
         // The only worker is free: another project's job runs meanwhile, and
-        // the project's own next job waits behind the grant.
-        let (other, other_gate) = gated();
-        let other = engine.submit(2, "q", other).unwrap().id;
-        other_gate.wait_started();
-        other_gate.finish(Ok(()));
-        wait_for_state(&engine, other, JobState::Succeeded);
-        let same = engine.submit(3, "p", work_ok()).unwrap().id;
-        thread::sleep(Duration::from_millis(30));
-        assert_eq!(state(&engine, same), JobState::Queued);
+        // so does the project's own next one, as nothing of it is held.
+        for (submission, project) in [(2, "q"), (3, "p")] {
+            let (other, other_gate) = gated();
+            let other = engine.submit(submission, project, other).unwrap().id;
+            other_gate.wait_started();
+            assert_eq!(engine.authority(id), Some((false, None)));
+            other_gate.finish(Ok(()));
+            wait_for_state(&engine, other, JobState::Succeeded);
+        }
         assert!(steps.try_recv().is_err(), "no step before authorization");
         let declared = Declared { bytes: 5, paths: 1 };
         engine.proceed(id, &token, Some(declared), 0, b"hello", true).unwrap();
         let step = steps.recv_timeout(WAIT).unwrap();
         assert!(step.starts_with("Authorized(") && step.contains("[104, 101, 108, 108, 111]"), "{step}");
         wait_for_state(&engine, id, JobState::Succeeded);
-        wait_for_state(&engine, same, JobState::Succeeded);
 
         let (never_tx, never) = mpsc::channel::<()>();
         let stopped = engine

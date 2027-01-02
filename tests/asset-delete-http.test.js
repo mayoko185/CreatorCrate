@@ -6,7 +6,6 @@ import request from 'supertest';
 import sharp from 'sharp';
 import { createApp } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { createProjectOperationCoordinator } from '../src/services/project-operation-coordinator.js';
 import { authenticate, AUTH_CONFIG } from './helpers/auth.js';
 import { assetDeleteReviewToken } from '../src/services/asset-delete-review.js';
 import { openTestDatabase } from './helpers/database.js';
@@ -30,7 +29,6 @@ describe('asset Delete — enhanced JSON', () => {
   let app;
   let agent;
   let csrfToken;
-  let coordinator;
   let fixtureCount = 0;
 
   beforeEach(async () => {
@@ -40,9 +38,8 @@ describe('asset Delete — enhanced JSON', () => {
     const previewRoot = path.join(tmpDir, 'previews');
     fs.mkdirSync(previewRoot, { recursive: true });
     db = openTestDatabase(path.join(tmpDir, 'test.db'));
-    coordinator = createProjectOperationCoordinator();
     app = createApp({ appName: 'CreatorCrate', db, projectsRoot, previewRoot }, {
-      authConfig: AUTH_CONFIG, projectOperationCoordinator: coordinator,
+      authConfig: AUTH_CONFIG,
     });
     ({ agent, csrfToken } = await authenticate(app));
   });
@@ -264,26 +261,6 @@ describe('asset Delete — enhanced JSON', () => {
       expect(assetRow(g.hero)).toBeDefined();
       expect(fs.existsSync(path.join(g.directory, 'wip', 'hero.png'))).toBe(true);
       expect(assetRow(f.hero)).toBeDefined();
-    });
-
-    it('refuses a busy project (a real held project lock) with nothing changed', async () => {
-      const f = await createProject();
-      let release;
-      const held = coordinator.runAsync(f.projectId, () => new Promise((resolve) => { release = resolve; }));
-      try {
-        const response = await postJson(deleteRoute(f), { _csrf: csrfToken }).expect(409);
-        expect(response.body).toEqual({
-          status: 'error',
-          code: 'PROJECT_BUSY',
-          outcome: 'refused',
-          message: 'Another project operation is already in progress. Try again.',
-        });
-      } finally {
-        release();
-        await held;
-      }
-      expect(assetRow(f.hero)).toBeDefined();
-      expect(f.onDisk('wip/hero.png')).toBe(true);
     });
 
     it('refuses a published-release asset and a missing-at-last-scan asset (precheck) with nothing changed', async () => {

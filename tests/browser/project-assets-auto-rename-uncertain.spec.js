@@ -10,7 +10,6 @@ import { installationAuthentication } from '../helpers/native-authentication-dou
 import { closeDatabase } from '../../src/db.js';
 import { AUTO_RENAME_ERROR_CODES, AutoRenameError } from '../../src/native/auto-rename-client.js';
 import { autoRenameClientOf } from '../helpers/catalogue-changes-core.js';
-import { createProjectOperationCoordinator } from '../../src/services/project-operation-coordinator.js';
 import { openTestDatabase } from '../helpers/database.js';
 
 // An Auto Rename Apply whose answer is lost, unreadable or delayed, in real
@@ -20,12 +19,13 @@ import { openTestDatabase } from '../helpers/database.js';
 // review of the project can be applied, whatever dialog was dismissed. Core
 // fails because the database refuses the new names, or is stood in for where it
 // cannot put the files back, and a genuine project operation in progress is
-// held on the client's own coordinator. All data lives in a temporary root removed afterward.
+// stood in for by its answer. All data lives in a temporary root removed afterward.
 const FILES = ['a-shot.png', 'b-shot.jpg', 'c-shot.png', 'd-shot.jpg'];
 const ASIDE = `.creatorcrate-rename-${'a'.repeat(32)}`;
 // What fails: the new names cannot be recorded, nor the files put back.
 const faults = { recording: false, returning: false };
-const coordinator = createProjectOperationCoordinator();
+// The project whose files other work of Core's holds.
+let heldProject = null;
 
 let server;
 let db;
@@ -56,7 +56,7 @@ test.beforeAll(async () => {
   fs.mkdirSync(appDataRoot);
   await build({ build: { outDir: viteDistRoot }, logLevel: 'silent' });
   db = openTestDatabase(path.join(root, 'test.db'));
-  const core = autoRenameClientOf(db, projectsRoot, { projectOperationCoordinator: coordinator });
+  const core = autoRenameClientOf(db, projectsRoot);
   const reviewed = new Map();
   const autoRenameClient = {
     async buildPlan(input) {
@@ -65,6 +65,9 @@ test.beforeAll(async () => {
       return plan;
     },
     async applyPlan(projectId, token) {
+      if (projectId === heldProject) {
+        throw new AutoRenameError('Another project operation is already in progress. Try again.', { code: AUTO_RENAME_ERROR_CODES.PROJECT_BUSY });
+      }
       if (faults.recording && faults.returning) leaveAstray(projectId, reviewed.get(token));
       if (!faults.recording) return core.applyPlan(projectId, token);
       db.exec("CREATE TRIGGER refuse_names BEFORE UPDATE ON assets BEGIN SELECT RAISE(ABORT, 'injected'); END");
@@ -483,11 +486,10 @@ function expectIdenticalPlans(control) {
   return { attemptA: first.get('attemptId'), attemptB: second.get('attemptId') };
 }
 
-// Holds a genuine project operation on the client's coordinator.
+// Has other work hold the project's files until the returned function lets go.
 function holdProject(projectId) {
-  let release;
-  const held = coordinator.runAsync(projectId, () => new Promise((resolve) => { release = resolve; }));
-  return async () => { release(); await held; };
+  heldProject = projectId;
+  return async () => { heldProject = null; };
 }
 
 async function restoredAttempt(page) {

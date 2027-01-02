@@ -9,6 +9,7 @@ import sharp from 'sharp';
 import { makeZip } from './helpers/zip-fixture.js';
 import { bindTestProjectOwnership } from './helpers/project-ownership.js';
 import { makeAnimatedWebp } from './helpers/animated-webp.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 const observed = vi.hoisted(() => ({ handles: [], closed: 0, beforeClose: null, afterOpen: null, duringRead: null, reads: [], extracted: null }));
 vi.mock('../src/storage/asset-file.js', async (original) => {
@@ -105,7 +106,7 @@ beforeEach(() => {
     spawned: ({ pid }) => children.push({ pid, exited: false }),
     exited: ({ pid }) => { children.find(x => x.pid === pid).exited = true; },
   } });
-  const previewService = createPreviewService({ db, projectsRoot, previewRoot: path.join(root, 'previews') });
+  const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot: path.join(root, 'previews') });
   const admission = createComicAdmission();
   const service = (options = {}) => createComicMediaService({ previewService, projectsRoot, admission, renditions, ...options });
   function add(bytes, extension = 'cbz') {

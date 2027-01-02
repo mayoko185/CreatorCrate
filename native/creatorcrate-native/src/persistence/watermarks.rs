@@ -1,8 +1,11 @@
-//! What the database alone knows of the Watermarks: their catalogue and
-//! names, which one is chosen by default, and the scale maps. Their files,
-//! and every record that says what a file holds, are not decided here: a
-//! Watermark is told as its last scan recorded it, and a default is only a
-//! chosen id, whose file the application examines before it offers it.
+//! What the database knows of the Watermarks: their catalogue, which one is
+//! chosen by default, and the scale maps. A Watermark is told as its last scan
+//! recorded it, and only a scan (`crate::watermark::scan`) changes what is
+//! recorded of one; a default is only a chosen id, whose file the application
+//! examines before it offers it.
+//!
+//! **A discovered Watermark** is known by its path alone. Its name, its id and
+//! whatever refers to it stay while its file is changed, missing or back.
 //!
 //! **The canonical scale map** is the one whose `system_key` is
 //! [`CANONICAL_KEY`], which every Watermark run uses. It can be changed but
@@ -10,11 +13,15 @@
 
 use rusqlite::types::ValueRef;
 use rusqlite::{OptionalExtension, params};
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use super::category::management::{MAX_SAFE_INTEGER, js_trim, utf16_units};
 use super::creation::{Decided, Refusal};
+use super::logs::Record;
 use super::records::Write;
-use super::{PersistenceError, Store};
+use super::{PersistenceError, Store, now_ms};
+use crate::authentication::lower_hex;
 use crate::presets::{self, text};
 use crate::reads::snapshot::{Halt, Snapshot};
 
@@ -34,7 +41,8 @@ pub mod tag {
     /// definition as JSON text, or null for one that is stored invalid.
     pub const SCALE_MAP: u8 = 65;
     /// A Watermark: id, name, width, height, created, updated, the path of
-    /// its discovered source and whether that was present at the last scan.
+    /// its discovered source, whether that was present at the last scan, its
+    /// storage key, which is no other's ever, and the digest of its content.
     pub const WATERMARK: u8 = 66;
     /// The chosen default Watermark's id, or null.
     pub const DEFAULT: u8 = 67;
@@ -46,6 +54,29 @@ pub struct ScaleMap {
     pub id: i64,
     pub entries: i64,
 }
+
+/// A PNG file a scan found, by its path beneath the Watermark directory.
+#[derive(Debug)]
+pub struct Found {
+    pub path: String,
+    pub sha256: [u8; 32],
+    pub width: u32,
+    pub height: u32,
+}
+
+/// What a scan changed: how many Watermarks are new, have another content, are
+/// back and are missing now; and how many files there are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reconciled {
+    pub added: i64,
+    pub updated: i64,
+    pub restored: i64,
+    pub removed: i64,
+    pub total: i64,
+}
+
+/// How many Watermarks are marked missing at once.
+const MISSING: usize = 64;
 
 /// A trimmed name, if it can be one.
 fn valid_name(submitted: &str) -> Option<&str> {
@@ -87,19 +118,105 @@ fn missing() -> Refusal {
 }
 
 impl Write<'_> {
-    /// Gives the Watermark `id` another name.
-    pub fn rename_watermark(&self, id: i64, name: &str) -> Result<Decided<()>, PersistenceError> {
-        if self.conn.query_row("SELECT 1 FROM watermarks WHERE id = ?1", [id], |_| Ok(())).optional()?.is_none() {
-            return Ok(Err(missing()));
+    /// Records the files a scan `found`, in their order, and that every other
+    /// discovered Watermark is missing but those at `retained`, whose files are
+    /// there and could not be read.
+    pub fn reconcile_watermarks(&self, found: &[Found], retained: &[String]) -> Result<Reconciled, PersistenceError> {
+        let at = crate::authentication::service::iso_timestamp(now_ms()).unwrap_or_default();
+        let mut done = Reconciled { total: i64::try_from(found.len()).unwrap_or(i64::MAX), ..Reconciled::default() };
+        let mut recorded = self
+            .conn
+            .prepare("SELECT id, source_present, sha256 = ?2 AND width = ?3 AND height = ?4 FROM watermarks WHERE source_relative_path = ?1")?;
+        let mut add = self.conn.prepare(
+            "INSERT INTO watermarks (display_name, storage_key, sha256, width, height, source_relative_path, source_present, source_last_seen_at)
+             VALUES ('source:' || ?1, 'source-' || ?1, ?2, ?3, ?4, ?5, 1, ?6)",
+        )?;
+        let mut update = self.conn.prepare(
+            "UPDATE watermarks SET sha256 = ?2, width = ?3, height = ?4, source_present = 1, source_last_seen_at = ?5, source_missing_at = NULL,
+                    updated_at = datetime('now') WHERE id = ?1",
+        )?;
+        for Found { path, sha256, width, height } in found {
+            let sha256 = lower_hex(sha256);
+            let record = recorded
+                .query_row(params![path, *sha256, width, height], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)))
+                .optional()?;
+            let Some((id, present, same)) = record else {
+                let name = lower_hex(&Sha256::digest(path.as_bytes())[..16]);
+                add.execute(params![*name, *sha256, width, height, path, at])?;
+                done.added += 1;
+                continue;
+            };
+            if !present {
+                done.restored += 1;
+            } else if !same {
+                done.updated += 1;
+            }
+            update.execute(params![id, *sha256, width, height, at])?;
         }
-        let Some(name) = valid_name(name) else {
-            return Ok(Err(Refusal::field("INVALID_WATERMARK_NAME", "displayName", "Watermark display name is invalid.")));
+        let mut seen: Vec<&str> = Vec::with_capacity(found.len() + retained.len());
+        seen.extend(found.iter().map(|found| found.path.as_str()).chain(retained.iter().map(String::as_str)));
+        seen.sort_unstable();
+        done.removed = self.mark_missing(&seen, &at)?;
+        Ok(done)
+    }
+
+    /// Marks every present Watermark missing whose path is none of the sorted
+    /// `seen`; how many. What it reads is never what it is changing.
+    fn mark_missing(&self, seen: &[&str], at: &str) -> Result<i64, PersistenceError> {
+        let mut present = self.conn.prepare(
+            "SELECT id, source_relative_path FROM watermarks WHERE source_relative_path IS NOT NULL AND source_present = 1 AND id > ?1 ORDER BY id",
+        )?;
+        let mut mark = self.conn.prepare(
+            "UPDATE watermarks SET source_present = 0, source_missing_at = coalesce(source_missing_at, ?2), updated_at = datetime('now') WHERE id = ?1",
+        )?;
+        let (mut after, mut removed) = (0, 0);
+        loop {
+            let (mut ids, mut count) = ([0; MISSING], 0);
+            let mut rows = present.query([after])?;
+            while count < MISSING
+                && let Some(row) = rows.next()?
+            {
+                after = row.get(0)?;
+                if seen.binary_search(&row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?).is_err() {
+                    ids[count] = after;
+                    count += 1;
+                }
+            }
+            drop(rows);
+            for id in &ids[..count] {
+                mark.execute(params![id, at])?;
+                removed += 1;
+            }
+            if count < MISSING {
+                return Ok(removed);
+            }
+        }
+    }
+
+    /// Logs what came of the first scan of this database: what it `came` to
+    /// with how many files that could not be read, or why it failed. A log that
+    /// cannot be written changes nothing of it.
+    pub fn log_initial_watermark_scan(&self, came: Result<(&Reconciled, u64), &str>) {
+        let (level, event, message, context) = match came {
+            Ok((Reconciled { added, updated, restored, removed, total }, failed)) => (
+                if failed > 0 { "warn" } else { "info" },
+                "runtime.watermark.initial_scan.completed",
+                "Initial global Watermark scan completed.",
+                json!({ "total": total, "added": added, "updated": updated, "restored": restored, "removed": removed, "failed": failed }),
+            ),
+            Err(code) => ("error", "runtime.watermark.initial_scan.failed", "Initial global Watermark scan failed.", json!({ "code": code })),
         };
-        let written =
-            self.conn.execute("UPDATE watermarks SET display_name = ?2, updated_at = datetime('now') WHERE id = ?1", params![id, name]);
-        let taken =
-            || Refusal::field("WATERMARK_NAME_CONFLICT", "displayName", "A Watermark with that display name already exists.");
-        Ok(unique(written, taken)?.map(drop))
+        let _ = self.append_log(&Record {
+            occurred_at_ms: now_ms(),
+            level,
+            kind: "diagnostic",
+            subsystem: "runtime".to_owned(),
+            event: event.to_owned(),
+            message: message.to_owned(),
+            project: None,
+            correlation: None,
+            context: context.to_string(),
+        });
     }
 
     /// Chooses the Watermark `id` as the default, or none; whether that is
@@ -226,7 +343,7 @@ impl Store {
     /// or the Watermark `only`, whatever is known of its source.
     pub fn browse_watermarks(&self, out: &mut Snapshot<'_>, only: Option<i64>) -> Result<(), Halt> {
         let mut statement = self.conn.prepare(
-            "SELECT id, display_name, width, height, created_at, updated_at, source_relative_path, source_present FROM watermarks
+            "SELECT id, display_name, width, height, created_at, updated_at, source_relative_path, source_present, storage_key, sha256 FROM watermarks
              WHERE id = ?1 OR ?1 IS NULL AND source_relative_path IS NOT NULL AND source_present = 1
              ORDER BY source_relative_path COLLATE NOCASE ASC, id ASC",
         )?;

@@ -38,18 +38,11 @@ import { createDownloadsRouter } from './routes/downloads.js';
 import { createProjectService } from './services/project-service.js';
 import { createProjectClient } from './native/project-client.js';
 import { createProjectDirectoryOwnershipRepository } from './data/project-directory-ownership-repository.js';
-import { createAssetCategoryRepository } from './data/asset-category-repository.js';
-import { createGeneratedArtifactRepository } from './data/generated-artifact-repository.js';
-import { createGeneratedImagePublicationRepository } from './data/generated-image-publication-repository.js';
-import { createGeneratedImagePublicationLifecycleRepository } from './data/generated-image-publication-lifecycle-repository.js';
-import { createWatermarkRepository } from './data/watermark-repository.js';
 import { createApplicationSettingsService } from './services/application-settings-service.js';
 import { createAssetCategoryDefaultService } from './services/asset-category-default-service.js';
 import { createAssetCategoryService } from './services/asset-category-service.js';
 import { requestSettings, runWithRequestSettings } from './native/request-settings.js';
 import { asyncRoute } from './routes/async-route.js';
-import { createProcessingRecoveryGateRepository } from './data/processing-recovery-gate-repository.js';
-import { createProcessingRecoveryEvidenceRepository } from './data/processing-recovery-evidence-repository.js';
 import { createAppMetaRepository } from './data/app-meta-repository.js';
 import { createProjectRepository } from './data/project-repository.js';
 import { createAssetBrowserPreferenceService } from './services/asset-browser-preference-service.js';
@@ -64,18 +57,19 @@ import { createProjectAssetCategoryCreationAdapters } from './services/project-a
 import { createNativeCategoryManagement } from './services/native-category-management.js';
 import { createCategoryCatalogueClient } from './native/category-catalogue-client.js';
 import { createCategoryDirectoryClient } from './native/category-directory-client.js';
-import { createProjectHold } from './native/project-hold.js';
 import { createProjectOptionCreationAdapters } from './services/project-option-creation-operations.js';
 import { createProcessingPresetCreationAdapters } from './services/processing-preset-creation-operations.js';
 import { createSocialPrepCreationAdapters } from './services/social-prep-creation-operations.js';
 import { createNativeCreationOperations } from './services/native-creation-operations.js';
 import { createConnectedRecovery } from './native/connected-recovery.js';
+import { createProcessingJobs } from './native/processing-client.js';
 import { nativeJobChannel } from './native/job-delivery.js';
 import { createNativeBackupService } from './native/backup-client.js';
 import { createCatalogueChanges } from './native/catalogue-changes.js';
 import { createHelperClient } from './native/helper-client.js';
 import { CatalogueReadError, createCatalogueReads } from './native/catalogue-client.js';
 import { openDatabase, assertMigrationsApplied, closeDatabase, databaseGeneration } from './db.js';
+import { createGeneratedImagePublicationClient } from './native/generated-image-publication-client.js';
 import { createHealthProbe } from './native/health-client.js';
 import { createLoggingClient } from './native/logging-client.js';
 import { requestAuthorizer, runWithRequestAuthority } from './native/request-authority.js';
@@ -92,10 +86,10 @@ import { createSocialPrepSettingsService } from './services/social-prep-settings
 import { createNoteRevisionSettingsService } from './services/note-revision-settings-service.js';
 import { createClockFormatSettingsService } from './services/clock-format-settings-service.js';
 import { createProjectImageSettingsService } from './services/project-image-settings-service.js';
-import { createGeneratedImageRebuildRepository } from './data/generated-image-rebuild-repository.js';
 import { createGeneratedImageRebuildService } from './services/generated-image-rebuild-service.js';
 import { createGeneratedImagePublicationLifecycleService } from './services/generated-image-publication-lifecycle-service.js';
 import { createProjectOwnershipClient } from './native/project-ownership-client.js';
+import { createWatermarkScanClient } from './native/watermark-scan-client.js';
 import { createSourceAnimationService } from './services/source-animation-service.js';
 import { createAssetRepository } from './data/asset-repository.js';
 import { effectiveTimeZone, formatIsoTimestamp, formatSqliteTimestamp, formatStoredTime } from './util/date.js';
@@ -106,7 +100,6 @@ import { createScanClient, createScheduledScanClient } from './native/scan-clien
 import { createAssetActionClient } from './native/asset-action-client.js';
 import { createAssetRenamePlanner } from './services/asset-rename-planner.js';
 import { createAssetProcessingService } from './services/asset-processing-service.js';
-import { createProcessingRecoveryEvidenceRecorder } from './services/processing-recovery-evidence-recorder.js';
 import { createAssetProcessingScopeService } from './services/asset-processing-scope-service.js';
 import { createAssetProcessingPlanner } from './services/asset-processing-planner.js';
 import { createWatermarkService } from './services/watermark-service.js';
@@ -117,8 +110,6 @@ import { createAutoRenameClient } from './native/auto-rename-client.js';
 import { createProjectPrimaryImageService } from './services/project-primary-image-service.js';
 import { createBookPrimaryImageService } from './services/book-primary-image-service.js';
 import { createBookPagePreviewSettingsService } from './services/book-page-preview-settings-service.js';
-import { createProjectOperationCoordinator } from './services/project-operation-coordinator.js';
-import { createProcessingJobService } from './services/processing-job-service.js';
 import { createProcessingConcurrencyService } from './services/processing-concurrency-service.js';
 import { createApplicationLogger } from './services/application-logger.js';
 import { sharpRuntime as defaultSharpRuntime } from './services/sharp-runtime.js';
@@ -354,12 +345,11 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // standalone app has the channels without it.
   const releaseNotificationChannels = opts.releaseNotificationChannels
     || createReleaseNotificationRuntime({ transportConfig: opts.releaseNotifications, applicationLogger }).settings;
-  const assetCategoryRepository = opts.assetCategoryRepository || createAssetCategoryRepository(db);
-  const assetCategoryService = opts.assetCategoryService || createAssetCategoryService(assetCategoryRepository);
   const projectRepository = opts.projectRepository || createProjectRepository(db);
   // The application catalogue its pages show, read by CreatorCrate Core, and
   // the changes of its records that Core decides.
   const catalogueReads = createCatalogueReads({ connection: nativeConnection });
+  const assetCategoryService = opts.assetCategoryService || createAssetCategoryService(catalogueReads.projects);
   const catalogueChanges = opts.catalogueChanges || createCatalogueChanges({ connection: nativeConnection });
   const projectOptionCatalogueService = opts.projectOptionCatalogueService
     || createProjectOptionCatalogueService({ options: catalogueReads.options, changes: catalogueChanges });
@@ -405,23 +395,17 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // The adoption of older projects and the cleanup of their manifests are
   // CreatorCrate Core's own work, which nothing here starts, awaits or pauses
   // (native/creatorcrate-native/src/ownership/background.rs).
-  // Native recovery of this graph's database over the host's session, built
-  // with every graph so that no client outlives its database. Only the
-  // isolated acceptance composition
-  // (tests/native-qualification/recovery-acceptance.mjs) supplies another
-  // one; when that also offers `createProcessing`, its native processing
-  // client is the graph's one processing job authority (see the processing
-  // router). The application's own never does.
+  // Recovery and processing of this graph's database over the host's session,
+  // built with every graph so that no client outlives its database. Only an
+  // isolated qualification composition
+  // (tests/native-qualification/recovery-acceptance.mjs) supplies another one.
+  // Null only where no projects root exists.
   const nativeRecoveryComposition = opts.nativeRecoveryComposition
     || (projectsRoot ? createConnectedRecovery({ connection: nativeConnection, db }) : null);
-  const nativeProcessing = typeof nativeRecoveryComposition?.createProcessing === 'function';
-  // The callers that could invalidate a path native recovery still has to
-  // settle take its protection. Null only where no projects root exists.
-  const nativePendingPaths = nativeRecoveryComposition?.pendingPaths ?? null;
   const assetRepository = createAssetRepository(db);
   const sourceAnimationService = createSourceAnimationService({
     assetRepository, projectRepository, projectsRoot,
-    projectDirectoryOwnershipRepository, nativePendingPaths,
+    projectDirectoryOwnershipRepository,
   });
   app.locals.projectImageSettingsService = opts.projectImageSettingsService
     || createProjectImageSettingsService({ settings: requestSettings, sourceAnimationService });
@@ -430,10 +414,8 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     || createProjectImageSettingsService({ settings: appMetaRepository, sourceAnimationService });
 
   // A project scan is Core's, which protects from it whatever its own operations
-  // and the evidence of this process's processing name. So whatever changes a
-  // project's files here has to record that first.
-  // The scans go over the session recovery uses: a scan
-  // carries out a request a recovery job of that session retained.
+  // name. The scans go over the session recovery uses: a scan carries out a
+  // request a recovery job of that session retained.
   const scanClient = opts.scanClient || createScanClient({
     connection: nativeRecoveryComposition?.connection ?? nativeConnection,
   });
@@ -444,29 +426,13 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     connection: nativeRecoveryComposition?.connection ?? nativeConnection, generation: databaseGeneration(db),
   });
 
-  // One process-local coordinator shared by the actions of CreatorCrate Core, Auto
-  // Rename and processing, so two of them never interleave for the same
-  // project. app-context.js supplies this via opts on every rebuild
-  // (including live-restore) so the SAME instance survives reconstruction;
-  // this fallback only matters for callers (tests, ad-hoc scripts) that
-  // construct createApp directly without app-context.
-  const projectOperationCoordinator = opts.projectOperationCoordinator || createProjectOperationCoordinator();
-
-  const projectService = createProjectService({
-    catalogueReads,
-    catalogueChanges,
-    applicationLogger,
-    // Native processing jobs run inside the project's coordination, so with
-    // them archiving takes it too. Recovery takes none: a project changed
-    // meanwhile is refused when its job is authorized.
-    ...(nativeProcessing ? { projectOperationCoordinator } : {}),
-  });
+  const projectService = createProjectService({ catalogueReads, catalogueChanges, applicationLogger });
   app.locals.projectService = projectService;
   // Creating, changing and deleting a project, its directory with it, is
   // CreatorCrate Core's work. Its files are protected from a scan by what Core
   // records and claims.
   const projectClient = opts.projectClient || createProjectClient({
-    connection: nativeRecoveryComposition?.connection ?? nativeConnection, projectOperationCoordinator,
+    connection: nativeRecoveryComposition?.connection ?? nativeConnection,
   });
   app.locals.projectClient = projectClient;
 
@@ -478,19 +444,15 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     });
   app.locals.assetBrowserPreferenceService = assetBrowserPreferenceService;
 
-  const processingJobService = opts.processingJobService
-    || createProcessingJobService({ projectOperationCoordinator, applicationLogger });
-  // Durable per-project processing gate after an unresolved rollback; set by
-  // the processing routes' job hook until native recovery takes it over.
-  const processingRecoveryGate = createProcessingRecoveryGateRepository(db, { appMetaRepository });
+  // The jobs of the process, which outlive this graph: app-context.js gives every
+  // graph the same ones.
+  const processingJobs = opts.processingJobs || createProcessingJobs();
 
   // PM-1C2: explicit operator ownership recovery, which Core carries out. Only
   // the HTTP route below asks for it; no scan, mutation or startup path does.
-  // It shares the operation coordinator so it never interleaves with an
-  // asset/processing mutation of the same project this process carries out.
   const projectOwnership = opts.projectOwnership || (projectsRoot
     ? createProjectOwnershipClient({
-      connection: nativeRecoveryComposition?.connection ?? nativeConnection, catalogueReads, projectOperationCoordinator,
+      connection: nativeRecoveryComposition?.connection ?? nativeConnection, catalogueReads,
     }) : null);
 
   app.locals.managedMediaService = opts.managedMediaService || createManagedMediaService({
@@ -559,16 +521,13 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   });
   app.locals.nsfwFilterSettingsService = nsfwFilterSettingsService;
 
-  // What CreatorCrate Core does with the project's files and directories for a
-  // request holds the project against this process's own processing together.
-  const projectHold = createProjectHold(projectOperationCoordinator);
   // The categories of a project, which Core manages, their directories included.
   const projectAssetCategoryService = opts.projectAssetCategoryService || (projectsRoot
     ? createNativeCategoryManagement({
       catalogue: opts.categoryCatalogueClient
         || createCategoryCatalogueClient({ connection: nativeRecoveryComposition?.connection ?? nativeConnection }),
       directories: opts.categoryDirectoryClient
-        || createCategoryDirectoryClient({ connection: nativeRecoveryComposition?.connection ?? nativeConnection, hold: projectHold }),
+        || createCategoryDirectoryClient({ connection: nativeRecoveryComposition?.connection ?? nativeConnection }),
       reads: catalogueReads.projects,
       settings: requestSettings,
       applicationLogger,
@@ -576,44 +535,32 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     : null);
   app.locals.projectAssetCategoryService = projectAssetCategoryService;
 
-  const processingJobExecutionCapability = Object.freeze({});
-
   const assetActionClient = opts.assetActionClient || createAssetActionClient({
-    changes: catalogueChanges, connection: nativeRecoveryComposition?.connection ?? nativeConnection, projectOperationCoordinator,
-    hold: projectHold,
+    changes: catalogueChanges, connection: nativeRecoveryComposition?.connection ?? nativeConnection,
   });
   app.locals.assetActionClient = assetActionClient;
 
   // Shared read-only scope resolution is available before operation planning
-  // consumes it. It uses indexed assets only and does not require a filesystem
-  // root.
+  // consumes it. It uses indexed assets only, which Core reads, and does not
+  // require a filesystem root.
   const assetProcessingScopeService = opts.assetProcessingScopeService
-    || createAssetProcessingScopeService({
-      projectRepository,
-      assetRepository,
-    });
+    || createAssetProcessingScopeService({ reads: catalogueReads.assets });
   app.locals.assetProcessingScopeService = assetProcessingScopeService;
   const assetRenamePlanner = opts.assetRenamePlanner || (projectsRoot && assetActionClient.inspectRenames
     ? createAssetRenamePlanner({ scopeService: assetProcessingScopeService, inspectRenames: assetActionClient.inspectRenames })
     : null);
-  const generatedArtifactRepository = opts.generatedArtifactRepository || createGeneratedArtifactRepository(db);
-  app.locals.generatedArtifactRepository = generatedArtifactRepository;
-  // The processing configuration is read and changed through Core; only what
-  // goes with a Watermark's file is read and written over this connection.
+  // The processing configuration is read and changed through Core, which also
+  // scans the Watermarks' files; only their bytes are read here.
   const processingConfiguration = { reads: catalogueReads.processing, changes: catalogueChanges };
-  const watermarkRepository = opts.watermarkRepository || createWatermarkRepository(db);
   const watermarkStorageRoot = projectsRoot
     ? path.join(projectsRoot, 'watermarks')
     : (opts.watermarkStorageRoot || path.join(appDataRoot, 'watermarks'));
   const watermarkService = opts.watermarkService || createWatermarkService({
-    repository: watermarkRepository,
     projectsRoot,
     storageRoot: watermarkStorageRoot,
-    ...processingConfiguration,
-    sharpImplementation: opts.sharpImplementation,
+    reads: catalogueReads.processing,
+    scans: opts.watermarkScanClient || createWatermarkScanClient({ connection: nativeRecoveryComposition?.connection ?? nativeConnection }),
   });
-  if (projectsRoot && typeof watermarkService.ensureRoot === 'function') watermarkService.ensureRoot();
-  app.locals.watermarkRepository = watermarkRepository;
   app.locals.watermarkService = watermarkService;
   app.locals.watermarkSourceRoot = watermarkStorageRoot;
   const watermarkDefaultService = opts.watermarkDefaultService || createWatermarkDefaultService({ ...processingConfiguration, watermarkService });
@@ -623,110 +570,48 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   const processingPresetService = opts.processingPresetService || createProcessingPresetService(processingConfiguration);
   app.locals.processingPresetService = processingPresetService;
 
-  // Preview is advisory and intentionally does not use the project-operation
-  // coordinator. Apply must always rerun authoritative preflight under its
-  // project lock; a plan is only a read-only snapshot of current state.
+  // Preview is advisory: a plan is only a read-only snapshot of current state.
+  // Core decides every fact of it again under the claims of what it concerns.
   const assetProcessingPlanner = opts.assetProcessingPlanner || (projectsRoot
     ? createAssetProcessingPlanner({
       scopeService: assetProcessingScopeService,
-      projectRepository,
-      assetRepository,
-      generatedArtifactRepository,
-      assetCategoryService,
+      reads: catalogueReads.assets,
       projectsRoot,
       sharpImplementation: opts.sharpImplementation,
       watermarkService,
       scaleMapService: watermarkScaleMapService,
       watermarkScaleMap: opts.watermarkScaleMap,
       projectDirectoryOwnershipRepository,
-      // Preview and Apply admission plan Archive and Watermark for the executor that runs them.
-      nativeArchiveReplacement: nativeProcessing,
-      nativeWatermark: nativeProcessing,
     })
     : null);
   app.locals.assetProcessingPlanner = assetProcessingPlanner;
 
-  // Asset processing is exposed through the processing router below. The shared
-  // coordinator keeps conversion, archive generation, and other asset actions
-  // mutually exclusive for one project across application rebuilds.
+  // The images this process itself renders, previews above all, share one pool.
   // The application context supplies this process-wide instance across app
   // rebuilds; direct createApp callers still receive one app-owned pool.
   const processingConcurrencyService = opts.processingConcurrencyService
     || createProcessingConcurrencyService({ concurrency: opts.processingConcurrency });
-  // Recovery evidence shares the application connection, so its finalization can
-  // commit in the same transaction as the asset/index writes of a processing run.
-  const processingRecoveryEvidenceRepository = createProcessingRecoveryEvidenceRepository(db);
-  const processingRecoveryEvidenceRecorder = createProcessingRecoveryEvidenceRecorder({
-    db, repository: processingRecoveryEvidenceRepository,
-  });
-  app.locals.processingRecoveryEvidenceRepository = processingRecoveryEvidenceRepository;
-  app.locals.processingRecoveryEvidenceRecorder = processingRecoveryEvidenceRecorder;
+  // What Archive, Watermark, Convert and Workflow Prompt are asked of Core with.
   const assetProcessingService = opts.assetProcessingService || (projectsRoot
     ? createAssetProcessingService({
-      projectRepository,
-      assetRepository,
-      generatedArtifactRepository,
-      assetCategoryService,
+      reads: catalogueReads.assets,
       projectsRoot,
-      projectOperationCoordinator,
-      processingConcurrencyService,
+      projectDirectoryOwnershipRepository,
       watermarkService,
       watermarkScaleMap: opts.watermarkScaleMap,
-      alreadyCoordinatedCapability: processingJobExecutionCapability,
-      projectDirectoryOwnershipRepository,
-      processingRecoveryEvidenceRecorder,
-      processingRecoveryEvidenceRepository,
-      applicationLogger,
-      nativePendingPaths,
     })
     : null);
-  // The graph's one native recovery client and, where the composition offers
-  // it, its one native processing client, over this graph's scan client,
-  // coordination and ownership. The worker registers native Archive,
-  // Watermark and category deletion rounds itself and presents none, so no
-  // domain registration is given to either client.
-  const nativeCollaborators = nativeRecoveryComposition ? {
-    db,
-    projectsRoot,
-    projects: projectRepository,
-    projectOperationCoordinator,
-    projectDirectoryOwnershipRepository,
-    applicationLogger,
-  } : null;
+  // The graph's one recovery client and its one processing client. Core
+  // registers every round of their operations itself and presents none, so no
+  // domain registration is given to either.
+  const nativeCollaborators = { projectsRoot, projects: projectRepository, projectDirectoryOwnershipRepository };
   const nativeRecovery = nativeRecoveryComposition
     ? nativeRecoveryComposition.createRecovery({ ...nativeCollaborators, scanClient })
     : null;
-  // Hands the evidence a finished outgoing processing writer left to native
-  // recovery, under the authority of the request that started the writer. It
-  // belongs to this graph: once a Restore closed its database it only fails.
-  // Whatever is not taken over keeps its owner and its gate.
-  const handingOver = new Set();
-  const legacyEvidenceHandoff = nativeRecovery && nativeRecoveryComposition.adoptsLegacyRecords
-    ? async (projectId, { hold }) => {
-      const { groups } = processingRecoveryEvidenceRepository.countUnresolvedRecords(projectId);
-      if (groups === 0 && !processingRecoveryGate.isRecoveryRequired(projectId)) return;
-      handingOver.add(projectId);
-      try {
-        const outcome = await nativeRecovery.adoptLegacyRecords(projectId, { hold });
-        if (outcome.state !== 'succeeded') {
-          throw Object.assign(new Error('Native recovery did not take the processing evidence over.'), {
-            code: outcome.refused ? 'handoff_refused' : 'handoff_unsettled',
-          });
-        }
-      } finally {
-        handingOver.delete(projectId);
-      }
-    }
-    : null;
-  const nativeProcessingClient = nativeProcessing
-    ? nativeRecoveryComposition.createProcessing(nativeCollaborators)
-    : null;
-  const alreadyCoordinatedProcessingExecutor = opts.alreadyCoordinatedProcessingExecutor
-    || Object.freeze({
-      ...assetProcessingService?.createAlreadyCoordinatedExecutor?.(processingJobExecutionCapability),
-      renameAssets: assetActionClient.renameAssets,
-    });
+  const processingClient = opts.processingClient
+    || (nativeRecoveryComposition?.createProcessing?.({ ...nativeCollaborators, applicationLogger, jobs: processingJobs }) ?? null);
   app.locals.assetProcessingService = assetProcessingService;
+  app.locals.processingClient = processingClient;
   app.locals.processingConcurrencyService = processingConcurrencyService;
 
   // Core reviews an Auto Rename and carries it out as one of its asset actions.
@@ -739,10 +624,11 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // dependencies so KRA eligibility probes share its descriptor safety and
   // per-asset lock state. Rootless applications keep the probe unavailable.
   // Rootless applications have no generated-image cache and no publications.
-  const generatedImagePublicationRepository = previewRoot
-    ? opts.generatedImagePublicationRepository || createGeneratedImagePublicationRepository(db) : null;
-  const generatedImagePublicationLifecycleRepository = previewRoot
-    ? createGeneratedImagePublicationLifecycleRepository(db) : null;
+  // Core keeps the index of them, of this graph's database alone.
+  const generatedImagePublications = previewRoot
+    ? opts.generatedImagePublications || createGeneratedImagePublicationClient({
+      connection: nativeRecoveryComposition?.connection ?? nativeConnection, generation: databaseGeneration(db),
+    }) : null;
   const previewService =
     opts.previewService ||
     (previewRoot
@@ -752,29 +638,30 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
         comicSourceProvider: () => app.locals.comicMediaService,
         comicAdmissionLimits: () => opts.comicRuntime?.admission?.limits,
         projectDirectoryOwnershipRepository,
-        // Carries the native protection of the catalogue rows generation may
-        // reconcile. The service's own `nativePendingPaths` is not given: it
-        // publishes under the project coordination, so any other work of the
-        // project would refuse a preview, while a derivative neither touches a
-        // protected path nor outlives a change of the row it was made from.
+        // Its writes carry the native protection of the catalogue rows generation
+        // may reconcile.
         sourceAnimationService,
-        // Runtime publication authority for every reader; also journals each publication.
-        generatedImagePublicationRepository,
-        publicationIndexReady: generatedImagePublicationLifecycleRepository.isPublicationIndexReady,
+        // Runtime publication authority for every reader; also journals each
+        // publication, and refuses one whose own source a native operation has
+        // not settled. No other work of the project holds a preview up.
+        generatedImagePublications,
+        publicationIndexReady: generatedImagePublications.isIndexComplete,
         // Background only: the failing request never performs recovery.
         onPublicationUnresolved: () => app.locals.generatedImagePublicationLifecycle?.signal() })
       : null);
 
   app.locals.previewRoot = previewRoot;
   app.locals.previewService = previewService;
-  const generatedImageRebuildService = opts.generatedImageRebuildService || (previewService && projectsRoot
+  const generatedImageRebuildService = opts.generatedImageRebuildService || (previewService && projectsRoot && generatedImagePublications
     ? createGeneratedImageRebuildService({
-      repository: createGeneratedImageRebuildRepository(db, appMetaRepository),
+      publications: generatedImagePublications,
       imageSettings: generationImageSettings,
       previewService, maintenanceState, managedUploadTracker,
       applicationLogger,
       // Capacity only: Preview Service alone acquires the pool's permits.
       processingConcurrency: processingConcurrencyService.concurrency,
+      // A repair left to an earlier start is admitted before any run begins.
+      beforeRuns: () => app.locals.generatedImagePublicationLifecycle?.prepared?.(),
       // A repair deferred to a started manual run is re-admitted when it ends.
       onRunTerminal: () => app.locals.generatedImagePublicationLifecycle?.signal(),
     }) : null);
@@ -782,10 +669,9 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   // Backfill, intent recovery, and repair admission for the normalized
   // publication index. It never serves requests; readers resolve SQLite only.
   const generatedImagePublicationLifecycle = opts.generatedImagePublicationLifecycle
-    || (generatedImagePublicationLifecycleRepository && typeof previewService?.withPublicationLock === 'function'
+    || (generatedImagePublications && typeof previewService?.withPublicationLock === 'function'
       ? createGeneratedImagePublicationLifecycleService({
-        repository: generatedImagePublicationLifecycleRepository,
-        publications: generatedImagePublicationRepository,
+        publications: generatedImagePublications,
         previewService, rebuildService: generatedImageRebuildService,
         maintenanceState, managedUploadTracker, applicationLogger,
       }) : null);
@@ -824,7 +710,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     helper: createHelperClient({ authority: nativeAuthority, connection: nativeConnection }),
   });
   const assetWorkflowMetadataService = opts.assetWorkflowMetadataService || (projectsRoot
-    ? createAssetWorkflowMetadataService({ db, projectsRoot })
+    ? createAssetWorkflowMetadataService({ catalogueReads, projectsRoot })
     : null);
   app.locals.assetWorkflowMetadataService = assetWorkflowMetadataService;
   const workflowQueryService = opts.workflowQueryService || createWorkflowQueryService({
@@ -885,6 +771,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   }
   app.locals.comicRuntime = comicRuntime;
   app.locals.comicMediaService = comicMediaService;
+  // What the first two make due is done by the work the signals begin.
   if (opts.startGeneratedImageRebuild !== false) {
     generatedImageRebuildService?.recover();
     generatedImagePublicationLifecycle?.prepare();
@@ -956,7 +843,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     db,
     () => db.open,
     opts.assertNoActiveProcessingJobs || (() => {
-      if (processingJobService.hasActiveJobs()) throw new Error('Processing jobs are active.');
+      if (processingJobs.hasActiveJobs()) throw new Error('Processing jobs are active.');
     }),
   ));
   const nativeSecurity = {
@@ -1073,38 +960,20 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   app.use('/assets', createAssetLibraryCompatibilityRouter());
   // Managed resources are application-global. Project execution endpoints are
   // added by the same router only when rooted processing dependencies exist.
-  // An Apply that arrives while Core changes files of the project's assets or
-  // the directory of a category, removes its missing records, or moves or
-  // deletes its directory, is refused rather than queued behind that.
-  // It goes with the guards those have themselves
-  // (src/native/project-hold.js, src/native/project-client.js). A job
-  // accepted earlier is not refused any more: it runs once they have ended.
-  app.post('/projects/:id/assets/processing/:operation/apply', (req, res, next) => {
-    const projectId = Number(req.params.id);
-    if (!projectHold.isActing(projectId) && !projectClient.isMoving?.(projectId)) return next();
-    return res.status(409).json({
-      ok: false,
-      error: { code: 'PROJECT_BUSY', message: 'Another project operation is already in progress. Try again.' },
-    });
-  });
-
   app.use(createProcessingRouter({
     projectService,
-    assetRepository,
+    assetReads: catalogueReads.assets,
     assetProcessingScopeService,
     assetProcessingPlanner,
     assetProcessingService,
     assetRenamePlanner,
+    assetRenameJob: assetActionClient.renameJob,
     watermarkService,
     watermarkDefaultService,
     watermarkScaleMapService,
     processingPresetService,
-    processingJobService,
-    nativeProcessingClient,
-    processingRecoveryGate,
+    processingClient,
     recoveryRestriction: nativeRecovery && ((projectId) => nativeRecovery.processingRestricted(projectId)),
-    legacyEvidenceHandoff,
-    alreadyCoordinatedProcessingExecutor,
     applicationLogger,
     creationOperationOrchestrator: app.locals.creationOperationOrchestrator,
     catalogueChanges,
@@ -1113,10 +982,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
   if (nativeRecovery) {
     app.use('/projects', createProcessingRecoveryRouter({
       projectService,
-      processingRecoveryEvidenceRepository,
-      processingRecoveryGate,
       nativeRecovery,
-      isHandingOver: (projectId) => handingOver.has(projectId),
     }));
   }
 
@@ -1273,7 +1139,7 @@ export function createApp({ appName, db, projectsRoot, previewRoot }, opts = {})
     assetCategoryDefaultService: opts.assetCategoryDefaultService || createAssetCategoryDefaultService(settingsChange),
     backupService,
     maintenanceState,
-    processingJobService,
+    processingJobs,
     generatedImageRebuildService,
     beginReplacement,
     beginReplacementAfterRebuild: opts.beginReplacementAfterRebuild,

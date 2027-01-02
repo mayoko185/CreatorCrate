@@ -303,20 +303,45 @@ pub(crate) fn set_aside(root: &ContainedRoot, name: &str) -> Result<(), String> 
     }
 }
 
-/// Takes the private directory `name` away: whether nothing is left of it, or
-/// `None` where `decide` stopped. Only what it holds of this operation's own
-/// making (`made`) goes with it; a file of the project's keeps it.
-pub(crate) fn clear_aside(root: &ContainedRoot, name: &str, made: bool, decide: impl FnMut() -> Flow) -> Option<bool> {
-    if made {
-        match removal::remove_tree(root, name, decide).outcome {
-            Removal::Complete | Removal::Absent(_) => {}
-            Removal::Stopped => return None,
-            Removal::Failed(_) => return Some(look(root, name) == Found::Absent),
-        }
-    } else if remove_empty_child(root, name).is_err() {
-        return Some(look(root, name) == Found::Absent);
+/// What became of a private directory that was to be taken away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cleared {
+    /// Nothing is left of it.
+    Gone,
+    /// It is there, and the storage, which answers, does not let it go: something
+    /// is in it, has it open or denies it. That may last.
+    Refused,
+    /// The storage did not tell.
+    Unknown,
+}
+
+/// Takes the private directory `name` away, or tells `None` where `decide`
+/// stopped. Only what it holds of this operation's own making (`made`) goes with
+/// it; a file of the project's keeps it.
+pub(crate) fn clear_aside(root: &ContainedRoot, name: &str, made: bool, decide: impl FnMut() -> Flow) -> Option<Cleared> {
+    #[cfg(test)]
+    if fault::at(root, "clear", name) {
+        return Some(Cleared::Refused);
     }
-    Some(true)
+    let error = if made {
+        match removal::remove_tree(root, name, decide).outcome {
+            Removal::Complete | Removal::Absent(_) => return Some(Cleared::Gone),
+            Removal::Stopped => return None,
+            Removal::Failed(error) => error,
+        }
+    } else {
+        match remove_empty_child(root, name) {
+            Ok(_) => return Some(Cleared::Gone),
+            Err(error) => error,
+        }
+    };
+    // A share may have done it and lost the reply.
+    Some(match look(root, name) {
+        Found::Absent => Cleared::Gone,
+        Found::Unknown => Cleared::Unknown,
+        _ if error.kind == FsErrorKind::Unavailable => Cleared::Unknown,
+        _ => Cleared::Refused,
+    })
 }
 
 /// A file on its way into another, a part at a time.

@@ -31,17 +31,15 @@
 //! The expectation is bound to the publication item's registration context,
 //! so the registration transaction registers exactly what was admitted.
 //!
-//! The durable execution of a batch of generated outputs is shared here too
-//! ([`create`]): the operation is prepared, the caller's own staging run in
-//! its private directory, and every staged output then published or
-//! replaced, registered and cleaned up. What is staged, and how, stays with
-//! the caller. An output's own failure, at validation, while it is rendered
-//! (its own source missing, linked or unreadable included) or at its
-//! admission or publication, is that output's outcome: the outputs
-//! independent of it go on. Its physical execution after staging also runs
-//! as continuation steps on the engine ([`resumable`]), from an owned staging
-//! result to the operation's registration-ready boundary, whose round is then
-//! registered through the session's write owner ([`registration`]).
+//! The durable execution of a batch of generated outputs is shared here too,
+//! as continuation steps on the engine: from an owned staging result to the
+//! operation's registration-ready boundary ([`resumable`]), the registration
+//! of its round through the session's write owner ([`registration`]), its
+//! cleanup ([`cleanup`]) and its complete result ([`result`]). What is staged,
+//! and how, stays with the caller. An output's own failure, at validation,
+//! while it is rendered (its own source missing, linked or unreadable
+//! included) or at its admission or publication, is that output's outcome: the
+//! outputs independent of it go on.
 
 pub mod authorization;
 pub mod cleanup;
@@ -49,25 +47,18 @@ pub mod registration;
 pub mod result;
 pub mod resumable;
 
-use std::sync::Arc;
-
 pub use authorization::Authorization;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::durable::{self, Executing, OperationDir, OperationSpec, Precondition};
 use crate::filesystem::movement::DisposalMode;
-use crate::filesystem::publish::{Publication as Linked, Unpublished};
-use crate::filesystem::replacement::{Authority, Occupant, Replacement};
+use crate::filesystem::replacement::Occupant;
 use crate::filesystem::workspace::{
     self, CHUNK_BYTES, ContainedRoot, Flow, FsError, FsErrorKind, Stage, Workspace,
 };
-use crate::jobs::{Execution, Retained};
-use crate::persistence::Store;
-use crate::persistence::records::{Effect, ItemRecord, OperationRecord, Phase, Write};
-use crate::persistence::registration::RoundSettlement;
-use crate::recovery::job::{Settled, register};
+use crate::jobs::Execution;
+use crate::persistence::records::{Effect, ItemRecord, OperationRecord, Phase};
 use crate::specification::json::{self, Halt, Node, Shape};
 
 /// The application's authorization to replace the generated output it
@@ -212,7 +203,7 @@ pub const MAX_OPERATION_CONTEXT_BYTES: usize = 64 << 10;
 
 /// What a processing operation that publishes generated outputs is called
 /// where its durable operation is recorded and its outcome reported.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Kind {
     /// The label of its durable operation's record.
     pub label: &'static str,
@@ -235,6 +226,9 @@ pub fn kind_of(label: &str) -> Option<&'static Kind> {
     match label {
         crate::persistence::generated::ARCHIVE_LABEL => Some(&crate::archive::CREATE),
         crate::persistence::generated::WATERMARK_LABEL => Some(&crate::watermark::production::CREATE),
+        crate::persistence::conversions::LABEL => Some(&crate::convert::CONVERT),
+        crate::persistence::conversions::PROMPTS => Some(&crate::convert::prompts::PROMPTS),
+        crate::persistence::conversions::REMOVING => Some(&crate::watermark::production::REMOVING),
         _ => None,
     }
 }
@@ -256,11 +250,13 @@ pub struct Publication {
 }
 
 impl Publication {
-    /// For the output planned at `path`: a `"registration"` object, optionally
+    /// The authorization of the output planned at `path`: a `"registration"`
+    /// object, optionally
     /// `"incumbent": { "sha256" }` ([`Incumbent::parse`]) and the required
     /// `"authorization"` ([`Authorization::parse`]); the registration and
     /// authorization together within [`MAX_OUTPUT_CONTEXT_BYTES`], so the
     /// item's context fits its column with the published facts.
+    #[cfg(test)]
     pub fn parse(value: &Value, path: &str) -> Result<Publication, String> {
         let registration = Context::parse(value.get("registration"), MAX_OUTPUT_CONTEXT_BYTES)
             .map_err(|e| format!("\"registration\" {e}"))?;
@@ -470,6 +466,9 @@ pub enum OutputState {
     Uncertain,
     /// The job ended before it was attempted.
     NotAttempted,
+    /// There was nothing to change in the file at its path, which is as it was
+    /// and is recorded nowhere. [`OutputResult::detail`] says why.
+    Unchanged,
 }
 
 impl OutputState {
@@ -481,6 +480,7 @@ impl OutputState {
             OutputState::Stopped => "stopped",
             OutputState::Uncertain => "uncertain",
             OutputState::NotAttempted => "not_attempted",
+            OutputState::Unchanged => "unchanged",
         }
     }
 }
@@ -537,8 +537,8 @@ impl Unstaged {
     }
 }
 
-/// What a job that executed generated outputs ([`create`]) retains: its
-/// operation, every planned output in plan order once staging completed,
+/// What an execution of generated outputs that ended before its registration
+/// established ([`result::Interrupted`]): its operation, every planned output in plan order once staging completed,
 /// and whether the registration of what was published committed (`None`
 /// when no round was settled from its receipt).
 #[derive(Debug)]
@@ -562,515 +562,60 @@ pub struct CreateOutcome {
     pub unrecorded: Option<crate::durable::resumable::UnrecordedOutcome>,
 }
 
-/// The bounded summary a job reply carries for a retained [`CreateOutcome`].
-/// One entry per planned output, as for the specification that planned
-/// them, under the member its [`Kind`] names, with its state, its staged
-/// size and digest (`null` if it was never staged) and, if it was not
-/// published, the stable name of its classification (`"reason"`,
-/// [`OutputResult::reason`]) beside the bounded human-readable `"detail"`.
-///
-/// A summary is encoded straight into the reply's bounded frame storage
-/// ([`SummaryView`]); a whole tree of up to the affected-path limit of
-/// outputs is never built. This tree form is the reference the encoding is
-/// tested against.
-#[cfg(test)]
-pub fn summary(retained: &Retained) -> Option<Value> {
-    let outcome = retained.0.downcast_ref::<CreateOutcome>()?;
-    let mut summary = summary_members(outcome);
-    summary[outcome.kind.outputs] = outcome.outputs.iter().map(output_summary).collect();
-    Some(summary)
-}
-
-/// The summary of a retained [`CreateOutcome`] as [`summary`] describes it,
-/// encoded member by member: only the bounded members and one output's
-/// bounded object exist at a time, and an encoding that outgrows its
-/// storage stops at that output.
-pub fn summary_view(retained: &Retained) -> Option<SummaryView<'_>> {
-    let outcome = retained.0.downcast_ref::<CreateOutcome>()?;
-    Some(SummaryView {
-        members: summary_members(outcome),
-        outcome,
-    })
-}
-
-pub struct SummaryView<'a> {
-    /// Every member but the outputs: bounded.
-    members: Value,
-    outcome: &'a CreateOutcome,
-}
-
-impl serde::Serialize for SummaryView<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Value::Object(members) = &self.members else {
-            return Err(serde::ser::Error::custom("a summary's members are an object"));
-        };
-        crate::protocol::encode::WithMember {
-            members,
-            name: self.outcome.kind.outputs,
-            value: &Outputs(&self.outcome.outputs),
-        }
-        .serialize(serializer)
-    }
-}
-
-struct Outputs<'a>(&'a [OutputResult]);
-
-impl serde::Serialize for Outputs<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq;
-        let mut sequence = serializer.serialize_seq(Some(self.0.len()))?;
-        for output in self.0 {
-            sequence.serialize_element(&output_summary(output))?;
-        }
-        sequence.end()
-    }
-}
-
-fn summary_members(outcome: &CreateOutcome) -> Value {
-    let mut summary = json!({
-        "operation": outcome.kind.operation,
-        "operation_id": outcome.operation_id,
-        "phase": outcome.phase.map(|phase| phase.as_str()),
-        "registered": outcome.registered,
-    });
-    if let Some(unrecorded) = &outcome.unrecorded {
-        summary["unrecorded"] = unrecorded.summary();
-    }
-    summary
-}
-
-fn output_summary(output: &OutputResult) -> Value {
-    json!({
-        "path": output.path,
-        "state": output.state.name(),
-        "size_bytes": output.size_bytes,
-        "sha256": output.sha256.as_ref().map(|digest| hex(digest)),
-        "reason": output.reason.map(FsErrorKind::name),
-        "detail": output.detail.as_deref().map(|detail| bounded(detail, 256)),
-    })
-}
-
-fn bounded(text: &str, limit: usize) -> String {
-    if text.len() <= limit {
-        return text.to_owned();
-    }
-    let mut end = limit;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
-}
-
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// Whether the requested work completed: every planned output public and
-/// registered. Selected sources are only read, so no source effect is
-/// required.
-pub fn completed(outcome: &CreateOutcome) -> bool {
-    !outcome.outputs.is_empty()
-        && outcome.registered == Some(true)
-        && outcome
-            .outputs
-            .iter()
-            .all(|output| matches!(output.state, OutputState::Published | OutputState::Replaced))
-}
-
-/// Why incomplete work failed, if it did: an output refused, uncertain or,
-/// without a stop, never attempted, or a registration round that did not
-/// commit. A stop leaves the outputs it reached before their publication
+/// Why the work on `outputs` of `kind` failed, if it did: an output refused,
+/// uncertain or, without a stop, never attempted, or a registration round that
+/// did not commit (`registered`, if one was requested) or was refused for
+/// `refusal`. A stop leaves the outputs it reached before their publication
 /// unapplied, which is its outcome, not a failure; it never withholds the
 /// registration of what is already public.
-pub fn incomplete(outcome: &CreateOutcome, stopped: bool) -> Option<String> {
-    let failure = outcome.outputs.iter().find(|output| match output.state {
-        OutputState::Published | OutputState::Replaced | OutputState::Stopped => false,
+pub(crate) fn unfinished(
+    kind: &Kind,
+    outputs: &[OutputResult],
+    registered: Option<bool>,
+    refusal: Option<&str>,
+    stopped: bool,
+) -> Option<String> {
+    let failure = outputs.iter().find(|output| match output.state {
+        OutputState::Published | OutputState::Replaced | OutputState::Unchanged | OutputState::Stopped => false,
         OutputState::NotAttempted => !stopped,
         OutputState::NotPublished | OutputState::Uncertain => true,
     });
-    match (failure, outcome.registered) {
+    match (failure, registered) {
         (Some(output), _) => Some(format!(
             "{} {:?} was not published ({}){}",
-            outcome.kind.output,
+            kind.output,
             output.path,
             output.state.name(),
             output
                 .detail
                 .as_deref()
+                .or(output.reason.map(|reason| reason.name()))
                 .map(|detail| format!(": {detail}"))
                 .unwrap_or_default()
         )),
-        (None, Some(false)) => Some(match &outcome.refusal {
-            Some(refusal) => format!("the registration of the published {} was refused: {refusal}", outcome.kind.outputs),
-            None => format!("the registration of the published {} did not commit", outcome.kind.outputs),
+        (None, Some(false)) => Some(match refusal {
+            Some(refusal) => format!("the registration of the published {} was refused: {refusal}", kind.outputs),
+            None => format!("the registration of the published {} did not commit", kind.outputs),
         }),
         _ => None,
     }
 }
 
-/// One staged output and what its publication needs: its destination
-/// beneath the operation's root, the completed stage of exactly its bytes,
-/// their SHA-256, computed as they were written, and how its destination is
-/// to be published to ([`eligible`]).
-///
-/// `workspace` is a workspace of the operation's area that holds this
-/// output's stage and nothing of another output's: the replacement of an
-/// incumbent takes it as its candidate, and a publication to a free
-/// destination removes it once the publication ended. `None` is a stage kept
-/// directly in the operation directory beside the stages of other outputs:
-/// its publication links it from there, and a stage that was definitely not
-/// published, or never attempted, is discarded on its own, so the directory
-/// retires once its outputs are settled. An incumbent's replacement requires
-/// a workspace.
-pub struct Output<'d> {
-    pub path: String,
-    pub stage: Stage,
-    pub sha256: [u8; 32],
-    pub destination: Destination,
-    pub workspace: Option<Workspace<'d>>,
-}
-
-/// Executes a batch of generated outputs of `kind` as one durable native
-/// operation beneath `scope`, recording `registration` as the operation's
-/// registration context and, for each planned output, the registration
-/// context and business authorization of its `publications` entry.
-///
-/// 1. The job takes the ownership of the new operation, which it keeps until
-///    this returns, and only then is the operation recorded and its private
-///    directory created and bound to it (`durable::prepare`) before anything
-///    is staged, so recovery never takes the live preparation for an
-///    interrupted one, and an interruption from here on leaves staging that
-///    recovery removes.
-/// 2. `stage` runs the batch's inexpensive validation ([`eligible`]) and
-///    stages every planned output, in plan order, in that directory,
-///    changing nothing public and protecting none of the destinations. It
-///    returns one entry per planned output: the staged output, or why it was
-///    not staged ([`Unstaged`]), a refused destination or a failed rendering
-///    (its own source unreadable included) being that output's alone, with
-///    private data it could not remove left as accounted residue of the
-///    operation directory. It returns `None` once a stop was observed, and
-///    on a stop or a failure of the whole batch leaves nothing of the batch
-///    in the directory that it could remove, an output's own workspace being
-///    removed as it is dropped. An output whose stage cannot be inspected
-///    for its registration is not staged either, its stage discarded.
-/// 3. Unless no output was staged, the intent is recorded
-///    (`Prepared::begin`) for the staged outputs, which protects none of
-///    their destinations, and every staged output published or replaced
-///    through the durable operation, in plan order, each output admitted
-///    against the other operations' unsettled effects immediately before it
-///    is issued and its outcome recorded before the next is attempted. The
-///    same admission transaction checks the output's business authorization
-///    against the current catalogue ([`Authorization::check`]). An output
-///    whose admission is refused is not published, with a precise reason
-///    (`not_admitted`) and nothing attempted. A free destination is published to
-///    without replacing anything, its missing directories created only once
-///    it is admitted (`Executing::publish_unless_stopped`). An incumbent is
-///    replaced only if, read once where the capture finds it after the
-///    admission, it holds the recorded bytes ([`replacement_authority`]);
-///    otherwise nothing is captured, the incumbent stays, and the output's
-///    items settle as not applied, protecting nothing. An output that is
-///    refused or uncertain, or was not staged, leaves the batch going on
-///    with the next output: its paths and private data stay as its own
-///    outcome requires, and every later output is admitted on its own. A
-///    stop observed between outputs, or at the final stop boundary of a
-///    capture or publication, leaves that output and the rest unapplied. The
-///    private stage of an output that was definitely not published, or never
-///    attempted, is discarded; an uncertain publication's is kept for
-///    recovery. The batch halts only where going on is unsafe: an outcome or
-///    admission that could not be recorded (the record would no longer
-///    reflect what may have been issued, so recovery must reconcile it), or
-///    a refusal of the durable layer itself, an operation no longer in its
-///    state or a stage that is not where its record says.
-/// 4. What was published is registered in one round by the native
-///    registration transaction (`recovery::job::register`,
-///    `Store::register_generated`): its catalogue rows, its receipt and its
-///    settlement commit together. A stop does not withhold it; a refusal
-///    leaves the round unconfirmed in `attention`, and a database failure
-///    leaves it `registering` for recovery, never refused.
-/// 5. The operation's own recovery pass then completes its ordinary
-///    cleanup: an incumbent whose replacement was not published is restored,
-///    a replaced incumbent is disposed of once its replacement's
-///    registration committed, and emptied private directories are removed.
-///    What it cannot settle stays for recovery.
-///
-/// Before the intent is recorded, a stop or a failure of the whole batch
-/// removes the staging and settles the preparation as abandoned, or leaves
-/// it to recovery if that removal fails; so does a batch none of whose
-/// outputs was staged, whose outcome reports each output's reason. Selected
-/// sources are never written, moved, captured or removed. The outcome is
-/// returned once staging completed, whatever the job settles as, an error
-/// after the intent was recorded included ([`CreateOutcome::failure`]).
-pub fn create<'a, F>(
-    store: &mut Store,
-    scope: &'a durable::Scope,
-    kind: &'static Kind,
-    registration: &Context,
-    publications: &[&Publication],
-    execution: &Execution,
-    stage: F,
-) -> Result<CreateOutcome, String>
-where
-    F: for<'d> FnOnce(
-        &'d OperationDir<'a>,
-    ) -> Result<Option<Vec<Result<Output<'d>, Unstaged>>>, String>,
-{
-    let mut decide = || {
-        if execution.stop_requested() {
-            Flow::Stop
-        } else {
-            Flow::Continue
-        }
-    };
-    let id = store
-        .write(|w| w.random_operation_id())
-        .map_err(|e| e.to_string())?;
-    // A fresh identifier is owned by nobody; a refusal means only that the
-    // session is retiring.
-    let owned = execution
-        .own(store.generation(), id.as_str())
-        .map_err(|refused| format!("the operation could not be owned: {refused:?}"))?;
-    let spec = OperationSpec {
-        id: id.clone(),
-        label: kind.label.to_owned(),
-        registration_context: Some(registration.as_str().to_owned()),
-    };
-    let (prepared, dir) = durable::prepare(store, scope, spec, WORKSPACE_BYTES, &owned)
-        .map_err(|e| e.to_string())?;
-
-    // Until the intent is recorded, nothing public has changed, so a stop
-    // or a failure of the whole batch removes the private work and abandons.
-    // A batch that does not match its plan is discarded unpublished.
-    let staged = match stage(&dir).and_then(|staged| match staged {
-        Some(staged) if staged.len() != publications.len() => {
-            let found = staged.len();
-            discard_unpublished(&dir, staged.into_iter().flatten());
-            Err(format!(
-                "{found} {} were staged for {} planned",
-                kind.outputs,
-                publications.len()
-            ))
-        }
-        staged => Ok(staged),
-    }) {
-        Ok(Some(staged)) => staged,
-        ended => {
-            // Its workspaces were dropped, and so removed, as it returned.
-            let ended = ended.map(|_| ());
-            let abandoned = prepared.abandon(dir).map_err(|e| e.to_string());
-            return match (ended, abandoned) {
-                (Err(e), Ok(())) => Err(e),
-                (Err(e), Err(cleanup)) => Err(format!(
-                    "{e}; its private staging is left to recovery: {cleanup}"
-                )),
-                (Ok(_), Ok(())) => Ok(CreateOutcome {
-                    kind,
-                    operation_id: id.as_str().to_owned(),
-                    outputs: Vec::new(),
-                    registered: None,
-                    refusal: None,
-                    phase: Some(Phase::Settled),
-                    failure: None,
-                    unrecorded: None,
-                }),
-                (Ok(_), Err(cleanup)) => Err(format!(
-                    "stopped; its private staging is left to recovery: {cleanup}"
-                )),
-            };
-        }
-    };
-
-    // An output's registration facts are read from its stage now; one whose
-    // stage cannot be inspected is that output's failure alone.
-    let mut outputs = Vec::with_capacity(staged.len());
-    let mut planned = Vec::with_capacity(staged.len());
-    let mut items = Vec::new();
-    for (output, publication) in staged.into_iter().zip(publications) {
-        let output = output.and_then(|output| {
-            let owner = output.workspace.as_ref().unwrap_or(dir.workspace());
-            match item_context(kind, owner, &output, publication) {
-                Ok(context) => Ok((output, context)),
-                Err(error) => {
-                    let unstaged = Unstaged::failed(&output.path, error);
-                    discard_unpublished(&dir, [output]);
-                    Err(unstaged)
-                }
-            }
-        });
-        match output {
-            Ok((output, context)) => {
-                match output.destination {
-                    Destination::Free => {
-                        items.push(item(Effect::Publish, &output.path, Some(context)));
-                    }
-                    Destination::Incumbent(_) => {
-                        items.push(item(Effect::Capture, &output.path, Some(SUPERSEDED.to_owned())));
-                        items.push(item(Effect::Replace, &output.path, Some(context)));
-                    }
-                }
-                outputs.push(OutputResult {
-                    path: output.path.clone(),
-                    state: OutputState::NotAttempted,
-                    size_bytes: output.stage.len(),
-                    sha256: Some(output.sha256),
-                    reason: None,
-                    detail: None,
-                });
-                planned.push(Some((output, *publication)));
-            }
-            Err(unstaged) => {
-                outputs.push(OutputResult {
-                    path: unstaged.path,
-                    state: OutputState::NotPublished,
-                    size_bytes: 0,
-                    sha256: None,
-                    reason: unstaged.reason,
-                    detail: Some(unstaged.detail),
-                });
-                planned.push(None);
-            }
-        }
-    }
-    if items.is_empty() {
-        // Nothing was staged, so nothing is to be published or recorded: the
-        // preparation ends as one that never began.
-        drop(planned);
-        let abandoned = prepared.abandon(dir).map_err(|e| e.to_string());
-        return Ok(CreateOutcome {
-            kind,
-            operation_id: id.as_str().to_owned(),
-            outputs,
-            registered: None,
-            refusal: None,
-            phase: abandoned.is_ok().then_some(Phase::Settled),
-            failure: abandoned
-                .err()
-                .map(|cleanup| format!("its private staging is left to recovery: {cleanup}")),
-            unrecorded: None,
-        });
-    }
-    let mut executing = prepared.begin(items).map_err(|e| e.to_string())?;
-    let mut outcome = CreateOutcome {
-        kind,
-        operation_id: id.as_str().to_owned(),
-        outputs,
-        registered: None,
-        refusal: None,
-        phase: None,
-        failure: None,
-        unrecorded: None,
-    };
-    // From here effects may be public, so an error ends the job with what it
-    // established retained beside it; the operation's recovery settles the
-    // rest from its records, so nothing further is attempted here.
-    let ended: Result<(), String> = 'applied: {
-        let mut pending = planned.into_iter();
-        let mut halted = None;
-        let stopped = || execution.stop_requested();
-        for result in &mut outcome.outputs {
-            if execution.stop_requested() {
-                break;
-            }
-            let Some(output) = pending.next() else {
-                break;
-            };
-            // Not staged: it already has its outcome, and nothing of it runs.
-            let Some((output, publication)) = output else {
-                continue;
-            };
-            let (project_id, path) = (scope.project_id(), output.path.clone());
-            let authorized = |w: &Write<'_>| match project_id {
-                Some(project_id) => publication.authorization.check(w, project_id, &path),
-                None => Ok(Err("its operation's scope names no project".to_owned())),
-            };
-            match execute(&mut executing, &dir, output, result, &authorized, &mut decide, &stopped) {
-                Ok(Ok(())) => {}
-                // The output keeps the state its filesystem call established:
-                // a persistence failure is no evidence about the filesystem.
-                // The durable operation is halted with the call's items still
-                // planned, so they stay protected and recovery reconciles them.
-                Ok(Err(error)) => {
-                    halted = Some(format!(
-                        "an outcome could not be recorded, so the operation is left to recovery: {error}"
-                    ));
-                    break;
-                }
-                Err(refused) => {
-                    halted = Some(refused);
-                    break;
-                }
-            }
-        }
-        // Never attempted, so definitely unpublished; their items record no
-        // stage, so neither settlement nor recovery needs them.
-        discard_unpublished(&dir, pending.flatten().map(|(output, _)| output));
-        if let Some(error) = halted {
-            break 'applied Err(error);
-        }
-        let finished = match executing.finish() {
-            Ok(finished) => finished,
-            Err(error) => break 'applied Err(error.to_string()),
-        };
-        if let Some(request) = &finished.registration {
-            match register(store, execution, &owned, request, finished.after_registration) {
-                Ok(Settled {
-                    round: RoundSettlement::Committed { unsettled, .. },
-                    ..
-                }) => {
-                    outcome.registered = Some(true);
-                    if let Some(error) = unsettled {
-                        break 'applied Err(format!(
-                            "the registration committed, but its operation could not move on: {error}"
-                        ));
-                    }
-                }
-                Ok(Settled {
-                    round: RoundSettlement::Uncommitted,
-                    refusal,
-                    ..
-                }) => {
-                    outcome.registered = Some(false);
-                    outcome.refusal = refusal;
-                }
-                // The round stays `registering`, its outcome for a later
-                // attempt to establish: never a refusal.
-                Err(error) => break 'applied Err(format!(
-                    "the registration of the published {} could not be attempted: {error}",
-                    kind.outputs
-                )),
-            }
-        }
-        drop(dir);
-        // The operation's own cleanup acts under the ownership it was
-        // prepared under, so no other actor can begin on it in between.
-        let reports =
-            match crate::recovery::recover_operation(store, scope, 0, &disposition, &mut decide, &owned) {
-                Ok(reports) => reports,
-                Err(error) => break 'applied Err(error.to_string()),
-            };
-        // A stop ends the pass before it reports, so the record states the phase.
-        outcome.phase = match reports.iter().find(|report| report.operation_id == id) {
-            Some(report) => Some(report.phase),
-            None => match store.operation(&id) {
-                Ok(record) => Some(record.map_or(finished.phase, |record| record.phase)),
-                Err(error) => break 'applied Err(error.to_string()),
-            },
-        };
-        Ok(())
-    };
-    outcome.failure = ended.err();
-    Ok(outcome)
-}
-
-/// The disposition of a generated output an operation of [`create`]
-/// captured, shared by the operation's own cleanup pass and by the
+/// The disposition of a generated output, or of a source, that an operation
+/// captured, shared by the operation's own cleanup and by the
 /// composition's recovery after a restart or a registration retry: disposed
 /// of as a file. The authority is persisted, never a label: the capture's
 /// recorded registration context ([`SUPERSEDED`]), which the operation
-/// records only for an incumbent the application authorized it to replace,
-/// and the committed receipt of the round that registered the replacement.
-/// The recovery pass consults it only for an applied capture that is a
-/// member of a committed round, which a capture is only when its replacement
-/// was applied: never for an uncertain or unregistered capture.
+/// records only for an incumbent the application authorized it to replace and
+/// for a source it was asked to delete, and the committed receipt of the round
+/// that registered the replacement or the deletion. The recovery pass consults
+/// it only for an applied capture that is a member of a committed round, which
+/// the capture of an incumbent is only when its replacement was applied: never
+/// for an uncertain or unregistered capture.
 pub fn disposition(_: &OperationRecord, item: &ItemRecord) -> Option<DisposalMode> {
     (item.effect == Effect::Capture && item.registration_context.as_deref() == Some(SUPERSEDED))
         .then_some(DisposalMode::File)
@@ -1109,34 +654,15 @@ pub fn eligible<'p>(
     Ok(Some(eligible))
 }
 
-fn item(effect: Effect, path: &str, registration_context: Option<String>) -> durable::ItemSpec {
-    durable::ItemSpec {
-        effect,
-        path: path.to_owned(),
-        source_path: None,
-        registration_context,
-    }
-}
-
-/// The registration context of a planned output's publication item: the
+/// The registration context of the publication item of the output planned at
+/// `path`, staged as `stage` of `owner` with the SHA-256 `sha256`: the
 /// output's own context (`plan`), its business authorization in canonical
 /// form (`authorization`, which its admission checked and the registration
-/// transaction relies on) and the facts of its stage, held by `owner`, which
+/// transaction relies on) and the facts of its stage, which
 /// publication keeps, since the published name is a link to the stage itself
 /// or the stage renamed: its bytes, size, modification time and, where the
-/// same metadata reports a birth time, the output provenance the catalogue
-/// records (`v1:<dev>:<ino>:<birth ns>`); without one it is `null`.
-fn item_context(
-    kind: &Kind,
-    owner: &Workspace<'_>,
-    output: &Output<'_>,
-    publication: &Publication,
-) -> Result<String, String> {
-    stage_context(kind, owner, &output.path, &output.stage, &output.sha256, publication)
-}
-
-/// [`item_context`] of the output planned at `path`, staged as `stage` of
-/// `owner` with the SHA-256 `sha256`.
+/// storage tells it, the output provenance the catalogue records
+/// ([`provenance`]); without one it is `null`.
 pub(crate) fn stage_context(
     kind: &Kind,
     owner: &Workspace<'_>,
@@ -1153,12 +679,7 @@ pub(crate) fn stage_context(
     let metadata = file
         .metadata()
         .map_err(|e| format!("inspect the staged {} {path:?}: {e}", kind.output))?;
-    let provenance = metadata
-        .created()
-        .ok()
-        .and_then(|created| created.duration_since(std::time::UNIX_EPOCH).ok())
-        .filter(|birth| !birth.is_zero() && metadata.ino() > 0)
-        .map(|birth| format!("v1:{}:{}:{}", metadata.dev(), metadata.ino(), birth.as_nanos()));
+    let provenance = provenance(&file, &metadata);
     let facts = json!({
         "authorization": publication.authorization.to_json(),
         "sha256": hex(sha256),
@@ -1169,217 +690,64 @@ pub(crate) fn stage_context(
     Ok(with_context(facts, "plan", &publication.registration))
 }
 
-/// Discards outputs that were definitely not published: a stage of the
-/// operation directory through the directory's own handle, while an output's
-/// own workspace is removed as it is dropped. A stage that cannot be removed
-/// stays for the operation's cleanup pass, which reports it.
-fn discard_unpublished<'d>(dir: &OperationDir<'_>, outputs: impl IntoIterator<Item = Output<'d>>) {
-    for output in outputs {
-        if output.workspace.is_none() {
-            let _ = dir.workspace().discard(output.stage);
-        }
-    }
+/// The output provenance the catalogue records of the open `file`, whose
+/// metadata is `metadata`: `v1:<dev>:<ino>:<birth ns>`, or `None` where the
+/// storage does not tell all three.
+pub(crate) fn provenance(file: &std::fs::File, metadata: &std::fs::Metadata) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    crate::filesystem::birth::birth_ns(file)
+        .filter(|birth| *birth > 0 && metadata.ino() > 0)
+        .map(|birth| format!("v1:{}:{}:{birth}", metadata.dev(), metadata.ino()))
 }
-
-/// Settles a job of [`create`] once its database connection `store` is
-/// closed: a connection that does not close is the job's failure unless an
-/// earlier one ended it, then `result`, the job's outcome or the error that
-/// ended it before its staging completed, is settled from what it
-/// established ([`completed`], [`incomplete`], `Execution::settle_processing`).
-/// Once every output was published and registered the job succeeds whatever
-/// failed later; otherwise it fails on an error, a refused or uncertain
-/// output or an uncommitted registration, and a stop settles it as
-/// cancelled. The outcome is retained however the job settles.
-pub fn settle(
-    execution: &Execution,
-    store: Store,
-    result: Result<CreateOutcome, String>,
-) -> Result<(), String> {
-    let closed = store
-        .close()
-        .map_err(|e| format!("the native database connection did not close: {e}"));
-    let mut outcome = result?;
-    if let Err(error) = closed {
-        outcome.failure.get_or_insert(error);
-    }
-    let stopped = execution.stop_requested();
-    let settled = execution.settle_processing(
-        &format!("{} {}", outcome.kind.operation, outcome.operation_id),
-        completed(&outcome),
-        outcome.failure.as_deref(),
-        || incomplete(&outcome, stopped),
-    );
-    execution.retain(Arc::new(outcome));
-    settled
-}
-
-/// Publishes or replaces one staged output through the durable operation
-/// and notes its result, with the classification of a refusal. The outer
-/// error is a refusal of the durable layer, with nothing attempted; the
-/// inner one a recorded outcome that could not be persisted, which halts the
-/// operation. `stopped` ends the read of an incumbent being verified.
-fn execute<'a>(
-    executing: &mut Executing<'_, '_>,
-    dir: &'a OperationDir<'_>,
-    output: Output<'a>,
-    result: &mut OutputResult,
-    authorized: Precondition<'_>,
-    decide: &mut dyn FnMut() -> Flow,
-    stopped: &dyn Fn() -> bool,
-) -> Result<Result<(), String>, String> {
-    let Output {
-        path,
-        stage,
-        destination,
-        workspace,
-        ..
-    } = output;
-    let (state, recorded) = match (destination, workspace) {
-        (Destination::Free, workspace) => {
-            let owner = workspace.as_ref().unwrap_or(dir.workspace());
-            let executed = executing
-                .publish_if(dir, owner, stage, Some(authorized), || decide())
-                .map_err(|e| e.to_string())?;
-            let (state, error, unpublished) = match executed.outcome {
-                Ok(Linked::Published(_)) => (OutputState::Published, None, None),
-                Ok(Linked::Stopped(stage)) => (OutputState::Stopped, None, Some(stage)),
-                Err(Unpublished { error, stage: None }) => {
-                    (OutputState::Uncertain, Some(error), None)
-                }
-                Err(Unpublished {
-                    error,
-                    stage: Some(stage),
-                }) => (OutputState::NotPublished, Some(error), Some(stage)),
-            };
-            // The published name is a link to the stage, so removing the
-            // output's own workspace leaves it public. An uncertain
-            // publication kept its stage, which its record locates for
-            // recovery and which neither removal touches. A stage that was
-            // definitely not published is needed by nothing: a stage of the
-            // operation directory is discarded alone, beside the directory's
-            // other stages. A removal failure leaves it to the cleanup pass,
-            // which reports it.
-            match workspace {
-                Some(workspace) => {
-                    drop(unpublished);
-                    let _ = workspace.remove();
-                }
-                None => {
-                    if let Some(stage) = unpublished {
-                        let _ = dir.workspace().discard(stage);
-                    }
-                }
-            }
-            result.reason = error.as_ref().map(|error| error.kind);
-            result.detail = error.map(|error| error.to_string());
-            (state, executed.recorded)
-        }
-        (Destination::Incumbent(incumbent), Some(candidate)) => {
-            let check = replacement_authority(&incumbent, stopped);
-            let executed = executing
-                .replace_if(
-                    dir,
-                    candidate,
-                    stage,
-                    Authority::IncumbentRequired(&check),
-                    Some(authorized),
-                    &mut *decide,
-                )
-                .map_err(|refused| refused.error.to_string())?;
-            let (state, error) = match &executed.outcome {
-                Replacement::Published { incumbent, .. } => (
-                    if incumbent.is_some() {
-                        OutputState::Replaced
-                    } else {
-                        OutputState::Published
-                    },
-                    None,
-                ),
-                Replacement::Unchanged { error: None, .. } => (OutputState::Stopped, None),
-                Replacement::CapturedUnpublished { error: None, .. } => {
-                    result.detail = Some("stopped after the incumbent was captured".to_owned());
-                    (OutputState::Stopped, None)
-                }
-                Replacement::Unchanged {
-                    error: Some(error), ..
-                }
-                | Replacement::CapturedUnpublished {
-                    error: Some(error), ..
-                } => (OutputState::NotPublished, Some(error)),
-                Replacement::Uncertain { error, .. } => (OutputState::Uncertain, Some(error)),
-            };
-            if let Some(error) = error {
-                result.reason = Some(error.kind);
-                result.detail = Some(error.to_string());
-            }
-            (state, executed.recorded)
-        }
-        (Destination::Incumbent(_), None) => {
-            return Err(format!(
-                "the replacement of {path:?} has no candidate workspace"
-            ));
-        }
-    };
-    result.state = state;
-    Ok(recorded.map_err(|e| e.to_string()))
-}
-
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn outcome(outputs: usize) -> Retained {
-        Retained(Arc::new(CreateOutcome {
-            kind: &crate::archive::CREATE,
-            operation_id: "op".into(),
-            outputs: (0..outputs)
-                .map(|index| OutputResult {
-                    path: format!("outputs/{index:05}.zip"),
-                    state: if index % 2 == 0 { OutputState::Published } else { OutputState::NotPublished },
-                    size_bytes: index as u64,
-                    sha256: (index % 2 == 0).then_some([7; 32]),
-                    reason: (index % 2 == 1).then_some(FsErrorKind::Occupied),
-                    detail: (index % 2 == 1).then(|| "\u{e9}".repeat(300)),
-                })
-                .collect(),
-            registered: Some(true),
-            refusal: None,
-            phase: Some(Phase::Settled),
-            failure: None,
-            unrecorded: None,
-        }))
-    }
-
-    /// The streamed summary is byte for byte the summary tree, and one that
-    /// cannot fit a frame stops encoding at the frame instead of being built
-    /// whole: 60,000 outputs, the production affected-path limit.
-    #[test]
-    fn a_summary_is_encoded_as_its_tree_and_never_built_whole() {
-        for outputs in [0, 1, 2, 17] {
-            let retained = outcome(outputs);
-            assert_eq!(
-                serde_json::to_vec(&summary_view(&retained).unwrap()).unwrap(),
-                serde_json::to_vec(&summary(&retained).unwrap()).unwrap(),
-                "{outputs} outputs"
-            );
-        }
-        let retained = outcome(60_000);
-        let mut backing = crate::protocol::encode::Backing::default();
-        let started = std::time::Instant::now();
-        crate::protocol::encode::frame(&mut backing, &summary_view(&retained).unwrap(), Some(3));
-        let bytes = backing.bytes();
-        let reply: Value = serde_json::from_slice(&bytes[crate::protocol::HEADER_BYTES..]).unwrap();
-        assert_eq!(reply["code"], "message_too_large");
-        assert_eq!(reply["id"], 3);
-        assert!(backing.capacity() <= crate::protocol::encode::FRAME_BYTES);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-    }
-
-    use crate::filesystem::replacement::{Replacement, replace};
+    use crate::filesystem::publish::Publication as Linked;
+    use crate::filesystem::replacement::{Authority, Replacement, replace};
     use crate::filesystem::workspace::WorkspaceArea;
     use crate::filesystem::workspace::tests::Scratch;
     use std::cell::Cell;
+
+    /// The provenance an output's context records is that of the file under
+    /// its public name, with its time of birth: the published name is the
+    /// staged file. Never `null` where the storage tells a birth.
+    #[test]
+    fn a_staged_output_records_the_provenance_its_public_name_has() {
+        use std::os::unix::fs::MetadataExt as _;
+        let scratch = Scratch::new();
+        let work = scratch.subdir("work");
+        let out = ContainedRoot::open_ambient(&scratch.subdir("out")).unwrap();
+        let dir = cap_std::fs::Dir::open_ambient_dir(&work, cap_std::ambient_authority()).unwrap();
+        let area = WorkspaceArea::new(dir, work, "test-stage", u64::MAX);
+        let workspace = area.create().unwrap();
+        let mut writer = workspace.create_stage("s", u64::MAX).unwrap();
+        writer.write(b"an output").unwrap();
+        let stage = writer.finish().unwrap();
+        let publication = Publication {
+            incumbent: None,
+            registration: Context::parse(Some(&json!({})), MAX_OUTPUT_CONTEXT_BYTES).unwrap(),
+            authorization: Authorization::Convert(authorization::ConvertAuthorization {
+                source: (3, "a.png".into()),
+                in_place: false,
+            }),
+        };
+        let context = stage_context(&crate::convert::CONVERT, &workspace, "a.webp", &stage, &[7; 32], &publication).unwrap();
+        let context: Value = serde_json::from_str(&context).unwrap();
+        let published = workspace.publish_unless_stopped(stage, &out, "a.webp", || Flow::Continue);
+        assert!(matches!(published, Ok(Linked::Published(_))), "{published:?}");
+
+        let path = scratch.path.join("out/a.webp");
+        let metadata = std::fs::metadata(&path).unwrap();
+        let birth = crate::filesystem::birth::tests::birth_of(&path);
+        assert_eq!(context["provenance"], format!("v1:{}:{}:{birth}", metadata.dev(), metadata.ino()));
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(provenance(&file, &metadata).as_deref(), context["provenance"].as_str());
+        // A file whose storage tells no birth has none, rather than half of it.
+        let unborn = std::fs::File::open("/proc/self/status").unwrap();
+        assert_eq!(provenance(&unborn, &unborn.metadata().unwrap()), None);
+    }
 
     /// The replacement check reads the incumbent once, where the capture
     /// finds it, and only there: the recorded bytes are replaced, other

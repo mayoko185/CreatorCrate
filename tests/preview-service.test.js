@@ -6,7 +6,7 @@ import slugify from '@sindresorhus/slugify';
 import { closeDatabase } from '../src/db.js';
 import { createProjectRepository, formatProjectDirName } from './helpers/project-records.js';
 import { createAssetRepository } from './helpers/stored-assets.js';
-import { createAppMetaRepository } from '../src/data/app-meta-repository.js';
+import { createAppMetaRepository } from './helpers/app-meta.js';
 import { createProjectImageSettingsService } from '../src/services/project-image-settings-service.js';
 import {
   projectImageGenerationIdentities,
@@ -18,9 +18,7 @@ import { buildAssetPreviewModel } from '../src/services/asset-presentation.js';
 import { inspectSourceAnimation } from '../src/services/source-animation.js';
 import { createSourceAnimationService } from '../src/services/source-animation-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
-import { createQueuedRebuildService } from './helpers/rebuild-queue.js';
-import { createGeneratedImageRebuildRepository } from '../src/data/generated-image-rebuild-repository.js';
-import { createGeneratedImagePublicationRepository } from '../src/data/generated-image-publication-repository.js';
+import { createQueuedRebuildService, rebuildRecords } from './helpers/rebuild-queue.js';
 import {
   THUMBNAIL_FILENAME,
   PREVIEW_FILENAME,
@@ -55,6 +53,7 @@ import { createProjectDirectoryOwnershipRepository } from '../src/data/project-d
 import { encodeImageDerivative, buildDerivativePipeline as sharedDerivativePipeline,
   IMAGE_DERIVATIVE_CONFIG as sharedDerivativeConfig } from '../src/services/image-derivative.js';
 import { openTestDatabase } from './helpers/database.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
 
 // Frozen pre-extraction algorithm: compare actual encoded bytes and assembled metadata,
 // independently of the shared implementation under test.
@@ -355,7 +354,7 @@ function makeHarness() {
     );
   }
 
-  const service = createPreviewService({
+  const service = createPreviewService({ generatedImagePublications: publicationsOf(db),
     db,
     projectsRoot,
     previewRoot,
@@ -435,7 +434,7 @@ function makeGate() {
  * service observes the same per-asset serialization a production service does.
  */
 function makeHookedService(h, hooks) {
-  return createPreviewService({
+  return createPreviewService({ generatedImagePublications: publicationsOf(h.db),
     db: h.db,
     projectsRoot: h.projectsRoot,
     previewRoot: h.previewRoot,
@@ -1101,7 +1100,7 @@ describe('project image policy derivatives', () => {
     fs.utimesSync(filePath, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'));
     const updatedAt = asset.updated_at;
     let attempts = 0;
-    const service = createPreviewService({ db: h.db, projectsRoot: h.projectsRoot,
+    const service = createPreviewService({ generatedImagePublications: publicationsOf(h.db), db: h.db, projectsRoot: h.projectsRoot,
       previewRoot: h.previewRoot, _hooks: { onStagingCreated: () => { attempts++; } } });
     const result = await service.getPreview(project.id, asset.id);
     const repaired = h.assetRepo.findById(asset.id);
@@ -1151,7 +1150,7 @@ describe('project image policy derivatives', () => {
       fs.writeFileSync(filePath, newest);
       fs.utimesSync(filePath, new Date('2026-01-02T00:00:00Z'), new Date('2026-01-02T00:00:00Z'));
     };
-    const service = createPreviewService({ db: h.db, projectsRoot: h.projectsRoot,
+    const service = createPreviewService({ generatedImagePublications: publicationsOf(h.db), db: h.db, projectsRoot: h.projectsRoot,
       previewRoot: h.previewRoot, _hooks: {
         onStagingCreated: () => {
           attempts++;
@@ -1190,7 +1189,7 @@ describe('project image policy derivatives', () => {
     fs.writeFileSync(filePath, valid);
     fs.utimesSync(filePath, new Date('2026-01-03T00:00:00Z'), new Date('2026-01-03T00:00:00Z'));
     let attempts = 0;
-    const service = createPreviewService({ db: h.db, projectsRoot: h.projectsRoot,
+    const service = createPreviewService({ generatedImagePublications: publicationsOf(h.db), db: h.db, projectsRoot: h.projectsRoot,
       previewRoot: h.previewRoot, _hooks: { onStagingCreated: () => { attempts++; } } });
     const result = await service.getPreview(project.id, asset.id);
     const row = h.assetRepo.findById(asset.id);
@@ -2083,7 +2082,7 @@ describe('project image policy derivatives', () => {
     }
 
     function admittedService(pool, hooks = {}) {
-      return createPreviewService({
+      return createPreviewService({ generatedImagePublications: publicationsOf(h.db),
         db: h.db, projectsRoot: h.projectsRoot, previewRoot: h.previewRoot,
         processingConcurrencyService: pool.service, _hooks: hooks,
       });
@@ -2730,9 +2729,8 @@ describe('project image policy derivatives', () => {
       }
       const pool = admissionPool(1);
       const imageSettings = createProjectImageSettingsService({ settings: settings() });
-      const repository = createGeneratedImageRebuildRepository(h.db, settings());
-      const rebuild = createQueuedRebuildService({
-        repository, imageSettings, previewService: admittedService(pool),
+      const store = rebuildRecords(h.db);
+      const rebuild = createQueuedRebuildService({ store, publications: publicationsOf(h.db), imageSettings, previewService: admittedService(pool),
         maintenanceState: { active: false },
         managedUploadTracker: { begin: () => ({ complete() {} }) },
       });
@@ -2763,7 +2761,7 @@ describe('project image policy derivatives', () => {
       } });
       const imageSettings = createProjectImageSettingsService({ settings: settings() });
       const rebuild = createQueuedRebuildService({
-        repository: createGeneratedImageRebuildRepository(h.db, settings()),
+        store: rebuildRecords(h.db), publications: publicationsOf(h.db),
         imageSettings, previewService: service,
         maintenanceState: { active: false },
         managedUploadTracker: { begin: () => ({ complete() {} }) },
@@ -3968,7 +3966,7 @@ describe('preview-service cache lifecycle', () => {
 
     const r = await h.service.getThumbnail(project.id, asset.id);
     expect(r.cacheState).toBe('regenerated');
-    expect(createGeneratedImagePublicationRepository(h.db).findPublication(project.id, asset.id)
+    expect((await publicationsOf(h.db).findPublication(project.id, asset.id))
       .directoryName).toBe(path.basename(path.dirname(r.path)));
   });
 
@@ -4765,7 +4763,7 @@ describe('preview-service generated-image publication journal', () => {
   beforeEach(() => { h = makeHarness(); });
   afterEach(() => h.cleanup());
 
-  const repo = () => createGeneratedImagePublicationRepository(h.db);
+  const repo = () => publicationsOf(h.db);
   const targetPolicy = () => createProjectImageSettingsService({
     settings: createAppMetaRepository(h.db),
   }).getPolicy();
@@ -4773,7 +4771,7 @@ describe('preview-service generated-image publication journal', () => {
   function journaledService(repository, hooks) {
     return createPreviewService({
       db: h.db, projectsRoot: h.projectsRoot, previewRoot: h.previewRoot,
-      generatedImagePublicationRepository: repository, _hooks: hooks,
+      generatedImagePublications: repository, _hooks: hooks,
     });
   }
 
@@ -4785,10 +4783,10 @@ describe('preview-service generated-image publication journal', () => {
 
   // The committed SQLite snapshot must describe exactly the pair current.json
   // names, as recorded by its own meta.json, with no intent left behind.
-  function expectCommittedMatchesPointer(projectId, assetId) {
+  async function expectCommittedMatchesPointer(projectId, assetId) {
     const pointer = readCurrentPointer(h.previewRoot, projectId, assetId).pointer;
     const meta = readMetaFile(path.join(assetCacheRoot(h, projectId, assetId), pointer.dir, META_FILENAME)).meta;
-    const committed = repo().findPublication(projectId, assetId);
+    const committed = await repo().findPublication(projectId, assetId);
     expect(committed).toMatchObject({
       projectId, assetId,
       directoryName: pointer.dir,
@@ -4815,7 +4813,7 @@ describe('preview-service generated-image publication journal', () => {
         generationIdentity: meta.generationIdentities?.[kind] ?? null,
       });
     }
-    expect(repo().findIntent(projectId, assetId)).toBeNull();
+    expect((await repo().findIntent(projectId, assetId))).toBeNull();
     return committed;
   }
 
@@ -4825,10 +4823,10 @@ describe('preview-service generated-image publication journal', () => {
     const intentNow = () => repo().findIntent(project.id, asset.id);
     const observed = {};
     const service = makeHookedService(h, {
-      beforeStagedSetValidate: () => { observed.beforeValidate = intentNow(); },
-      beforePublishRecheck: () => { observed.beforeRecheck = intentNow(); },
-      beforePublishRename: () => {
-        const intent = intentNow();
+      beforeStagedSetValidate: async () => { observed.beforeValidate = await intentNow(); },
+      beforePublishRecheck: async () => { observed.beforeRecheck = await intentNow(); },
+      beforePublishRename: async () => {
+        const intent = await intentNow();
         observed.atPromotion = {
           intent,
           stagingExists: fs.existsSync(path.join(root, intent.stagingDirectoryName)),
@@ -4836,11 +4834,11 @@ describe('preview-service generated-image publication journal', () => {
           revisionDirs: fs.readdirSync(root).filter((name) => name.startsWith('r-')),
         };
       },
-      beforePointerWrite: () => {
+      beforePointerWrite: async () => {
         observed.beforePointer = {
-          intent: intentNow(),
+          intent: await intentNow(),
           pointer: readCurrentPointer(h.previewRoot, project.id, asset.id),
-          committed: repo().findPublication(project.id, asset.id),
+          committed: (await repo().findPublication(project.id, asset.id)),
         };
       },
     });
@@ -4863,7 +4861,7 @@ describe('preview-service generated-image publication journal', () => {
 
     // Filesystem publication is unchanged: current.json names the promoted
     // immutable directory, which holds the served pair.
-    const committed = expectCommittedMatchesPointer(project.id, asset.id);
+    const committed = await expectCommittedMatchesPointer(project.id, asset.id);
     expect(committed.directoryName).toBe(intent.candidateDirectoryName);
     expect(publishedDir(h, project.id, asset.id)).toBe(path.join(root, intent.candidateDirectoryName));
     expect(result.path).toBe(path.join(root, intent.candidateDirectoryName, PREVIEW_FILENAME));
@@ -4873,11 +4871,11 @@ describe('preview-service generated-image publication journal', () => {
   it('finalizes a same-token force rebuild as a distinct immutable directory', async () => {
     const { project, asset } = await fixture('force.png');
     await h.service.getPreview(project.id, asset.id);
-    const original = expectCommittedMatchesPointer(project.id, asset.id);
+    const original = await expectCommittedMatchesPointer(project.id, asset.id);
 
     let intent = null;
     const service = makeHookedService(h, {
-      beforePointerWrite: () => { intent = repo().findIntent(project.id, asset.id); },
+      beforePointerWrite: async () => { intent = await repo().findIntent(project.id, asset.id); },
     });
     const result = await service.ensureTargetGeneration(project.id, asset.id, targetPolicy(),
       () => true, { force: true });
@@ -4888,7 +4886,7 @@ describe('preview-service generated-image publication journal', () => {
       previousDirectoryName: original.directoryName,
     });
     expect(intent.candidateDirectoryName).not.toBe(original.directoryName);
-    const rebuilt = expectCommittedMatchesPointer(project.id, asset.id);
+    const rebuilt = await expectCommittedMatchesPointer(project.id, asset.id);
     expect(rebuilt.revision).toBe(original.revision);
     expect(rebuilt.directoryName).toBe(intent.candidateDirectoryName);
     expect(rebuilt.directoryName).not.toBe(original.directoryName);
@@ -4902,8 +4900,8 @@ describe('preview-service generated-image publication journal', () => {
     const intents = [];
     let moved = false;
     const service = makeHookedService(h, {
-      beforePointerWrite: () => {
-        intents.push(repo().findIntent(project.id, asset.id));
+      beforePointerWrite: async () => {
+        intents.push((await repo().findIntent(project.id, asset.id)));
         // The pointer-boundary authority recheck discards this candidate.
         if (!moved) {
           moved = true;
@@ -4918,7 +4916,7 @@ describe('preview-service generated-image publication journal', () => {
     expect(intents[1].intentId).not.toBe(intents[0].intentId);
     expect(intents[1].candidateDirectoryName).not.toBe(intents[0].candidateDirectoryName);
     expect(fs.existsSync(path.join(root, intents[0].candidateDirectoryName))).toBe(false);
-    const committed = expectCommittedMatchesPointer(project.id, asset.id);
+    const committed = await expectCommittedMatchesPointer(project.id, asset.id);
     expect(committed.directoryName).toBe(intents[1].candidateDirectoryName);
     expect(committed.derivatives.thumbnail.format).toBe('png');
   });
@@ -4959,13 +4957,13 @@ describe('preview-service generated-image publication journal', () => {
       }],
     ])('%s failure preserves the old publication and releases the intent', async (_label, message, inject) => {
       const { project, asset, snapshot } = await prepareFailureFixture(h);
-      const committed = expectCommittedMatchesPointer(project.id, asset.id);
+      const committed = await expectCommittedMatchesPointer(project.id, asset.id);
       const { hooks, restore } = inject();
       let intent = null;
       const service = makeHookedService(h, {
         ...hooks,
         beforePublishRename: async () => {
-          intent = repo().findIntent(project.id, asset.id);
+          intent = await repo().findIntent(project.id, asset.id);
           await hooks.beforePublishRename?.();
         },
       });
@@ -4977,18 +4975,18 @@ describe('preview-service generated-image publication journal', () => {
 
       expect(intent).not.toBeNull();
       assertFailurePreserved(h, project.id, asset.id, snapshot);
-      expect(repo().findPublication(project.id, asset.id)).toEqual(committed);
-      expect(repo().findIntent(project.id, asset.id)).toBeNull();
+      expect((await repo().findPublication(project.id, asset.id))).toEqual(committed);
+      expect((await repo().findIntent(project.id, asset.id))).toBeNull();
     });
 
     it('final source/policy authority failure preserves the old publication and releases the intent', async () => {
       const { project, asset, snapshot } = await prepareFailureFixture(h);
-      const committed = expectCommittedMatchesPointer(project.id, asset.id);
+      const committed = await expectCommittedMatchesPointer(project.id, asset.id);
       let authoritative = true;
       let intent = null;
       const service = makeHookedService(h, {
-        beforePointerWrite: () => {
-          intent = repo().findIntent(project.id, asset.id);
+        beforePointerWrite: async () => {
+          intent = await repo().findIntent(project.id, asset.id);
           authoritative = false;
         },
       });
@@ -4998,13 +4996,13 @@ describe('preview-service generated-image publication journal', () => {
 
       expect(intent).not.toBeNull();
       assertFailurePreserved(h, project.id, asset.id, snapshot);
-      expect(repo().findPublication(project.id, asset.id)).toEqual(committed);
-      expect(repo().findIntent(project.id, asset.id)).toBeNull();
+      expect((await repo().findPublication(project.id, asset.id))).toEqual(committed);
+      expect((await repo().findIntent(project.id, asset.id))).toBeNull();
     });
 
     it('keeps the candidate and intent when the pointer write fails but current.json names the candidate', async () => {
       const { project, asset, snapshot } = await prepareFailureFixture(h);
-      const committed = expectCommittedMatchesPointer(project.id, asset.id);
+      const committed = await expectCommittedMatchesPointer(project.id, asset.id);
       const originalRenameSync = fs.renameSync;
       const spy = vi.spyOn(fs, 'renameSync').mockImplementation((source, target) => {
         const result = originalRenameSync.call(fs, source, target);
@@ -5022,7 +5020,7 @@ describe('preview-service generated-image publication journal', () => {
 
       expect(error).toBeInstanceOf(PreviewPublicationJournalError);
       expect(error.state).toBe('unresolved');
-      const intent = repo().findIntent(project.id, asset.id);
+      const intent = await repo().findIntent(project.id, asset.id);
       expect(intent).not.toBeNull();
       expect(error.candidateDirectoryName).toBe(intent.candidateDirectoryName);
       expect(readCurrentPointer(h.previewRoot, project.id, asset.id).pointer.dir)
@@ -5030,7 +5028,7 @@ describe('preview-service generated-image publication journal', () => {
       expect(publishedDir(h, project.id, asset.id))
         .toBe(path.join(assetCacheRoot(h, project.id, asset.id), intent.candidateDirectoryName));
       expect(fs.existsSync(snapshot.dir)).toBe(true);
-      expect(repo().findPublication(project.id, asset.id)).toEqual(committed);
+      expect((await repo().findPublication(project.id, asset.id))).toEqual(committed);
     });
   });
 
@@ -5040,7 +5038,7 @@ describe('preview-service generated-image publication journal', () => {
       ['reports a lost intent', () => false],
     ])('keeps the published candidate and its intent when finalization %s', async (_label, finalize) => {
       const { project, asset, snapshot } = await prepareFailureFixture(h);
-      const committed = expectCommittedMatchesPointer(project.id, asset.id);
+      const committed = await expectCommittedMatchesPointer(project.id, asset.id);
       const root = assetCacheRoot(h, project.id, asset.id);
       const failing = { ...repo(), finalizePublication: finalize };
 
@@ -5050,7 +5048,7 @@ describe('preview-service generated-image publication journal', () => {
       expect(error).toBeInstanceOf(PreviewPublicationJournalError);
       expect(error.state).toBe('unresolved');
       // Filesystem: current.json names the intact candidate.
-      const intent = repo().findIntent(project.id, asset.id);
+      const intent = await repo().findIntent(project.id, asset.id);
       expect(intent).toMatchObject({ previousDirectoryName: path.basename(snapshot.dir) });
       expect(error.candidateDirectoryName).toBe(intent.candidateDirectoryName);
       const pointer = readCurrentPointer(h.previewRoot, project.id, asset.id).pointer;
@@ -5063,7 +5061,7 @@ describe('preview-service generated-image publication journal', () => {
       expect(stagingDirs(h, project.id, asset.id)).toEqual([]);
       expect(_lockCountForTests()).toBe(0);
       // SQLite: the previous committed snapshot and the matching intent remain.
-      expect(repo().findPublication(project.id, asset.id)).toEqual(committed);
+      expect((await repo().findPublication(project.id, asset.id))).toEqual(committed);
 
       // Readers stay on the committed SQLite publication, never on
       // current.json: the candidate is not served before finalization. Here
@@ -5077,18 +5075,18 @@ describe('preview-service generated-image publication journal', () => {
       // A stale or wrong owner can neither clear nor finalize the intent.
       const candidate = { ...committed, directoryName: intent.candidateDirectoryName,
         revision: intent.expectedRevision };
-      expect(repo().clearIntent(project.id, asset.id, 'not-the-owner')).toBe(false);
-      expect(repo().finalizePublication('not-the-owner', candidate)).toBe(false);
-      expect(repo().findIntent(project.id, asset.id)).toEqual(intent);
-      expect(repo().findPublication(project.id, asset.id)).toEqual(committed);
+      expect((await repo().clearIntent(project.id, asset.id, 'not-the-owner'))).toBe(false);
+      expect((await repo().finalizePublication('not-the-owner', candidate))).toBe(false);
+      expect((await repo().findIntent(project.id, asset.id))).toEqual(intent);
+      expect((await repo().findPublication(project.id, asset.id))).toEqual(committed);
     });
   });
 
   it('refuses a competing publication while another intent owns the asset', async () => {
     const { project, asset, snapshot } = await prepareFailureFixture(h);
-    const committed = expectCommittedMatchesPointer(project.id, asset.id);
+    const committed = await expectCommittedMatchesPointer(project.id, asset.id);
     const revision = 'abcdef0123456789';
-    const existing = repo().acquireIntent({
+    const existing = await repo().acquireIntent({
       projectId: project.id, assetId: asset.id,
       candidateDirectoryName: `r-${revision}-deadbeef`,
       stagingDirectoryName: 'tmp-abcdef012345',
@@ -5102,8 +5100,8 @@ describe('preview-service generated-image publication journal', () => {
     expect(error.state).toBe('pending');
     // Nothing was promoted; the old publication and the owning intent stand.
     assertFailurePreserved(h, project.id, asset.id, snapshot);
-    expect(repo().findIntent(project.id, asset.id)).toEqual(existing);
-    expect(repo().findPublication(project.id, asset.id)).toEqual(committed);
+    expect((await repo().findIntent(project.id, asset.id))).toEqual(existing);
+    expect((await repo().findPublication(project.id, asset.id))).toEqual(committed);
   });
 });
 

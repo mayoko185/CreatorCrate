@@ -2,10 +2,11 @@ import express from 'express';
 import { CatalogueChangeError } from '../native/catalogue-changes.js';
 import { CatalogueReadError } from '../native/catalogue-client.js';
 import { refusesAuthority } from '../native/request-authority.js';
-import { AssetProcessingError } from '../services/asset-processing-service.js';
+import { AssetProcessingError } from '../services/asset-processing-contracts.js';
 import { AssetProcessingScopeError } from '../services/asset-processing-scope-service.js';
 import { ProjectOwnershipError } from '../services/project-directory-ownership.js';
-import { PROCESSING_RECOVERY_REQUIRED_FAILURE } from '../services/processing-job-service.js';
+import { PROCESSING_RECOVERY_REQUIRED_FAILURE } from '../services/processing-job-contract.js';
+import { WatermarkScanError } from '../native/watermark-scan-client.js';
 import { WatermarkServiceError } from '../services/watermark-service.js';
 import { WatermarkScaleMapServiceError } from '../services/watermark-scale-map-service.js';
 import {
@@ -31,22 +32,14 @@ export {
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const FORBIDDEN_PATH_KEYS = new Set(['watermarkPath', 'scaleMapPath', 'projectRoot']);
-// `native` is how a native processing client executes the operation: its
-// existing body under a worker grant (`legacy-body`), or the native job the
-// named asset processing service method describes. An operation without it
-// is not offered while native processing owns the application's jobs.
-// CreatorCrate Core plans and carries out Rename itself: the job here only
-// queues it, keeps its project's coordination and tells what it came to.
+// What plans each operation, and what makes the one job CreatorCrate Core
+// carries it out in. Core plans Rename itself.
 const OPERATION_METHODS = Object.freeze({
-  [PROCESSING_PRESET_OPERATION_TYPES.CONVERT]: { plan: 'planConvert', apply: 'convertAssets', native: 'legacy-body' },
-  [PROCESSING_PRESET_OPERATION_TYPES.WORKFLOW_PROMPT]: {
-    plan: 'planWorkflowPromptEdit', apply: 'editWorkflowPrompts', native: 'legacy-body',
-  },
-  [PROCESSING_PRESET_OPERATION_TYPES.WATERMARK]: {
-    plan: 'planWatermark', apply: 'watermarkAssets', native: 'watermarkCreateJob',
-  },
-  archive: { plan: 'planArchives', apply: 'createArchives', native: 'archiveCreateJob' },
-  rename: { plan: 'planRename', apply: 'renameAssets', core: true },
+  archive: { plan: 'planArchives', job: 'archiveCreateJob' },
+  [PROCESSING_PRESET_OPERATION_TYPES.WATERMARK]: { plan: 'planWatermark', job: 'watermarkCreateJob' },
+  [PROCESSING_PRESET_OPERATION_TYPES.CONVERT]: { plan: 'planConvert', job: 'convertCreateJob' },
+  [PROCESSING_PRESET_OPERATION_TYPES.WORKFLOW_PROMPT]: { plan: 'planWorkflowPromptEdit', job: 'workflowPromptEditJob' },
+  rename: { plan: 'planRename', job: 'assetRenameJob', core: true },
 });
 const NON_APPLYABLE_ITEM_STATUSES = new Set(['unsupported', 'error', 'conflict', 'blocked']);
 
@@ -148,11 +141,12 @@ function isExpectedError(error) {
     // are safe to report (409 via the error's own status).
     || error instanceof ProjectOwnershipError
     || error instanceof WatermarkServiceError
+    || error instanceof WatermarkScanError
     || error instanceof WatermarkScaleMapServiceError
     || error instanceof ProcessingPresetServiceError;
 }
 
-// A native processing client's refusal to accept or report a job. Its codes
+// The processing client's refusal to accept or report a job. Its codes
 // and messages are internal; the client receives the processing contract's.
 function isNativeProcessingError(error) {
   return error?.name === 'NativeProcessingError' || error?.name === 'NativeJobError';
@@ -172,8 +166,9 @@ function sendNativeProcessingError(res, error) {
     : sendError(res, 503, 'PROCESSING_UNAVAILABLE', 'Processing could not accept the job. Try again.');
 }
 
-// Core could not be asked for the processing configuration, or could not tell
-// what became of a change: its own message says what is known of it.
+// Core could not be asked for the processing configuration or for what a plan
+// reads of the catalogue, or could not tell what became of a change: its own
+// message says what is known of it.
 function sendConfigurationError(res, error) {
   const code = error.disposition === 'uncertain' ? 'PROCESSING_CONFIGURATION_UNCONFIRMED' : 'PROCESSING_CONFIGURATION_UNAVAILABLE';
   if (error.status === 503) res.set('Retry-After', String(NATIVE_BUSY_RETRY_AFTER_SECONDS));
@@ -206,23 +201,11 @@ function sendReportError(error, res, next) {
   return handleError(error, res, next);
 }
 
-const OUTGOING_TERMINAL_STATES = new Set(['succeeded', 'failed', 'cancelled']);
-
-// EA-10A: whether `job`'s status is its outgoing terminal result
-// presentation, which stays outside the permanent reporting allowance until
-// its replacement. Decided by the job's presentation contract, fixed when it
-// was submitted, and its state; never by the size of what it presents. A
-// permanent report-bearing job never is, whatever its report's publication
-// or expiry; any job's queued or running status is a bounded projection.
-function outgoingTerminal(job) {
-  return job.presentation !== 'report' && OUTGOING_TERMINAL_STATES.has(job.state);
-}
-
 // The most bytes of `{"ok":true,"job":{…}}` besides its fields' values: the
 // wrapper, field names and punctuation.
-const STATUS_FRAME_BYTES = 128;
+const STATUS_FRAME_BYTES = 160;
 
-// Sends the bounded status projection of `job` (summary first, EA-15),
+// Sends the status of `job` (summary first, EA-15),
 // admitted to `responses` for an upper bound of its size computed from the
 // job's fields before the projection, its text or its bytes exist; answered
 // as temporarily busy when it cannot be charged, and not built for a client
@@ -230,12 +213,12 @@ const STATUS_FRAME_BYTES = 128;
 function sendBoundedStatus(res, responses, job) {
   const report = job.report ?? undefined;
   const bound = STATUS_FRAME_BYTES + jsonBound(job.id) + jsonBound(job.state) + jsonBound(job.progress)
-    + jsonBound(job.error) + jsonBound(report);
+    + jsonBound(job.result) + jsonBound(job.error) + jsonBound(report) + jsonBound(job.planned ?? undefined);
   const permit = responses.admitStatus(bound);
   if (!permit) return sendError(res, 503, 'PROCESSING_STATUS_BUSY', 'Processing status is busy. Try again.');
   releaseWhenEnded(res, permit.release);
   if (responseGone(res)) return undefined;
-  const body = Buffer.from(JSON.stringify({ ok: true, job: boundedJobSnapshot(job) }));
+  const body = Buffer.from(JSON.stringify({ ok: true, job: jobStatus(job) }));
   return res.status(200).type('application/json').send(body);
 }
 
@@ -263,29 +246,17 @@ function parseReportRequest(query) {
   };
 }
 
-function clientJobSnapshot(job) {
+// What a job's status tells: bounded for every operation. A report-bearing job
+// has its report's summary and no result; `planned` tells what it was to make,
+// and a queued Rename, which bears none, its two counts.
+function jobStatus(job) {
   return {
     id: job.id,
     state: job.state,
     progress: job.progress,
     result: job.result,
     error: job.error,
-    // Summary first (EA-15): present only where the job's report was
-    // published; a job without one is presented exactly as before.
-    ...(job.report ? { report: job.report } : {}),
-  };
-}
-
-// The bounded status projection: a permanent report-bearing job presents its
-// summary, never an outgoing result graph, and a queued or running job has no
-// result yet.
-function boundedJobSnapshot(job) {
-  return {
-    id: job.id,
-    state: job.state,
-    progress: job.progress,
-    result: null,
-    error: job.error,
+    ...(job.planned ? { planned: job.planned } : {}),
     ...(job.report ? { report: job.report } : {}),
   };
 }
@@ -296,14 +267,16 @@ function parseJsonObject(value, field) {
   return value;
 }
 
-function normalizeScope(scope, { projectId, assetRepository }) {
+async function normalizeScope(scope, { project, assetReads }) {
   const input = parseJsonObject(scope, 'scope');
   assertAllowedKeys(input, new Set(['type', 'assetIds', 'relativePath', 'recursive', 'entries', 'categoryId']), 'scope');
 
   if (input.type === 'project') return { type: 'directory', relativePath: '', recursive: true };
   if (input.type === 'category') {
     const categoryId = parsePositiveId(input.categoryId, 'scope.categoryId');
-    const records = assetRepository.findProjectAssetsByCategoryInBrowserOrder(projectId, categoryId)
+    // Its whole membership in the browser's default order: what a page of it
+    // sorts by or shows never decides what is processed.
+    const records = (await assetReads.category(project, categoryId)).rows
       .filter((asset) => asset.is_present === 1 || asset.is_present === true);
     if (records.length === 0) {
       throw new ProcessingRouteError('The category has no present assets to process.', {
@@ -365,7 +338,7 @@ function normalizeRuntimeResources(resources) {
   return normalized;
 }
 
-async function parseExecutionRequest(body, { operation, projectId, assetRepository, processingPresetService }) {
+async function parseExecutionRequest(body, { operation, project, assetReads, processingPresetService }) {
   const input = parseJsonObject(body, 'body');
   assertAllowedKeys(input, new Set(['scope', 'options', 'presetId', 'runtimeResources']), 'body');
   if (operation === 'rename' && input.scope?.type !== 'selected') {
@@ -374,7 +347,7 @@ async function parseExecutionRequest(body, { operation, projectId, assetReposito
       field: 'scope.type',
     });
   }
-  const scope = normalizeScope(input.scope, { projectId, assetRepository });
+  const scope = await normalizeScope(input.scope, { project, assetReads });
 
   if (Object.hasOwn(input, 'presetId')) {
     if (Object.hasOwn(input, 'options')) {
@@ -460,57 +433,27 @@ function sendRecoveryRequired(res) {
   return sendError(res, 409, code, message);
 }
 
-// Answers a request for a project whose processing recovery keeps closed: by
-// the outgoing writers' own gate, or by an adopted record that awaits "Accept
-// current files", which only native recovery can tell. While it cannot tell,
-// nothing is processed. True once answered.
-async function refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction) {
-  if (!processingRecoveryGate.isRecoveryRequired(projectId)) {
-    if (!recoveryRestriction) return false;
-    try {
-      if (!await recoveryRestriction(projectId)) return false;
-    } catch {
-      res.set('Retry-After', String(NATIVE_BUSY_RETRY_AFTER_SECONDS));
-      sendError(res, 503, 'PROCESSING_RECOVERY_UNCONFIRMED', 'CreatorCrate could not confirm whether recovery restricts this project, so nothing was processed. Try again shortly.');
-      return true;
-    }
+// Answers a request for a project that recovery keeps closed to processing,
+// which Core alone can tell. While it cannot, nothing is processed. True once
+// answered.
+async function refusedByRecovery(res, projectId, recoveryRestriction) {
+  if (!recoveryRestriction) return false;
+  try {
+    if (!await recoveryRestriction(projectId)) return false;
+  } catch (error) {
+    if (refusesAuthority(error)) throw error;
+    res.set('Retry-After', String(NATIVE_BUSY_RETRY_AFTER_SECONDS));
+    sendError(res, 503, 'PROCESSING_RECOVERY_UNCONFIRMED', 'CreatorCrate could not confirm whether recovery restricts this project, so nothing was processed. Try again shortly.');
+    return true;
   }
   sendRecoveryRequired(res);
   return true;
 }
 
-// Submits the accepted Apply to the application's one processing job
-// authority and resolves with its public job ID. Every path completes with the
-// same `{ result, refreshUrl }` envelope.
-function submitProcessingJob({
-  operation, methods, projectId, assetIds, options, reservation, execute, refreshUrl,
-  processingJobService, nativeProcessingClient, assetProcessingService, processingRecoveryGate,
+function createExecutionHandler({
+  operation, mode, projectService, assetReads, planner, jobOf, processingPresetService, processingClient, recoveryRestriction,
 }) {
-  const job = { projectId, operation, assetCount: assetIds.length, reservation };
-  if (!nativeProcessingClient) return processingJobService.enqueue({ ...job, execute });
-  if (methods.native === 'legacy-body') return nativeProcessingClient.submitLegacyBody({ ...job, execute });
-  const native = assetProcessingService[methods.native](projectId, assetIds, options);
-  return nativeProcessingClient.submit({
-    ...job,
-    kind: native.kind,
-    // Selected inside the project's coordination: a job queued behind one
-    // that left the project gated is refused before it is planned.
-    plan: async (context) => {
-      if (processingRecoveryGate.isRecoveryRequired(projectId)) {
-        throw new AssetProcessingError(PROCESSING_RECOVERY_REQUIRED_FAILURE.message, { code: 'RECOVERY_REQUIRED' });
-      }
-      return native.plan(context);
-    },
-    present: (retained) => {
-      const result = native.present(retained);
-      return result === null ? null : { result, refreshUrl };
-    },
-  });
-}
-
-function createExecutionHandler({ operation, mode, projectService, assetRepository, planner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient = null, processingRecoveryGate, recoveryRestriction = null, alreadyCoordinatedProcessingExecutor, onWriterCompleted = null }) {
   const methods = OPERATION_METHODS[operation];
-  const jobs = nativeProcessingClient ?? processingJobService;
   return async (req, res, next) => {
     let reservation = null;
     try {
@@ -522,65 +465,33 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
       }
       // Until recovery settles the project, neither a Preview nor an Apply may
       // describe or act on its uncertain files.
-      if (await refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction)) return undefined;
+      if (await refusedByRecovery(res, projectId, recoveryRestriction)) return undefined;
 
-      let { scope, options } = await parseExecutionRequest(req.body, {
-        operation, projectId, assetRepository, processingPresetService,
+      const { scope, options } = await parseExecutionRequest(req.body, {
+        operation, project, assetReads, processingPresetService,
       });
-
-      reservation = mode === 'apply' ? jobs.reserveSubmission(projectId) : null;
+      reservation = mode === 'apply' ? processingClient.reserveSubmission(projectId) : null;
       const plan = await planner[methods.plan](projectId, scope, options);
-      // Another job may have left the project gated while the planner ran:
-      // no usable plan and no new job once the gate exists.
-      if (processingRecoveryGate.isRecoveryRequired(projectId)) return sendRecoveryRequired(res);
-      if (mode === 'plan') {
-        return res.json({ ok: true, operation, plan });
-      }
-      const assetIds = assertApplyablePlan(plan, operation);
+      if (mode === 'plan') return res.json({ ok: true, operation, plan });
 
+      const assetIds = assertApplyablePlan(plan, operation);
       // The planner owns each operation's normalization/validation contract.
       // Reuse its normalized options and resolved asset IDs so the queued
       // execution receives the exact data that was synchronously accepted.
-      options = plan.options;
-      const refreshUrl = `/projects/${projectId}/assets`;
-      const jobId = await submitProcessingJob({
-        operation,
-        methods,
+      const { present, ...job } = jobOf(projectId, assetIds, plan.options);
+      const jobId = await processingClient.submit({
+        ...job,
         projectId,
-        assetIds,
-        options,
+        operation,
+        assetCount: assetIds.length,
         reservation,
-        refreshUrl,
-        processingJobService,
-        nativeProcessingClient,
-        assetProcessingService,
-        processingRecoveryGate,
-        execute: async ({ jobId, updateProgress }) => {
-          // The gate row is durable before any file is touched: a job queued
-          // behind one that left the project gated is refused here, and a
-          // failed write fails this job before it can change anything.
-          const hold = processingRecoveryGate.holdForProcessing(projectId);
-          const jobProgress = (progress) => updateProgress(progress);
-          jobProgress.jobId = jobId;
-          let result;
-          try {
-            result = await alreadyCoordinatedProcessingExecutor[methods.apply](
-              projectId, assetIds, options, jobProgress,
-            );
-          } catch (error) {
-            // An unresolved rollback keeps the row, already durable, as the
-            // project gate before the job becomes terminal.
-            if (error?.code === 'RECOVERY_REQUIRED') hold.retain();
-            else hold.release();
-            onWriterCompleted?.(hold);
-            throw error;
-          }
-          hold.release();
-          onWriterCompleted?.(hold);
-          return { result, refreshUrl };
-        },
+        ...(present ? {
+          present: (retained) => {
+            const result = present(retained);
+            return result === null ? null : { result, refreshUrl: `/projects/${projectId}/assets` };
+          },
+        } : {}),
       });
-
       reservation = null;
       return res.status(202).json({ ok: true, operation, jobId });
     } catch (error) {
@@ -598,25 +509,23 @@ function createExecutionHandler({ operation, mode, projectService, assetReposito
  */
 export function createProcessingRouter({
   projectService,
-  assetRepository,
+  // The asset reads of CreatorCrate Core (native/catalogue-client.js).
+  assetReads,
   assetProcessingScopeService,
   assetProcessingPlanner,
   assetProcessingService,
-  // The plans of a Rename (asset-rename-planner.js).
+  // The plans of a Rename (asset-rename-planner.js), and the job Core renames
+  // the files in (`renameJob` of asset-action-client.js).
   assetRenamePlanner = null,
+  assetRenameJob = null,
   watermarkService,
   watermarkDefaultService,
   watermarkScaleMapService,
   processingPresetService,
-  processingJobService,
-  nativeProcessingClient = null,
-  processingRecoveryGate,
+  // The one processing client (native/processing-client.js), and whether
+  // recovery keeps a project closed to processing.
+  processingClient = null,
   recoveryRestriction = null,
-  alreadyCoordinatedProcessingExecutor,
-  // Hands the recovery evidence a finished job left over to Core (the native
-  // recovery client's `adoptLegacyRecords`). Only a composition that presents
-  // Core's records in place of the evidence gives it.
-  legacyEvidenceHandoff = null,
   applicationLogger = null,
   creationOperationOrchestrator = null,
   // Core's catalogue changes, which complete a keyed preset creation.
@@ -647,64 +556,34 @@ export function createProcessingRouter({
       // Logging is observational and cannot change processing command results.
     }
   };
-  // Never awaited: the job's outcome neither waits for the handoff nor
-  // depends on it. Evidence that is not taken over keeps its owner and its
-  // gate, for the project's next finished job or the next startup.
-  const onWriterCompleted = legacyEvidenceHandoff && ((hold) => {
-    const { projectId, hold: token } = hold.completed();
-    Promise.resolve()
-      .then(() => legacyEvidenceHandoff(projectId, { hold: token }))
-      .catch((error) => logAction('warn', 'processing.evidence.handoff_failed', { projectId, code: error?.code ?? null }, 'diagnostic'));
-  });
   const hasExecutionSurface = projectService
-    && assetRepository
+    && assetReads
     && assetProcessingScopeService
     && assetProcessingPlanner
     && assetProcessingService
     && typeof projectService.find === 'function'
-    && typeof assetRepository.findProjectAssetsByCategoryInBrowserOrder === 'function'
+    && typeof assetReads.category === 'function'
     && typeof assetProcessingScopeService.resolveAssetProcessingScope === 'function';
 
   if (hasExecutionSurface) {
-    if (!processingJobService
-      || typeof processingJobService.enqueue !== 'function'
-      || typeof processingJobService.getJob !== 'function'
-      || typeof processingJobService.cancel !== 'function'
-      || typeof processingJobService.reserveSubmission !== 'function') {
-      throw new TypeError('processingJobService is required for processing execution routes');
-    }
-    if (nativeProcessingClient && ['submit', 'submitLegacyBody', 'getJob', 'cancel', 'reserveSubmission']
-      .some((method) => typeof nativeProcessingClient[method] !== 'function')) {
-      throw new TypeError('nativeProcessingClient must be a native processing client');
-    }
-    if (!processingRecoveryGate
-      || typeof processingRecoveryGate.isRecoveryRequired !== 'function'
-      || typeof processingRecoveryGate.holdForProcessing !== 'function') {
-      throw new TypeError('processingRecoveryGate is required for processing execution routes');
-    }
-    if (!alreadyCoordinatedProcessingExecutor
-      || typeof alreadyCoordinatedProcessingExecutor !== 'object') {
-      throw new TypeError('alreadyCoordinatedProcessingExecutor is required for processing execution routes');
+    if (['submit', 'getJob', 'getJobReport', 'cancel', 'reserveSubmission'].some((method) => typeof processingClient?.[method] !== 'function')) {
+      throw new TypeError('processingClient is required for processing execution routes');
     }
     for (const [operation, methods] of Object.entries(OPERATION_METHODS)) {
       const planner = methods.core ? assetRenamePlanner : assetProcessingPlanner;
-      if (typeof planner?.[methods.plan] !== 'function'
-        || (!methods.core && typeof assetProcessingService[methods.apply] !== 'function')
-        || typeof alreadyCoordinatedProcessingExecutor[methods.apply] !== 'function') continue;
-      // Under native processing an operation it cannot execute is not
-      // offered, so no job runs outside the one job authority.
-      if (nativeProcessingClient && !(methods.native === 'legacy-body'
-        || typeof assetProcessingService[methods.native] === 'function')) continue;
-      router.post(`/projects/:id/assets/processing/${operation}/plan`, asyncRoute(createExecutionHandler({
-        operation, mode: 'plan', projectService, assetRepository, planner, assetProcessingService, processingPresetService, processingRecoveryGate, recoveryRestriction,
-      })));
-      router.post(`/projects/:id/assets/processing/${operation}/apply`, asyncRoute(createExecutionHandler({
-        operation, mode: 'apply', projectService, assetRepository, planner, assetProcessingService, processingPresetService, processingJobService, nativeProcessingClient, processingRecoveryGate, recoveryRestriction, alreadyCoordinatedProcessingExecutor, onWriterCompleted,
-      })));
+      const jobOf = (methods.core ? { assetRenameJob } : assetProcessingService)[methods.job];
+      if (typeof planner?.[methods.plan] !== 'function') continue;
+      // What is planned has no other executor: a composition that offers it
+      // without its job is wrong, not without the operation.
+      if (typeof jobOf !== 'function') throw new TypeError(`${methods.job} is required to offer ${operation}`);
+      const handler = {
+        operation, projectService, assetReads, planner, jobOf, processingPresetService, processingClient, recoveryRestriction,
+      };
+      router.post(`/projects/:id/assets/processing/${operation}/plan`, asyncRoute(createExecutionHandler({ ...handler, mode: 'plan' })));
+      router.post(`/projects/:id/assets/processing/${operation}/apply`, asyncRoute(createExecutionHandler({ ...handler, mode: 'apply' })));
     }
 
-    if (typeof assetProcessingPlanner.renderWatermarkPreview === 'function'
-      && !(nativeProcessingClient && typeof assetProcessingService[OPERATION_METHODS.watermark.native] !== 'function')) {
+    if (typeof assetProcessingPlanner.renderWatermarkPreview === 'function') {
       router.post('/projects/:id/assets/processing/watermark/preview-image', asyncRoute(async (req, res, next) => {
         try {
           const projectId = parsePositiveId(req.params.id, 'projectId');
@@ -715,14 +594,11 @@ export function createProcessingRouter({
           }
           // The preview reads and renders a project file; an unresolved
           // project's files are not rendered until recovery settles them.
-          if (await refusedByRecovery(res, projectId, processingRecoveryGate, recoveryRestriction)) return undefined;
+          if (await refusedByRecovery(res, projectId, recoveryRestriction)) return undefined;
           const { scope, options } = await parseExecutionRequest(req.body, {
-            operation: 'watermark', projectId, assetRepository, processingPresetService,
+            operation: 'watermark', project, assetReads, processingPresetService,
           });
           const preview = await assetProcessingPlanner.renderWatermarkPreview(projectId, scope, options);
-          // Rendering is asynchronous; a same-project job may have reached
-          // recovery meanwhile, so its result must not be sent.
-          if (processingRecoveryGate.isRecoveryRequired(projectId)) return sendRecoveryRequired(res);
           if (!preview) return res.status(204).end();
           return res
             .type(preview.contentType)
@@ -738,25 +614,21 @@ export function createProcessingRouter({
     }
   }
 
-  // Every job is read from the one authority that accepted it: the native
-  // processing client when composed, otherwise the processing job service.
-  // Both may answer asynchronously.
-  const jobs = nativeProcessingClient ?? processingJobService;
-  if (jobs) {
+  // Every job is read from the one authority that accepted it.
+  if (processingClient) {
     const responses = responseLedger;
-    router.get('/processing/jobs/:id', async (req, res, next) => {
+    router.get('/processing/jobs/:id', asyncRoute(async (req, res, next) => {
       try {
-        const job = await jobs.getJob(req.params.id);
+        const job = await processingClient.getJob(req.params.id);
         if (!job) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
-        if (outgoingTerminal(job)) return res.json({ ok: true, job: clientJobSnapshot(job) });
         return sendBoundedStatus(res, responses, job);
       } catch (error) {
         return handleError(error, res, next);
       }
-    });
+    }));
 
-    if (typeof nativeProcessingClient?.getJobReport === 'function') {
-      router.get('/processing/jobs/:id/report', async (req, res, next) => {
+    if (typeof processingClient.getJobReport === 'function') {
+      router.get('/processing/jobs/:id/report', asyncRoute(async (req, res, next) => {
         let request;
         try {
           request = parseReportRequest(req.query);
@@ -775,7 +647,7 @@ export function createProcessingRouter({
         releaseWhenEnded(res, () => end('response'));
         let page;
         try {
-          page = await nativeProcessingClient.getJobReport(req.params.id, request);
+          page = await processingClient.getJobReport(req.params.id, request);
         } catch (error) {
           end('retrieval');
           if (responseGone(res)) return undefined;
@@ -801,31 +673,31 @@ export function createProcessingRouter({
         } finally {
           end('retrieval');
         }
-      });
+      }));
     }
 
-    router.post('/processing/jobs/:id/cancel', async (req, res, next) => {
+    router.post('/processing/jobs/:id/cancel', asyncRoute(async (req, res, next) => {
       try {
-        const job = await jobs.getJob(req.params.id);
+        const job = await processingClient.getJob(req.params.id);
         if (!job) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
-        if (!await jobs.cancel(req.params.id)) {
+        if (!await processingClient.cancel(req.params.id)) {
           return sendError(res, 409, 'PROCESSING_JOB_NOT_CANCELLABLE', 'Only queued processing jobs can be cancelled.');
         }
-        // A native job stopped before it started is reported queued until the
-        // worker reports it settled, here and on every later read.
-        const current = await jobs.getJob(req.params.id);
+        // A job stopped before it started is reported queued until Core reports
+        // it settled, here and on every later read.
+        const current = await processingClient.getJob(req.params.id);
         if (!current) return sendError(res, 404, 'PROCESSING_JOB_NOT_FOUND', 'Processing job not found.');
-        return res.json({ ok: true, job: clientJobSnapshot(current) });
+        return sendBoundedStatus(res, responses, current);
       } catch (error) {
         return handleError(error, res, next);
       }
-    });
+    }));
   }
 
   router.get('/processing/watermarks', asyncRoute(async (_req, res, next) => {
     try { return res.json({ ok: true, watermarks: await watermarkService.listWatermarks() }); } catch (error) { return handleError(error, res, next); }
   }));
-  router.post('/processing/watermarks/scan', async (_req, res, next) => {
+  router.post('/processing/watermarks/scan', asyncRoute(async (_req, res, next) => {
     try {
       const scan = await watermarkService.scanWatermarks();
       const scanContext = Object.fromEntries(['added', 'updated', 'restored', 'removed', 'failed', 'total']
@@ -834,7 +706,7 @@ export function createProcessingRouter({
       logAction(Number.isSafeInteger(scan?.failed) && scan.failed > 0 ? 'warn' : 'info', 'processing.watermark.scan.completed', scanContext, 'diagnostic');
       return res.json({ ok: true, scan });
     } catch (error) { return handleError(error, res, next); }
-  });
+  }));
   router.get('/processing/watermarks/default', asyncRoute(async (_req, res, next) => {
     try { return res.json({ ok: true, watermarkId: await watermarkDefaultService.getDefaultWatermarkId() }); } catch (error) { return handleError(error, res, next); }
   }));
@@ -848,15 +720,15 @@ export function createProcessingRouter({
     if (changed) logAction('info', 'processing.watermark.default.changed', { watermarkId });
     return res.json({ ok: true, watermarkId });
   }));
-  router.get('/processing/watermarks/:id/image', (req, res, next) => {
+  router.get('/processing/watermarks/:id/image', asyncRoute(async (req, res, next) => {
     try {
-      const { bytes } = watermarkService.readCurrent(parsePositiveId(req.params.id, 'watermarkId'));
+      const { bytes } = await watermarkService.readCurrent(parsePositiveId(req.params.id, 'watermarkId'));
       // The file may be replaced between operations under the same URL, so the
       // browser revalidates against the content ETag instead of reusing an
       // earlier image.
       return res.type('png').set('Cache-Control', 'private, no-cache').send(bytes);
     } catch (error) { return handleError(error, res, next); }
-  });
+  }));
 
   router.get('/processing/scale-map', asyncRoute(async (_req, res, next) => {
     try { return res.json({ ok: true, definition: (await watermarkScaleMapService.getScaleMap()).definition }); } catch (error) { return handleError(error, res, next); }

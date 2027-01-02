@@ -25,15 +25,10 @@
  * runs at once, the project is verified before submitting. Records-only
  * requests and acknowledgement open no project storage and are not verified.
  *
- * No recovery job takes the Node.js project coordination. A job of the
- * project that waits for it at its gate holds the native project grant, the
- * restoration a check entered waits for that grant, and the check would wait
- * for the restoration while holding the coordination: a cycle nothing ends.
  * What separates recovery from other work is the worker's operation
- * ownership and its grant while adopted records are recovered, the
- * pending-path protection every crossing caller reads
- * (src/native/pending-paths.js), and the worker's own examination of the
- * storage it acts on.
+ * ownership and its grant while adopted records are recovered, the protection
+ * of every path a record still acts on, and the worker's own examination of
+ * the storage it acts on.
  *
  * Generation. A client serves the database it was built for. Every request
  * reads that database's generation first and is refused once it is another,
@@ -69,10 +64,9 @@
  *
  * Registration. A job that must have a registration round registered, a
  * "Check again" that found one due or a retry of a refused one, waits at its
- * gate for it. This client attempts the existing registration transaction
- * (`registration`, see `attemptRegistration`) and reports how the
- * attempt ended; the worker settles the round from the persisted receipt
- * alone. Without `registration`, a round is reported failed unattempted and
+ * gate for it. This client attempts the domain registration it was given
+ * (`registration`) and reports how the attempt ended; the worker settles the
+ * round from the persisted receipt alone. Without `registration`, a round is reported failed unattempted and
  * stays due. Nothing here retries a registration on its own.
  */
 import { createHash } from 'node:crypto';
@@ -110,20 +104,19 @@ function recoveryError(err) {
  *   over the projects root the composition granted the worker
  * @param {ReturnType<import('./scan-client.js').createScanClient>} deps.scanClient -
  *   over the same session: a scan names the job that retained its request
- * @param {object} deps.pendingPaths - `createNativePendingPaths` for the
- *   worker's root label
+ * @param {() => string} deps.currentGeneration - the generation of the graph's
+ *   database as it is now; throws once that database is closed
  * @param {(gate: object) => 'committed'|'refused'|'failed'} [deps.registration] -
- *   attempts the round a job's gate presents, as `attemptRegistration` over
- *   the application's receipts and its domain registration
+ *   attempts the round a job's gate presents and tells how the attempt ended
  * @param {number} [deps.pollMs] - interval between job status requests
  */
 export function createNativeRecovery({
-  worker, generation, projects, ownershipVerifier, scanClient, pendingPaths,
+  worker, generation, projects, ownershipVerifier, scanClient, currentGeneration,
   registration = null, pollMs = 20,
 }) {
   if (!worker?.recovery) throw new Error('createNativeRecovery requires a worker granted the recovery capability.');
   for (const [name, value] of Object.entries({
-    generation, projects, ownershipVerifier, scanClient, pendingPaths,
+    generation, projects, ownershipVerifier, scanClient, currentGeneration,
   })) {
     if (!value) throw new Error(`createNativeRecovery requires ${name}.`);
   }
@@ -139,7 +132,7 @@ export function createNativeRecovery({
     let current;
     let cause;
     try {
-      current = pendingPaths.generation();
+      current = currentGeneration();
     } catch (err) {
       cause = err;
     }
@@ -196,7 +189,6 @@ export function createNativeRecovery({
     const outcome = await channel.follow(delivery, {
       projectId,
       jobId,
-      projectOperationCoordinator: null,
       registration,
       pollMs,
       consume: (reply) => settled(jobId, reply),
@@ -363,20 +355,30 @@ export function createNativeRecovery({
     /** The opaque name of the database this client serves; another generation has another. */
     database,
 
-    /** One Recovery Details page, records only; `reportsOf` is a check job whose reports enrich it. */
+    /**
+     * One Recovery Details page, records only; `reportsOf` is a check job whose reports enrich it.
+     * `unadopted_legacy` tells what the former processing writers left that recovery has not
+     * taken over, read together with the page's entries.
+     */
     view,
 
     /**
-     * Whether an adopted checkpoint that names no affected path keeps the
-     * project's processing closed until its current files are accepted. The
-     * worker decides it, and is asked only about a project that has unsettled
-     * adopted records. Such records come only from startup and Restore, never
-     * from a writer of this process, so an answer holds for its request.
+     * Whether recovery keeps the project closed to processing: an adopted
+     * checkpoint that names no affected path, until its current files are
+     * accepted, or a gate of a former processing writer that nothing could take
+     * over. Such records come only from startup and Restore, never from a job of
+     * this process, so an answer holds for its request.
      */
     async processingRestricted(projectId) {
-      assertServed();
-      if (!pendingPaths.hasUnsettledAdopted(projectId)) return false;
-      return (await view(projectId)).processing_restricted === true;
+      let page;
+      try {
+        page = await view(projectId);
+      } catch (err) {
+        // Without a directory there is nothing to process, which planning says.
+        if (err instanceof NativeRecoveryError && err.code === 'project_directory_invalid') return false;
+        throw err;
+      }
+      return page.processing_restricted === true || page.unadopted_legacy.gated === true;
     },
 
     /**
@@ -425,17 +427,6 @@ export function createNativeRecovery({
     /** Records only: available whatever the state of the project's storage. */
     acknowledge(projectId, operationId) {
       return runJob(projectId, { action: 'acknowledge', operation_id: operationId }, { verified: false });
-    },
-
-    /**
-     * Hands over the recovery evidence the outgoing processing writer that had
-     * `hold` on the project's gate left, once it finished. The worker checks
-     * the gate itself in each transaction and refuses while another writer
-     * holds it, or where its composition leaves the evidence with this
-     * application.
-     */
-    adoptLegacyRecords(projectId, { hold }) {
-      return runJob(projectId, { action: 'adopt_legacy', hold }, { verified: false });
     },
 
     /** A native disposal names its `mode`; a legacy one the `path` and `stage` it confirms. */

@@ -8,11 +8,12 @@ import { createPreviewService } from '../src/services/preview-service.js';
 import { createProcessingConcurrencyService } from '../src/services/processing-concurrency-service.js';
 import { createApplicationContext } from './helpers/app.js';
 import { closeDatabase } from '../src/db.js';
-import { GENERATED_IMAGE_REBUILD_KEY } from '../src/data/generated-image-rebuild-repository.js';
 import { authenticate, getDisabledModeCsrf, AUTH_CONFIG } from './helpers/auth.js';
 import { installationAuthentication } from './helpers/native-authentication-double.js';
 import { openTestDatabase } from './helpers/database.js';
 import { catalogueChangesOf } from './helpers/catalogue-changes-core.js';
+import { publicationsOf } from './helpers/generated-image-publications.js';
+import { GENERATED_IMAGE_REBUILD_KEY } from './helpers/rebuild-queue.js';
 
 describe('generated-image rebuild Settings actions', () => {
   let root;
@@ -117,7 +118,7 @@ describe('generated-image rebuild Settings actions', () => {
   });
 
   it.each(['', '{bad json', '{"version":2,"runId":"untrusted","cursor":999,"mode":"manual"}'])(
-    'repairs a corrupt durable rebuild marker during context construction', async (raw) => {
+    'repairs a corrupt durable rebuild marker with the first work of a new context', async (raw) => {
       app.locals.generatedImageRebuildService.stop();
       db.prepare("INSERT INTO app_meta (key, value) VALUES ('images.preview.webp_quality', '70')").run();
       db.prepare('INSERT INTO app_meta (key, value) VALUES (?, ?)').run(GENERATED_IMAGE_REBUILD_KEY, raw);
@@ -126,6 +127,7 @@ describe('generated-image rebuild Settings actions', () => {
         appOpts: { authConfig: AUTH_CONFIG },
       }, db);
       app = context.app;
+      await context.generatedImageRebuildService.recovered();
       const repaired = record(db);
       expect(repaired).toMatchObject({ version: 1, mode: 'automatic', phase: 'queued',
         previousPolicy: null, targetPolicy: { preview: { webpQuality: 70 } },
@@ -375,7 +377,7 @@ describe('interactive routes while a manual rebuild is held in generation', () =
     const full = new Promise((resolve) => { windowFull = resolve; });
     let release;
     const gate = new Promise((resolve) => { release = resolve; });
-    const previewService = createPreviewService({ db, projectsRoot, previewRoot,
+    const previewService = createPreviewService({ generatedImagePublications: publicationsOf(db), db, projectsRoot, previewRoot,
       processingConcurrencyService: pool,
       _hooks: { onStagingCreated: () => {
         if (!gating) return undefined;
